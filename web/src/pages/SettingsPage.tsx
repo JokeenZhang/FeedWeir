@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api/client'
+import { downloadAuthenticatedFile, isDesktopApp, isMacDesktopApp } from '../platform/bridge'
 import type { AdminUser, BackupRecord, SettingsMap, StorageStats, User } from '../types'
 import { formatBytes } from '../utils/viewConfig'
 
@@ -78,6 +79,16 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
   const [creatingUser, setCreatingUser] = useState(false)
 
   const [curPwd, setCurPwd] = useState('')
+
+  const handleDesktopDownload = (e: React.MouseEvent, path: string, suggestedFilename: string) => {
+    if (!isDesktopApp()) return
+    e.preventDefault()
+    void downloadAuthenticatedFile(path, suggestedFilename)
+      .then((saved) => {
+        if (saved) setNotice(`已保存 ${suggestedFilename}`)
+      })
+      .catch((err) => setNotice((err as Error).message))
+  }
   const [newPwd, setNewPwd] = useState('')
 
   useEffect(() => {
@@ -275,7 +286,12 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
 
   return (
     <div className="flex h-full min-h-0 w-full flex-1 flex-col bg-stone-50 dark:bg-zinc-950">
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-stone-200 bg-white px-4 dark:border-zinc-800 dark:bg-zinc-900">
+      <header
+        data-tauri-drag-region={isMacDesktopApp() ? '' : undefined}
+        className={`flex h-14 shrink-0 items-center justify-between border-b border-stone-200 bg-white px-4 dark:border-zinc-800 dark:bg-zinc-900 ${
+          isMacDesktopApp() ? 'pl-[80px]' : ''
+        }`}
+      >
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -354,6 +370,7 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
                 <div className="flex flex-wrap gap-3">
                   <a
                     href="/api/opml/export"
+                    onClick={(e) => handleDesktopDownload(e, '/api/opml/export', 'feedweir-subscriptions.opml')}
                     className="inline-flex items-center gap-2 rounded-xl border border-stone-300 px-4 py-2 text-sm font-medium hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
                   >
                     <Download className="h-4 w-4" />
@@ -361,6 +378,7 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
                   </a>
                   <a
                     href="/api/export/archive"
+                    onClick={(e) => handleDesktopDownload(e, '/api/export/archive', 'feedweir-archive.zip')}
                     className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700"
                   >
                     <FileArchive className="h-4 w-4" />
@@ -526,6 +544,13 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
                             <div className="flex items-center gap-2">
                               <a
                                 href={`/api/backups/${encodeURIComponent(b.filename)}/download`}
+                                onClick={(e) =>
+                                  handleDesktopDownload(
+                                    e,
+                                    `/api/backups/${encodeURIComponent(b.filename)}/download`,
+                                    b.filename,
+                                  )
+                                }
                                 className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1 text-xs hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
                               >
                                 <Download className="h-3.5 w-3.5" />

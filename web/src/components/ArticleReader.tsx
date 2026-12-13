@@ -22,6 +22,14 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  handleExternalAnchorClick,
+  isDesktopApp,
+  isInternalMediaProtocolURL,
+  isMacDesktopApp,
+  openExternalURL,
+  resolveMediaURL,
+} from '../platform/bridge'
 import type { Entry, PodcastTrack, ReadMode, SettingsMap, Tag } from '../types'
 import { highlightCodeBlocks } from '../utils/highlight'
 import { isSearchProxyURL, rewriteContentImages, safeEmbedURL, safeExternalURL } from '../utils/viewConfig'
@@ -243,6 +251,7 @@ export function ArticleReader({
   const hasAudio =
     Boolean(safeEnclosureURL) &&
     (entry.enclosure_type.startsWith('audio/') || /\.(mp3|m4a|aac|ogg|opus|wav)(\?|$)/i.test(safeEnclosureURL))
+  const macDesktop = isMacDesktopApp()
 
   return (
     <main
@@ -254,9 +263,10 @@ export function ArticleReader({
 
       {/* Toolbar */}
       <header
+        data-tauri-drag-region={macDesktop ? '' : undefined}
         className={`z-20 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-stone-200 bg-white/95 px-3 backdrop-blur transition-all dark:border-zinc-800 dark:bg-zinc-950/95 ${
           toolbarHidden ? '-mt-12 opacity-0 pointer-events-none' : 'mt-0 opacity-100'
-        }`}
+        } ${macDesktop && fullscreen ? 'md:pl-[76px]' : ''}`}
       >
         <div className="flex items-center gap-1">
           <button
@@ -577,6 +587,7 @@ export function ArticleReader({
               href={safeArticleURL}
               target="_blank"
               rel="noopener noreferrer"
+              onClick={(e) => handleExternalAnchorClick(e, safeArticleURL)}
               title="打开源网页 (V)"
               className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
             >
@@ -631,6 +642,7 @@ export function ArticleReader({
                 href={embedArticleURL}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => handleExternalAnchorClick(e, embedArticleURL)}
                 className="rounded-md bg-teal-600 px-2 py-0.5 font-medium text-white hover:bg-teal-700"
               >
                 新标签页打开
@@ -666,6 +678,7 @@ export function ArticleReader({
                   href={safeArticleURL}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={(e) => handleExternalAnchorClick(e, safeArticleURL)}
                   className="hover:text-teal-600 dark:hover:text-teal-400"
                 >
                   {entry.title}
@@ -719,7 +732,7 @@ export function ArticleReader({
                     entryId: entry.id,
                     title: entry.title,
                     feedTitle: entry.feed_title,
-                    src: safeEnclosureURL,
+                    src: resolveMediaURL(safeEnclosureURL),
                   })
                 }
                 className="shrink-0 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700"
@@ -734,13 +747,24 @@ export function ArticleReader({
               ref={proseRef}
               onClick={(e) => {
                 const target = e.target as HTMLElement
-                if (target.tagName === 'IMG' && !target.closest('a')) {
+                const anchor = target.closest('a')
+                if (anchor && isDesktopApp()) {
+                  const href = safeExternalURL(anchor.getAttribute('href') || undefined)
+                  if (href) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    openExternalURL(href)
+                    return
+                  }
+                }
+                if (target.tagName === 'IMG' && !anchor) {
                   e.stopPropagation()
                   const img = target as HTMLImageElement
+                  const rawOrig = img.dataset.origSrc || img.currentSrc || img.src
                   setLightboxZoomed(false)
                   setLightboxError(false)
                   setLightboxURL(img.currentSrc || img.src)
-                  setLightboxOrigURL(img.dataset.origSrc || img.currentSrc || img.src)
+                  setLightboxOrigURL(isInternalMediaProtocolURL(rawOrig) ? null : rawOrig)
                 }
               }}
               style={{ lineHeight }}
@@ -780,6 +804,7 @@ export function ArticleReader({
                 href={safeLightboxOrig}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => handleExternalAnchorClick(e, safeLightboxOrig)}
                 className="inline-flex items-center gap-1 rounded-full px-2 py-1 hover:bg-zinc-800"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
@@ -805,6 +830,7 @@ export function ArticleReader({
                     href={safeLightboxOrig}
                     target="_blank"
                     rel="noopener noreferrer"
+                    onClick={(e) => handleExternalAnchorClick(e, safeLightboxOrig)}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />

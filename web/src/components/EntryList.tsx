@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { isMacDesktopApp, openExternalURL } from '../platform/bridge'
 import type { Entry, ScopeState, Tag, ViewConfig } from '../types'
 import { formatRelativeTime, proxyImageURL, safeExternalURL } from '../utils/viewConfig'
 import { ViewOptionsPopover } from './ViewOptionsPopover'
@@ -159,6 +160,7 @@ export function EntryList({
   const remainingToLoad = viewConfig.only_unread
     ? Math.max(0, total - entries.filter((e) => !e.is_read).length)
     : Math.max(0, total - entries.length)
+  const macDesktop = isMacDesktopApp()
 
   return (
     <section
@@ -167,8 +169,16 @@ export function EntryList({
       }`}
     >
       {/* Top Toolbar */}
-      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-stone-200 px-3 dark:border-zinc-800">
-        <div className="flex min-w-0 items-center gap-1.5">
+      <div
+        data-tauri-drag-region={macDesktop ? '' : undefined}
+        className={`flex h-12 shrink-0 items-center justify-between gap-2 border-b border-stone-200 px-3 dark:border-zinc-800 ${
+          macDesktop && sidebarCollapsed ? 'md:pl-[76px]' : ''
+        }`}
+      >
+        <div
+          data-tauri-drag-region={macDesktop ? '' : undefined}
+          className="flex min-w-0 items-center gap-1.5"
+        >
           <button
             type="button"
             onClick={onMobileBack}
@@ -410,7 +420,7 @@ export function EntryList({
                     }
                     const safeUrl = safeExternalURL(entry.url)
                     if (viewConfig.open_in_new_tab && safeUrl) {
-                      window.open(safeUrl, '_blank', 'noopener,noreferrer')
+                      openExternalURL(safeUrl)
                     }
                     onSelectEntry(entry)
                   }}

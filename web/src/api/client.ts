@@ -1,20 +1,47 @@
+import {
+  desktopFetch,
+  getActiveConnection,
+  getDesktopClientName,
+  isDesktopApp,
+  setDownloadUnauthorizedHandler,
+  syncActiveConnection,
+} from '../platform/bridge'
 import type { AdminUser, BackupRecord, Entry, Feed, FeedDefaultView, Folder, SettingsMap, StorageStats, Tag, User } from '../types'
 
 let onUnauthorized: (() => void) | null = null
+let onTokenUpdated: ((token: string) => void) | null = null
 
 export function setUnauthorizedHandler(cb: (() => void) | null) {
   onUnauthorized = cb
+  setDownloadUnauthorizedHandler(cb)
+}
+
+export function setTokenUpdatedHandler(cb: ((token: string) => void) | null) {
+  onTokenUpdated = cb
+}
+
+async function applyDesktopToken(token: string) {
+  if (!isDesktopApp()) return
+  const cur = getActiveConnection()
+  await syncActiveConnection(cur.baseUrl, token)
+  onTokenUpdated?.(token)
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: 'same-origin',
-    ...init,
-    headers: {
-      ...(init?.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers ?? {}),
-    },
-  })
+  const desktop = isDesktopApp()
+  const headers: Record<string, string> = {
+    ...(init?.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+    ...((init?.headers as Record<string, string>) ?? {}),
+  }
+
+  const res = desktop
+    ? await desktopFetch(url, { ...init, headers })
+    : await fetch(url, {
+        credentials: 'same-origin',
+        ...init,
+        headers,
+      })
+
   if (!res.ok) {
     const isPublicAuth =
       url === '/api/auth/login' ||
@@ -37,17 +64,60 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  authStatus: () => request<{ has_user: boolean; authenticated: boolean; user: User | null }>('/api/auth/status'),
+  authStatus: () =>
+    request<{ has_user: boolean; authenticated: boolean; user: User | null; auth_method?: string }>('/api/auth/status'),
   setupUser: (username: string, password: string) =>
     request<{ user: User }>('/api/auth/setup', { method: 'POST', body: JSON.stringify({ username, password }) }),
-  login: (username: string, password: string) =>
-    request<{ user: User }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
-  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  changePassword: (current_password: string, new_password: string) =>
-    request<{ ok: boolean }>('/api/auth/password', {
+  login: async (username: string, password: string) => {
+    const desktop = isDesktopApp()
+    const payload = desktop
+      ? { username, password, client_type: 'desktop', client_name: getDesktopClientName() }
+      : { username, password }
+    const res = await request<{ user: User; token?: string; expires_at?: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+    if (desktop) {
+      if (!res.token) {
+        throw new Error('服务端未返回桌面端令牌，请确认 FeedWeir 服务端已升级并重启到支持客户端鉴权的版本')
+      }
+      await applyDesktopToken(res.token)
+    }
+    return res
+  },
+  logout: async () => {
+    const res = await request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' })
+    await applyDesktopToken('')
+    return res
+  },
+  changePassword: async (current_password: string, new_password: string) => {
+    const res = await request<{ ok: boolean; token?: string }>('/api/auth/password', {
       method: 'POST',
       body: JSON.stringify({ current_password, new_password }),
+    })
+    if (res.token) {
+      await applyDesktopToken(res.token)
+    }
+    return res
+  },
+  listTokens: () =>
+    request<{
+      tokens: Array<{
+        id: number
+        client_type: string
+        client_name: string
+        created_at: string
+        last_used_at?: string
+        expires_at: string
+        is_current: boolean
+      }>
+    }>('/api/auth/tokens'),
+  createToken: (client_type: string, client_name: string) =>
+    request<{ session: { id: number; client_type: string; client_name: string }; token: string }>('/api/auth/tokens', {
+      method: 'POST',
+      body: JSON.stringify({ client_type, client_name }),
     }),
+  deleteToken: (id: number) => request<{ ok: boolean }>(`/api/auth/tokens/${id}`, { method: 'DELETE' }),
 
   listFolders: () => request<{ folders: Folder[] }>('/api/folders'),
   createFolder: (name: string) => request<Folder>('/api/folders', { method: 'POST', body: JSON.stringify({ name }) }),

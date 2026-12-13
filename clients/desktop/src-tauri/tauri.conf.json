@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FeedWeir",
+  "version": "1.0.0",
+  "identifier": "com.feedweir.desktop",
+  "build": {
+    "beforeDevCommand": "cd ../../web && npm run dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "cd ../../web && npx tsc --noEmit && npm run build",
+    "frontendDist": "../../../internal/webui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "讯堰 FeedWeir",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 900,
+        "minHeight": 600,
+        "resizable": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' feedweir-media: http://feedweir-media.localhost https: http: data: blob:; media-src 'self' feedweir-media: http://feedweir-media.localhost https: http: blob:; frame-src https: http:; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}

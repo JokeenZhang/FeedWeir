@@ -18,6 +18,7 @@ import {
   Plus,
   RefreshCw,
   Rss,
+  Server,
   Settings,
   ShieldCheck,
   Sun,
@@ -26,6 +27,7 @@ import {
   Upload,
 } from 'lucide-react'
 import { useState } from 'react'
+import { downloadAuthenticatedFile, isDesktopApp, isMacDesktopApp } from '../platform/bridge'
 import type { Feed, Folder, ScopeState, Tag, User } from '../types'
 import { proxyImageURL } from '../utils/viewConfig'
 
@@ -57,6 +59,9 @@ interface Props {
   onTogglePinFeed: (feed: Feed) => void
   onRefreshAll: () => void
   onLogout: () => void
+  desktopMode?: boolean
+  onSwitchServer?: () => void
+  onNotifyError?: (err: unknown) => void
 }
 
 export function Sidebar({
@@ -87,6 +92,9 @@ export function Sidebar({
   onTogglePinFeed,
   onRefreshAll,
   onLogout,
+  desktopMode,
+  onSwitchServer,
+  onNotifyError,
 }: Props) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [feedMenuOpen, setFeedMenuOpen] = useState(false)
@@ -105,6 +113,7 @@ export function Sidebar({
   const unfolderedFeeds = visibleFeeds.filter((f) => !f.folder_id)
 
   const isSelected = (s: ScopeState['scope'], id = 0) => scope.scope === s && scope.targetId === id
+  const macDesktop = isMacDesktopApp()
 
   const themeLabel = theme === 'dark' ? '深色' : theme === 'sepia' ? '纸质' : theme === 'light' ? '浅色' : '自动'
 
@@ -115,13 +124,21 @@ export function Sidebar({
       }`}
     >
       {/* Header */}
-      <div className="flex h-12 shrink-0 items-center justify-between px-3">
-        <div className="flex items-center gap-2">
-          <img src="/icon.svg" alt="讯堰" className="h-6 w-6 rounded-md" />
-          <span className="font-semibold tracking-tight text-stone-900 dark:text-zinc-100">讯堰</span>
-          <span className="rounded bg-teal-100 px-1.5 py-0.5 text-[10px] font-medium text-teal-800 dark:bg-teal-950 dark:text-teal-300">
-            FeedWeir
-          </span>
+      <div
+        data-tauri-drag-region={macDesktop ? '' : undefined}
+        className={`flex h-12 shrink-0 items-center justify-between px-3 ${macDesktop ? 'md:pl-[76px]' : ''}`}
+      >
+        <div
+          data-tauri-drag-region={macDesktop ? '' : undefined}
+          className="flex min-w-0 items-center gap-2"
+        >
+          <img src="/icon.svg" alt="讯堰" className="h-6 w-6 shrink-0 rounded-md pointer-events-none" />
+          <span className="truncate font-semibold tracking-tight text-stone-900 dark:text-zinc-100 pointer-events-none">讯堰</span>
+          {!macDesktop && (
+            <span className="rounded bg-teal-100 px-1.5 py-0.5 text-[10px] font-medium text-teal-800 dark:bg-teal-950 dark:text-teal-300">
+              FeedWeir
+            </span>
+          )}
         </div>
         <div className="relative flex items-center gap-0.5">
           <button
@@ -180,6 +197,19 @@ export function Sidebar({
                   <Keyboard className="h-4 w-4" />
                   键盘快捷键
                 </button>
+                {desktopMode && onSwitchServer && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false)
+                      onSwitchServer()
+                    }}
+                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  >
+                    <Server className="h-4 w-4 text-teal-600" />
+                    切换服务器
+                  </button>
+                )}
                 <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
                 <button
                   type="button"
@@ -329,7 +359,15 @@ export function Sidebar({
                   </button>
                   <a
                     href="/api/opml/export"
-                    onClick={() => setFeedMenuOpen(false)}
+                    onClick={(e) => {
+                      setFeedMenuOpen(false)
+                      if (isDesktopApp()) {
+                        e.preventDefault()
+                        void downloadAuthenticatedFile('/api/opml/export', 'feedweir-subscriptions.opml').catch(
+                          (err) => onNotifyError?.(err),
+                        )
+                      }
+                    }}
                     className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
                   >
                     <Download className="h-3.5 w-3.5" />

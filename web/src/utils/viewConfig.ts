@@ -1,4 +1,5 @@
 import DOMPurify from 'dompurify'
+import { isRelativeMediaPath, resolveMediaURL } from '../platform/bridge'
 import type { Entry, Feed, ReadMode, ScopeState, SettingsMap, ViewConfig } from '../types'
 
 export const DEFAULT_VIEW_CONFIG: ViewConfig = {
@@ -112,12 +113,12 @@ export function proxyImageURL(rawURL: string, referer?: string): string {
   const trimmed = rawURL.trim()
   if (!trimmed) return ''
   if (trimmed.startsWith('/api/media/asset/') || trimmed.startsWith('/api/media/proxy?')) {
-    return trimmed
+    return resolveMediaURL(trimmed)
   }
   if (/^https?:\/\//i.test(trimmed)) {
     const params = new URLSearchParams({ url: trimmed })
     if (referer) params.set('ref', referer)
-    return `/api/media/proxy?${params.toString()}`
+    return resolveMediaURL(`/api/media/proxy?${params.toString()}`)
   }
   return ''
 }
@@ -172,8 +173,8 @@ export function proxySrcset(srcset: string, referer: string): string {
         tokens[0] = proxyImageURL(rawUrl, referer)
         return tokens.join(' ')
       }
-      if (rawUrl.startsWith('/api/media/asset/') || rawUrl.startsWith('/api/media/proxy?')) {
-        tokens[0] = rawUrl
+      if (isRelativeMediaPath(rawUrl)) {
+        tokens[0] = resolveMediaURL(rawUrl)
         return tokens.join(' ')
       }
       return ''
@@ -182,11 +183,14 @@ export function proxySrcset(srcset: string, referer: string): string {
     .join(', ')
 }
 
+const ALLOWED_READER_URI_RE =
+  /^(?:(?:https?|mailto):|\/api\/media\/asset\/|\/api\/media\/proxy\?|feedweir-media:\/\/localhost\/api\/media\/|http:\/\/feedweir-media\.localhost\/api\/media\/)/i
+
 export function rewriteContentImages(html: string, referer: string, lazyLoad: boolean): string {
   if (!html) return ''
   try {
     const clean = DOMPurify.sanitize(html, {
-      ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|\/api\/media\/asset\/|\/api\/media\/proxy\?)/i,
+      ALLOWED_URI_REGEXP: ALLOWED_READER_URI_RE,
     })
     const doc = new DOMParser().parseFromString(clean, 'text/html')
     const imgs = doc.querySelectorAll('img')
@@ -195,6 +199,8 @@ export function rewriteContentImages(html: string, referer: string, lazyLoad: bo
       if (/^https?:\/\//i.test(src)) {
         img.setAttribute('data-orig-src', src)
         img.setAttribute('src', proxyImageURL(src, referer))
+      } else if (isRelativeMediaPath(src)) {
+        img.setAttribute('src', resolveMediaURL(src))
       }
       const srcset = img.getAttribute('srcset')
       if (srcset) {
@@ -214,7 +220,9 @@ export function rewriteContentImages(html: string, referer: string, lazyLoad: bo
       if (src) {
         if (/^https?:\/\//i.test(src)) {
           srcEl.setAttribute('src', proxyImageURL(src, referer))
-        } else if (!src.startsWith('/api/media/asset/') && !src.startsWith('/api/media/proxy?')) {
+        } else if (isRelativeMediaPath(src)) {
+          srcEl.setAttribute('src', resolveMediaURL(src))
+        } else {
           srcEl.removeAttribute('src')
         }
       }
@@ -232,7 +240,9 @@ export function rewriteContentImages(html: string, referer: string, lazyLoad: bo
       const poster = (vid.getAttribute('poster') || '').trim()
       if (/^https?:\/\//i.test(poster)) {
         vid.setAttribute('poster', proxyImageURL(poster, referer))
-      } else if (!poster.startsWith('/api/media/asset/') && !poster.startsWith('/api/media/proxy?')) {
+      } else if (isRelativeMediaPath(poster)) {
+        vid.setAttribute('poster', resolveMediaURL(poster))
+      } else {
         vid.removeAttribute('poster')
       }
     })
@@ -245,7 +255,7 @@ export function rewriteContentImages(html: string, referer: string, lazyLoad: bo
     })
     return DOMPurify.sanitize(doc.body.innerHTML, {
       ADD_ATTR: ['data-orig-src', 'srcset', 'sizes', 'media', 'loading', 'poster'],
-      ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|\/api\/media\/asset\/|\/api\/media\/proxy\?)/i,
+      ALLOWED_URI_REGEXP: ALLOWED_READER_URI_RE,
     })
   } catch {
     return ''

@@ -1,0 +1,80 @@
+name: Build Desktop Installers
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS universal
+            os: macos-latest
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            args: --target universal-apple-darwin
+          - name: Windows x64
+            os: windows-latest
+            rust-targets: ""
+            args: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            clients/desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-targets }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop/src-tauri -> target
+
+      # beforeBuildCommand 只跑 tsc + vite build，依赖需提前装好
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Install desktop dependencies
+        working-directory: clients/desktop
+        run: npm ci
+
+      - name: Build and upload to draft release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: clients/desktop
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          releaseName: "FeedWeir ${{ github.ref_name }}"
+          releaseBody: "桌面安装包（未签名）。macOS 首次打开请右键 → 打开；Windows 如遇 SmartScreen 选「仍要运行」。"
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}
+
+      # 手动运行（非 tag）时不建 Release，安装包从 Actions 运行页的 Artifacts 下载
+      - name: Upload installers as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: feedweir-${{ runner.os }}
+          path: |
+            clients/desktop/src-tauri/target/**/release/bundle/dmg/*.dmg
+            clients/desktop/src-tauri/target/**/release/bundle/msi/*.msi
+            clients/desktop/src-tauri/target/**/release/bundle/nsis/*.exe
+          if-no-files-found: error

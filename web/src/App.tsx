@@ -1,6 +1,6 @@
-import { Loader2, RefreshCw } from 'lucide-react'
+import { Loader2, RefreshCw, Server } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, setUnauthorizedHandler } from './api/client'
+import { api, setTokenUpdatedHandler, setUnauthorizedHandler } from './api/client'
 import { AddFeedModal } from './components/AddFeedModal'
 import { ArticleReader } from './components/ArticleReader'
 import { GlobalPodcastBar } from './components/AudioPlayer'
@@ -10,6 +10,19 @@ import { ShortcutsModal } from './components/ShortcutsModal'
 import { Sidebar } from './components/Sidebar'
 import { AuthPage } from './pages/AuthPage'
 import { SettingsPage } from './pages/SettingsPage'
+import {
+  type DesktopConfig,
+  type ServerProfile,
+  isDesktopApp,
+  loadDesktopConfig,
+  normalizeServerURL,
+  openExternalURL,
+  probeServer,
+  saveDesktopConfig,
+  syncActiveConnection,
+  syncNativeTheme,
+  updateUnreadBadge,
+} from './platform/bridge'
 import type { Entry, Feed, Folder, PodcastTrack, ReadMode, ScopeState, SettingsMap, Tag, User, ViewConfig } from './types'
 import { buildAppURL, parseAppURL } from './utils/urlSync'
 import {
@@ -62,6 +75,28 @@ export default function App() {
   const [activePodcast, setActivePodcast] = useState<PodcastTrack | null>(null)
   const [podcastPlayTrigger, setPodcastPlayTrigger] = useState(0)
   const [toast, setToast] = useState<string>('')
+
+  const desktopMode = isDesktopApp()
+  const [desktopConfig, setDesktopConfig] = useState<DesktopConfig>({ activeProfileId: '', profiles: [] })
+  const [connectedUrl, setConnectedUrl] = useState('')
+  const [probingServer, setProbingServer] = useState(false)
+  const [desktopAuthNotice, setDesktopAuthNotice] = useState('')
+  const desktopConfigRef = useRef<DesktopConfig>(desktopConfig)
+  desktopConfigRef.current = desktopConfig
+  const desktopConnectSeqRef = useRef(0)
+
+  const updateDesktopConfig = useCallback(
+    async (updater: (cur: DesktopConfig) => DesktopConfig, persist = true): Promise<DesktopConfig> => {
+      const nextCfg = updater(desktopConfigRef.current)
+      desktopConfigRef.current = nextCfg
+      setDesktopConfig(nextCfg)
+      if (persist) {
+        await saveDesktopConfig(nextCfg)
+      }
+      return nextCfg
+    },
+    [],
+  )
 
   const entryReqSeqRef = useRef(0)
   const bgRefreshTimersRef = useRef<number[]>([])
@@ -132,12 +167,35 @@ export default function App() {
       if (clearURL && (window.location.pathname !== '/' || window.location.search !== '' || window.location.hash !== '')) {
         window.history.replaceState(null, '', '/')
       }
-      document.title = '讯堰 FeedWeir'
+      updateUnreadBadge(0)
     },
     [clearBackgroundRefreshTimers],
   )
 
   useEffect(() => clearBackgroundRefreshTimers, [clearBackgroundRefreshTimers])
+
+  useEffect(() => {
+    if (user) {
+      updateUnreadBadge(totalUnread)
+    }
+  }, [user, totalUnread])
+
+  // Sync desktop token updates back into persisted ServerProfile
+  useEffect(() => {
+    if (!desktopMode) return
+    setTokenUpdatedHandler((nextToken) => {
+      void updateDesktopConfig((cur) => {
+        if (!cur.activeProfileId) return cur
+        return {
+          ...cur,
+          profiles: cur.profiles.map((p) =>
+            p.id === cur.activeProfileId ? { ...p, token: nextToken } : p,
+          ),
+        }
+      })
+    })
+    return () => setTokenUpdatedHandler(null)
+  }, [desktopMode, updateDesktopConfig])
 
   // Register global 401 handler
   useEffect(() => {
@@ -145,9 +203,19 @@ export default function App() {
       resetSessionState(true)
       setUser(null)
       setHasUser(true)
+      if (desktopMode) {
+        setDesktopAuthNotice('登录凭证已失效或服务端拒绝认证，请重新登录')
+        void updateDesktopConfig((cur) => ({
+          ...cur,
+          profiles: cur.profiles.map((p) =>
+            p.id === cur.activeProfileId ? { ...p, token: '' } : p,
+          ),
+        }))
+        void syncActiveConnection(connectedUrl, '')
+      }
     })
     return () => setUnauthorizedHandler(null)
-  }, [resetSessionState])
+  }, [resetSessionState, desktopMode, connectedUrl, updateDesktopConfig])
 
   useEffect(() => {
     if (authReady && !user) {
@@ -177,6 +245,7 @@ export default function App() {
       const sepia = theme === 'sepia' && !dark
       document.documentElement.classList.toggle('dark', dark)
       document.documentElement.classList.toggle('sepia', sepia)
+      syncNativeTheme(theme)
     }
     apply()
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
@@ -184,9 +253,95 @@ export default function App() {
     return () => mq.removeEventListener('change', apply)
   }, [settings.theme])
 
+  const authenticateProbedProfile = useCallback(
+    async (seq: number, probedUrl: string, profileId: string, token: string) => {
+      setConnectedUrl(probedUrl)
+      await syncActiveConnection(probedUrl, token)
+      if (seq !== desktopConnectSeqRef.current) return
+
+      const res = await api.authStatus()
+      if (seq !== desktopConnectSeqRef.current) return
+      setHasUser(res.has_user)
+      setAuthError('')
+      setDesktopAuthNotice('')
+      if (res.authenticated && res.user) {
+        setUser(res.user)
+      } else {
+        setUser(null)
+        if (token) {
+          await updateDesktopConfig((cur) => ({
+            ...cur,
+            profiles: cur.profiles.map((p) => (p.id === profileId ? { ...p, token: '' } : p)),
+          }))
+          if (seq !== desktopConnectSeqRef.current) return
+          await syncActiveConnection(probedUrl, '')
+        }
+      }
+    },
+    [updateDesktopConfig],
+  )
+
+  const connectDesktopProfile = useCallback(
+    async (cfg: DesktopConfig, profileId: string) => {
+      const seq = ++desktopConnectSeqRef.current
+      const profile = cfg.profiles.find((p) => p.id === profileId)
+      setAuthError('')
+      setDesktopAuthNotice('')
+      if (!profile || (!profile.localUrl && !profile.remoteUrl && !profile.activeUrl)) {
+        setConnectedUrl('')
+        await syncActiveConnection('', '')
+        if (seq === desktopConnectSeqRef.current) {
+          setUser(null)
+          setAuthReady(true)
+        }
+        return
+      }
+      setAuthReady(false)
+      setProbingServer(true)
+      try {
+        const probed = await probeServer(profile.localUrl, profile.remoteUrl || profile.activeUrl)
+        if (seq !== desktopConnectSeqRef.current) return
+        await updateDesktopConfig((cur) => ({
+          ...cur,
+          activeProfileId: profile.id,
+          profiles: cur.profiles.map((p) => (p.id === profile.id ? { ...p, activeUrl: probed.url } : p)),
+        }))
+        if (seq !== desktopConnectSeqRef.current) return
+        await authenticateProbedProfile(seq, probed.url, profile.id, profile.token)
+      } catch (err) {
+        if (seq === desktopConnectSeqRef.current) {
+          setConnectedUrl('')
+          setUser(null)
+          setAuthError((err as Error).message || '无法连接到 FeedWeir 服务端')
+        }
+      } finally {
+        if (seq === desktopConnectSeqRef.current) {
+          setProbingServer(false)
+          setAuthReady(true)
+        }
+      }
+    },
+    [authenticateProbedProfile, updateDesktopConfig],
+  )
+
   const checkAuthStatus = useCallback(() => {
     setAuthError('')
     setAuthReady(false)
+    if (desktopMode) {
+      const seq = desktopConnectSeqRef.current
+      void loadDesktopConfig()
+        .then((cfg) => {
+          if (seq !== desktopConnectSeqRef.current) return
+          desktopConfigRef.current = cfg
+          setDesktopConfig(cfg)
+          void connectDesktopProfile(cfg, cfg.activeProfileId)
+        })
+        .catch((err) => {
+          setAuthError((err as Error).message || '读取桌面配置失败')
+          setAuthReady(true)
+        })
+      return
+    }
     api
       .authStatus()
       .then((res) => {
@@ -197,7 +352,7 @@ export default function App() {
         setAuthError((err as Error).message || '无法连接到 FeedWeir 服务端')
       })
       .finally(() => setAuthReady(true))
-  }, [])
+  }, [desktopMode, connectDesktopProfile])
 
   useEffect(() => {
     checkAuthStatus()
@@ -776,10 +931,10 @@ export default function App() {
           entries
             .filter((en) => !en.is_read && safeExternalURL(en.url))
             .slice(0, 10)
-            .forEach((en) => window.open(safeExternalURL(en.url), '_blank', 'noopener,noreferrer'))
+            .forEach((en) => openExternalURL(safeExternalURL(en.url)))
         } else if (safeExternalURL(selectedEntry?.url)) {
           e.preventDefault()
-          window.open(safeExternalURL(selectedEntry?.url), '_blank', 'noopener,noreferrer')
+          openExternalURL(safeExternalURL(selectedEntry?.url))
         }
       } else if (key === 'c' && e.shiftKey && selectedEntry?.url) {
         e.preventDefault()
@@ -848,6 +1003,80 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [user, pageMode, selectedIndex, entries, feeds, settings, fetchFulltextDeduped])
 
+  const handleSelectDesktopProfile = async (id: string) => {
+    setDesktopAuthNotice('')
+    if (!id) {
+      desktopConnectSeqRef.current += 1
+      await updateDesktopConfig((cur) => ({ ...cur, activeProfileId: '' }))
+      setConnectedUrl('')
+      setUser(null)
+      setAuthError('')
+      await syncActiveConnection('', '')
+      return
+    }
+    const nextCfg = await updateDesktopConfig((cur) => ({ ...cur, activeProfileId: id }))
+    await connectDesktopProfile(nextCfg, id)
+  }
+
+  const handleSaveAndConnectDesktopProfile = async (draft: ServerProfile) => {
+    const localUrl = normalizeServerURL(draft.localUrl)
+    const remoteUrl = normalizeServerURL(draft.remoteUrl)
+    if (!localUrl && !remoteUrl) {
+      throw new Error('请至少填写一个合法的 http:// 或 https:// 服务器地址')
+    }
+    setDesktopAuthNotice('')
+    const seq = ++desktopConnectSeqRef.current
+    setProbingServer(true)
+    try {
+      const probed = await probeServer(localUrl, remoteUrl)
+      if (seq !== desktopConnectSeqRef.current) return
+      let nextProfileToken = draft.token || ''
+      await updateDesktopConfig((cur) => {
+        const existing = cur.profiles.find((p) => p.id === draft.id)
+        nextProfileToken = existing?.token || draft.token || ''
+        const nextProfile: ServerProfile = {
+          ...draft,
+          name: draft.name.trim() || probed.url,
+          localUrl,
+          remoteUrl,
+          activeUrl: probed.url,
+          token: nextProfileToken,
+          username: existing?.username || draft.username || '',
+        }
+        const nextProfiles = existing
+          ? cur.profiles.map((p) => (p.id === nextProfile.id ? nextProfile : p))
+          : [...cur.profiles, nextProfile]
+        return {
+          activeProfileId: nextProfile.id,
+          profiles: nextProfiles,
+        }
+      })
+      if (seq !== desktopConnectSeqRef.current) return
+      await authenticateProbedProfile(seq, probed.url, draft.id, nextProfileToken)
+    } finally {
+      if (seq === desktopConnectSeqRef.current) {
+        setProbingServer(false)
+      }
+    }
+  }
+
+  const handleDeleteDesktopProfile = async (id: string) => {
+    let nextId = ''
+    const nextCfg = await updateDesktopConfig((cur) => {
+      const nextProfiles = cur.profiles.filter((p) => p.id !== id)
+      nextId = nextProfiles[0]?.id || ''
+      return { activeProfileId: nextId, profiles: nextProfiles }
+    })
+    if (!nextId) {
+      desktopConnectSeqRef.current += 1
+      setConnectedUrl('')
+      setUser(null)
+      await syncActiveConnection('', '')
+    } else {
+      await connectDesktopProfile(nextCfg, nextId)
+    }
+  }
+
   if (!authReady) {
     return (
       <div className="flex h-screen items-center justify-center">
@@ -860,14 +1089,30 @@ export default function App() {
     return (
       <div className="flex h-screen flex-col items-center justify-center gap-3 p-4 text-center">
         <p className="text-sm text-red-600 dark:text-red-400">{authError}</p>
-        <button
-          type="button"
-          onClick={checkAuthStatus}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700"
-        >
-          <RefreshCw className="h-4 w-4" />
-          重试连接
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={checkAuthStatus}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700"
+          >
+            <RefreshCw className="h-4 w-4" />
+            重试连接
+          </button>
+          {desktopMode && (
+            <button
+              type="button"
+              onClick={() => {
+                setAuthError('')
+                setConnectedUrl('')
+                setUser(null)
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-4 py-2 text-sm font-medium hover:bg-stone-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+            >
+              <Server className="h-4 w-4" />
+              配置服务器
+            </button>
+          )}
+        </div>
       </div>
     )
   }
@@ -879,7 +1124,30 @@ export default function App() {
         onAuthenticated={(u) => {
           setHasUser(true)
           setUser(u)
+          setDesktopAuthNotice('')
+          if (desktopMode && desktopConfigRef.current.activeProfileId) {
+            void updateDesktopConfig((cur) => ({
+              ...cur,
+              profiles: cur.profiles.map((p) =>
+                p.id === cur.activeProfileId ? { ...p, username: u.username } : p,
+              ),
+            }))
+          }
         }}
+        desktop={
+          desktopMode
+            ? {
+                profiles: desktopConfig.profiles,
+                activeProfileId: desktopConfig.activeProfileId,
+                connectedUrl,
+                probing: probingServer,
+                initialError: desktopAuthNotice,
+                onSelectProfile: (id) => void handleSelectDesktopProfile(id),
+                onSaveAndConnectProfile: handleSaveAndConnectDesktopProfile,
+                onDeleteProfile: handleDeleteDesktopProfile,
+              }
+            : undefined
+        }
       />
     )
   }
@@ -1092,11 +1360,23 @@ export default function App() {
             onEditFeed={(f) => setEditingFeed(f)}
             onTogglePinFeed={(f) => void handleTogglePinFeed(f)}
             onRefreshAll={handleRefresh}
+            desktopMode={desktopMode}
+            onSwitchServer={() => {
+              desktopConnectSeqRef.current += 1
+              resetSessionState(true)
+              setUser(null)
+              setConnectedUrl('')
+              setAuthError('')
+              setDesktopAuthNotice('')
+              void syncActiveConnection('', '')
+            }}
+            onNotifyError={notifyError}
             onLogout={async () => {
               try {
                 await api.logout()
               } finally {
                 resetSessionState(true)
+                setDesktopAuthNotice('')
                 setUser(null)
               }
             }}
