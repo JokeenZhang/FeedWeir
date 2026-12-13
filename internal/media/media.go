@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,7 +24,11 @@ import (
 	"golang.org/x/net/html"
 )
 
-const maxImageBytes = 15 * 1024 * 1024
+const (
+	maxImageBytes       = 15 * 1024 * 1024
+	DefaultMediaSignTTL = 2 * time.Hour
+	mediaHMACSecretKey  = "media_hmac_secret"
+)
 
 var (
 	validAssetPath    = regexp.MustCompile(`^[0-9a-f]{2}/[0-9a-f]{64}\.[a-z0-9]{1,8}$`)
@@ -381,35 +387,148 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 		}
 	}
 
-	// Update each field conditionally so concurrent fulltext extraction is never overwritten (no lost update).
+	// Update each field conditionally inside a single transaction so concurrent fulltext extraction is never overwritten and sync_seq advances atomically.
+	tx, err := s.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return downloaded, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	changed := false
 	if newContent != entry.ContentHTML {
-		if _, err := s.store.DB.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			UPDATE entries SET content_html = ?, is_media_archived = 1
 			WHERE id = ? AND content_html = ?
 		`, newContent, entryID, entry.ContentHTML); err != nil {
 			return downloaded, err
 		}
+		changed = true
 	}
 	if newFulltext != entry.FulltextHTML {
-		if _, err := s.store.DB.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			UPDATE entries SET fulltext_html = ?, is_media_archived = 1
 			WHERE id = ? AND fulltext_html = ?
 		`, newFulltext, entryID, entry.FulltextHTML); err != nil {
 			return downloaded, err
 		}
+		changed = true
 	}
 	if newThumb != entry.ThumbnailURL {
-		if _, err := s.store.DB.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			UPDATE entries SET thumbnail_url = ?, is_media_archived = 1
 			WHERE id = ? AND thumbnail_url = ?
 		`, newThumb, entryID, entry.ThumbnailURL); err != nil {
 			return downloaded, err
 		}
+		changed = true
 	}
 	if downloaded > 0 {
-		_, _ = s.store.DB.ExecContext(ctx, `UPDATE entries SET is_media_archived = 1 WHERE id = ?`, entryID)
+		if _, err := tx.ExecContext(ctx, `UPDATE entries SET is_media_archived = 1 WHERE id = ?`, entryID); err != nil {
+			return downloaded, err
+		}
+		changed = true
+	}
+	if changed {
+		if _, err := db.TouchEntriesSyncSeqTx(ctx, tx, []int64{entryID}); err != nil {
+			return downloaded, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return downloaded, err
 	}
 	return downloaded, nil
+}
+
+func isAllowedMediaPath(p string, q url.Values) bool {
+	if p == "/api/media/proxy" {
+		return strings.TrimSpace(q.Get("url")) != ""
+	}
+	if strings.HasPrefix(p, "/api/media/asset/") {
+		rel := strings.TrimPrefix(p, "/api/media/asset/")
+		return validAssetPath.MatchString(rel)
+	}
+	return false
+}
+
+func computeMediaHMAC(secret, path, canonicalQuery string, userID, exp int64) []byte {
+	mac := hmac.New(sha256.New, []byte(secret))
+	fmt.Fprintf(mac, "GET|%s|%s|%d|%d", path, canonicalQuery, userID, exp)
+	return mac.Sum(nil)
+}
+
+// SignMediaPath signs a relative /api/media/proxy or /api/media/asset/... path for short-lived read-only access.
+func (s *Service) SignMediaPath(ctx context.Context, userID int64, rawPath string, ttl time.Duration) (string, int64, error) {
+	if userID <= 0 {
+		return "", 0, fmt.Errorf("invalid user id")
+	}
+	u, err := url.Parse(strings.TrimSpace(rawPath))
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return "", 0, fmt.Errorf("invalid relative media path")
+	}
+	q := u.Query()
+	q.Del("uid")
+	q.Del("exp")
+	q.Del("sig")
+	if !isAllowedMediaPath(u.Path, q) {
+		return "", 0, fmt.Errorf("unsupported media path")
+	}
+	if ttl <= 0 {
+		ttl = DefaultMediaSignTTL
+	}
+	secret, err := s.store.GetOrCreateInternalSecret(ctx, mediaHMACSecretKey)
+	if err != nil {
+		return "", 0, err
+	}
+	exp := time.Now().UTC().Add(ttl).Unix()
+	canonicalQuery := q.Encode()
+	sig := hex.EncodeToString(computeMediaHMAC(secret, u.Path, canonicalQuery, userID, exp))
+
+	q.Set("uid", strconv.FormatInt(userID, 10))
+	q.Set("exp", strconv.FormatInt(exp, 10))
+	q.Set("sig", sig)
+	return u.Path + "?" + q.Encode(), exp, nil
+}
+
+// VerifyMediaRequest checks a signed GET/HEAD media request and returns the embedded userID if valid.
+func (s *Service) VerifyMediaRequest(ctx context.Context, r *http.Request) (int64, bool) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return 0, false
+	}
+	q := r.URL.Query()
+	uidStr := strings.TrimSpace(q.Get("uid"))
+	expStr := strings.TrimSpace(q.Get("exp"))
+	sigHex := strings.TrimSpace(q.Get("sig"))
+	if uidStr == "" || expStr == "" || sigHex == "" {
+		return 0, false
+	}
+	uid, err := strconv.ParseInt(uidStr, 10, 64)
+	if err != nil || uid <= 0 {
+		return 0, false
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || time.Now().UTC().Unix() > exp {
+		return 0, false
+	}
+	sigBytes, err := hex.DecodeString(sigHex)
+	if err != nil || len(sigBytes) != sha256.Size {
+		return 0, false
+	}
+
+	q.Del("uid")
+	q.Del("exp")
+	q.Del("sig")
+	if !isAllowedMediaPath(r.URL.Path, q) {
+		return 0, false
+	}
+	secret, err := s.store.GetOrCreateInternalSecret(ctx, mediaHMACSecretKey)
+	if err != nil {
+		return 0, false
+	}
+	expected := computeMediaHMAC(secret, r.URL.Path, q.Encode(), uid, exp)
+	if !hmac.Equal(sigBytes, expected) {
+		return 0, false
+	}
+	return uid, true
 }
 
 func doImageRequestWithRetry(ctx context.Context, client *http.Client, target *url.URL, referer, ua, accept string) (*http.Response, error) {

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net"
@@ -30,18 +31,20 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request) {
 	targetID, _ := strconv.ParseInt(q.Get("target_id"), 10, 64)
 	onlyUnread := q.Get("only_unread") == "true" || q.Get("only_unread") == "1"
 	sortAsc := q.Get("sort_asc") == "true" || q.Get("sort_asc") == "1"
+	omitContent := q.Get("omit_content") == "true" || q.Get("omit_content") == "1"
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
 
 	entries, total, err := s.store.ListEntries(r.Context(), db.EntryFilter{
-		UserID:     user.ID,
-		Scope:      scope,
-		TargetID:   targetID,
-		OnlyUnread: onlyUnread,
-		SortAsc:    sortAsc,
-		Query:      q.Get("q"),
-		Limit:      limit,
-		Offset:     offset,
+		UserID:      user.ID,
+		Scope:       scope,
+		TargetID:    targetID,
+		OnlyUnread:  onlyUnread,
+		SortAsc:     sortAsc,
+		OmitContent: omitContent,
+		Query:       q.Get("q"),
+		Limit:       limit,
+		Offset:      offset,
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -106,20 +109,40 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	changed := false
 	if body.IsRead != nil {
-		if _, err := s.store.DB.ExecContext(r.Context(), `UPDATE entries SET is_read = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsRead), id, user.ID); err != nil {
+		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_read = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsRead), id, user.ID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		changed = true
+	}
+	if body.IsReadLater != nil {
+		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_read_later = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsReadLater), id, user.ID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		changed = true
+	}
+	if changed {
+		if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{id}); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 	}
-	if body.IsReadLater != nil {
-		if _, err := s.store.DB.ExecContext(r.Context(), `UPDATE entries SET is_read_later = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsReadLater), id, user.ID); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if *body.IsReadLater && s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" {
-			s.triggerArchiveMediaAsync(id, false)
-		}
+	if err := tx.Commit(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if body.IsReadLater != nil && *body.IsReadLater && s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" {
+		s.triggerArchiveMediaAsync(id, false)
 	}
 	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
 	if err != nil || entry == nil {
@@ -127,6 +150,100 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entryIDs []int64, scope string, targetID int64) (int64, error) {
+	var targetIDs []int64
+	if len(entryIDs) > 0 {
+		placeholders := make([]string, len(entryIDs))
+		args := make([]any, 0, len(entryIDs)+1)
+		args = append(args, userID)
+		for i, id := range entryIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT id FROM entries WHERE user_id = ? AND is_read = 0 AND id IN (`+strings.Join(placeholders, ",")+`)`,
+			args...,
+		)
+		if err != nil {
+			return 0, err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			targetIDs = append(targetIDs, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+	} else {
+		var rows *sql.Rows
+		var err error
+		switch scope {
+		case "all", "":
+			rows, err = tx.QueryContext(ctx, `SELECT id FROM entries WHERE user_id = ? AND is_read = 0`, userID)
+		case "read_later":
+			rows, err = tx.QueryContext(ctx, `SELECT id FROM entries WHERE user_id = ? AND is_read_later = 1 AND is_read = 0`, userID)
+		case "feed":
+			rows, err = tx.QueryContext(ctx, `SELECT id FROM entries WHERE user_id = ? AND feed_id = ? AND is_read = 0`, userID, targetID)
+		case "folder":
+			rows, err = tx.QueryContext(ctx, `
+				SELECT id FROM entries
+				WHERE user_id = ? AND is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE user_id = ? AND folder_id = ?)
+			`, userID, userID, targetID)
+		case "tag":
+			rows, err = tx.QueryContext(ctx, `
+				SELECT id FROM entries
+				WHERE user_id = ? AND is_read = 0 AND id IN (SELECT et.entry_id FROM entry_tags et JOIN tags t ON t.id = et.tag_id WHERE et.tag_id = ? AND t.user_id = ?)
+			`, userID, targetID, userID)
+		default:
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			targetIDs = append(targetIDs, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+	}
+
+	if len(targetIDs) == 0 {
+		return 0, nil
+	}
+
+	firstSeq, err := db.NextSyncSeqTx(ctx, tx, int64(len(targetIDs)))
+	if err != nil {
+		return 0, err
+	}
+	stmt, err := tx.PrepareContext(ctx, `UPDATE entries SET is_read = 1, sync_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+
+	var lastSeq int64
+	for i, id := range targetIDs {
+		seq := firstSeq + int64(i)
+		if _, err := stmt.ExecContext(ctx, seq, id, userID); err != nil {
+			return 0, err
+		}
+		lastSeq = seq
+	}
+	return lastSeq, nil
 }
 
 func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
@@ -144,46 +261,18 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(body.EntryIDs) > 0 {
-		placeholders := make([]string, len(body.EntryIDs))
-		args := make([]any, 0, len(body.EntryIDs)+1)
-		args = append(args, user.ID)
-		for i, id := range body.EntryIDs {
-			placeholders[i] = "?"
-			args = append(args, id)
-		}
-		_, err := s.store.DB.ExecContext(r.Context(),
-			`UPDATE entries SET is_read = 1 WHERE user_id = ? AND id IN (`+strings.Join(placeholders, ",")+`)`,
-			args...,
-		)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	defer func() { _ = tx.Rollback() }()
 
-	var err error
-	switch body.Scope {
-	case "all", "":
-		_, err = s.store.DB.ExecContext(r.Context(), `UPDATE entries SET is_read = 1 WHERE user_id = ? AND is_read = 0`, user.ID)
-	case "read_later":
-		_, err = s.store.DB.ExecContext(r.Context(), `UPDATE entries SET is_read = 1 WHERE user_id = ? AND is_read_later = 1 AND is_read = 0`, user.ID)
-	case "feed":
-		_, err = s.store.DB.ExecContext(r.Context(), `UPDATE entries SET is_read = 1 WHERE user_id = ? AND feed_id = ? AND is_read = 0`, user.ID, body.TargetID)
-	case "folder":
-		_, err = s.store.DB.ExecContext(r.Context(), `
-			UPDATE entries SET is_read = 1
-			WHERE user_id = ? AND is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE user_id = ? AND folder_id = ?)
-		`, user.ID, user.ID, body.TargetID)
-	case "tag":
-		_, err = s.store.DB.ExecContext(r.Context(), `
-			UPDATE entries SET is_read = 1
-			WHERE user_id = ? AND is_read = 0 AND id IN (SELECT et.entry_id FROM entry_tags et JOIN tags t ON t.id = et.tag_id WHERE et.tag_id = ? AND t.user_id = ?)
-		`, user.ID, body.TargetID, user.ID)
+	if _, err := s.markReadTx(r.Context(), tx, user.ID, body.EntryIDs, body.Scope, body.TargetID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	if err != nil {
+	if err := tx.Commit(); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -263,10 +352,24 @@ func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err = s.store.DB.ExecContext(r.Context(), `
-		UPDATE entries SET fulltext_html = ?, has_fulltext = 1 WHERE id = ? AND user_id = ?
-	`, res.ContentHTML, id, user.ID)
+	tx, err := s.store.DB.BeginTx(r.Context(), nil)
 	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE entries SET fulltext_html = ?, has_fulltext = 1 WHERE id = ? AND user_id = ?
+	`, res.ContentHTML, id, user.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{id}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -351,7 +454,22 @@ func (s *Server) handleArchiveEntryMedia(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if _, err := s.store.DB.ExecContext(r.Context(), `UPDATE entries SET is_media_pinned = 1 WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
+	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_media_pinned = 1 WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{id}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -359,34 +477,40 @@ func (s *Server) handleArchiveEntryMedia(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"archived_count": count, "entry": updated})
 }
 
-func (s *Server) handleListTags(w http.ResponseWriter, r *http.Request) {
-	user, ok := mustUser(w, r)
-	if !ok {
-		return
-	}
-	rows, err := s.store.DB.QueryContext(r.Context(), `
+func (s *Server) listTagsForUser(ctx context.Context, userID int64) ([]db.Tag, error) {
+	rows, err := s.store.DB.QueryContext(ctx, `
 		SELECT t.id, t.user_id, t.name, t.color, COUNT(et.entry_id) AS cnt, t.created_at
 		FROM tags t
 		LEFT JOIN entry_tags et ON et.tag_id = t.id
 		WHERE t.user_id = ?
 		GROUP BY t.id
 		ORDER BY t.name COLLATE NOCASE ASC
-	`, user.ID)
+	`, userID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 	defer rows.Close()
 	tags := []db.Tag{}
 	for rows.Next() {
 		var t db.Tag
 		if err := rows.Scan(&t.ID, &t.UserID, &t.Name, &t.Color, &t.Count, &t.CreatedAt); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
+			return nil, err
 		}
 		tags = append(tags, t)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return tags, nil
+}
+
+func (s *Server) handleListTags(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	tags, err := s.listTagsForUser(r.Context(), user.ID)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -476,13 +600,56 @@ func (s *Server) handleDeleteTag(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid tag id")
 		return
 	}
-	res, err := s.store.DB.ExecContext(r.Context(), `DELETE FROM tags WHERE id = ? AND user_id = ?`, id, user.ID)
+	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(r.Context(), `
+		SELECT et.entry_id
+		FROM entry_tags et
+		JOIN entries e ON e.id = et.entry_id
+		WHERE et.tag_id = ? AND e.user_id = ?
+	`, id, user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var affectedEntryIDs []int64
+	for rows.Next() {
+		var eid int64
+		if err := rows.Scan(&eid); err != nil {
+			rows.Close()
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		affectedEntryIDs = append(affectedEntryIDs, eid)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	res, err := tx.ExecContext(r.Context(), `DELETE FROM tags WHERE id = ? AND user_id = ?`, id, user.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		writeErr(w, http.StatusNotFound, "tag not found")
+		return
+	}
+	if len(affectedEntryIDs) > 0 {
+		if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, affectedEntryIDs); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -516,8 +683,26 @@ func (s *Server) handleAttachEntryTag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := s.store.DB.ExecContext(r.Context(), `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, entryID, body.TagID); err != nil {
+	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(r.Context(), `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, entryID, body.TagID)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{entryID}); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" {
@@ -558,16 +743,27 @@ func (s *Server) handleBatchAttachTag(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback() }()
 
 	var appliedIDs []int64
+	var touchedIDs []int64
 	for _, eid := range body.EntryIDs {
 		var ownedEntry int
 		if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM entries WHERE id = ? AND user_id = ?`, eid, user.ID).Scan(&ownedEntry); err != nil || ownedEntry == 0 {
 			continue
 		}
-		if _, err := tx.ExecContext(r.Context(), `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, eid, body.TagID); err != nil {
+		res, err := tx.ExecContext(r.Context(), `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, eid, body.TagID)
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		appliedIDs = append(appliedIDs, eid)
+		if n, _ := res.RowsAffected(); n > 0 {
+			touchedIDs = append(touchedIDs, eid)
+		}
+	}
+	if len(touchedIDs) > 0 {
+		if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, touchedIDs); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -601,7 +797,25 @@ func (s *Server) handleDetachEntryTag(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "entry not found")
 		return
 	}
-	if _, err := s.store.DB.ExecContext(r.Context(), `DELETE FROM entry_tags WHERE entry_id = ? AND tag_id = ?`, entryID, tagID); err != nil {
+	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(r.Context(), `DELETE FROM entry_tags WHERE entry_id = ? AND tag_id = ?`, entryID, tagID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{entryID}); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}

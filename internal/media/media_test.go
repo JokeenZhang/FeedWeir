@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/feedweir/feedweir/internal/db"
 )
@@ -276,5 +277,59 @@ func TestArchiveSrcsetPictureSourcePosterAndProxyFallback(t *testing.T) {
 	}
 	if !updated.IsMediaArchived || updated.IsMediaPinned {
 		t.Fatalf("expected IsMediaArchived=true and IsMediaPinned=false for automatic archiving, got %+v", updated)
+	}
+}
+
+func TestSignAndVerifyMediaPath(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	svc := NewService(store)
+	signed, exp, err := svc.SignMediaPath(ctx, 42, "/api/media/proxy?url=https%3A%2F%2Fexample.com%2Fa.png&ref=https%3A%2F%2Fexample.com%2F", 0)
+	if err != nil || exp <= time.Now().UTC().Unix() {
+		t.Fatalf("sign proxy failed: %v exp=%d", err, exp)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, signed, nil)
+	uid, ok := svc.VerifyMediaRequest(ctx, req)
+	if !ok || uid != 42 {
+		t.Fatalf("expected valid signature for uid=42, got ok=%v uid=%d", ok, uid)
+	}
+
+	// Tampered target url must fail
+	badReq := httptest.NewRequest(http.MethodGet, strings.Replace(signed, "a.png", "b.png", 1), nil)
+	if _, ok := svc.VerifyMediaRequest(ctx, badReq); ok {
+		t.Fatalf("expected tampered query param to fail verification")
+	}
+
+	// POST method must fail
+	postReq := httptest.NewRequest(http.MethodPost, signed, nil)
+	if _, ok := svc.VerifyMediaRequest(ctx, postReq); ok {
+		t.Fatalf("expected POST method to fail verification")
+	}
+
+	// Expired signature must fail
+	expiredSigned, _, err := svc.SignMediaPath(ctx, 42, "/api/media/proxy?url=https%3A%2F%2Fexample.com%2Fa.png", 1*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace exp with 1 (definitely in the past); even if re-signed or un-resigned, test expired VerifyMediaRequest
+	// Test genuine expired signature via internal computeMediaHMAC
+	secret, err := store.GetOrCreateInternalSecret(ctx, mediaHMACSecretKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pastExp := time.Now().UTC().Add(-10 * time.Second).Unix()
+	pastSig := fmt.Sprintf("%x", computeMediaHMAC(secret, "/api/media/proxy", "url=https%3A%2F%2Fexample.com%2Fa.png", 42, pastExp))
+	expURL := fmt.Sprintf("/api/media/proxy?url=https%%3A%%2F%%2Fexample.com%%2Fa.png&uid=42&exp=%d&sig=%s", pastExp, pastSig)
+	_ = expiredSigned
+	expReq := httptest.NewRequest(http.MethodGet, expURL, nil)
+	if _, ok := svc.VerifyMediaRequest(ctx, expReq); ok {
+		t.Fatalf("expected expired HMAC signature to fail verification")
 	}
 }

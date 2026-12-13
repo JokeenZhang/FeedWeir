@@ -1,0 +1,10 @@
+.git
+.gitignore
+clients/
+data/
+*.db
+*.db-wal
+*.db-shm
+feedweir
+feedweir-linux-amd64
+web/node_modules/

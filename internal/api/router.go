@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net"
@@ -71,6 +72,9 @@ func (s *Server) Handler() http.Handler {
 	// Authenticated user routes (strictly scoped by user_id)
 	priv := http.NewServeMux()
 	priv.HandleFunc("POST /api/auth/password", s.handleChangePassword)
+	priv.HandleFunc("GET /api/auth/tokens", s.handleListTokens)
+	priv.HandleFunc("POST /api/auth/tokens", s.handleCreateToken)
+	priv.HandleFunc("DELETE /api/auth/tokens/{id}", s.handleDeleteToken)
 
 	priv.HandleFunc("GET /api/folders", s.handleListFolders)
 	priv.HandleFunc("POST /api/folders", s.handleCreateFolder)
@@ -107,9 +111,11 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("PUT /api/settings", s.handleUpdateSettings)
 	priv.HandleFunc("GET /api/me/stats", s.handleMyStats)
 	priv.HandleFunc("GET /api/export/archive", s.handleExportArchive)
+	priv.HandleFunc("POST /api/media/sign", s.handleSignMedia)
 
-	priv.HandleFunc("GET /api/media/proxy", s.handleMediaProxy)
-	priv.HandleFunc("GET /api/media/asset/{prefix}/{file}", s.handleMediaAsset)
+	priv.HandleFunc("GET /api/sync/bootstrap", s.handleSyncBootstrap)
+	priv.HandleFunc("GET /api/sync/changes", s.handleSyncChanges)
+	priv.HandleFunc("POST /api/sync/mutations", s.handleSyncMutations)
 
 	// Admin-only routes
 	adminMux := http.NewServeMux()
@@ -129,17 +135,46 @@ func (s *Server) Handler() http.Handler {
 	priv.Handle("/api/backups/", adminProtected)
 	priv.Handle("/api/maintenance/", adminProtected)
 
+	mux.HandleFunc("GET /api/media/proxy", s.requireMediaAuth(s.handleMediaProxy))
+	mux.HandleFunc("GET /api/media/asset/{prefix}/{file}", s.requireMediaAuth(s.handleMediaAsset))
 	mux.Handle("/api/", s.auth.RequireAuth(priv))
 	if s.ui != nil {
 		mux.Handle("/", s.ui)
 	}
 
-	return withSecurityHeaders(withSameOriginCheck(mux))
+	return withSecurityHeaders(s.withCORS(s.withSameOriginCheck(mux)))
 }
 
 // Wait waits for any detached background goroutines launched by API requests to drain.
 func (s *Server) Wait() {
 	s.bgWG.Wait()
+}
+
+func (s *Server) withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
+		if origin != "" && s.isAllowedCORSOrigin(origin) {
+			w.Header().Add("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Max-Age", "86400")
+			if r.Method == http.MethodOptions && strings.HasPrefix(r.URL.Path, "/api/") {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) isAllowedCORSOrigin(origin string) bool {
+	for _, allowed := range s.cfg.CORSOrigins {
+		if strings.EqualFold(origin, allowed) {
+			return true
+		}
+	}
+	return false
 }
 
 func withSecurityHeaders(next http.Handler) http.Handler {
@@ -151,10 +186,21 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// withSameOriginCheck mitigates same-site cross-origin CSRF on state-changing API requests.
-func withSameOriginCheck(next http.Handler) http.Handler {
+// withSameOriginCheck mitigates same-site cross-origin CSRF on cookie-authenticated API requests.
+// Requests explicitly carrying Authorization: Bearer are exempt because browsers never auto-send Bearer headers cross-site.
+// Whitelisted CORS origins may call POST /api/auth/login to obtain non-web Bearer tokens.
+func (s *Server) withSameOriginCheck(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if _, hasBearer := auth.ExtractBearerToken(r); hasBearer {
+				next.ServeHTTP(w, r)
+				return
+			}
+			originHeader := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
+			if r.URL.Path == "/api/auth/login" && originHeader != "" && s.isAllowedCORSOrigin(originHeader) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			if secSite := strings.ToLower(r.Header.Get("Sec-Fetch-Site")); secSite == "cross-site" {
 				writeErr(w, http.StatusForbidden, "cross-site request blocked")
 				return
@@ -174,6 +220,34 @@ func withSameOriginCheck(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) requireMediaAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+			if _, _, _, ok := s.auth.AuthenticateRequest(r); ok {
+				next(w, r)
+				return
+			}
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Query().Get("sig") != "" {
+			if uid, ok := s.media.VerifyMediaRequest(r.Context(), r); ok {
+				if active, err := s.auth.IsUserActive(r.Context(), uid); err == nil && active {
+					next(w, r)
+					return
+				}
+			}
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		if _, _, _, ok := s.auth.AuthenticateRequest(r); ok {
+			next(w, r)
+			return
+		}
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+	}
 }
 
 func (s *Server) allowAuthAttempt(r *http.Request) bool {
@@ -218,19 +292,17 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var user *auth.User
-	authenticated := false
-	if c, err := r.Cookie(auth.SessionCookieName); err == nil {
-		if u, err := s.auth.Authenticate(r.Context(), c.Value); err == nil {
-			user = u
-			authenticated = true
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	user, method, _, ok := s.auth.AuthenticateRequest(r)
+	resp := map[string]any{
 		"has_user":      hasUser,
-		"authenticated": authenticated,
-		"user":          user,
-	})
+		"authenticated": ok,
+		"user":          nil,
+	}
+	if ok && user != nil {
+		resp["user"] = user
+		resp["auth_method"] = method
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
@@ -273,14 +345,29 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Username   string `json:"username"`
+		Password   string `json:"password"`
+		ClientType string `json:"client_type"`
+		ClientName string `json:"client_name"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	user, token, err := s.auth.Login(r.Context(), body.Username, body.Password)
+	clientType := strings.ToLower(strings.TrimSpace(body.ClientType))
+	if clientType == "" {
+		clientType = auth.ClientTypeWeb
+	}
+	if !auth.IsValidClientType(clientType) {
+		writeErr(w, http.StatusBadRequest, "无效的 client_type")
+		return
+	}
+	if isCrossOriginRequest(r) && clientType == auth.ClientTypeWeb {
+		writeErr(w, http.StatusForbidden, "cross-origin web cookie login blocked")
+		return
+	}
+
+	user, token, expiresAt, err := s.auth.LoginWithClient(r.Context(), body.Username, body.Password, clientType, body.ClientName)
 	if err != nil {
 		if errors.Is(err, auth.ErrUserDisabled) {
 			writeErr(w, http.StatusForbidden, "该账号已被管理员禁用")
@@ -289,11 +376,40 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
-	s.auth.SetSessionCookie(w, token)
-	writeJSON(w, http.StatusOK, map[string]any{"user": user})
+	if clientType == auth.ClientTypeWeb {
+		s.auth.SetSessionCookie(w, token)
+		writeJSON(w, http.StatusOK, map[string]any{"user": user})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":       user,
+		"token":      token,
+		"expires_at": expiresAt,
+	})
+}
+
+func isCrossOriginRequest(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return true
+	}
+	if raw := strings.TrimSpace(r.Header.Get("Origin")); raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if tok, ok := auth.ExtractBearerToken(r); ok {
+		if err := s.auth.Logout(r.Context(), tok); err != nil {
+			writeErr(w, http.StatusInternalServerError, "注销设备令牌失败")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
 	if c, err := r.Cookie(auth.SessionCookieName); err == nil {
 		_ = s.auth.Logout(r.Context(), c.Value)
 	}
@@ -314,8 +430,29 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
+	method := auth.AuthMethodFromContext(r.Context())
+	clientType, clientName := auth.ClientTypeWeb, ""
+	if method == auth.AuthMethodBearer {
+		ct, cn := s.auth.GetSessionClientMeta(r.Context(), user.ID, auth.SessionTokenHashFromContext(r.Context()))
+		if auth.IsValidClientType(ct) && ct != auth.ClientTypeWeb {
+			clientType = ct
+			clientName = cn
+		} else {
+			clientType = auth.ClientTypeCLI
+		}
+	}
+
 	if err := s.auth.ChangePassword(r.Context(), user.ID, body.CurrentPassword, body.NewPassword); err != nil {
 		writeErr(w, http.StatusBadRequest, "当前密码错误或新密码不符合要求（6-72字节）")
+		return
+	}
+	if method == auth.AuthMethodBearer {
+		_, token, expiresAt, err := s.auth.LoginWithClient(r.Context(), user.Username, body.NewPassword, clientType, clientName)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "密码已更新但签发新会话失败，请重新登录")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "token": token, "expires_at": expiresAt})
 		return
 	}
 	_, token, err := s.auth.Login(r.Context(), user.Username, body.NewPassword)
@@ -325,6 +462,105 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auth.SetSessionCookie(w, token)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	list, err := s.auth.ListUserSessions(r.Context(), user.ID, auth.SessionTokenHashFromContext(r.Context()))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tokens": list})
+}
+
+func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		ClientType string `json:"client_type"`
+		ClientName string `json:"client_name"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	info, rawToken, err := s.auth.CreateTokenForUser(r.Context(), user.ID, body.ClientType, body.ClientName)
+	if err != nil {
+		if errors.Is(err, auth.ErrInvalidInput) {
+			writeErr(w, http.StatusBadRequest, "无效的 client_type")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"session": info,
+		"token":   rawToken,
+	})
+}
+
+func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseIDParam(r, "id")
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid token id")
+		return
+	}
+	if err := s.auth.RevokeUserSession(r.Context(), user.ID, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "token not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSignMedia(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Paths []string `json:"paths"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if len(body.Paths) == 0 || len(body.Paths) > 100 {
+		writeErr(w, http.StatusBadRequest, "paths 数量需在 1~100 之间")
+		return
+	}
+	type signedItem struct {
+		Path      string `json:"path"`
+		SignedURL string `json:"signed_url"`
+		ExpiresAt int64  `json:"expires_at"`
+	}
+	items := make([]signedItem, 0, len(body.Paths))
+	for _, p := range body.Paths {
+		signed, exp, err := s.media.SignMediaPath(r.Context(), user.ID, p, media.DefaultMediaSignTTL)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		items = append(items, signedItem{
+			Path:      p,
+			SignedURL: signed,
+			ExpiresAt: exp,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func mustUser(w http.ResponseWriter, r *http.Request) (*auth.User, bool) {

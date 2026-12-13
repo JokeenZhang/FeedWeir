@@ -19,6 +19,7 @@ type Config struct {
 	ProxyURL          string
 	RendererURL       string
 	RendererToken     string
+	CORSOrigins       []string
 	SecureCookie      bool
 	AllowPrivateFeeds bool
 }
@@ -47,6 +48,26 @@ func parseIntEnvClamped(envKey string, def, minVal, maxVal int) int {
 		return maxVal
 	}
 	return n
+}
+
+func parseCORSOrigins(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		origin := strings.TrimRight(strings.TrimSpace(part), "/")
+		if origin == "" || origin == "*" || strings.EqualFold(origin, "null") {
+			continue
+		}
+		if _, ok := seen[origin]; ok {
+			continue
+		}
+		seen[origin] = struct{}{}
+		out = append(out, origin)
+	}
+	return out
 }
 
 // Load reads environment variables and ensures required data directories exist.
@@ -86,6 +107,7 @@ func Load() (*Config, error) {
 		ProxyURL:          strings.TrimSpace(os.Getenv("FEEDWEIR_PROXY_URL")),
 		RendererURL:       strings.TrimSpace(os.Getenv("FEEDWEIR_RENDERER_URL")),
 		RendererToken:     strings.TrimSpace(os.Getenv("FEEDWEIR_RENDERER_TOKEN")),
+		CORSOrigins:       parseCORSOrigins(os.Getenv("FEEDWEIR_CORS_ORIGINS")),
 		SecureCookie:      secureCookie,
 		AllowPrivateFeeds: allowPrivate,
 	}

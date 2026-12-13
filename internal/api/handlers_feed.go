@@ -15,31 +15,37 @@ import (
 	"github.com/feedweir/feedweir/internal/readability"
 )
 
-func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
-	user, ok := mustUser(w, r)
-	if !ok {
-		return
-	}
-	rows, err := s.store.DB.QueryContext(r.Context(), `
+func (s *Server) listFoldersForUser(ctx context.Context, userID int64) ([]db.Folder, error) {
+	rows, err := s.store.DB.QueryContext(ctx, `
 		SELECT id, user_id, name, sort_order, created_at
 		FROM folders WHERE user_id = ?
 		ORDER BY sort_order ASC, id ASC
-	`, user.ID)
+	`, userID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 	defer rows.Close()
 	list := []db.Folder{}
 	for rows.Next() {
 		var f db.Folder
 		if err := rows.Scan(&f.ID, &f.UserID, &f.Name, &f.SortOrder, &f.CreatedAt); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
+			return nil, err
 		}
 		list = append(list, f)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	list, err := s.listFoldersForUser(r.Context(), user.ID)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -150,12 +156,8 @@ func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleListFeeds(w http.ResponseWriter, r *http.Request) {
-	user, ok := mustUser(w, r)
-	if !ok {
-		return
-	}
-	rows, err := s.store.DB.QueryContext(r.Context(), `
+func (s *Server) listFeedsForUser(ctx context.Context, userID int64) ([]db.Feed, int, int, error) {
+	rows, err := s.store.DB.QueryContext(ctx, `
 		SELECT f.id, f.user_id, f.folder_id, f.title, f.feed_url, f.site_url, f.description, f.icon_url,
 		       f.auto_fulltext, f.use_proxy, f.default_view, f.is_pinned, f.refresh_interval_min,
 		       f.last_fetched_at, f.next_fetch_at, f.last_error, f.error_count,
@@ -165,10 +167,9 @@ func (s *Server) handleListFeeds(w http.ResponseWriter, r *http.Request) {
 		FROM feeds f
 		WHERE f.user_id = ?
 		ORDER BY f.is_pinned DESC, f.title COLLATE NOCASE ASC, f.id ASC
-	`, user.ID)
+	`, userID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, 0, 0, err
 	}
 	defer rows.Close()
 	feeds := []db.Feed{}
@@ -181,8 +182,7 @@ func (s *Server) handleListFeeds(w http.ResponseWriter, r *http.Request) {
 			&f.LastFetchedAt, &f.NextFetchAt, &f.LastError, &f.ErrorCount,
 			&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
+			return nil, 0, 0, err
 		}
 		f.AutoFulltext = autoFT != 0
 		f.UseProxy = useProxy != 0
@@ -191,14 +191,25 @@ func (s *Server) handleListFeeds(w http.ResponseWriter, r *http.Request) {
 		feeds = append(feeds, f)
 	}
 	if err := rows.Err(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, 0, 0, err
 	}
 
 	var totalUnread, readLaterCount int
-	_ = s.store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM entries WHERE user_id = ? AND is_read = 0`, user.ID).Scan(&totalUnread)
-	_ = s.store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM entries WHERE user_id = ? AND is_read_later = 1`, user.ID).Scan(&readLaterCount)
+	_ = s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND is_read = 0`, userID).Scan(&totalUnread)
+	_ = s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND is_read_later = 1`, userID).Scan(&readLaterCount)
+	return feeds, totalUnread, readLaterCount, nil
+}
 
+func (s *Server) handleListFeeds(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	feeds, totalUnread, readLaterCount, err := s.listFeedsForUser(r.Context(), user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"feeds":            feeds,
 		"total_unread":     totalUnread,

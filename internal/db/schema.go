@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,6 +87,9 @@ CREATE TABLE IF NOT EXISTS sessions (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 	token_hash TEXT NOT NULL UNIQUE,
+	client_name TEXT NOT NULL DEFAULT '',
+	client_type TEXT NOT NULL DEFAULT 'web',
+	last_used_at DATETIME,
 	expires_at DATETIME NOT NULL,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -148,6 +153,8 @@ CREATE TABLE IF NOT EXISTS entries (
 	is_read_later INTEGER NOT NULL DEFAULT 0,
 	is_media_archived INTEGER NOT NULL DEFAULT 0,
 	is_media_pinned INTEGER NOT NULL DEFAULT 0,
+	sync_seq INTEGER NOT NULL DEFAULT 0,
+	updated_at DATETIME,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	UNIQUE(feed_id, guid)
 );
@@ -195,6 +202,21 @@ CREATE TABLE IF NOT EXISTS backups (
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS sync_meta (
+	key TEXT PRIMARY KEY,
+	value INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS deleted_entries (
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	entry_id INTEGER NOT NULL,
+	sync_seq INTEGER NOT NULL,
+	deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (user_id, entry_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_deleted_entries_user_seq ON deleted_entries(user_id, sync_seq);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
 	title,
 	summary,
@@ -213,10 +235,16 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err := s.DB.ExecContext(ctx, schemaV2SQL); err != nil {
 			return err
 		}
+		if err := s.ensureSessionColumns(ctx); err != nil {
+			return err
+		}
 		if err := s.ensureFeedColumns(ctx); err != nil {
 			return err
 		}
 		if err := s.ensureEntryColumns(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureSyncTables(ctx); err != nil {
 			return err
 		}
 		return s.ensureDefaultSettings(ctx)
@@ -233,6 +261,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		if _, err := s.DB.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
+			return err
+		}
+		if err := s.ensureSyncTables(ctx); err != nil {
 			return err
 		}
 		return s.ensureDefaultSettings(ctx)
@@ -443,7 +474,60 @@ func (s *Store) migrateV1ToV2(ctx context.Context) error {
 		return err
 	}
 
+	if err := s.ensureSessionColumns(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureEntryColumns(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureSyncTables(ctx); err != nil {
+		return err
+	}
+
 	return s.ensureDefaultSettings(ctx)
+}
+
+func (s *Store) ensureSessionColumns(ctx context.Context) error {
+	rows, err := s.DB.QueryContext(ctx, `PRAGMA table_info(sessions)`)
+	if err != nil {
+		return err
+	}
+	hasClientName := false
+	hasClientType := false
+	hasLastUsedAt := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+			switch name {
+			case "client_name":
+				hasClientName = true
+			case "client_type":
+				hasClientType = true
+			case "last_used_at":
+				hasLastUsedAt = true
+			}
+		}
+	}
+	rows.Close()
+	if !hasClientName {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN client_name TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !hasClientType {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN client_type TEXT NOT NULL DEFAULT 'web'`); err != nil {
+			return err
+		}
+	}
+	if !hasLastUsedAt {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN last_used_at DATETIME`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) ensureEntryColumns(ctx context.Context) error {
@@ -453,6 +537,8 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 	}
 	hasSnapshot := false
 	hasMediaPinned := false
+	hasUpdatedAt := false
+	hasSyncSeq := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
@@ -464,6 +550,10 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 				hasSnapshot = true
 			case "is_media_pinned":
 				hasMediaPinned = true
+			case "updated_at":
+				hasUpdatedAt = true
+			case "sync_seq":
+				hasSyncSeq = true
 			}
 		}
 	}
@@ -489,7 +579,105 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 			}
 		}
 	}
+	if !hasUpdatedAt {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN updated_at DATETIME`); err != nil {
+			return err
+		}
+		if _, err := s.DB.ExecContext(ctx, `UPDATE entries SET updated_at = created_at WHERE updated_at IS NULL`); err != nil {
+			return err
+		}
+	}
+	if !hasSyncSeq {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func (s *Store) ensureSyncTables(ctx context.Context) error {
+	if _, err := s.DB.ExecContext(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_entries_user_sync_seq ON entries(user_id, sync_seq);
+		CREATE TABLE IF NOT EXISTS sync_meta (
+			key TEXT PRIMARY KEY,
+			value INTEGER NOT NULL DEFAULT 0
+		);
+		CREATE TABLE IF NOT EXISTS deleted_entries (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			entry_id INTEGER NOT NULL,
+			sync_seq INTEGER NOT NULL,
+			deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, entry_id)
+		);
+		CREATE INDEX IF NOT EXISTS idx_deleted_entries_user_seq ON deleted_entries(user_id, sync_seq);
+	`); err != nil {
+		return err
+	}
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO sync_meta(key, value) VALUES ('last_seq', 0)`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO sync_meta(key, value) VALUES ('min_valid_seq', 0)`); err != nil {
+		return err
+	}
+
+	var curSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM sync_meta WHERE key = 'last_seq'`).Scan(&curSeq); err != nil {
+		return err
+	}
+	var maxEntrySeq, maxDelSeq int64
+	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sync_seq), 0) FROM entries`).Scan(&maxEntrySeq)
+	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sync_seq), 0) FROM deleted_entries`).Scan(&maxDelSeq)
+	if maxEntrySeq > curSeq {
+		curSeq = maxEntrySeq
+	}
+	if maxDelSeq > curSeq {
+		curSeq = maxDelSeq
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM entries WHERE sync_seq = 0 ORDER BY id ASC`)
+	if err != nil {
+		return err
+	}
+	var zeroIDs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		zeroIDs = append(zeroIDs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	if len(zeroIDs) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `UPDATE entries SET sync_seq = ?, updated_at = COALESCE(updated_at, created_at) WHERE id = ?`)
+		if err != nil {
+			return err
+		}
+		for _, id := range zeroIDs {
+			curSeq++
+			if _, err := stmt.ExecContext(ctx, curSeq, id); err != nil {
+				stmt.Close()
+				return err
+			}
+		}
+		stmt.Close()
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE sync_meta SET value = ? WHERE key = 'last_seq'`, curSeq); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) ensureFeedColumns(ctx context.Context) error {
@@ -835,6 +1023,145 @@ func (s *Store) SyncEntryFTS(ctx context.Context, entryID int64, title, summary,
 	return tx.Commit()
 }
 
+// DeletedEntryRef identifies a deleted article owned by a specific user for sync tombstones.
+type DeletedEntryRef struct {
+	UserID  int64
+	EntryID int64
+}
+
+// NextSyncSeqTx reserves count consecutive monotonic sequence numbers in sync_meta within tx and returns the first assigned sequence.
+func NextSyncSeqTx(ctx context.Context, tx *sql.Tx, count int64) (int64, error) {
+	if count <= 0 {
+		return 0, nil
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO sync_meta(key, value) VALUES ('last_seq', 0)`); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sync_meta SET value = value + ? WHERE key = 'last_seq'`, count); err != nil {
+		return 0, err
+	}
+	var endSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM sync_meta WHERE key = 'last_seq'`).Scan(&endSeq); err != nil {
+		return 0, err
+	}
+	return endSeq - count + 1, nil
+}
+
+// RecordDeletedEntriesTx records per-user deletion tombstones with strictly increasing sync_seq values within tx.
+func RecordDeletedEntriesTx(ctx context.Context, tx *sql.Tx, items []DeletedEntryRef) (int64, error) {
+	if len(items) == 0 {
+		return 0, nil
+	}
+	firstSeq, err := NextSyncSeqTx(ctx, tx, int64(len(items)))
+	if err != nil {
+		return 0, err
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO deleted_entries(user_id, entry_id, sync_seq, deleted_at)
+		VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(user_id, entry_id) DO UPDATE SET
+			sync_seq = excluded.sync_seq,
+			deleted_at = CURRENT_TIMESTAMP
+	`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+
+	var lastSeq int64
+	for i, item := range items {
+		seq := firstSeq + int64(i)
+		if _, err := stmt.ExecContext(ctx, item.UserID, item.EntryID, seq); err != nil {
+			return 0, err
+		}
+		lastSeq = seq
+	}
+	return lastSeq, nil
+}
+
+// GetLatestSyncSeq returns the current global monotonic sync sequence cursor.
+func (s *Store) GetLatestSyncSeq(ctx context.Context) (int64, error) {
+	var seq int64
+	err := s.DB.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM sync_meta WHERE key = 'last_seq'), 0)`).Scan(&seq)
+	return seq, err
+}
+
+// TouchEntriesSyncSeqTx advances sync_seq and updated_at for each entry ID in order within tx.
+func TouchEntriesSyncSeqTx(ctx context.Context, tx *sql.Tx, entryIDs []int64) (int64, error) {
+	if len(entryIDs) == 0 {
+		return 0, nil
+	}
+	firstSeq, err := NextSyncSeqTx(ctx, tx, int64(len(entryIDs)))
+	if err != nil {
+		return 0, err
+	}
+	stmt, err := tx.PrepareContext(ctx, `UPDATE entries SET sync_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+
+	var lastSeq int64
+	for i, id := range entryIDs {
+		seq := firstSeq + int64(i)
+		if _, err := stmt.ExecContext(ctx, seq, id); err != nil {
+			return 0, err
+		}
+		lastSeq = seq
+	}
+	return lastSeq, nil
+}
+
+// TouchEntrySyncSeq advances sync_seq and updated_at for a single entry in a transaction.
+func (s *Store) TouchEntrySyncSeq(ctx context.Context, entryID int64) (int64, error) {
+	return s.TouchEntriesSyncSeq(ctx, []int64{entryID})
+}
+
+// TouchEntriesSyncSeq advances sync_seq and updated_at for multiple entries atomically.
+func (s *Store) TouchEntriesSyncSeq(ctx context.Context, entryIDs []int64) (int64, error) {
+	if len(entryIDs) == 0 {
+		return 0, nil
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	lastSeq, err := TouchEntriesSyncSeqTx(ctx, tx, entryIDs)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return lastSeq, nil
+}
+
+// GetOrCreateInternalSecret returns an internal secret stored in settings (never exposed via GetGlobalSettings).
+func (s *Store) GetOrCreateInternalSecret(ctx context.Context, key string) (string, error) {
+	if IsGlobalSettingKey(key) || IsUserSettingKey(key) {
+		return "", fmt.Errorf("key %q collides with user-visible setting", key)
+	}
+	var val string
+	err := s.DB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&val)
+	if err == nil && strings.TrimSpace(val) != "" {
+		return val, nil
+	}
+	buf := make([]byte, 32)
+	if _, rErr := rand.Read(buf); rErr != nil {
+		return "", rErr
+	}
+	generated := hex.EncodeToString(buf)
+	if _, err := s.DB.ExecContext(ctx, `INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)`, key, generated); err != nil {
+		return "", err
+	}
+	if err := s.DB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&val); err != nil {
+		return "", err
+	}
+	return val, nil
+}
+
 // DeleteFeedPreservingProtected deletes a user's feed and its unprotected entries while keeping saved/tagged/fulltext/archived entries intact.
 func (s *Store) DeleteFeedPreservingProtected(ctx context.Context, userID, feedID int64) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -848,18 +1175,56 @@ func (s *Store) DeleteFeedPreservingProtected(ctx context.Context, userID, feedI
 		return err
 	}
 
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE entries
-		SET feed_title_snapshot = CASE WHEN feed_title_snapshot = '' THEN ? ELSE feed_title_snapshot END,
-		    feed_id = NULL
+	protRows, err := tx.QueryContext(ctx, `
+		SELECT id FROM entries
 		WHERE feed_id = ? AND user_id = ?
 		  AND (
 			is_read_later = 1
 			OR is_media_pinned = 1
 			OR id IN (SELECT entry_id FROM entry_tags)
 		  )
-	`, feedTitle, feedID, userID); err != nil {
+		ORDER BY id ASC
+	`, feedID, userID)
+	if err != nil {
 		return err
+	}
+	var protectedIDs []int64
+	for protRows.Next() {
+		var id int64
+		if err := protRows.Scan(&id); err != nil {
+			protRows.Close()
+			return err
+		}
+		protectedIDs = append(protectedIDs, id)
+	}
+	protRows.Close()
+	if err := protRows.Err(); err != nil {
+		return err
+	}
+
+	if len(protectedIDs) > 0 {
+		firstSeq, err := NextSyncSeqTx(ctx, tx, int64(len(protectedIDs)))
+		if err != nil {
+			return err
+		}
+		protStmt, err := tx.PrepareContext(ctx, `
+			UPDATE entries
+			SET feed_title_snapshot = CASE WHEN feed_title_snapshot = '' THEN ? ELSE feed_title_snapshot END,
+			    feed_id = NULL,
+			    sync_seq = ?,
+			    updated_at = CURRENT_TIMESTAMP
+			WHERE id = ? AND user_id = ?
+		`)
+		if err != nil {
+			return err
+		}
+		for i, id := range protectedIDs {
+			if _, err := protStmt.ExecContext(ctx, feedTitle, firstSeq+int64(i), id, userID); err != nil {
+				protStmt.Close()
+				return err
+			}
+		}
+		protStmt.Close()
 	}
 
 	rows, err := tx.QueryContext(ctx, `SELECT id, content_html, fulltext_html, thumbnail_url FROM entries WHERE feed_id = ? AND user_id = ?`, feedID, userID)
@@ -883,13 +1248,21 @@ func (s *Store) DeleteFeedPreservingProtected(ctx context.Context, userID, feedI
 		return err
 	}
 
+	var deletedRefs []DeletedEntryRef
 	for _, id := range delIDs {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = ?`, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM entries WHERE id = ? AND user_id = ?`, id, userID); err != nil {
+		res, err := tx.ExecContext(ctx, `DELETE FROM entries WHERE id = ? AND user_id = ?`, id, userID)
+		if err != nil {
 			return err
 		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			deletedRefs = append(deletedRefs, DeletedEntryRef{UserID: userID, EntryID: id})
+		}
+	}
+	if _, err := RecordDeletedEntriesTx(ctx, tx, deletedRefs); err != nil {
+		return err
 	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM feeds WHERE id = ? AND user_id = ?`, feedID, userID); err != nil {
@@ -978,7 +1351,7 @@ func (s *Store) PruneOldEntries(ctx context.Context, readRetentionDays, unreadRe
 	}
 
 	query := fmt.Sprintf(`
-		SELECT id, content_html, fulltext_html, thumbnail_url FROM entries
+		SELECT id, user_id, content_html, fulltext_html, thumbnail_url FROM entries
 		WHERE is_read_later = 0
 		  AND is_media_pinned = 0
 		  AND id NOT IN (SELECT entry_id FROM entry_tags)
@@ -989,23 +1362,27 @@ func (s *Store) PruneOldEntries(ctx context.Context, readRetentionDays, unreadRe
 	if err != nil {
 		return 0, 0, err
 	}
-	var ids []int64
+	type pruneCandidate struct {
+		id     int64
+		userID int64
+	}
+	var candidates []pruneCandidate
 	var assetTexts []string
 	for rows.Next() {
-		var id int64
+		var c pruneCandidate
 		var cHTML, fHTML, thumb string
-		if err := rows.Scan(&id, &cHTML, &fHTML, &thumb); err != nil {
+		if err := rows.Scan(&c.id, &c.userID, &cHTML, &fHTML, &thumb); err != nil {
 			rows.Close()
 			return 0, 0, err
 		}
-		ids = append(ids, id)
+		candidates = append(candidates, c)
 		assetTexts = append(assetTexts, cHTML, fHTML, thumb)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return 0, 0, err
 	}
-	if len(ids) == 0 {
+	if len(candidates) == 0 {
 		return 0, 0, nil
 	}
 
@@ -1016,14 +1393,15 @@ func (s *Store) PruneOldEntries(ctx context.Context, readRetentionDays, unreadRe
 	defer func() { _ = tx.Rollback() }()
 
 	var deleted int64
-	for _, id := range ids {
+	var deletedRefs []DeletedEntryRef
+	for _, c := range candidates {
 		res, err := tx.ExecContext(ctx, `
 			DELETE FROM entries
 			WHERE id = ?
 			  AND is_read_later = 0
 			  AND is_media_pinned = 0
 			  AND id NOT IN (SELECT entry_id FROM entry_tags)
-		`, id)
+		`, c.id)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -1032,9 +1410,13 @@ func (s *Store) PruneOldEntries(ctx context.Context, readRetentionDays, unreadRe
 			continue
 		}
 		deleted += n
-		if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = ?`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = ?`, c.id); err != nil {
 			return 0, 0, err
 		}
+		deletedRefs = append(deletedRefs, DeletedEntryRef{UserID: c.userID, EntryID: c.id})
+	}
+	if _, err := RecordDeletedEntriesTx(ctx, tx, deletedRefs); err != nil {
+		return 0, 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err
@@ -1121,20 +1503,23 @@ type Entry struct {
 	IsReadLater     bool      `json:"is_read_later"`
 	IsMediaArchived bool      `json:"is_media_archived"`
 	IsMediaPinned   bool      `json:"is_media_pinned"`
+	SyncSeq         int64     `json:"sync_seq"`
+	UpdatedAt       time.Time `json:"updated_at"`
 	CreatedAt       time.Time `json:"created_at"`
 	Tags            []Tag     `json:"tags"`
 }
 
 // EntryFilter specifies query filters for listing entries.
 type EntryFilter struct {
-	UserID     int64
-	Scope      string // "all", "read_later", "tag", "folder", "feed"
-	TargetID   int64
-	OnlyUnread bool
-	SortAsc    bool
-	Query      string
-	Limit      int
-	Offset     int
+	UserID      int64
+	Scope       string // "all", "read_later", "tag", "folder", "feed"
+	TargetID    int64
+	OnlyUnread  bool
+	SortAsc     bool
+	OmitContent bool
+	Query       string
+	Limit       int
+	Offset      int
 }
 
 // ListEntries returns entries matching the filter along with total count.
@@ -1210,6 +1595,10 @@ func (s *Store) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, int, e
 	if f.SortAsc {
 		orderDir = "ASC"
 	}
+	cols := entrySelectColumns
+	if f.OmitContent {
+		cols = entrySelectColumnsNoContent
+	}
 	listSQL := fmt.Sprintf(`
 		SELECT %s
 		FROM entries e
@@ -1217,7 +1606,7 @@ func (s *Store) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, int, e
 		%s
 		ORDER BY e.published_at %s, e.id %s
 		LIMIT ? OFFSET ?
-	`, entrySelectColumns, whereClause, orderDir, orderDir)
+	`, cols, whereClause, orderDir, orderDir)
 
 	listArgs := append(append([]any{}, args...), f.Limit, f.Offset)
 	rows, err := s.DB.QueryContext(ctx, listSQL, listArgs...)
@@ -1318,17 +1707,26 @@ const entrySelectColumns = `e.id, e.user_id, COALESCE(e.feed_id, 0),
        e.guid, e.title, e.url,
        e.author, e.summary, e.content_html, e.fulltext_html, e.has_fulltext,
        e.thumbnail_url, e.enclosure_url, e.enclosure_type, e.enclosure_length,
-       e.published_at, e.is_read, e.is_read_later, e.is_media_archived, e.is_media_pinned, e.created_at`
+       e.published_at, e.is_read, e.is_read_later, e.is_media_archived, e.is_media_pinned, e.sync_seq, e.updated_at, e.created_at`
+
+const entrySelectColumnsNoContent = `e.id, e.user_id, COALESCE(e.feed_id, 0),
+       COALESCE(f.title, NULLIF(e.feed_title_snapshot, ''), '已归档订阅源'),
+       COALESCE(f.icon_url, ''), COALESCE(f.site_url, ''),
+       e.guid, e.title, e.url,
+       e.author, e.summary, '', '', e.has_fulltext,
+       e.thumbnail_url, e.enclosure_url, e.enclosure_type, e.enclosure_length,
+       e.published_at, e.is_read, e.is_read_later, e.is_media_archived, e.is_media_pinned, e.sync_seq, e.updated_at, e.created_at`
 
 func scanEntry(scanner interface{ Scan(dest ...any) error }) (Entry, error) {
 	var e Entry
 	var hasFT, isRead, isRL, isArch, isPinned int
+	var updatedAt sql.NullTime
 	if err := scanner.Scan(
 		&e.ID, &e.UserID, &e.FeedID, &e.FeedTitle, &e.FeedIconURL, &e.FeedSiteURL,
 		&e.GUID, &e.Title, &e.URL, &e.Author, &e.Summary,
 		&e.ContentHTML, &e.FulltextHTML, &hasFT,
 		&e.ThumbnailURL, &e.EnclosureURL, &e.EnclosureType, &e.EnclosureLength,
-		&e.PublishedAt, &isRead, &isRL, &isArch, &isPinned, &e.CreatedAt,
+		&e.PublishedAt, &isRead, &isRL, &isArch, &isPinned, &e.SyncSeq, &updatedAt, &e.CreatedAt,
 	); err != nil {
 		return Entry{}, err
 	}
@@ -1337,8 +1735,179 @@ func scanEntry(scanner interface{ Scan(dest ...any) error }) (Entry, error) {
 	e.IsReadLater = isRL != 0
 	e.IsMediaArchived = isArch != 0
 	e.IsMediaPinned = isPinned != 0
+	if updatedAt.Valid {
+		e.UpdatedAt = updatedAt.Time
+	} else {
+		e.UpdatedAt = e.CreatedAt
+	}
 	e.Tags = []Tag{}
 	return e, nil
+}
+
+// SyncChangesResult holds a paginated slice of user-scoped entry updates and tombstones since since_seq.
+type SyncChangesResult struct {
+	Entries         []Entry
+	DeletedEntryIDs []int64
+	LatestSeq       int64
+	NextSeq         int64
+	HasMore         bool
+	ResetRequired   bool
+}
+
+// ListEntriesSince returns ordered incremental changes and deletion tombstones strictly scoped to userID within a single read-only snapshot.
+func (s *Store) ListEntriesSince(ctx context.Context, userID, sinceSeq int64, limit int, includeContent bool) (*SyncChangesResult, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("user_id is required")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	if sinceSeq < 0 {
+		sinceSeq = 0
+	}
+
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var latestSeq, minValidSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM sync_meta WHERE key = 'last_seq'), 0)`).Scan(&latestSeq); err != nil {
+		return nil, err
+	}
+	_ = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM sync_meta WHERE key = 'min_valid_seq'), 0)`).Scan(&minValidSeq)
+
+	res := &SyncChangesResult{
+		Entries:         []Entry{},
+		DeletedEntryIDs: []int64{},
+		LatestSeq:       latestSeq,
+		NextSeq:         latestSeq,
+	}
+	if sinceSeq > latestSeq || (sinceSeq > 0 && sinceSeq < minValidSeq) {
+		res.ResetRequired = true
+		return res, nil
+	}
+
+	type syncEvent struct {
+		id        int64
+		seq       int64
+		isDeleted bool
+	}
+	evRows, err := tx.QueryContext(ctx, `
+		SELECT id, sync_seq, is_deleted FROM (
+			SELECT id, sync_seq, 0 AS is_deleted FROM entries WHERE user_id = ? AND sync_seq > ?
+			UNION ALL
+			SELECT entry_id AS id, sync_seq, 1 AS is_deleted FROM deleted_entries WHERE user_id = ? AND sync_seq > ?
+		)
+		ORDER BY sync_seq ASC, is_deleted ASC, id ASC
+		LIMIT ?
+	`, userID, sinceSeq, userID, sinceSeq, limit+1)
+	if err != nil {
+		return nil, err
+	}
+	var events []syncEvent
+	for evRows.Next() {
+		var ev syncEvent
+		var delFlag int
+		if err := evRows.Scan(&ev.id, &ev.seq, &delFlag); err != nil {
+			evRows.Close()
+			return nil, err
+		}
+		ev.isDeleted = delFlag != 0
+		events = append(events, ev)
+	}
+	evRows.Close()
+	if err := evRows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(events) > limit {
+		res.HasMore = true
+		events = events[:limit]
+	}
+
+	if len(events) == 0 {
+		if res.NextSeq < sinceSeq {
+			res.NextSeq = sinceSeq
+		}
+		return res, nil
+	}
+
+	var entryIDs []int64
+	for _, ev := range events {
+		if ev.isDeleted {
+			res.DeletedEntryIDs = append(res.DeletedEntryIDs, ev.id)
+		} else {
+			entryIDs = append(entryIDs, ev.id)
+		}
+	}
+
+	if len(entryIDs) > 0 {
+		cols := entrySelectColumns
+		if !includeContent {
+			cols = entrySelectColumnsNoContent
+		}
+		placeholders := make([]string, len(entryIDs))
+		args := make([]any, 0, len(entryIDs)+1)
+		args = append(args, userID)
+		for i, id := range entryIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		query := fmt.Sprintf(`
+			SELECT %s
+			FROM entries e
+			LEFT JOIN feeds f ON f.id = e.feed_id
+			WHERE e.user_id = ? AND e.id IN (%s)
+			ORDER BY e.sync_seq ASC, e.id ASC
+		`, cols, strings.Join(placeholders, ","))
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			e, scanErr := scanEntry(rows)
+			if scanErr != nil {
+				rows.Close()
+				return nil, scanErr
+			}
+			res.Entries = append(res.Entries, e)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+
+		if len(res.Entries) > 0 {
+			fetchedIDs := make([]int64, len(res.Entries))
+			for i := range res.Entries {
+				fetchedIDs[i] = res.Entries[i].ID
+			}
+			tagMap, err := loadTagsForEntriesQuery(ctx, tx, fetchedIDs)
+			if err != nil {
+				return nil, err
+			}
+			for i := range res.Entries {
+				if tags, ok := tagMap[res.Entries[i].ID]; ok {
+					res.Entries[i].Tags = tags
+				}
+			}
+		}
+	}
+
+	if res.HasMore {
+		res.NextSeq = events[len(events)-1].seq
+	} else {
+		res.NextSeq = latestSeq
+		if res.NextSeq < sinceSeq {
+			res.NextSeq = sinceSeq
+		}
+	}
+	return res, nil
 }
 
 func (s *Store) getEntry(ctx context.Context, userID, id int64) (*Entry, error) {
@@ -1369,7 +1938,15 @@ func (s *Store) getEntry(ctx context.Context, userID, id int64) (*Entry, error) 
 	return &e, nil
 }
 
+type rowQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 func (s *Store) loadTagsForEntries(ctx context.Context, entryIDs []int64) (map[int64][]Tag, error) {
+	return loadTagsForEntriesQuery(ctx, s.DB, entryIDs)
+}
+
+func loadTagsForEntriesQuery(ctx context.Context, q rowQuerier, entryIDs []int64) (map[int64][]Tag, error) {
 	placeholders := make([]string, len(entryIDs))
 	args := make([]any, len(entryIDs))
 	for i, id := range entryIDs {
@@ -1383,7 +1960,7 @@ func (s *Store) loadTagsForEntries(ctx context.Context, entryIDs []int64) (map[i
 		WHERE et.entry_id IN (%s)
 		ORDER BY t.name ASC
 	`, strings.Join(placeholders, ","))
-	rows, err := s.DB.QueryContext(ctx, query, args...)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

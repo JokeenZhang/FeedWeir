@@ -1,5 +1,5 @@
 # Stage 1: Build React PWA frontend
-FROM node:22-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -7,7 +7,7 @@ COPY web/ ./
 RUN mkdir -p /app/internal/webui/dist && npm run build
 
 # Stage 2: Build static Go binary
-FROM golang:1.26-alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
 ARG TARGETARCH
 WORKDIR /app
 COPY go.mod go.sum ./

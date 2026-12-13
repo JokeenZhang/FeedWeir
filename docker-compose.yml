@@ -31,6 +31,8 @@ services:
       - FEEDWEIR_RENDERER_URL=${FEEDWEIR_RENDERER_URL:-}
       - FEEDWEIR_RENDERER_TOKEN=${FEEDWEIR_RENDERER_TOKEN:-}
       - FEEDWEIR_SECURE_COOKIE=${FEEDWEIR_SECURE_COOKIE:-false}
+      # 允许跨源客户端（如桌面端直连调试）访问的 Origin 白名单，逗号分隔
+      - FEEDWEIR_CORS_ORIGINS=${FEEDWEIR_CORS_ORIGINS:-}
       # 如需订阅同台 NAS 上部署的内网 RSSHub，可设为 true
       - FEEDWEIR_ALLOW_PRIVATE_FEEDS=${FEEDWEIR_ALLOW_PRIVATE_FEEDS:-false}
     logging:

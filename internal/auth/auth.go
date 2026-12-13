@@ -17,10 +17,19 @@ import (
 )
 
 const (
-	SessionCookieName = "feedweir_session"
-	sessionDuration   = 30 * 24 * time.Hour
-	RoleAdmin         = "admin"
-	RoleUser          = "user"
+	SessionCookieName     = "feedweir_session"
+	sessionDuration       = 30 * 24 * time.Hour
+	clientSessionDuration = 90 * 24 * time.Hour
+	sessionTouchInterval  = 5 * time.Minute
+	RoleAdmin             = "admin"
+	RoleUser              = "user"
+	AuthMethodCookie      = "cookie"
+	AuthMethodBearer      = "bearer"
+	ClientTypeWeb         = "web"
+	ClientTypeDesktop     = "desktop"
+	ClientTypeHarmonyOS   = "harmonyos"
+	ClientTypeAndroid     = "android"
+	ClientTypeCLI         = "cli"
 )
 
 var (
@@ -35,7 +44,49 @@ var (
 
 type contextKey string
 
-const userContextKey contextKey = "auth_user"
+const (
+	userContextKey       contextKey = "auth_user"
+	authMethodContextKey contextKey = "auth_method"
+	tokenHashContextKey  contextKey = "auth_token_hash"
+)
+
+// SessionInfo describes an active session or device token without exposing secrets.
+type SessionInfo struct {
+	ID         int64      `json:"id"`
+	ClientType string     `json:"client_type"`
+	ClientName string     `json:"client_name"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	IsCurrent  bool       `json:"is_current"`
+}
+
+// IsValidClientType reports whether t is a supported client_type value.
+func IsValidClientType(t string) bool {
+	switch t {
+	case "web", "desktop", "harmonyos", "android", "cli":
+		return true
+	default:
+		return false
+	}
+}
+
+// ExtractBearerToken parses a case-insensitive Bearer token from the Authorization header.
+func ExtractBearerToken(r *http.Request) (string, bool) {
+	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if hdr == "" {
+		return "", false
+	}
+	scheme, rest, found := strings.Cut(hdr, " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+	tok := strings.TrimSpace(rest)
+	if tok == "" || strings.ContainsAny(tok, " \t\r\n") {
+		return "", false
+	}
+	return tok, true
+}
 
 // User represents an authenticated user account.
 type User struct {
@@ -123,9 +174,24 @@ func (s *Service) SetupUser(ctx context.Context, username, password string) (*Us
 	return &User{ID: id, Username: username, Role: RoleAdmin, CreatedAt: time.Now().UTC()}, nil
 }
 
-// Login verifies credentials and issues a new session token for enabled users.
+// Login verifies credentials and issues a new web session token for enabled users.
 func (s *Service) Login(ctx context.Context, username, password string) (*User, string, error) {
+	u, rawToken, _, err := s.LoginWithClient(ctx, username, password, ClientTypeWeb, "")
+	return u, rawToken, err
+}
+
+// LoginWithClient verifies credentials and issues a session or long-lived client Bearer token.
+func (s *Service) LoginWithClient(ctx context.Context, username, password, clientType, clientName string) (*User, string, time.Time, error) {
 	username = strings.TrimSpace(username)
+	clientType = strings.ToLower(strings.TrimSpace(clientType))
+	if clientType == "" {
+		clientType = ClientTypeWeb
+	}
+	if !IsValidClientType(clientType) {
+		return nil, "", time.Time{}, ErrInvalidInput
+	}
+	clientName = trimRunes(strings.TrimSpace(clientName), 64)
+
 	var u User
 	var hash string
 	var disabled int
@@ -135,15 +201,55 @@ func (s *Service) Login(ctx context.Context, username, password string) (*User, 
 	).Scan(&u.ID, &u.Username, &hash, &u.Role, &disabled, &u.CreatedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, "", ErrInvalidInput
+			return nil, "", time.Time{}, ErrInvalidInput
 		}
-		return nil, "", err
+		return nil, "", time.Time{}, err
 	}
 	u.Disabled = disabled != 0
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
-		return nil, "", ErrInvalidInput
+		return nil, "", time.Time{}, ErrInvalidInput
 	}
 	if u.Disabled {
+		return nil, "", time.Time{}, ErrUserDisabled
+	}
+
+	rawToken, tokenHash, err := generateToken()
+	if err != nil {
+		return nil, "", time.Time{}, err
+	}
+	ttl := sessionDuration
+	if clientType != ClientTypeWeb {
+		ttl = clientSessionDuration
+	}
+	expiresAtTime := time.Now().UTC().Add(ttl)
+	expiresAt := expiresAtTime.Format("2006-01-02 15:04:05")
+	if _, err := s.store.DB.ExecContext(ctx,
+		`INSERT INTO sessions(user_id, token_hash, client_type, client_name, last_used_at, expires_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, ?)`,
+		u.ID, tokenHash, clientType, clientName, expiresAt,
+	); err != nil {
+		return nil, "", time.Time{}, err
+	}
+
+	_, _ = s.store.DB.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= CURRENT_TIMESTAMP`)
+	return &u, rawToken, expiresAtTime, nil
+}
+
+// CreateTokenForUser mints a new long-lived device token for an active user.
+func (s *Service) CreateTokenForUser(ctx context.Context, userID int64, clientType, clientName string) (*SessionInfo, string, error) {
+	clientType = strings.ToLower(strings.TrimSpace(clientType))
+	if clientType == "" {
+		clientType = "cli"
+	}
+	if !IsValidClientType(clientType) || clientType == ClientTypeWeb {
+		return nil, "", ErrInvalidInput
+	}
+	clientName = trimRunes(strings.TrimSpace(clientName), 64)
+
+	active, err := s.IsUserActive(ctx, userID)
+	if err != nil {
+		return nil, "", err
+	}
+	if !active {
 		return nil, "", ErrUserDisabled
 	}
 
@@ -151,33 +257,116 @@ func (s *Service) Login(ctx context.Context, username, password string) (*User, 
 	if err != nil {
 		return nil, "", err
 	}
-	expiresAt := time.Now().UTC().Add(sessionDuration).Format("2006-01-02 15:04:05")
-	if _, err := s.store.DB.ExecContext(ctx,
-		`INSERT INTO sessions(user_id, token_hash, expires_at) VALUES (?, ?, ?)`,
-		u.ID, tokenHash, expiresAt,
-	); err != nil {
+	now := time.Now().UTC()
+	expiresAtTime := now.Add(clientSessionDuration)
+	expiresAt := expiresAtTime.Format("2006-01-02 15:04:05")
+	res, err := s.store.DB.ExecContext(ctx,
+		`INSERT INTO sessions(user_id, token_hash, client_type, client_name, last_used_at, expires_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, ?)`,
+		userID, tokenHash, clientType, clientName, expiresAt,
+	)
+	if err != nil {
 		return nil, "", err
 	}
-
-	_, _ = s.store.DB.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= CURRENT_TIMESTAMP`)
-	return &u, rawToken, nil
+	id, _ := res.LastInsertId()
+	info := &SessionInfo{
+		ID:         id,
+		ClientType: clientType,
+		ClientName: clientName,
+		CreatedAt:  now,
+		LastUsedAt: &now,
+		ExpiresAt:  expiresAtTime,
+		IsCurrent:  false,
+	}
+	return info, rawToken, nil
 }
 
-// Authenticate validates a raw session token and checks that the user is not disabled.
+// GetSessionClientMeta returns the recorded client_type and client_name for a user's session hash.
+func (s *Service) GetSessionClientMeta(ctx context.Context, userID int64, tokenHash string) (string, string) {
+	if tokenHash == "" {
+		return "", ""
+	}
+	var clientType, clientName string
+	_ = s.store.DB.QueryRowContext(ctx,
+		`SELECT client_type, client_name FROM sessions WHERE token_hash = ? AND user_id = ?`,
+		tokenHash, userID,
+	).Scan(&clientType, &clientName)
+	return clientType, clientName
+}
+
+// ListUserSessions lists active sessions/tokens belonging exclusively to userID without exposing token hashes.
+func (s *Service) ListUserSessions(ctx context.Context, userID int64, currentTokenHash string) ([]SessionInfo, error) {
+	rows, err := s.store.DB.QueryContext(ctx, `
+		SELECT id, token_hash, client_type, client_name, created_at, last_used_at, expires_at
+		FROM sessions
+		WHERE user_id = ? AND expires_at > CURRENT_TIMESTAMP
+		ORDER BY id DESC
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	list := []SessionInfo{}
+	for rows.Next() {
+		var item SessionInfo
+		var tokHash string
+		var lastUsed sql.NullTime
+		if err := rows.Scan(&item.ID, &tokHash, &item.ClientType, &item.ClientName, &item.CreatedAt, &lastUsed, &item.ExpiresAt); err != nil {
+			return nil, err
+		}
+		if lastUsed.Valid {
+			t := lastUsed.Time.UTC()
+			item.LastUsedAt = &t
+		}
+		item.IsCurrent = currentTokenHash != "" && tokHash == currentTokenHash
+		list = append(list, item)
+	}
+	return list, rows.Err()
+}
+
+// RevokeUserSession deletes a session owned by userID, returning sql.ErrNoRows if not found or owned by another user.
+func (s *Service) RevokeUserSession(ctx context.Context, userID, sessionID int64) error {
+	res, err := s.store.DB.ExecContext(ctx, `DELETE FROM sessions WHERE id = ? AND user_id = ?`, sessionID, userID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// IsUserActive reports whether userID exists and is not disabled.
+func (s *Service) IsUserActive(ctx context.Context, userID int64) (bool, error) {
+	var disabled int
+	err := s.store.DB.QueryRowContext(ctx, `SELECT disabled FROM users WHERE id = ?`, userID).Scan(&disabled)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return disabled == 0, nil
+}
+
+// Authenticate validates a raw session or bearer token and checks that the user is not disabled.
 func (s *Service) Authenticate(ctx context.Context, rawToken string) (*User, error) {
 	if strings.TrimSpace(rawToken) == "" {
 		return nil, ErrInvalidSession
 	}
 	tokenHash := hashToken(rawToken)
 	var u User
+	var sessionID int64
 	var disabled int
 	var expiresRaw string
+	var lastUsed sql.NullTime
 	err := s.store.DB.QueryRowContext(ctx, `
-		SELECT u.id, u.username, u.role, u.disabled, u.created_at, s.expires_at
+		SELECT s.id, u.id, u.username, u.role, u.disabled, u.created_at, s.expires_at, s.last_used_at
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ?
-	`, tokenHash).Scan(&u.ID, &u.Username, &u.Role, &disabled, &u.CreatedAt, &expiresRaw)
+	`, tokenHash).Scan(&sessionID, &u.ID, &u.Username, &u.Role, &disabled, &u.CreatedAt, &expiresRaw, &lastUsed)
 	if err != nil {
 		return nil, ErrInvalidSession
 	}
@@ -190,6 +379,9 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (*User, err
 	if err != nil || time.Now().UTC().After(expiresAt) {
 		_, _ = s.store.DB.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
 		return nil, ErrInvalidSession
+	}
+	if !lastUsed.Valid || time.Since(lastUsed.Time.UTC()) >= sessionTouchInterval {
+		_, _ = s.store.DB.ExecContext(ctx, `UPDATE sessions SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?`, sessionID)
 	}
 	return &u, nil
 }
@@ -440,22 +632,45 @@ func (s *Service) ClearSessionCookie(w http.ResponseWriter) {
 	})
 }
 
-// RequireAuth blocks requests without a valid session cookie.
+// RequireAuth blocks requests without a valid Bearer token or session cookie.
+// If an Authorization header is present, it is strictly validated as Bearer without falling back to cookies.
 func (s *Service) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, err := r.Cookie(SessionCookieName)
-		if err != nil {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-			return
-		}
-		user, err := s.Authenticate(r.Context(), c.Value)
-		if err != nil {
+		user, method, tokHash, ok := s.AuthenticateRequest(r)
+		if !ok {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
 		ctx := context.WithValue(r.Context(), userContextKey, user)
+		ctx = context.WithValue(ctx, authMethodContextKey, method)
+		ctx = context.WithValue(ctx, tokenHashContextKey, tokHash)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// AuthenticateRequest resolves the user from Authorization: Bearer (strict if header present) or session cookie.
+func (s *Service) AuthenticateRequest(r *http.Request) (*User, string, string, bool) {
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		tok, ok := ExtractBearerToken(r)
+		if !ok {
+			return nil, "", "", false
+		}
+		user, err := s.Authenticate(r.Context(), tok)
+		if err != nil {
+			return nil, "", "", false
+		}
+		return user, AuthMethodBearer, hashToken(tok), true
+	}
+
+	c, err := r.Cookie(SessionCookieName)
+	if err != nil {
+		return nil, "", "", false
+	}
+	user, err := s.Authenticate(r.Context(), c.Value)
+	if err != nil {
+		return nil, "", "", false
+	}
+	return user, AuthMethodCookie, hashToken(c.Value), true
 }
 
 // RequireAdmin blocks non-admin users with 403 Forbidden.
@@ -478,6 +693,29 @@ func (s *Service) RequireAdmin(next http.Handler) http.Handler {
 func UserFromContext(ctx context.Context) (*User, bool) {
 	u, ok := ctx.Value(userContextKey).(*User)
 	return u, ok
+}
+
+// AuthMethodFromContext retrieves the authentication mechanism ("bearer" or "cookie") attached by RequireAuth.
+func AuthMethodFromContext(ctx context.Context) string {
+	m, _ := ctx.Value(authMethodContextKey).(string)
+	return m
+}
+
+// SessionTokenHashFromContext retrieves the SHA-256 hash of the current request's token.
+func SessionTokenHashFromContext(ctx context.Context) string {
+	h, _ := ctx.Value(tokenHashContextKey).(string)
+	return h
+}
+
+func trimRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
 }
 
 func parseTimestamp(raw string) (time.Time, error) {

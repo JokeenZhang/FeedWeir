@@ -546,19 +546,35 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 			pub = item.UpdatedParsed.UTC()
 		}
 
-		res, err := s.store.DB.ExecContext(ctx, `
+		tx, txErr := s.store.DB.BeginTx(ctx, nil)
+		if txErr != nil {
+			continue
+		}
+		res, err := tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO entries(
 				user_id, feed_id, guid, title, url, author, summary, content_html,
 				thumbnail_url, enclosure_url, enclosure_type, enclosure_length, published_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, feed.UserID, feed.ID, guid, title, entryURL, author, summary, cleanContent, thumb, encURL, encType, encLen, pub)
 		if err != nil {
+			_ = tx.Rollback()
 			continue
 		}
 		affected, _ := res.RowsAffected()
+		var entryID int64
+		if affected > 0 {
+			entryID, _ = res.LastInsertId()
+			if _, seqErr := db.TouchEntriesSyncSeqTx(ctx, tx, []int64{entryID}); seqErr != nil {
+				_ = tx.Rollback()
+				continue
+			}
+		}
+		if cErr := tx.Commit(); cErr != nil {
+			_ = tx.Rollback()
+			continue
+		}
 		if affected > 0 {
 			insertedCount++
-			entryID, _ := res.LastInsertId()
 			insertedIDs = append(insertedIDs, entryID)
 			_ = s.store.SyncEntryFTS(ctx, entryID, title, summary, plain, "")
 			if feed.AutoFulltext && entryURL != "" {
@@ -602,11 +618,23 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 			ft, ftErr = readability.FetchViaRenderer(ctx, rendererURL, rendererToken, job.url, ftOpts)
 		}
 		if ftErr == nil && ft != nil {
-			_, _ = s.store.DB.ExecContext(ctx, `
-				UPDATE entries SET fulltext_html = ?, has_fulltext = 1 WHERE id = ?
-			`, ft.ContentHTML, job.id)
-			if e, err := s.store.GetEntry(ctx, job.id); err == nil && e != nil {
-				_ = s.store.SyncEntryFTS(ctx, e.ID, e.Title, e.Summary, readability.ExtractPlainText(e.ContentHTML), ft.PlainText)
+			ftTx, txErr := s.store.DB.BeginTx(ctx, nil)
+			if txErr == nil {
+				if _, upErr := ftTx.ExecContext(ctx, `
+					UPDATE entries SET fulltext_html = ?, has_fulltext = 1 WHERE id = ?
+				`, ft.ContentHTML, job.id); upErr == nil {
+					if _, seqErr := db.TouchEntriesSyncSeqTx(ctx, ftTx, []int64{job.id}); seqErr == nil {
+						if ftTx.Commit() == nil {
+							if e, err := s.store.GetEntry(ctx, job.id); err == nil && e != nil {
+								_ = s.store.SyncEntryFTS(ctx, e.ID, e.Title, e.Summary, readability.ExtractPlainText(e.ContentHTML), ft.PlainText)
+							}
+						}
+					} else {
+						_ = ftTx.Rollback()
+					}
+				} else {
+					_ = ftTx.Rollback()
+				}
 			}
 		}
 	}
