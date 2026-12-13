@@ -1,0 +1,667 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/feedweir/feedweir/internal/db"
+	"github.com/feedweir/feedweir/internal/fetcher"
+	"github.com/feedweir/feedweir/internal/httputil"
+	"github.com/feedweir/feedweir/internal/readability"
+)
+
+func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	scope := q.Get("scope")
+	if scope == "" {
+		scope = "all"
+	}
+	targetID, _ := strconv.ParseInt(q.Get("target_id"), 10, 64)
+	onlyUnread := q.Get("only_unread") == "true" || q.Get("only_unread") == "1"
+	sortAsc := q.Get("sort_asc") == "true" || q.Get("sort_asc") == "1"
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	offset, _ := strconv.Atoi(q.Get("offset"))
+
+	entries, total, err := s.store.ListEntries(r.Context(), db.EntryFilter{
+		UserID:     user.ID,
+		Scope:      scope,
+		TargetID:   targetID,
+		OnlyUnread: onlyUnread,
+		SortAsc:    sortAsc,
+		Query:      q.Get("q"),
+		Limit:      limit,
+		Offset:     offset,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if entries == nil {
+		entries = []db.Entry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries": entries,
+		"total":   total,
+	})
+}
+
+func (s *Server) handleGetEntry(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid entry id")
+		return
+	}
+	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if entry == nil {
+		writeErr(w, http.StatusNotFound, "entry not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid entry id")
+		return
+	}
+	var body struct {
+		IsRead      *bool `json:"is_read"`
+		IsReadLater *bool `json:"is_read_later"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	existing, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if existing == nil {
+		writeErr(w, http.StatusNotFound, "entry not found")
+		return
+	}
+
+	if body.IsRead != nil {
+		if _, err := s.store.DB.ExecContext(r.Context(), `UPDATE entries SET is_read = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsRead), id, user.ID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if body.IsReadLater != nil {
+		if _, err := s.store.DB.ExecContext(r.Context(), `UPDATE entries SET is_read_later = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsReadLater), id, user.ID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if *body.IsReadLater && s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" {
+			s.triggerArchiveMediaAsync(id, false)
+		}
+	}
+	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
+	if err != nil || entry == nil {
+		writeErr(w, http.StatusNotFound, "entry not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		EntryIDs []int64 `json:"entry_ids"`
+		Scope    string  `json:"scope"`
+		TargetID int64   `json:"target_id"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+
+	if len(body.EntryIDs) > 0 {
+		placeholders := make([]string, len(body.EntryIDs))
+		args := make([]any, 0, len(body.EntryIDs)+1)
+		args = append(args, user.ID)
+		for i, id := range body.EntryIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		_, err := s.store.DB.ExecContext(r.Context(),
+			`UPDATE entries SET is_read = 1 WHERE user_id = ? AND id IN (`+strings.Join(placeholders, ",")+`)`,
+			args...,
+		)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+
+	var err error
+	switch body.Scope {
+	case "all", "":
+		_, err = s.store.DB.ExecContext(r.Context(), `UPDATE entries SET is_read = 1 WHERE user_id = ? AND is_read = 0`, user.ID)
+	case "read_later":
+		_, err = s.store.DB.ExecContext(r.Context(), `UPDATE entries SET is_read = 1 WHERE user_id = ? AND is_read_later = 1 AND is_read = 0`, user.ID)
+	case "feed":
+		_, err = s.store.DB.ExecContext(r.Context(), `UPDATE entries SET is_read = 1 WHERE user_id = ? AND feed_id = ? AND is_read = 0`, user.ID, body.TargetID)
+	case "folder":
+		_, err = s.store.DB.ExecContext(r.Context(), `
+			UPDATE entries SET is_read = 1
+			WHERE user_id = ? AND is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE user_id = ? AND folder_id = ?)
+		`, user.ID, user.ID, body.TargetID)
+	case "tag":
+		_, err = s.store.DB.ExecContext(r.Context(), `
+			UPDATE entries SET is_read = 1
+			WHERE user_id = ? AND is_read = 0 AND id IN (SELECT et.entry_id FROM entry_tags et JOIN tags t ON t.id = et.tag_id WHERE et.tag_id = ? AND t.user_id = ?)
+		`, user.ID, body.TargetID, user.ID)
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid entry id")
+		return
+	}
+	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
+	if err != nil || entry == nil {
+		writeErr(w, http.StatusNotFound, "entry not found")
+		return
+	}
+	force := r.URL.Query().Get("force") == "true"
+	if entry.HasFulltext && strings.TrimSpace(entry.FulltextHTML) != "" && !force {
+		writeJSON(w, http.StatusOK, entry)
+		return
+	}
+	if strings.TrimSpace(entry.URL) == "" {
+		writeErr(w, http.StatusBadRequest, "该文章没有原文链接")
+		return
+	}
+	if isNonArticleSearchURL(entry.URL) {
+		if len([]rune(readability.ExtractPlainText(entry.ContentHTML))) >= 120 {
+			writeErr(w, http.StatusUnprocessableEntity, "当前订阅源已包含完整正文，原文链接为搜狗搜索页无需抓取")
+		} else {
+			writeErr(w, http.StatusUnprocessableEntity, "原文链接为搜索跳转页，无法直接抓取网页全文，请点击右上角打开源网页")
+		}
+		return
+	}
+
+	var useProxy int
+	var scraperSelector, customUA, customCookie, feedURL, siteURL string
+	if entry.FeedID > 0 {
+		_ = s.store.DB.QueryRowContext(r.Context(), `
+			SELECT use_proxy, scraper_selector, user_agent, request_cookie, feed_url, site_url
+			FROM feeds WHERE id = ? AND user_id = ?
+		`, entry.FeedID, user.ID).Scan(&useProxy, &scraperSelector, &customUA, &customCookie, &feedURL, &siteURL)
+	}
+	proxyURL := ""
+	if useProxy != 0 {
+		proxyURL = s.effectiveProxy(r.Context())
+	}
+	opts := readability.FetchOptions{
+		ProxyURL:           proxyURL,
+		AllowPrivate:       s.cfg.AllowPrivateFeeds,
+		UserAgent:          customUA,
+		Cookie:             customCookie,
+		AllowedCookieHosts: fetcher.BuildAllowedCookieHosts(feedURL, siteURL, entry.URL),
+		ScraperSelector:    scraperSelector,
+	}
+
+	res, err := readability.FetchAndExtractWithOptions(r.Context(), entry.URL, opts)
+	if err != nil && opts.ProxyURL == "" {
+		if globalProxy := s.effectiveProxy(r.Context()); globalProxy != "" && fetcher.ShouldRetryWithProxy(err, 0) {
+			opts.ProxyURL = globalProxy
+			res, err = readability.FetchAndExtractWithOptions(r.Context(), entry.URL, opts)
+		}
+	}
+	if err != nil {
+		if rendererURL, rendererToken := s.effectiveRenderer(r.Context()); rendererURL != "" {
+			if rRes, rErr := readability.FetchViaRenderer(r.Context(), rendererURL, rendererToken, entry.URL, opts); rErr == nil {
+				res, err = rRes, nil
+			}
+		}
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, formatFulltextError(err, entry.ContentHTML))
+		return
+	}
+
+	_, err = s.store.DB.ExecContext(r.Context(), `
+		UPDATE entries SET fulltext_html = ?, has_fulltext = 1 WHERE id = ? AND user_id = ?
+	`, res.ContentHTML, id, user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.store.SyncEntryFTS(r.Context(), entry.ID, entry.Title, entry.Summary, readability.ExtractPlainText(entry.ContentHTML), res.PlainText)
+
+	if s.store.GetSetting(r.Context(), "archive_all_media") != "false" ||
+		(s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" && (entry.IsReadLater || entry.IsMediaPinned || len(entry.Tags) > 0)) {
+		s.triggerArchiveMediaAsync(id, true)
+	}
+
+	updated, _ := s.store.GetEntryForUser(r.Context(), user.ID, id)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func isNonArticleSearchURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	path := strings.ToLower(strings.TrimRight(u.Path, "/"))
+	return host == "weixin.sogou.com" && path == "/weixin"
+}
+
+func formatFulltextError(err error, contentHTML string) string {
+	var upErr *readability.UpstreamStatusError
+	if errors.As(err, &upErr) {
+		switch upErr.StatusCode {
+		case 403, 429, 520, 521, 522, 523:
+			return fmt.Sprintf("源站开启了反爬或访问验证（HTTP %d），无法直接抓取全文，建议点击右上角打开源网页", upErr.StatusCode)
+		case 404, 410:
+			return fmt.Sprintf("原文页面不存在或已删除（HTTP %d）", upErr.StatusCode)
+		default:
+			return fmt.Sprintf("源站返回异常状态（HTTP %d）", upErr.StatusCode)
+		}
+	}
+	if errors.Is(err, readability.ErrNonHTMLResponse) || errors.Is(err, readability.ErrEmptyContent) {
+		if len([]rune(readability.ExtractPlainText(contentHTML))) >= 120 {
+			return "当前订阅源已包含较完整正文，原网页未返回可解析内容，可直接阅读当前内容或打开源网页"
+		}
+		return "原网页为空或未解析出正文内容，建议点击右上角打开源网页"
+	}
+	if errors.Is(err, httputil.ErrBlockedHost) {
+		return "原文地址指向受限内网地址，已按安全策略拦截"
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "x509:") || strings.Contains(msg, "tls:") {
+		return "源站 HTTPS 证书异常，无法安全抓取全文，建议直接打开源网页"
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) || strings.Contains(msg, "timeout") {
+		return "抓取原文超时，若为海外站点可在订阅设置中开启代理后重试"
+	}
+	return "抓取全文失败：" + err.Error()
+}
+
+func (s *Server) handleArchiveEntryMedia(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid entry id")
+		return
+	}
+	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
+	if err != nil || entry == nil {
+		writeErr(w, http.StatusNotFound, "entry not found")
+		return
+	}
+	var useProxy int
+	if entry.FeedID > 0 {
+		_ = s.store.DB.QueryRowContext(r.Context(), `SELECT use_proxy FROM feeds WHERE id = ? AND user_id = ?`, entry.FeedID, user.ID).Scan(&useProxy)
+	}
+	proxyURL := ""
+	if useProxy != 0 {
+		proxyURL = s.effectiveProxy(r.Context())
+	}
+	count, err := s.media.ArchiveEntryMediaWithFallback(r.Context(), id, proxyURL, s.effectiveProxy(r.Context()), s.cfg.AllowPrivateFeeds)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if _, err := s.store.DB.ExecContext(r.Context(), `UPDATE entries SET is_media_pinned = 1 WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, _ := s.store.GetEntryForUser(r.Context(), user.ID, id)
+	writeJSON(w, http.StatusOK, map[string]any{"archived_count": count, "entry": updated})
+}
+
+func (s *Server) handleListTags(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	rows, err := s.store.DB.QueryContext(r.Context(), `
+		SELECT t.id, t.user_id, t.name, t.color, COUNT(et.entry_id) AS cnt, t.created_at
+		FROM tags t
+		LEFT JOIN entry_tags et ON et.tag_id = t.id
+		WHERE t.user_id = ?
+		GROUP BY t.id
+		ORDER BY t.name COLLATE NOCASE ASC
+	`, user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+	tags := []db.Tag{}
+	for rows.Next() {
+		var t db.Tag
+		if err := rows.Scan(&t.ID, &t.UserID, &t.Name, &t.Color, &t.Count, &t.CreatedAt); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		tags = append(tags, t)
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tags": tags})
+}
+
+func (s *Server) handleCreateTag(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name  string `json:"name"`
+		Color string `json:"color"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "标签名称不能为空")
+		return
+	}
+	color := strings.TrimSpace(body.Color)
+	if color == "" {
+		color = "#0ea5e9"
+	}
+	res, err := s.store.DB.ExecContext(r.Context(), `INSERT INTO tags(user_id, name, color) VALUES (?, ?, ?)`, user.ID, name, color)
+	if err != nil {
+		writeErr(w, http.StatusConflict, "标签名称已存在")
+		return
+	}
+	id, _ := res.LastInsertId()
+	var t db.Tag
+	_ = s.store.DB.QueryRowContext(r.Context(), `SELECT id, user_id, name, color, created_at FROM tags WHERE id = ? AND user_id = ?`, id, user.ID).
+		Scan(&t.ID, &t.UserID, &t.Name, &t.Color, &t.CreatedAt)
+	writeJSON(w, http.StatusCreated, t)
+}
+
+func (s *Server) handleUpdateTag(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid tag id")
+		return
+	}
+	var body struct {
+		Name  *string `json:"name"`
+		Color *string `json:"color"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if body.Name != nil && strings.TrimSpace(*body.Name) != "" {
+		if _, err := s.store.DB.ExecContext(r.Context(), `UPDATE tags SET name = ? WHERE id = ? AND user_id = ?`, strings.TrimSpace(*body.Name), id, user.ID); err != nil {
+			writeErr(w, http.StatusConflict, "标签名称已存在或更新失败")
+			return
+		}
+	}
+	if body.Color != nil && strings.TrimSpace(*body.Color) != "" {
+		if _, err := s.store.DB.ExecContext(r.Context(), `UPDATE tags SET color = ? WHERE id = ? AND user_id = ?`, strings.TrimSpace(*body.Color), id, user.ID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	var t db.Tag
+	if err := s.store.DB.QueryRowContext(r.Context(), `SELECT id, user_id, name, color, created_at FROM tags WHERE id = ? AND user_id = ?`, id, user.ID).
+		Scan(&t.ID, &t.UserID, &t.Name, &t.Color, &t.CreatedAt); err != nil {
+		writeErr(w, http.StatusNotFound, "tag not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleDeleteTag(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid tag id")
+		return
+	}
+	res, err := s.store.DB.ExecContext(r.Context(), `DELETE FROM tags WHERE id = ? AND user_id = ?`, id, user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeErr(w, http.StatusNotFound, "tag not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAttachEntryTag(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	entryID, err := parseIDParam(r, "id")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid entry id")
+		return
+	}
+	var body struct {
+		TagID int64 `json:"tag_id"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, entryID)
+	if err != nil || entry == nil {
+		writeErr(w, http.StatusNotFound, "entry not found")
+		return
+	}
+	var ownedTag int
+	if err := s.store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM tags WHERE id = ? AND user_id = ?`, body.TagID, user.ID).Scan(&ownedTag); err != nil || ownedTag == 0 {
+		writeErr(w, http.StatusNotFound, "tag not found")
+		return
+	}
+
+	if _, err := s.store.DB.ExecContext(r.Context(), `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, entryID, body.TagID); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" {
+		s.triggerArchiveMediaAsync(entryID, false)
+	}
+	updated, _ := s.store.GetEntryForUser(r.Context(), user.ID, entryID)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleBatchAttachTag(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		EntryIDs []int64 `json:"entry_ids"`
+		TagID    int64   `json:"tag_id"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if len(body.EntryIDs) == 0 || body.TagID <= 0 {
+		writeErr(w, http.StatusBadRequest, "请选择文章和标签")
+		return
+	}
+	var ownedTag int
+	if err := s.store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM tags WHERE id = ? AND user_id = ?`, body.TagID, user.ID).Scan(&ownedTag); err != nil || ownedTag == 0 {
+		writeErr(w, http.StatusNotFound, "tag not found")
+		return
+	}
+
+	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var appliedIDs []int64
+	for _, eid := range body.EntryIDs {
+		var ownedEntry int
+		if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM entries WHERE id = ? AND user_id = ?`, eid, user.ID).Scan(&ownedEntry); err != nil || ownedEntry == 0 {
+			continue
+		}
+		if _, err := tx.ExecContext(r.Context(), `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, eid, body.TagID); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		appliedIDs = append(appliedIDs, eid)
+	}
+	if err := tx.Commit(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" {
+		for _, eid := range appliedIDs {
+			s.triggerArchiveMediaAsync(eid, false)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(appliedIDs)})
+}
+
+func (s *Server) handleDetachEntryTag(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	entryID, err := parseIDParam(r, "id")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid entry id")
+		return
+	}
+	tagID, err := parseIDParam(r, "tagId")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid tag id")
+		return
+	}
+	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, entryID)
+	if err != nil || entry == nil {
+		writeErr(w, http.StatusNotFound, "entry not found")
+		return
+	}
+	if _, err := s.store.DB.ExecContext(r.Context(), `DELETE FROM entry_tags WHERE entry_id = ? AND tag_id = ?`, entryID, tagID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, _ := s.store.GetEntryForUser(r.Context(), user.ID, entryID)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) triggerArchiveMediaAsync(entryID int64, force bool) {
+	s.archiveMu.Lock()
+	if _, running := s.archiveActive[entryID]; running {
+		if force {
+			s.archiveActive[entryID] = true
+		}
+		s.archiveMu.Unlock()
+		return
+	}
+	s.archiveActive[entryID] = false
+	s.archiveMu.Unlock()
+
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		select {
+		case s.archiveSem <- struct{}{}:
+			defer func() { <-s.archiveSem }()
+		case <-s.baseCtx.Done():
+			s.archiveMu.Lock()
+			delete(s.archiveActive, entryID)
+			s.archiveMu.Unlock()
+			return
+		}
+
+		runForce := force
+		for {
+			ctx, cancel := context.WithTimeout(s.baseCtx, 45*time.Second)
+			entry, err := s.store.GetEntry(ctx, entryID)
+			if err == nil && entry != nil && (!entry.IsMediaArchived || runForce) {
+				var useProxy int
+				if entry.FeedID > 0 {
+					_ = s.store.DB.QueryRowContext(ctx, `SELECT use_proxy FROM feeds WHERE id = ?`, entry.FeedID).Scan(&useProxy)
+				}
+				proxyURL := ""
+				if useProxy != 0 {
+					proxyURL = s.effectiveProxy(ctx)
+				}
+				_, _ = s.media.ArchiveEntryMediaWithFallback(ctx, entryID, proxyURL, s.effectiveProxy(ctx), s.cfg.AllowPrivateFeeds)
+			}
+			cancel()
+
+			s.archiveMu.Lock()
+			needRerun := s.archiveActive[entryID]
+			if needRerun && s.baseCtx.Err() == nil {
+				s.archiveActive[entryID] = false
+				runForce = true
+				s.archiveMu.Unlock()
+				continue
+			}
+			delete(s.archiveActive, entryID)
+			s.archiveMu.Unlock()
+			return
+		}
+	}()
+}

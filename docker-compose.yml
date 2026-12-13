@@ -1,0 +1,46 @@
+services:
+  feedweir:
+    build: .
+    image: feedweir:latest
+    container_name: feedweir
+    restart: unless-stopped
+    # 如有需要可取消注释，将容器文件属主匹配 NAS 宿主机 UID/GID（查看方式: id）
+    # user: "${PUID:-1000}:${PGID:-1000}"
+    mem_limit: 512m
+    ports:
+      - "${FEEDWEIR_PORT:-8080}:8080"
+    volumes:
+      # 默认同在 ./data；若需「SSD 放数据库 + 机械硬盘放图片/备份」，可在 .env 分别指向不同宿主机路径
+      - ${FEEDWEIR_HOST_DATA_DIR:-./data}:/data
+      - ${FEEDWEIR_HOST_ASSETS_DIR:-./data/assets}:/assets
+      - ${FEEDWEIR_HOST_BACKUPS_DIR:-./data/backups}:/backups
+      - ${FEEDWEIR_HOST_EXPORTS_DIR:-./data/exports}:/exports
+    environment:
+      - TZ=Asia/Shanghai
+      - FEEDWEIR_ADDR=:8080
+      - FEEDWEIR_DATA_DIR=/data
+      - FEEDWEIR_ASSETS_DIR=/assets
+      - FEEDWEIR_BACKUPS_DIR=/backups
+      - FEEDWEIR_EXPORTS_DIR=/exports
+      # SQLite 内存页缓存（MB，默认 64；SSD+大内存可调至 128，机械盘建议配合 64~128 减少唤醒）
+      - FEEDWEIR_SQLITE_CACHE_MB=${FEEDWEIR_SQLITE_CACHE_MB:-64}
+      # 仅当 /data 位于本地直连盘（非 NFS/SMB 网络挂载）时可设为 256 开启内存映射
+      - FEEDWEIR_SQLITE_MMAP_MB=${FEEDWEIR_SQLITE_MMAP_MB:-0}
+      - FEEDWEIR_PROXY_URL=${FEEDWEIR_PROXY_URL:-}
+      # 可选：外挂 JS 渲染服务（如 Firecrawl /v1/scrape），普通全文失败时自动回退
+      - FEEDWEIR_RENDERER_URL=${FEEDWEIR_RENDERER_URL:-}
+      - FEEDWEIR_RENDERER_TOKEN=${FEEDWEIR_RENDERER_TOKEN:-}
+      - FEEDWEIR_SECURE_COOKIE=${FEEDWEIR_SECURE_COOKIE:-false}
+      # 如需订阅同台 NAS 上部署的内网 RSSHub，可设为 true
+      - FEEDWEIR_ALLOW_PRIVATE_FEEDS=${FEEDWEIR_ALLOW_PRIVATE_FEEDS:-false}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

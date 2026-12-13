@@ -1,0 +1,24 @@
+# Binaries & build outputs
+/feedweir
+/feedweir-*
+*.exe
+*.test
+*.out
+
+# Local data & env
+data/
+.env
+
+# Frontend
+web/node_modules/
+web/.vite/
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
+
+# OS & IDE
+.DS_Store
+.idea/
+.vscode/
+
+# OpenSpec（仅本地，不推送）
+openspec/

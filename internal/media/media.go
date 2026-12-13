@@ -1,0 +1,577 @@
+package media
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/feedweir/feedweir/internal/db"
+	"github.com/feedweir/feedweir/internal/httputil"
+	"github.com/feedweir/feedweir/internal/readability"
+	"golang.org/x/net/html"
+)
+
+const maxImageBytes = 15 * 1024 * 1024
+
+var (
+	validAssetPath    = regexp.MustCompile(`^[0-9a-f]{2}/[0-9a-f]{64}\.[a-z0-9]{1,8}$`)
+	allowedImageMIMEs = map[string]string{
+		"image/jpeg":               "jpg",
+		"image/jpg":                "jpg",
+		"image/png":                "png",
+		"image/gif":                "gif",
+		"image/webp":               "webp",
+		"image/avif":               "avif",
+		"image/x-icon":             "ico",
+		"image/vnd.microsoft.icon": "ico",
+	}
+)
+
+// Service handles anti-hotlink image proxying and offline asset archiving.
+type Service struct {
+	store *db.Store
+}
+
+// NewService constructs a media service backed by Store.
+func NewService(store *db.Store) *Service {
+	return &Service{store: store}
+}
+
+// ProxyImage streams a remote image safely with SSRF protection and anti-hotlink Referer header.
+func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL string) {
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if rawURL == "" {
+		http.Error(w, "missing url parameter", http.StatusBadRequest)
+		return
+	}
+
+	// Never allow private/loopback IP access from the image proxy endpoint.
+	parsed, err := httputil.ValidateURL(rawURL, false)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, httputil.ErrBlockedHost) {
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+
+	client, err := httputil.NewClient(httputil.ClientOptions{
+		ProxyURL:       proxyURL,
+		Timeout:        20 * time.Second,
+		AllowPrivateIP: false,
+	})
+	if err != nil {
+		http.Error(w, "proxy client error", http.StatusBadGateway)
+		return
+	}
+
+	referer := strings.TrimSpace(r.URL.Query().Get("ref"))
+	if referer == "" {
+		referer = parsed.Scheme + "://" + parsed.Host + "/"
+	}
+	resp, err := doImageRequestWithRetry(r.Context(), client, parsed, referer, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+	if err != nil {
+		if errors.Is(err, httputil.ErrBlockedHost) {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		http.Error(w, "upstream fetch failed", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		http.Error(w, fmt.Sprintf("upstream status %d", resp.StatusCode), http.StatusBadGateway)
+		return
+	}
+
+	// Strictly validate raster image MIME types to block HTML/SVG same-origin XSS.
+	rawCT := resp.Header.Get("Content-Type")
+	mediaType, _, _ := mime.ParseMediaType(rawCT)
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+
+	var prefixBuf [512]byte
+	n, readErr := io.ReadFull(resp.Body, prefixBuf[:])
+	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		http.Error(w, "failed reading upstream image", http.StatusBadGateway)
+		return
+	}
+	sniffed := strings.ToLower(http.DetectContentType(prefixBuf[:n]))
+
+	safeMIME := ""
+	if _, ok := allowedImageMIMEs[mediaType]; ok {
+		if mediaType == "image/avif" || strings.HasPrefix(sniffed, "image/") {
+			safeMIME = mediaType
+		}
+	} else if (mediaType == "" || mediaType == "application/octet-stream") && allowedImageMIMEs[sniffed] != "" {
+		safeMIME = sniffed
+	}
+	if safeMIME == "" {
+		http.Error(w, "upstream response is not a safe raster image", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	w.Header().Set("Content-Type", safeMIME)
+	w.Header().Set("Cache-Control", "private, max-age=604800")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	_, _ = w.Write(prefixBuf[:n])
+	if maxImageBytes > n {
+		_, _ = io.Copy(w, io.LimitReader(resp.Body, int64(maxImageBytes-n)))
+	}
+}
+
+// ServeAsset serves an archived offline image from /data/assets safely.
+func (s *Service) ServeAsset(w http.ResponseWriter, r *http.Request, prefix, filename string) {
+	rel := prefix + "/" + filename
+	if !validAssetPath.MatchString(rel) {
+		http.Error(w, "invalid asset path", http.StatusBadRequest)
+		return
+	}
+	absDir, err := filepath.Abs(s.store.AssetsDir)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	target := filepath.Join(absDir, prefix, filename)
+	checkRel, err := filepath.Rel(absDir, target)
+	if err != nil || strings.HasPrefix(checkRel, "..") {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	http.ServeFile(w, r, target)
+}
+
+// ArchiveEntryMedia downloads images referenced in an entry's HTML to local AssetsDir and rewrites URLs.
+func (s *Service) ArchiveEntryMedia(ctx context.Context, entryID int64, proxyURL string, allowPrivate bool) (int, error) {
+	return s.ArchiveEntryMediaWithFallback(ctx, entryID, proxyURL, "", allowPrivate)
+}
+
+// ArchiveEntryMediaWithFallback downloads images (img src, srcset, picture source, video poster, thumbnail)
+// using primaryProxy and retrying with fallbackProxy if needed, rewriting URLs to /api/media/asset/...
+func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int64, primaryProxy, fallbackProxy string, allowPrivate bool) (int, error) {
+	entry, err := s.store.GetEntry(ctx, entryID)
+	if err != nil || entry == nil {
+		return 0, fmt.Errorf("entry not found")
+	}
+
+	client, err := httputil.NewClient(httputil.ClientOptions{
+		ProxyURL:       primaryProxy,
+		Timeout:        20 * time.Second,
+		AllowPrivateIP: allowPrivate,
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	var fallbackClient *http.Client
+	if fallbackProxy != "" && fallbackProxy != primaryProxy {
+		fallbackClient, _ = httputil.NewClient(httputil.ClientOptions{
+			ProxyURL:       fallbackProxy,
+			Timeout:        20 * time.Second,
+			AllowPrivateIP: allowPrivate,
+		})
+	}
+
+	downloaded := 0
+	urlCache := make(map[string]string)
+	fetchLocal := func(rawURL string) (string, bool) {
+		trimmed := strings.TrimSpace(rawURL)
+		if strings.HasPrefix(trimmed, "/api/media/asset/") {
+			return trimmed, true
+		}
+		if !isHTTPURL(trimmed) {
+			return "", false
+		}
+		if cached, ok := urlCache[trimmed]; ok {
+			return cached, cached != ""
+		}
+		localPath, ok := s.downloadAssetWithFallback(ctx, client, fallbackClient, trimmed, entry.URL, allowPrivate)
+		if ok {
+			urlCache[trimmed] = localPath
+			downloaded++
+			return localPath, true
+		}
+		urlCache[trimmed] = ""
+		return "", false
+	}
+
+	rewriteSrcset := func(rawSrcset string, stripFailedExternal bool) (string, bool) {
+		parts := readability.SplitSrcsetCandidates(rawSrcset)
+		out := make([]string, 0, len(parts))
+		changed := false
+		for _, part := range parts {
+			fields := strings.Fields(part)
+			if len(fields) == 0 {
+				continue
+			}
+			u := fields[0]
+			if strings.HasPrefix(u, "/api/media/asset/") {
+				out = append(out, strings.Join(fields, " "))
+				continue
+			}
+			if isHTTPURL(u) {
+				if localPath, ok := fetchLocal(u); ok {
+					fields[0] = localPath
+					out = append(out, strings.Join(fields, " "))
+					changed = true
+					continue
+				}
+				if stripFailedExternal {
+					changed = true
+					continue
+				}
+			}
+			out = append(out, strings.Join(fields, " "))
+		}
+		return strings.Join(out, ", "), changed
+	}
+
+	rewriteHTML := func(rawHTML string) string {
+		if strings.TrimSpace(rawHTML) == "" {
+			return rawHTML
+		}
+		doc, err := html.Parse(strings.NewReader(rawHTML))
+		if err != nil {
+			return rawHTML
+		}
+		changed := false
+
+		// First pass: localize <img> elements and record whether each <img> has a local src.
+		var walkImgs func(*html.Node)
+		walkImgs = func(n *html.Node) {
+			if n.Type == html.ElementNode && strings.EqualFold(n.Data, "img") {
+				srcIdx := -1
+				srcVal := ""
+				lazyVal := ""
+				srcsetIdx := -1
+				srcsetVal := ""
+				for i, a := range n.Attr {
+					k := strings.ToLower(a.Key)
+					if k == "src" {
+						srcIdx = i
+						srcVal = strings.TrimSpace(a.Val)
+					} else if k == "srcset" {
+						srcsetIdx = i
+						srcsetVal = strings.TrimSpace(a.Val)
+					} else if isLazyAttrKey(k) && lazyVal == "" {
+						v := strings.TrimSpace(a.Val)
+						if isHTTPURL(v) {
+							lazyVal = v
+						}
+					}
+				}
+				targetURL := srcVal
+				if !isHTTPURL(targetURL) && !strings.HasPrefix(targetURL, "/api/media/asset/") {
+					targetURL = lazyVal
+				}
+				imgLocalized := strings.HasPrefix(targetURL, "/api/media/asset/")
+				if isHTTPURL(targetURL) {
+					if localPath, ok := fetchLocal(targetURL); ok {
+						if srcIdx >= 0 {
+							n.Attr[srcIdx].Val = localPath
+						} else {
+							n.Attr = append(n.Attr, html.Attribute{Key: "src", Val: localPath})
+						}
+						changed = true
+						imgLocalized = true
+					}
+				}
+				if srcsetIdx >= 0 && srcsetVal != "" {
+					if nextSrcset, sc := rewriteSrcset(srcsetVal, imgLocalized); sc {
+						changed = true
+						if nextSrcset == "" {
+							n.Attr = append(n.Attr[:srcsetIdx], n.Attr[srcsetIdx+1:]...)
+						} else {
+							n.Attr[srcsetIdx].Val = nextSrcset
+						}
+					}
+				}
+			}
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walkImgs(c)
+			}
+		}
+		walkImgs(doc)
+
+		// Second pass: localize <picture> <source> and <video poster>.
+		var walkMedia func(*html.Node)
+		walkMedia = func(n *html.Node) {
+			if n.Type == html.ElementNode {
+				tag := strings.ToLower(n.Data)
+				if tag == "source" && n.Parent != nil && strings.EqualFold(n.Parent.Data, "picture") {
+					hasLocalizedSiblingImg := pictureHasLocalizedImg(n.Parent)
+					out := make([]html.Attribute, 0, len(n.Attr))
+					for _, a := range n.Attr {
+						k := strings.ToLower(a.Key)
+						if k == "src" {
+							v := strings.TrimSpace(a.Val)
+							if isHTTPURL(v) {
+								if localPath, ok := fetchLocal(v); ok {
+									a.Val = localPath
+									changed = true
+								} else if hasLocalizedSiblingImg {
+									changed = true
+									continue
+								}
+							}
+						} else if k == "srcset" && strings.TrimSpace(a.Val) != "" {
+							if nextSrcset, sc := rewriteSrcset(a.Val, hasLocalizedSiblingImg); sc {
+								changed = true
+								if nextSrcset == "" {
+									continue
+								}
+								a.Val = nextSrcset
+							}
+						}
+						out = append(out, a)
+					}
+					n.Attr = out
+				} else if tag == "video" {
+					for i, a := range n.Attr {
+						if strings.EqualFold(a.Key, "poster") && isHTTPURL(a.Val) {
+							if localPath, ok := fetchLocal(a.Val); ok {
+								n.Attr[i].Val = localPath
+								changed = true
+							}
+						}
+					}
+				}
+			}
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walkMedia(c)
+			}
+		}
+		walkMedia(doc)
+
+		if !changed {
+			return rawHTML
+		}
+		var buf strings.Builder
+		if body := findBody(doc); body != nil {
+			for c := body.FirstChild; c != nil; c = c.NextSibling {
+				_ = html.Render(&buf, c)
+			}
+			return buf.String()
+		}
+		return rawHTML
+	}
+
+	newContent := rewriteHTML(entry.ContentHTML)
+	newFulltext := rewriteHTML(entry.FulltextHTML)
+	newThumb := entry.ThumbnailURL
+	if isHTTPURL(newThumb) {
+		if localPath, ok := fetchLocal(newThumb); ok {
+			newThumb = localPath
+		}
+	}
+
+	// Update each field conditionally so concurrent fulltext extraction is never overwritten (no lost update).
+	if newContent != entry.ContentHTML {
+		if _, err := s.store.DB.ExecContext(ctx, `
+			UPDATE entries SET content_html = ?, is_media_archived = 1
+			WHERE id = ? AND content_html = ?
+		`, newContent, entryID, entry.ContentHTML); err != nil {
+			return downloaded, err
+		}
+	}
+	if newFulltext != entry.FulltextHTML {
+		if _, err := s.store.DB.ExecContext(ctx, `
+			UPDATE entries SET fulltext_html = ?, is_media_archived = 1
+			WHERE id = ? AND fulltext_html = ?
+		`, newFulltext, entryID, entry.FulltextHTML); err != nil {
+			return downloaded, err
+		}
+	}
+	if newThumb != entry.ThumbnailURL {
+		if _, err := s.store.DB.ExecContext(ctx, `
+			UPDATE entries SET thumbnail_url = ?, is_media_archived = 1
+			WHERE id = ? AND thumbnail_url = ?
+		`, newThumb, entryID, entry.ThumbnailURL); err != nil {
+			return downloaded, err
+		}
+	}
+	if downloaded > 0 {
+		_, _ = s.store.DB.ExecContext(ctx, `UPDATE entries SET is_media_archived = 1 WHERE id = ?`, entryID)
+	}
+	return downloaded, nil
+}
+
+func doImageRequestWithRetry(ctx context.Context, client *http.Client, target *url.URL, referer, ua, accept string) (*http.Response, error) {
+	makeReq := func(ref string) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		if ref != "" {
+			req.Header.Set("Referer", ref)
+		}
+		if ua != "" {
+			req.Header.Set("User-Agent", ua)
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		return req, nil
+	}
+
+	req, err := makeReq(referer)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if referer != "" && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusBadRequest) {
+		resp.Body.Close()
+		retryReq, rErr := makeReq("")
+		if rErr != nil {
+			return nil, rErr
+		}
+		return client.Do(retryReq)
+	}
+	return resp, nil
+}
+
+func isHTTPURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func isLazyAttrKey(k string) bool {
+	switch k {
+	case "data-src", "data-original", "data-actualsrc", "data-lazy-src", "data-echo", "data-url":
+		return true
+	default:
+		return false
+	}
+}
+
+func pictureHasLocalizedImg(pic *html.Node) bool {
+	for c := pic.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.ElementNode && strings.EqualFold(c.Data, "img") {
+			for _, a := range c.Attr {
+				if strings.EqualFold(a.Key, "src") && strings.HasPrefix(strings.TrimSpace(a.Val), "/api/media/asset/") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbackClient *http.Client, rawURL, referer string, allowPrivate bool) (string, bool) {
+	parsed, err := httputil.ValidateURL(rawURL, allowPrivate)
+	if err != nil {
+		return "", false
+	}
+	if referer == "" {
+		referer = parsed.Scheme + "://" + parsed.Host + "/"
+	}
+	const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	const accept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+
+	resp, err := doImageRequestWithRetry(ctx, client, parsed, referer, ua, accept)
+	if (err != nil || (resp != nil && resp.StatusCode >= 500)) && fallbackClient != nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		resp, err = doImageRequestWithRetry(ctx, fallbackClient, parsed, referer, ua, accept)
+	}
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return "", false
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
+	if err != nil || len(data) == 0 || len(data) > maxImageBytes {
+		return "", false
+	}
+
+	ext := detectSafeExtension(data, resp.Header.Get("Content-Type"))
+	if ext == "" {
+		return "", false
+	}
+	sum := sha256.Sum256(data)
+	hexHash := hex.EncodeToString(sum[:])
+	prefix := hexHash[:2]
+	filename := hexHash + "." + ext
+
+	subDir := filepath.Join(s.store.AssetsDir, prefix)
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		return "", false
+	}
+	target := filepath.Join(subDir, filename)
+	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+		tmp, tmpErr := os.CreateTemp(subDir, ".tmp-*")
+		if tmpErr != nil {
+			return "", false
+		}
+		tmpName := tmp.Name()
+		if _, wErr := tmp.Write(data); wErr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return "", false
+		}
+		if cErr := tmp.Close(); cErr != nil {
+			_ = os.Remove(tmpName)
+			return "", false
+		}
+		if chErr := os.Chmod(tmpName, 0o644); chErr != nil {
+			_ = os.Remove(tmpName)
+			return "", false
+		}
+		if rErr := os.Rename(tmpName, target); rErr != nil {
+			_ = os.Remove(tmpName)
+			return "", false
+		}
+	} else if err == nil {
+		now := time.Now()
+		_ = os.Chtimes(target, now, now)
+	}
+	return "/api/media/asset/" + prefix + "/" + filename, true
+}
+
+func detectSafeExtension(data []byte, contentType string) string {
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	sniffed := strings.ToLower(http.DetectContentType(data))
+	if ext, ok := allowedImageMIMEs[sniffed]; ok {
+		return ext
+	}
+	if mediaType == "image/avif" {
+		return "avif"
+	}
+	return ""
+}
+
+func findBody(n *html.Node) *html.Node {
+	if n.Type == html.ElementNode && n.Data == "body" {
+		return n
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if b := findBody(c); b != nil {
+			return b
+		}
+	}
+	return nil
+}

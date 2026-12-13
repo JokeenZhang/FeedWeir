@@ -1,0 +1,301 @@
+package httputil
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/proxy"
+)
+
+var ErrBlockedHost = errors.New("access to private or loopback network address is blocked")
+
+type transportKey struct {
+	proxyURL       string
+	allowPrivateIP bool
+}
+
+var (
+	transportMu    sync.Mutex
+	transportCache = make(map[transportKey]*http.Transport)
+)
+
+// ClientOptions controls safe outbound HTTP client behavior.
+type ClientOptions struct {
+	ProxyURL       string
+	Timeout        time.Duration
+	AllowPrivateIP bool
+}
+
+func getOrCreateTransport(opts ClientOptions) (*http.Transport, error) {
+	rawProxy := strings.TrimSpace(opts.ProxyURL)
+	key := transportKey{proxyURL: rawProxy, allowPrivateIP: opts.AllowPrivateIP}
+
+	transportMu.Lock()
+	defer transportMu.Unlock()
+	if tr, ok := transportCache[key]; ok {
+		return tr, nil
+	}
+
+	baseDialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+
+	var dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	if opts.AllowPrivateIP {
+		dialContext = baseDialer.DialContext
+	} else {
+		dialContext = safeDialContext(baseDialer)
+	}
+
+	transport := &http.Transport{
+		DialContext:           dialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   6,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
+	if rawProxy != "" {
+		pu, err := url.Parse(rawProxy)
+		if err != nil {
+			return nil, fmt.Errorf("invalid proxy url: %w", err)
+		}
+		switch strings.ToLower(pu.Scheme) {
+		case "http", "https":
+			// Allow dialing the admin-configured LAN/local proxy itself; target URLs are still checked by ValidateURL & CheckRedirect.
+			transport.Proxy = http.ProxyURL(pu)
+			transport.DialContext = baseDialer.DialContext
+		case "socks5", "socks5h":
+			var auth *proxy.Auth
+			if pu.User != nil {
+				pwd, _ := pu.User.Password()
+				auth = &proxy.Auth{
+					User:     pu.User.Username(),
+					Password: pwd,
+				}
+			}
+			socksDialer, err := proxy.SOCKS5("tcp", pu.Host, auth, baseDialer)
+			if err != nil {
+				return nil, fmt.Errorf("socks5 dialer: %w", err)
+			}
+			dialWithProxy := func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if !opts.AllowPrivateIP {
+					host, _, splitErr := net.SplitHostPort(addr)
+					if splitErr == nil {
+						if vErr := ValidateHost(host, false); vErr != nil {
+							return nil, vErr
+						}
+					}
+				}
+				if ctxDialer, ok := socksDialer.(proxy.ContextDialer); ok {
+					return ctxDialer.DialContext(ctx, network, addr)
+				}
+				return socksDialer.Dial(network, addr)
+			}
+			transport.DialContext = dialWithProxy
+		default:
+			return nil, fmt.Errorf("unsupported proxy scheme %q", pu.Scheme)
+		}
+	}
+
+	transportCache[key] = transport
+	return transport, nil
+}
+
+// NewClient builds an HTTP client supporting HTTP/HTTPS/SOCKS5 proxies and SSRF IP filtering, reusing pooled transports.
+func NewClient(opts ClientOptions) (*http.Client, error) {
+	if opts.Timeout <= 0 {
+		opts.Timeout = 25 * time.Second
+	}
+	transport, err := getOrCreateTransport(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   opts.Timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 8 {
+				return errors.New("stopped after 8 redirects")
+			}
+			scheme := strings.ToLower(req.URL.Scheme)
+			if scheme != "http" && scheme != "https" {
+				return fmt.Errorf("unsupported redirect scheme %q", scheme)
+			}
+			if !opts.AllowPrivateIP {
+				return ValidateHost(req.URL.Hostname(), false)
+			}
+			return nil
+		},
+	}
+	return client, nil
+}
+
+// ValidateURL checks scheme and resolves host to block private/loopback IPs when allowPrivate is false.
+func ValidateURL(rawURL string, allowPrivate bool) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, err
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("unsupported url scheme %q", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("missing host")
+	}
+	if !allowPrivate {
+		if err := ValidateHost(u.Hostname(), false); err != nil {
+			return nil, err
+		}
+	}
+	return u, nil
+}
+
+// ValidateHost resolves a hostname/IP and rejects private/loopback/link-local addresses.
+func ValidateHost(host string, allowPrivate bool) error {
+	if allowPrivate {
+		return nil
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return errors.New("empty host")
+	}
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return ErrBlockedHost
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isPrivateOrSpecialIP(ip) {
+			return ErrBlockedHost
+		}
+		return nil
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return err
+	}
+	if len(ips) == 0 {
+		return errors.New("no ip resolved")
+	}
+	for _, ip := range ips {
+		if isBlockedResolvedIP(ip) {
+			return ErrBlockedHost
+		}
+	}
+	return nil
+}
+
+func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isPrivateOrSpecialIP(ip) {
+				return nil, ErrBlockedHost
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ipAddr := range ips {
+			if isBlockedResolvedIP(ipAddr.IP) {
+				return nil, ErrBlockedHost
+			}
+		}
+		for _, ipAddr := range ips {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+		}
+		return nil, fmt.Errorf("failed to connect to %s", addr)
+	}
+}
+
+var (
+	_, fakeIPv4CIDR, _ = net.ParseCIDR("198.18.0.0/15")
+	blockedCIDRs       = mustParseCIDRs(
+		"0.0.0.0/8",
+		"100.64.0.0/10",
+		"192.0.0.0/24",
+		"192.0.2.0/24",
+		"198.18.0.0/15",
+		"198.51.100.0/24",
+		"203.0.113.0/24",
+		"64:ff9b::/96",
+		"2001:db8::/32",
+		"2002::/16",
+	)
+)
+
+// isBlockedResolvedIP allows RFC 2544 benchmarking space (198.18.0.0/15) only when returned
+// by DNS resolution for a hostname, so transparent proxies (Fake-IP TUN) work while direct
+// IP literals in that block remain rejected by isPrivateOrSpecialIP.
+func isBlockedResolvedIP(ip net.IP) bool {
+	if ip != nil {
+		if ip4 := ip.To4(); ip4 != nil && fakeIPv4CIDR != nil && fakeIPv4CIDR.Contains(ip4) {
+			return false
+		}
+	}
+	return isPrivateOrSpecialIP(ip)
+}
+
+func mustParseCIDRs(cidrs ...string) []*net.IPNet {
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		_, ipNet, err := net.ParseCIDR(c)
+		if err == nil {
+			out = append(out, ipNet)
+		}
+	}
+	return out
+}
+
+func isPrivateOrSpecialIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	if !ip.IsGlobalUnicast() {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, cidr := range blockedCIDRs {
+		if cidr.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// SafeExternalURL returns rawURL only if it parses as a valid http/https URL, otherwise empty string.
+func SafeExternalURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	s := strings.ToLower(u.Scheme)
+	if (s != "http" && s != "https") || u.Host == "" {
+		return ""
+	}
+	return u.String()
+}

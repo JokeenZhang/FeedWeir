@@ -1,0 +1,159 @@
+import { Pause, Play, RotateCcw, RotateCw, Volume2, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import type { PodcastTrack } from '../types'
+
+interface GlobalPodcastBarProps {
+  track: PodcastTrack
+  playTrigger: number
+  onOpenEntry: (entryId: number) => void
+  onClose: () => void
+}
+
+const SPEEDS = [0.75, 1, 1.25, 1.5, 2]
+
+function formatSec(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '00:00'
+  const m = Math.floor(sec / 60)
+  const s = Math.floor(sec % 60)
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
+
+export function GlobalPodcastBar({ track, playTrigger, onOpenEntry, onClose }: GlobalPodcastBarProps) {
+  const audioRef = useRef<HTMLAudioElement | null>(null)
+  const [playing, setPlaying] = useState(false)
+  const [current, setCurrent] = useState(0)
+  const [duration, setDuration] = useState(0)
+  const [speedIdx, setSpeedIdx] = useState(1)
+
+  useEffect(() => {
+    setCurrent(0)
+    setDuration(0)
+    const el = audioRef.current
+    if (!el) return
+    el.load()
+    void el.play().catch(() => {
+      setPlaying(false)
+    })
+  }, [track.src, playTrigger])
+
+  const togglePlay = () => {
+    const el = audioRef.current
+    if (!el) return
+    if (el.paused) {
+      void el.play()
+    } else {
+      el.pause()
+    }
+  }
+
+  const seekBy = (delta: number) => {
+    const el = audioRef.current
+    if (!el) return
+    el.currentTime = Math.max(0, Math.min(el.duration || 0, el.currentTime + delta))
+  }
+
+  const cycleSpeed = () => {
+    const next = (speedIdx + 1) % SPEEDS.length
+    setSpeedIdx(next)
+    if (audioRef.current) {
+      audioRef.current.playbackRate = SPEEDS[next]
+    }
+  }
+
+  return (
+    <div className="z-40 shrink-0 border-t border-teal-200/80 bg-white/95 px-4 py-2 backdrop-blur dark:border-zinc-800 dark:bg-zinc-900/95">
+      <audio
+        ref={audioRef}
+        src={track.src}
+        preload="metadata"
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => setPlaying(false)}
+        onTimeUpdate={(e) => setCurrent(e.currentTarget.currentTime)}
+        onLoadedMetadata={(e) => {
+          setDuration(e.currentTarget.duration)
+          e.currentTarget.playbackRate = SPEEDS[speedIdx]
+        }}
+      />
+      <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={togglePlay}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-teal-600 text-white shadow-sm hover:bg-teal-700"
+          title={playing ? '暂停' : '播放'}
+        >
+          {playing ? <Pause className="h-4 w-4" /> : <Play className="ml-0.5 h-4 w-4" />}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onOpenEntry(track.entryId)}
+          className="flex min-w-0 max-w-xs items-center gap-1.5 text-left hover:text-teal-700 dark:hover:text-teal-300"
+          title="回到原播客文章"
+        >
+          <Volume2 className="h-3.5 w-3.5 shrink-0 text-teal-600" />
+          <span className="truncate text-xs font-medium">{track.title}</span>
+          {track.feedTitle && <span className="hidden truncate text-[11px] text-stone-400 sm:inline">· {track.feedTitle}</span>}
+        </button>
+
+        <div className="flex flex-1 items-center gap-2 min-w-[180px]">
+          <button
+            type="button"
+            onClick={() => seekBy(-15)}
+            className="rounded px-1.5 py-1 text-xs text-stone-600 hover:bg-stone-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
+            title="快退 15 秒"
+          >
+            <span className="inline-flex items-center gap-0.5">
+              <RotateCcw className="h-3.5 w-3.5" />
+              15s
+            </span>
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={Number.isFinite(duration) && duration > 0 ? duration : 100}
+            value={Number.isFinite(current) ? current : 0}
+            onChange={(e) => {
+              const val = Number(e.target.value)
+              setCurrent(val)
+              if (audioRef.current) audioRef.current.currentTime = val
+            }}
+            className="h-1.5 flex-1 cursor-pointer accent-teal-600"
+          />
+          <span className="w-20 shrink-0 text-right font-mono text-[11px] text-stone-500 dark:text-zinc-400">
+            {formatSec(current)} / {formatSec(duration)}
+          </span>
+          <button
+            type="button"
+            onClick={() => seekBy(30)}
+            className="rounded px-1.5 py-1 text-xs text-stone-600 hover:bg-stone-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
+            title="快进 30 秒"
+          >
+            <span className="inline-flex items-center gap-0.5">
+              30s
+              <RotateCw className="h-3.5 w-3.5" />
+            </span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={cycleSpeed}
+          className="rounded-md border border-teal-300/80 px-2 py-0.5 font-mono text-xs font-medium text-teal-800 hover:bg-teal-50 dark:border-teal-800 dark:text-teal-300 dark:hover:bg-teal-950/40"
+          title="切换播放倍速"
+        >
+          {SPEEDS[speedIdx]}x
+        </button>
+
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+          title="关闭播放器"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+    </div>
+  )
+}

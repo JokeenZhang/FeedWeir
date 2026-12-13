@@ -1,0 +1,173 @@
+import type { AdminUser, BackupRecord, Entry, Feed, FeedDefaultView, Folder, SettingsMap, StorageStats, Tag, User } from '../types'
+
+let onUnauthorized: (() => void) | null = null
+
+export function setUnauthorizedHandler(cb: (() => void) | null) {
+  onUnauthorized = cb
+}
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    ...init,
+    headers: {
+      ...(init?.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.headers ?? {}),
+    },
+  })
+  if (!res.ok) {
+    const isPublicAuth =
+      url === '/api/auth/login' ||
+      url === '/api/auth/setup' ||
+      url === '/api/auth/status' ||
+      url === '/api/auth/logout'
+    if (res.status === 401 && !isPublicAuth) {
+      onUnauthorized?.()
+    }
+    let msg = `请求失败 (${res.status})`
+    try {
+      const data = await res.json()
+      if (data?.error) msg = data.error
+    } catch {
+      // ignore non-json error
+    }
+    throw new Error(msg)
+  }
+  return res.json() as Promise<T>
+}
+
+export const api = {
+  authStatus: () => request<{ has_user: boolean; authenticated: boolean; user: User | null }>('/api/auth/status'),
+  setupUser: (username: string, password: string) =>
+    request<{ user: User }>('/api/auth/setup', { method: 'POST', body: JSON.stringify({ username, password }) }),
+  login: (username: string, password: string) =>
+    request<{ user: User }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  changePassword: (current_password: string, new_password: string) =>
+    request<{ ok: boolean }>('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password, new_password }),
+    }),
+
+  listFolders: () => request<{ folders: Folder[] }>('/api/folders'),
+  createFolder: (name: string) => request<Folder>('/api/folders', { method: 'POST', body: JSON.stringify({ name }) }),
+  updateFolder: (id: number, name: string) =>
+    request<Folder>(`/api/folders/${id}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
+  deleteFolder: (id: number) => request<{ ok: boolean }>(`/api/folders/${id}`, { method: 'DELETE' }),
+
+  listFeeds: () => request<{ feeds: Feed[]; total_unread: number; read_later_count: number }>('/api/feeds'),
+  discoverFeeds: (url: string, use_proxy = false) =>
+    request<{ feeds: Array<{ title: string; feed_url: string; site_url: string; description: string }> }>(
+      '/api/feeds/discover',
+      { method: 'POST', body: JSON.stringify({ url, use_proxy }) },
+    ),
+  createFeed: (payload: {
+    feed_url: string
+    title?: string
+    site_url?: string
+    folder_id?: number | null
+    auto_fulltext?: boolean
+    use_proxy?: boolean
+    default_view?: FeedDefaultView
+    refresh_interval_min?: number
+  }) => request<Feed>('/api/feeds', { method: 'POST', body: JSON.stringify(payload) }),
+  updateFeed: (
+    id: number,
+    payload: {
+      title?: string
+      folder_id?: number | null
+      clear_folder?: boolean
+      auto_fulltext?: boolean
+      use_proxy?: boolean
+      default_view?: FeedDefaultView
+      is_pinned?: boolean
+      refresh_interval_min?: number
+      scraper_selector?: string
+      user_agent?: string
+      request_cookie?: string
+      clear_cookie?: boolean
+    },
+  ) => request<Feed>(`/api/feeds/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteFeed: (id: number) => request<{ ok: boolean }>(`/api/feeds/${id}`, { method: 'DELETE' }),
+  refreshFeed: (id: number) => request<{ inserted: number; feed: Feed }>(`/api/feeds/${id}/refresh`, { method: 'POST' }),
+  refreshAllFeeds: () => request<{ queued: number }>('/api/feeds/refresh-all', { method: 'POST' }),
+
+  importOPML: (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<{ imported_feeds: number; skipped_feeds: number; created_folders: number }>('/api/opml/import', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+
+  listEntries: (params: {
+    scope: string
+    target_id?: number
+    only_unread?: boolean
+    sort_asc?: boolean
+    q?: string
+    limit?: number
+    offset?: number
+  }) => {
+    const sp = new URLSearchParams()
+    sp.set('scope', params.scope)
+    if (params.target_id) sp.set('target_id', String(params.target_id))
+    if (params.only_unread) sp.set('only_unread', 'true')
+    if (params.sort_asc) sp.set('sort_asc', 'true')
+    if (params.q) sp.set('q', params.q)
+    if (params.limit) sp.set('limit', String(params.limit))
+    if (params.offset) sp.set('offset', String(params.offset))
+    return request<{ entries: Entry[]; total: number }>(`/api/entries?${sp.toString()}`)
+  },
+  getEntry: (id: number) => request<Entry>(`/api/entries/${id}`),
+  updateEntry: (id: number, payload: { is_read?: boolean; is_read_later?: boolean }) =>
+    request<Entry>(`/api/entries/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  markRead: (payload: { entry_ids?: number[]; scope?: string; target_id?: number }) =>
+    request<{ ok: boolean }>('/api/entries/mark-read', { method: 'POST', body: JSON.stringify(payload) }),
+  fetchFulltext: (id: number, force = false) =>
+    request<Entry>(`/api/entries/${id}/fulltext${force ? '?force=true' : ''}`, { method: 'POST' }),
+  archiveMedia: (id: number) =>
+    request<{ archived_count: number; entry: Entry }>(`/api/entries/${id}/archive-media`, { method: 'POST' }),
+
+  listTags: () => request<{ tags: Tag[] }>('/api/tags'),
+  createTag: (name: string, color = '#0ea5e9') =>
+    request<Tag>('/api/tags', { method: 'POST', body: JSON.stringify({ name, color }) }),
+  updateTag: (id: number, payload: { name?: string; color?: string }) =>
+    request<Tag>(`/api/tags/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteTag: (id: number) => request<{ ok: boolean }>(`/api/tags/${id}`, { method: 'DELETE' }),
+  attachTag: (entryId: number, tagId: number) =>
+    request<Entry>(`/api/entries/${entryId}/tags`, { method: 'POST', body: JSON.stringify({ tag_id: tagId }) }),
+  batchAttachTag: (entry_ids: number[], tag_id: number) =>
+    request<{ ok: boolean; count: number }>('/api/entries/batch-tags', {
+      method: 'POST',
+      body: JSON.stringify({ entry_ids, tag_id }),
+    }),
+  detachTag: (entryId: number, tagId: number) =>
+    request<Entry>(`/api/entries/${entryId}/tags/${tagId}`, { method: 'DELETE' }),
+
+  getSettings: () => request<{ settings: SettingsMap }>('/api/settings'),
+  updateSettings: (settings: SettingsMap) =>
+    request<{ settings: SettingsMap }>('/api/settings', { method: 'PUT', body: JSON.stringify({ settings }) }),
+
+  getMyStats: () => request<{ stats: StorageStats }>('/api/me/stats'),
+  listBackups: () => request<{ backups: BackupRecord[]; stats: StorageStats }>('/api/backups'),
+  createBackup: () => request<BackupRecord>('/api/backups', { method: 'POST' }),
+  deleteBackup: (filename: string) =>
+    request<{ ok: boolean }>(`/api/backups/${encodeURIComponent(filename)}`, { method: 'DELETE' }),
+  runMaintenancePrune: () =>
+    request<{ pruned_entries: number; removed_assets: number }>('/api/maintenance/prune', { method: 'POST' }),
+
+  listUsers: () => request<{ users: AdminUser[] }>('/api/admin/users'),
+  createUser: (username: string, password: string, role: 'admin' | 'user' = 'user') =>
+    request<{ user: User }>('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, role }),
+    }),
+  updateUser: (id: number, payload: { disabled?: boolean; role?: 'admin' | 'user'; new_password?: string }) =>
+    request<{ user: User }>(`/api/admin/users/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteUser: (id: number) => request<{ ok: boolean }>(`/api/admin/users/${id}`, { method: 'DELETE' }),
+}

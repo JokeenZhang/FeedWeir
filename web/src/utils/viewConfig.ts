@@ -1,0 +1,304 @@
+import DOMPurify from 'dompurify'
+import type { Entry, Feed, ReadMode, ScopeState, SettingsMap, ViewConfig } from '../types'
+
+export const DEFAULT_VIEW_CONFIG: ViewConfig = {
+  layout: 'list',
+  sort_asc: false,
+  mark_read_on_scroll: false,
+  show_thumbnail: true,
+  summary_lines: 2,
+  open_in_new_tab: false,
+  only_unread: false,
+}
+
+export function parseJSONSafe<T>(raw: string | undefined, fallback: T): T {
+  if (!raw) return fallback
+  try {
+    return JSON.parse(raw) as T
+  } catch {
+    return fallback
+  }
+}
+
+export function resolveViewConfig(
+  settings: SettingsMap,
+  scope: ScopeState,
+  isMobile: boolean,
+): { config: ViewConfig; isCustomFeed: boolean; deviceKey: 'desktop' | 'mobile' } {
+  const deviceKey = isMobile ? 'mobile' : 'desktop'
+  const globalKey = isMobile ? 'view_mobile_global' : 'view_desktop_global'
+  const globalCfg = {
+    ...DEFAULT_VIEW_CONFIG,
+    ...parseJSONSafe<Partial<ViewConfig>>(settings[globalKey], {}),
+  }
+
+  if (scope.scope === 'feed' && scope.targetId > 0) {
+    const overrides = parseJSONSafe<Record<string, Partial<ViewConfig>>>(settings.view_feed_overrides, {})
+    const overrideKey = `${deviceKey}:${scope.targetId}`
+    if (overrides[overrideKey]) {
+      return {
+        config: { ...globalCfg, ...overrides[overrideKey] },
+        isCustomFeed: true,
+        deviceKey,
+      }
+    }
+  }
+  return { config: globalCfg, isCustomFeed: false, deviceKey }
+}
+
+export function isSearchProxyURL(rawURL: string | undefined): boolean {
+  return Boolean(rawURL && /^https?:\/\/weixin\.sogou\.com\/weixin\b/i.test(rawURL))
+}
+
+export function safeEmbedURL(rawURL: string | undefined): string {
+  if (!rawURL) return ''
+  const trimmed = rawURL.trim()
+  if (!/^https?:\/\//i.test(trimmed)) return ''
+  try {
+    const u = new URL(trimmed)
+    if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin !== window.location.origin && !isSearchProxyURL(u.toString())) {
+      return u.toString()
+    }
+  } catch {
+    // invalid url
+  }
+  return ''
+}
+
+export function normalizeReadMode(raw: string | undefined): ReadMode {
+  if (raw === 'fulltext' || raw === 'embed') {
+    return raw
+  }
+  return 'feed'
+}
+
+export function resolveArticleReadMode(
+  entry: Entry,
+  feeds: Feed[],
+  settings: SettingsMap,
+): { mode: ReadMode; autoFetchFulltext: boolean } {
+  const feed = feeds.find((f) => f.id === entry.feed_id)
+  const feedDefault = feed?.default_view || 'global'
+  const globalMode = normalizeReadMode(settings.default_read_mode)
+  const effective = feedDefault === 'global' ? globalMode : feedDefault
+  const hasSavedFulltext = Boolean(entry.has_fulltext && entry.fulltext_html.trim())
+  const hasFetchableURL = Boolean(safeExternalURL(entry.url) && !isSearchProxyURL(entry.url))
+
+  if (effective === 'embed') {
+    if (safeEmbedURL(entry.url)) {
+      return { mode: 'embed', autoFetchFulltext: false }
+    }
+    return { mode: hasSavedFulltext ? 'fulltext' : 'feed', autoFetchFulltext: false }
+  }
+
+  if (effective === 'fulltext') {
+    if (hasSavedFulltext) {
+      return { mode: 'fulltext', autoFetchFulltext: false }
+    }
+    if (hasFetchableURL) {
+      return { mode: 'fulltext', autoFetchFulltext: true }
+    }
+    return { mode: 'feed', autoFetchFulltext: false }
+  }
+
+  // effective === 'feed'
+  if (feedDefault === 'feed') {
+    return { mode: 'feed', autoFetchFulltext: false }
+  }
+  return { mode: hasSavedFulltext ? 'fulltext' : 'feed', autoFetchFulltext: false }
+}
+
+export function proxyImageURL(rawURL: string, referer?: string): string {
+  const trimmed = rawURL.trim()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('/api/media/asset/') || trimmed.startsWith('/api/media/proxy?')) {
+    return trimmed
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    const params = new URLSearchParams({ url: trimmed })
+    if (referer) params.set('ref', referer)
+    return `/api/media/proxy?${params.toString()}`
+  }
+  return ''
+}
+
+export function safeExternalURL(rawURL: string | undefined): string {
+  if (!rawURL) return ''
+  try {
+    const u = new URL(rawURL, window.location.origin)
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return u.toString()
+    }
+  } catch {
+    // invalid url
+  }
+  return ''
+}
+
+export function splitSrcsetCandidates(raw: string): string[] {
+  const parts: string[] = []
+  let start = 0
+  let seenSpaceInCand = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]
+    if (/\s/.test(ch)) {
+      if (raw.slice(start, i).trim()) {
+        seenSpaceInCand = true
+      }
+      continue
+    }
+    if (ch !== ',') continue
+    const nextChar = raw[i + 1] || ''
+    const rest = raw.slice(i + 1).trimStart()
+    const looksLikeNewURL = /^(?:https?:\/\/|\/\/|data:|javascript:)/i.test(rest)
+    if (seenSpaceInCand || /\s/.test(nextChar) || looksLikeNewURL) {
+      const seg = raw.slice(start, i).trim()
+      if (seg) parts.push(seg)
+      start = i + 1
+      seenSpaceInCand = false
+    }
+  }
+  const tail = raw.slice(start).trim()
+  if (tail) parts.push(tail)
+  return parts
+}
+
+export function proxySrcset(srcset: string, referer: string): string {
+  return splitSrcsetCandidates(srcset)
+    .map((part) => {
+      const tokens = part.split(/\s+/)
+      const rawUrl = (tokens[0] || '').trim()
+      if (/^https?:\/\//i.test(rawUrl)) {
+        tokens[0] = proxyImageURL(rawUrl, referer)
+        return tokens.join(' ')
+      }
+      if (rawUrl.startsWith('/api/media/asset/') || rawUrl.startsWith('/api/media/proxy?')) {
+        tokens[0] = rawUrl
+        return tokens.join(' ')
+      }
+      return ''
+    })
+    .filter(Boolean)
+    .join(', ')
+}
+
+export function rewriteContentImages(html: string, referer: string, lazyLoad: boolean): string {
+  if (!html) return ''
+  try {
+    const clean = DOMPurify.sanitize(html, {
+      ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|\/api\/media\/asset\/|\/api\/media\/proxy\?)/i,
+    })
+    const doc = new DOMParser().parseFromString(clean, 'text/html')
+    const imgs = doc.querySelectorAll('img')
+    imgs.forEach((img) => {
+      const src = (img.getAttribute('src') || img.getAttribute('data-src') || '').trim()
+      if (/^https?:\/\//i.test(src)) {
+        img.setAttribute('data-orig-src', src)
+        img.setAttribute('src', proxyImageURL(src, referer))
+      }
+      const srcset = img.getAttribute('srcset')
+      if (srcset) {
+        const proxied = proxySrcset(srcset, referer)
+        if (proxied) {
+          img.setAttribute('srcset', proxied)
+        } else {
+          img.removeAttribute('srcset')
+        }
+      }
+      if (lazyLoad) {
+        img.setAttribute('loading', 'lazy')
+      }
+    })
+    doc.querySelectorAll('picture source').forEach((srcEl) => {
+      const src = (srcEl.getAttribute('src') || '').trim()
+      if (src) {
+        if (/^https?:\/\//i.test(src)) {
+          srcEl.setAttribute('src', proxyImageURL(src, referer))
+        } else if (!src.startsWith('/api/media/asset/') && !src.startsWith('/api/media/proxy?')) {
+          srcEl.removeAttribute('src')
+        }
+      }
+      const srcset = srcEl.getAttribute('srcset')
+      if (srcset) {
+        const proxied = proxySrcset(srcset, referer)
+        if (proxied) {
+          srcEl.setAttribute('srcset', proxied)
+        } else {
+          srcEl.removeAttribute('srcset')
+        }
+      }
+    })
+    doc.querySelectorAll('video[poster]').forEach((vid) => {
+      const poster = (vid.getAttribute('poster') || '').trim()
+      if (/^https?:\/\//i.test(poster)) {
+        vid.setAttribute('poster', proxyImageURL(poster, referer))
+      } else if (!poster.startsWith('/api/media/asset/') && !poster.startsWith('/api/media/proxy?')) {
+        vid.removeAttribute('poster')
+      }
+    })
+    doc.querySelectorAll('table').forEach((table) => {
+      if (table.parentElement?.classList.contains('feedweir-table-wrap')) return
+      const wrap = doc.createElement('div')
+      wrap.className = 'feedweir-table-wrap'
+      table.parentNode?.insertBefore(wrap, table)
+      wrap.appendChild(table)
+    })
+    return DOMPurify.sanitize(doc.body.innerHTML, {
+      ADD_ATTR: ['data-orig-src', 'srcset', 'sizes', 'media', 'loading', 'poster'],
+      ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|\/api\/media\/asset\/|\/api\/media\/proxy\?)/i,
+    })
+  } catch {
+    return ''
+  }
+}
+
+export function serializeStartPage(scope: ScopeState): string {
+  if (scope.scope === 'read_later') return 'read_later'
+  if ((scope.scope === 'feed' || scope.scope === 'folder' || scope.scope === 'tag') && scope.targetId > 0) {
+    return `${scope.scope}:${scope.targetId}`
+  }
+  return 'all'
+}
+
+export function parseStartPage(raw: string | undefined): ScopeState {
+  const v = (raw || '').trim()
+  if (v === 'read_later') {
+    return { scope: 'read_later', targetId: 0, label: '稍后阅读' }
+  }
+  const m = v.match(/^(feed|folder|tag):(\d+)$/)
+  if (m) {
+    const id = Number(m[2])
+    if (id > 0) {
+      const kind = m[1] as 'feed' | 'folder' | 'tag'
+      const label = kind === 'feed' ? '订阅源' : kind === 'folder' ? '文件夹' : '标签'
+      return { scope: kind, targetId: id, label }
+    }
+  }
+  return { scope: 'all', targetId: 0, label: '全部订阅源' }
+}
+
+export function formatRelativeTime(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const diffSec = Math.floor((Date.now() - d.getTime()) / 1000)
+  if (diffSec < 60) return '刚刚'
+  const diffMin = Math.floor(diffSec / 60)
+  if (diffMin < 60) return `${diffMin}m`
+  const diffHour = Math.floor(diffMin / 60)
+  if (diffHour < 24) return `${diffHour}h`
+  const diffDay = Math.floor(diffHour / 24)
+  if (diffDay < 30) return `${diffDay}d`
+  return d.toLocaleDateString('zh-CN')
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  let i = 0
+  let v = bytes
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i++
+  }
+  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`
+}

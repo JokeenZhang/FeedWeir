@@ -1,0 +1,376 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/feedweir/feedweir/internal/auth"
+	"github.com/feedweir/feedweir/internal/config"
+	"github.com/feedweir/feedweir/internal/db"
+	"github.com/feedweir/feedweir/internal/fetcher"
+	"github.com/feedweir/feedweir/internal/media"
+)
+
+// Server wires all REST API handlers, services, and static web UI fallback.
+type Server struct {
+	cfg             *config.Config
+	store           *db.Store
+	auth            *auth.Service
+	fetcher         *fetcher.Service
+	media           *media.Service
+	ui              http.Handler
+	baseCtx         context.Context
+	bgWG            sync.WaitGroup
+	refreshingUsers sync.Map
+	archiveSem      chan struct{}
+	archiveMu       sync.Mutex
+	archiveActive   map[int64]bool
+	rateMu          sync.Mutex
+	rateAttempts    map[string][]time.Time
+}
+
+// NewServer constructs the root HTTP handler for FeedWeir.
+func NewServer(cfg *config.Config, store *db.Store, authSvc *auth.Service, fetcherSvc *fetcher.Service, mediaSvc *media.Service, uiHandler http.Handler, baseCtx ...context.Context) *Server {
+	ctx := context.Background()
+	if len(baseCtx) > 0 && baseCtx[0] != nil {
+		ctx = baseCtx[0]
+	}
+	return &Server{
+		cfg:           cfg,
+		store:         store,
+		auth:          authSvc,
+		fetcher:       fetcherSvc,
+		media:         mediaSvc,
+		ui:            uiHandler,
+		baseCtx:       ctx,
+		archiveSem:    make(chan struct{}, 3),
+		archiveActive: make(map[int64]bool),
+		rateAttempts:  make(map[string][]time.Time),
+	}
+}
+
+// Handler builds the root http.Handler for the Server.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Public routes
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
+	mux.HandleFunc("POST /api/auth/setup", s.handleAuthSetup)
+	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+
+	// Authenticated user routes (strictly scoped by user_id)
+	priv := http.NewServeMux()
+	priv.HandleFunc("POST /api/auth/password", s.handleChangePassword)
+
+	priv.HandleFunc("GET /api/folders", s.handleListFolders)
+	priv.HandleFunc("POST /api/folders", s.handleCreateFolder)
+	priv.HandleFunc("PATCH /api/folders/{id}", s.handleUpdateFolder)
+	priv.HandleFunc("DELETE /api/folders/{id}", s.handleDeleteFolder)
+
+	priv.HandleFunc("GET /api/feeds", s.handleListFeeds)
+	priv.HandleFunc("POST /api/feeds/discover", s.handleDiscoverFeeds)
+	priv.HandleFunc("POST /api/feeds", s.handleCreateFeed)
+	priv.HandleFunc("PATCH /api/feeds/{id}", s.handleUpdateFeed)
+	priv.HandleFunc("DELETE /api/feeds/{id}", s.handleDeleteFeed)
+	priv.HandleFunc("POST /api/feeds/{id}/refresh", s.handleRefreshFeed)
+	priv.HandleFunc("POST /api/feeds/refresh-all", s.handleRefreshAllFeeds)
+
+	priv.HandleFunc("POST /api/opml/import", s.handleImportOPML)
+	priv.HandleFunc("GET /api/opml/export", s.handleExportOPML)
+
+	priv.HandleFunc("GET /api/entries", s.handleListEntries)
+	priv.HandleFunc("POST /api/entries/mark-read", s.handleMarkRead)
+	priv.HandleFunc("POST /api/entries/batch-tags", s.handleBatchAttachTag)
+	priv.HandleFunc("GET /api/entries/{id}", s.handleGetEntry)
+	priv.HandleFunc("PATCH /api/entries/{id}", s.handleUpdateEntry)
+	priv.HandleFunc("POST /api/entries/{id}/fulltext", s.handleFetchFulltext)
+	priv.HandleFunc("POST /api/entries/{id}/archive-media", s.handleArchiveEntryMedia)
+	priv.HandleFunc("POST /api/entries/{id}/tags", s.handleAttachEntryTag)
+	priv.HandleFunc("DELETE /api/entries/{id}/tags/{tagId}", s.handleDetachEntryTag)
+
+	priv.HandleFunc("GET /api/tags", s.handleListTags)
+	priv.HandleFunc("POST /api/tags", s.handleCreateTag)
+	priv.HandleFunc("PATCH /api/tags/{id}", s.handleUpdateTag)
+	priv.HandleFunc("DELETE /api/tags/{id}", s.handleDeleteTag)
+
+	priv.HandleFunc("GET /api/settings", s.handleGetSettings)
+	priv.HandleFunc("PUT /api/settings", s.handleUpdateSettings)
+	priv.HandleFunc("GET /api/me/stats", s.handleMyStats)
+	priv.HandleFunc("GET /api/export/archive", s.handleExportArchive)
+
+	priv.HandleFunc("GET /api/media/proxy", s.handleMediaProxy)
+	priv.HandleFunc("GET /api/media/asset/{prefix}/{file}", s.handleMediaAsset)
+
+	// Admin-only routes
+	adminMux := http.NewServeMux()
+	adminMux.HandleFunc("GET /api/admin/users", s.handleAdminListUsers)
+	adminMux.HandleFunc("POST /api/admin/users", s.handleAdminCreateUser)
+	adminMux.HandleFunc("PATCH /api/admin/users/{id}", s.handleAdminUpdateUser)
+	adminMux.HandleFunc("DELETE /api/admin/users/{id}", s.handleAdminDeleteUser)
+	adminMux.HandleFunc("GET /api/backups", s.handleListBackups)
+	adminMux.HandleFunc("POST /api/backups", s.handleCreateBackup)
+	adminMux.HandleFunc("GET /api/backups/{filename}/download", s.handleDownloadBackup)
+	adminMux.HandleFunc("DELETE /api/backups/{filename}", s.handleDeleteBackup)
+	adminMux.HandleFunc("POST /api/maintenance/prune", s.handleRunMaintenancePrune)
+
+	adminProtected := s.auth.RequireAdmin(adminMux)
+	priv.Handle("/api/admin/", adminProtected)
+	priv.Handle("/api/backups", adminProtected)
+	priv.Handle("/api/backups/", adminProtected)
+	priv.Handle("/api/maintenance/", adminProtected)
+
+	mux.Handle("/api/", s.auth.RequireAuth(priv))
+	if s.ui != nil {
+		mux.Handle("/", s.ui)
+	}
+
+	return withSecurityHeaders(withSameOriginCheck(mux))
+}
+
+// Wait waits for any detached background goroutines launched by API requests to drain.
+func (s *Server) Wait() {
+	s.bgWG.Wait()
+}
+
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// withSameOriginCheck mitigates same-site cross-origin CSRF on state-changing API requests.
+func withSameOriginCheck(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if secSite := strings.ToLower(r.Header.Get("Sec-Fetch-Site")); secSite == "cross-site" {
+				writeErr(w, http.StatusForbidden, "cross-site request blocked")
+				return
+			}
+			if origin, hasOrigin := r.Header["Origin"]; hasOrigin && len(origin) > 0 {
+				raw := strings.TrimSpace(origin[0])
+				if raw == "" || strings.EqualFold(raw, "null") {
+					writeErr(w, http.StatusForbidden, "null origin blocked")
+					return
+				}
+				u, err := url.Parse(raw)
+				if err != nil || !strings.EqualFold(u.Host, r.Host) {
+					writeErr(w, http.StatusForbidden, "origin mismatch")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) allowAuthAttempt(r *http.Request) bool {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+	now := time.Now()
+	cutoff := now.Add(-1 * time.Minute)
+
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+
+	for k, times := range s.rateAttempts {
+		if len(times) == 0 || times[len(times)-1].Before(cutoff) {
+			delete(s.rateAttempts, k)
+		}
+	}
+
+	list := s.rateAttempts[ip]
+	var kept []time.Time
+	for _, t := range list {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= 15 {
+		s.rateAttempts[ip] = kept
+		return false
+	}
+	s.rateAttempts[ip] = append(kept, now)
+	return true
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "app": "feedweir"})
+}
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	hasUser, err := s.auth.HasUser(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var user *auth.User
+	authenticated := false
+	if c, err := r.Cookie(auth.SessionCookieName); err == nil {
+		if u, err := s.auth.Authenticate(r.Context(), c.Value); err == nil {
+			user = u
+			authenticated = true
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"has_user":      hasUser,
+		"authenticated": authenticated,
+		"user":          user,
+	})
+}
+
+func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAuthAttempt(r) {
+		writeErr(w, http.StatusTooManyRequests, "尝试过于频繁，请 1 分钟后再试")
+		return
+	}
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	user, err := s.auth.SetupUser(r.Context(), body.Username, body.Password)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrUserAlreadyExists):
+			writeErr(w, http.StatusConflict, "管理员账号已初始化，请由管理员登录后台创建新用户")
+		case errors.Is(err, auth.ErrInvalidInput):
+			writeErr(w, http.StatusBadRequest, "用户名需 2-64 位，密码需 6-72 字节")
+		default:
+			writeErr(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	_, token, err := s.auth.Login(r.Context(), body.Username, body.Password)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "创建会话失败")
+		return
+	}
+	s.auth.SetSessionCookie(w, token)
+	writeJSON(w, http.StatusCreated, map[string]any{"user": user})
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAuthAttempt(r) {
+		writeErr(w, http.StatusTooManyRequests, "登录尝试过于频繁，请 1 分钟后再试")
+		return
+	}
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	user, token, err := s.auth.Login(r.Context(), body.Username, body.Password)
+	if err != nil {
+		if errors.Is(err, auth.ErrUserDisabled) {
+			writeErr(w, http.StatusForbidden, "该账号已被管理员禁用")
+			return
+		}
+		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
+		return
+	}
+	s.auth.SetSessionCookie(w, token)
+	writeJSON(w, http.StatusOK, map[string]any{"user": user})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(auth.SessionCookieName); err == nil {
+		_ = s.auth.Logout(r.Context(), c.Value)
+	}
+	s.auth.ClearSessionCookie(w)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if err := s.auth.ChangePassword(r.Context(), user.ID, body.CurrentPassword, body.NewPassword); err != nil {
+		writeErr(w, http.StatusBadRequest, "当前密码错误或新密码不符合要求（6-72字节）")
+		return
+	}
+	_, token, err := s.auth.Login(r.Context(), user.Username, body.NewPassword)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "密码已更新但签发新会话失败，请重新登录")
+		return
+	}
+	s.auth.SetSessionCookie(w, token)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func mustUser(w http.ResponseWriter, r *http.Request) (*auth.User, bool) {
+	u, ok := auth.UserFromContext(r.Context())
+	if !ok || u == nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return nil, false
+	}
+	return u, true
+}
+
+func (s *Server) effectiveProxy(ctx context.Context) string {
+	if p := strings.TrimSpace(s.store.GetSetting(ctx, "proxy_url")); p != "" {
+		return p
+	}
+	return s.cfg.ProxyURL
+}
+
+func (s *Server) effectiveRenderer(ctx context.Context) (string, string) {
+	rURL := strings.TrimSpace(s.store.GetSetting(ctx, "renderer_url"))
+	if rURL == "" {
+		rURL = s.cfg.RendererURL
+	}
+	rTok := strings.TrimSpace(s.store.GetSetting(ctx, "renderer_token"))
+	if rTok == "" {
+		rTok = s.cfg.RendererToken
+	}
+	return rURL, rTok
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 2*1024*1024))
+	return dec.Decode(dst)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func parseIDParam(r *http.Request, name string) (int64, error) {
+	return strconv.ParseInt(r.PathValue(name), 10, 64)
+}

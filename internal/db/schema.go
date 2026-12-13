@@ -1,0 +1,1421 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var (
+	ErrForbiddenSetting = errors.New("only admin can modify global system settings")
+	ErrInvalidSetting   = errors.New("invalid setting value")
+	ErrProtectedAdmin   = errors.New("cannot delete admin user")
+)
+
+// IsValidFeedDefaultView reports whether v is a valid per-feed reading mode option.
+func IsValidFeedDefaultView(v string) bool {
+	switch v {
+	case "global", "feed", "fulltext", "embed":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidDefaultReadMode reports whether v is a valid user-level default reading mode.
+func IsValidDefaultReadMode(v string) bool {
+	switch v {
+	case "feed", "fulltext", "embed":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidTheme(v string) bool {
+	switch v {
+	case "auto", "light", "sepia", "dark":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidFontFamily(v string) bool {
+	switch v {
+	case "sans", "serif", "mono":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidStartPage(v string) bool {
+	if v == "all" || v == "read_later" {
+		return true
+	}
+	for _, prefix := range []string{"feed:", "folder:", "tag:"} {
+		if strings.HasPrefix(v, prefix) {
+			id, err := strconv.ParseInt(strings.TrimPrefix(v, prefix), 10, 64)
+			return err == nil && id > 0
+		}
+	}
+	return false
+}
+
+const schemaV2SQL = `
+CREATE TABLE IF NOT EXISTS users (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	username TEXT NOT NULL UNIQUE,
+	password_hash TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
+	disabled INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	token_hash TEXT NOT NULL UNIQUE,
+	expires_at DATETIME NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS folders (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	sort_order INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(user_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS feeds (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id) ON DELETE CASCADE,
+	folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+	title TEXT NOT NULL,
+	feed_url TEXT NOT NULL,
+	site_url TEXT NOT NULL DEFAULT '',
+	description TEXT NOT NULL DEFAULT '',
+	icon_url TEXT NOT NULL DEFAULT '',
+	etag TEXT NOT NULL DEFAULT '',
+	last_modified TEXT NOT NULL DEFAULT '',
+	auto_fulltext INTEGER NOT NULL DEFAULT 0,
+	use_proxy INTEGER NOT NULL DEFAULT 0,
+	default_view TEXT NOT NULL DEFAULT 'global' CHECK (default_view IN ('global', 'feed', 'fulltext', 'embed')),
+	is_pinned INTEGER NOT NULL DEFAULT 0,
+	refresh_interval_min INTEGER NOT NULL DEFAULT 30,
+	last_fetched_at DATETIME,
+	next_fetch_at DATETIME,
+	last_error TEXT NOT NULL DEFAULT '',
+	error_count INTEGER NOT NULL DEFAULT 0,
+	scraper_selector TEXT NOT NULL DEFAULT '',
+	user_agent TEXT NOT NULL DEFAULT '',
+	request_cookie TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(user_id, feed_url)
+);
+
+CREATE TABLE IF NOT EXISTS entries (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id) ON DELETE CASCADE,
+	feed_id INTEGER REFERENCES feeds(id) ON DELETE SET NULL,
+	feed_title_snapshot TEXT NOT NULL DEFAULT '',
+	guid TEXT NOT NULL,
+	title TEXT NOT NULL,
+	url TEXT NOT NULL DEFAULT '',
+	author TEXT NOT NULL DEFAULT '',
+	summary TEXT NOT NULL DEFAULT '',
+	content_html TEXT NOT NULL DEFAULT '',
+	fulltext_html TEXT NOT NULL DEFAULT '',
+	has_fulltext INTEGER NOT NULL DEFAULT 0,
+	thumbnail_url TEXT NOT NULL DEFAULT '',
+	enclosure_url TEXT NOT NULL DEFAULT '',
+	enclosure_type TEXT NOT NULL DEFAULT '',
+	enclosure_length INTEGER NOT NULL DEFAULT 0,
+	published_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	is_read INTEGER NOT NULL DEFAULT 0,
+	is_read_later INTEGER NOT NULL DEFAULT 0,
+	is_media_archived INTEGER NOT NULL DEFAULT 0,
+	is_media_pinned INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(feed_id, guid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_entries_user_published ON entries(user_id, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_entries_feed_published ON entries(feed_id, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_entries_read_later ON entries(user_id, is_read_later, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_entries_is_read ON entries(user_id, is_read, published_at DESC);
+
+CREATE TABLE IF NOT EXISTS tags (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	color TEXT NOT NULL DEFAULT '#3b82f6',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(user_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS entry_tags (
+	entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+	tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (entry_id, tag_id)
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS user_settings (
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	key TEXT NOT NULL,
+	value TEXT NOT NULL,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (user_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS backups (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	filename TEXT NOT NULL UNIQUE,
+	size_bytes INTEGER NOT NULL,
+	trigger_type TEXT NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+	title,
+	summary,
+	content_text,
+	fulltext_text
+);
+`
+
+func (s *Store) migrate(ctx context.Context) error {
+	var userVer int
+	if err := s.DB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVer); err != nil {
+		return err
+	}
+
+	if userVer >= 2 {
+		if _, err := s.DB.ExecContext(ctx, schemaV2SQL); err != nil {
+			return err
+		}
+		if err := s.ensureFeedColumns(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureEntryColumns(ctx); err != nil {
+			return err
+		}
+		return s.ensureDefaultSettings(ctx)
+	}
+
+	// Check if v1 tables already exist
+	var usersTableCount int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='users'`).Scan(&usersTableCount); err != nil {
+		return err
+	}
+
+	if usersTableCount == 0 {
+		if _, err := s.DB.ExecContext(ctx, schemaV2SQL); err != nil {
+			return err
+		}
+		if _, err := s.DB.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
+			return err
+		}
+		return s.ensureDefaultSettings(ctx)
+	}
+
+	return s.migrateV1ToV2(ctx)
+}
+
+func (s *Store) migrateV1ToV2(ctx context.Context) error {
+	// Ensure feed_title_snapshot exists on legacy entries if migrating from early v1
+	if err := s.ensureEntryColumns(ctx); err != nil {
+		return err
+	}
+
+	if _, err := s.DB.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = s.DB.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`)
+	}()
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 1. users -> users_v2 (existing id=1 becomes admin)
+	stmts := []string{
+		`CREATE TABLE users_v2 (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			username TEXT NOT NULL UNIQUE,
+			password_hash TEXT NOT NULL,
+			role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
+			disabled INTEGER NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`INSERT INTO users_v2(id, username, password_hash, role, disabled, created_at, updated_at)
+		 SELECT id, username, password_hash, CASE WHEN id = 1 THEN 'admin' ELSE 'user' END, 0, created_at, updated_at FROM users;`,
+		`DROP TABLE users;`,
+		`ALTER TABLE users_v2 RENAME TO users;`,
+
+		// 2. folders -> folders_v2
+		`CREATE TABLE folders_v2 (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			sort_order INTEGER NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE(user_id, name)
+		);`,
+		`INSERT INTO folders_v2(id, user_id, name, sort_order, created_at)
+		 SELECT id, 1, name, sort_order, created_at FROM folders;`,
+		`DROP TABLE folders;`,
+		`ALTER TABLE folders_v2 RENAME TO folders;`,
+
+		// 3. feeds -> feeds_v2
+		`CREATE TABLE feeds_v2 (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id) ON DELETE CASCADE,
+			folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+			title TEXT NOT NULL,
+			feed_url TEXT NOT NULL,
+			site_url TEXT NOT NULL DEFAULT '',
+			description TEXT NOT NULL DEFAULT '',
+			icon_url TEXT NOT NULL DEFAULT '',
+			etag TEXT NOT NULL DEFAULT '',
+			last_modified TEXT NOT NULL DEFAULT '',
+			auto_fulltext INTEGER NOT NULL DEFAULT 0,
+			use_proxy INTEGER NOT NULL DEFAULT 0,
+			default_view TEXT NOT NULL DEFAULT 'global' CHECK (default_view IN ('global', 'feed', 'fulltext', 'embed')),
+			is_pinned INTEGER NOT NULL DEFAULT 0,
+			refresh_interval_min INTEGER NOT NULL DEFAULT 30,
+			last_fetched_at DATETIME,
+			next_fetch_at DATETIME,
+			last_error TEXT NOT NULL DEFAULT '',
+			error_count INTEGER NOT NULL DEFAULT 0,
+			scraper_selector TEXT NOT NULL DEFAULT '',
+			user_agent TEXT NOT NULL DEFAULT '',
+			request_cookie TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE(user_id, feed_url)
+		);`,
+		`INSERT INTO feeds_v2(
+			id, user_id, folder_id, title, feed_url, site_url, description, icon_url,
+			etag, last_modified, auto_fulltext, use_proxy, refresh_interval_min,
+			last_fetched_at, last_error, error_count, created_at, updated_at
+		) SELECT
+			id, 1, folder_id, title, feed_url, site_url, description, icon_url,
+			etag, last_modified, auto_fulltext, use_proxy, refresh_interval_min,
+			last_fetched_at, last_error, error_count, created_at, updated_at
+		FROM feeds;`,
+		`DROP TABLE feeds;`,
+		`ALTER TABLE feeds_v2 RENAME TO feeds;`,
+
+		// 4. entries -> entries_v2
+		`CREATE TABLE entries_v2 (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id) ON DELETE CASCADE,
+			feed_id INTEGER REFERENCES feeds(id) ON DELETE SET NULL,
+			feed_title_snapshot TEXT NOT NULL DEFAULT '',
+			guid TEXT NOT NULL,
+			title TEXT NOT NULL,
+			url TEXT NOT NULL DEFAULT '',
+			author TEXT NOT NULL DEFAULT '',
+			summary TEXT NOT NULL DEFAULT '',
+			content_html TEXT NOT NULL DEFAULT '',
+			fulltext_html TEXT NOT NULL DEFAULT '',
+			has_fulltext INTEGER NOT NULL DEFAULT 0,
+			thumbnail_url TEXT NOT NULL DEFAULT '',
+			enclosure_url TEXT NOT NULL DEFAULT '',
+			enclosure_type TEXT NOT NULL DEFAULT '',
+			enclosure_length INTEGER NOT NULL DEFAULT 0,
+			published_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			is_read INTEGER NOT NULL DEFAULT 0,
+			is_read_later INTEGER NOT NULL DEFAULT 0,
+			is_media_archived INTEGER NOT NULL DEFAULT 0,
+			is_media_pinned INTEGER NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE(feed_id, guid)
+		);`,
+		`INSERT INTO entries_v2(
+			id, user_id, feed_id, feed_title_snapshot, guid, title, url, author, summary,
+			content_html, fulltext_html, has_fulltext, thumbnail_url,
+			enclosure_url, enclosure_type, enclosure_length, published_at,
+			is_read, is_read_later, is_media_archived, is_media_pinned, created_at
+		) SELECT
+			id, 1, feed_id, feed_title_snapshot, guid, title, url, author, summary,
+			content_html, fulltext_html, has_fulltext, thumbnail_url,
+			enclosure_url, enclosure_type, enclosure_length, published_at,
+			is_read, is_read_later, is_media_archived, is_media_archived, created_at
+		FROM entries;`,
+		`DROP TABLE entries;`,
+		`ALTER TABLE entries_v2 RENAME TO entries;`,
+
+		// 5. tags -> tags_v2
+		`CREATE TABLE tags_v2 (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			color TEXT NOT NULL DEFAULT '#3b82f6',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE(user_id, name)
+		);`,
+		`INSERT INTO tags_v2(id, user_id, name, color, created_at)
+		 SELECT id, 1, name, color, created_at FROM tags;`,
+		`DROP TABLE tags;`,
+		`ALTER TABLE tags_v2 RENAME TO tags;`,
+
+		// 6. Recreate indexes & user_settings
+		`CREATE INDEX IF NOT EXISTS idx_entries_user_published ON entries(user_id, published_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_feed_published ON entries(feed_id, published_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_read_later ON entries(user_id, is_read_later, published_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_is_read ON entries(user_id, is_read, published_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS user_settings (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			key TEXT NOT NULL,
+			value TEXT NOT NULL,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, key)
+		);`,
+	}
+
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("v1->v2 migration step failed: %w", err)
+		}
+	}
+
+	// Copy user-scoped setting keys to user_settings for user_id=1 (if user 1 exists)
+	var hasUser1 int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id = 1`).Scan(&hasUser1); err != nil {
+		return fmt.Errorf("v1->v2 migration user check failed: %w", err)
+	}
+	if hasUser1 > 0 {
+		for key := range userSettingDefaults() {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO user_settings(user_id, key, value, updated_at)
+				SELECT 1, key, value, updated_at FROM settings WHERE key = ?
+			`, key); err != nil {
+				return fmt.Errorf("v1->v2 migration copy setting %q failed: %w", key, err)
+			}
+		}
+	}
+
+	// Verify foreign key integrity before committing so any violation rolls back atomically
+	fkRows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return err
+	}
+	hasFKViolation := fkRows.Next()
+	fkRows.Close()
+	if hasFKViolation {
+		return fmt.Errorf("foreign key violation detected after v1->v2 migration")
+	}
+
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	if _, err := s.DB.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
+		return err
+	}
+
+	return s.ensureDefaultSettings(ctx)
+}
+
+func (s *Store) ensureEntryColumns(ctx context.Context) error {
+	rows, err := s.DB.QueryContext(ctx, `PRAGMA table_info(entries)`)
+	if err != nil {
+		return err
+	}
+	hasSnapshot := false
+	hasMediaPinned := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+			switch name {
+			case "feed_title_snapshot":
+				hasSnapshot = true
+			case "is_media_pinned":
+				hasMediaPinned = true
+			}
+		}
+	}
+	rows.Close()
+	if !hasSnapshot {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN feed_title_snapshot TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !hasMediaPinned {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN is_media_pinned INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+		if _, err := s.DB.ExecContext(ctx, `UPDATE entries SET is_media_pinned = 1 WHERE is_media_archived = 1`); err != nil {
+			return err
+		}
+		// One-time upgrade of legacy untouched default (retention_days=0) to 180 days.
+		_, _ = s.DB.ExecContext(ctx, `UPDATE settings SET value = '180' WHERE key = 'retention_days' AND value = '0'`)
+		var avMode int
+		if err := s.DB.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&avMode); err == nil && avMode == 0 {
+			if _, avErr := s.DB.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); avErr == nil {
+				_, _ = s.DB.ExecContext(ctx, `VACUUM`)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) ensureFeedColumns(ctx context.Context) error {
+	rows, err := s.DB.QueryContext(ctx, `PRAGMA table_info(feeds)`)
+	if err != nil {
+		return err
+	}
+	hasDefaultView := false
+	hasPinned := false
+	hasNextFetchAt := false
+	hasScraperSelector := false
+	hasUserAgent := false
+	hasRequestCookie := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+			switch name {
+			case "default_view":
+				hasDefaultView = true
+			case "is_pinned":
+				hasPinned = true
+			case "next_fetch_at":
+				hasNextFetchAt = true
+			case "scraper_selector":
+				hasScraperSelector = true
+			case "user_agent":
+				hasUserAgent = true
+			case "request_cookie":
+				hasRequestCookie = true
+			}
+		}
+	}
+	rows.Close()
+	if !hasDefaultView {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE feeds ADD COLUMN default_view TEXT NOT NULL DEFAULT 'global' CHECK (default_view IN ('global', 'feed', 'fulltext', 'embed'))`); err != nil {
+			return err
+		}
+	}
+	if !hasPinned {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE feeds ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if !hasNextFetchAt {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE feeds ADD COLUMN next_fetch_at DATETIME`); err != nil {
+			return err
+		}
+	}
+	if !hasScraperSelector {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE feeds ADD COLUMN scraper_selector TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !hasUserAgent {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE feeds ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !hasRequestCookie {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE feeds ADD COLUMN request_cookie TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func globalSettingDefaults() map[string]string {
+	return map[string]string{
+		"proxy_url":             "",
+		"renderer_url":          "",
+		"renderer_token":        "",
+		"default_refresh_min":   "30",
+		"retention_days":        "180",
+		"unread_retention_days": "180",
+		"archive_all_media":     "true",
+		"archive_media_on_save": "true",
+		"backup_enabled":        "true",
+		"backup_hour":           "3",
+		"backup_keep_count":     "14",
+	}
+}
+
+func userSettingDefaults() map[string]string {
+	defaultViewDesktop, _ := json.Marshal(map[string]any{
+		"layout":             "list",
+		"sort_asc":           false,
+		"mark_read_on_scroll": false,
+		"show_thumbnail":     true,
+		"summary_lines":      2,
+		"open_in_new_tab":    false,
+		"only_unread":        false,
+	})
+	defaultViewMobile, _ := json.Marshal(map[string]any{
+		"layout":             "list",
+		"sort_asc":           false,
+		"mark_read_on_scroll": false,
+		"show_thumbnail":     true,
+		"summary_lines":      2,
+		"open_in_new_tab":    false,
+		"only_unread":        false,
+	})
+	return map[string]string{
+		"theme":                  "auto",
+		"font_size":              "17",
+		"font_family":            "sans",
+		"line_height":            "1.78",
+		"content_width":          "720",
+		"start_page":             "all",
+		"lazy_load_images":       "true",
+		"hide_toolbar_on_scroll": "true",
+		"click_to_page":          "false",
+		"wrap_code_blocks":       "true",
+		"show_feed_icons":        "true",
+		"custom_css":             "",
+		"default_read_mode":      "feed",
+		"view_desktop_global":    string(defaultViewDesktop),
+		"view_mobile_global":     string(defaultViewMobile),
+		"view_feed_overrides":    "{}",
+	}
+}
+
+func defaultSettingsMap() map[string]string {
+	res := make(map[string]string)
+	for k, v := range globalSettingDefaults() {
+		res[k] = v
+	}
+	for k, v := range userSettingDefaults() {
+		res[k] = v
+	}
+	return res
+}
+
+// IsGlobalSettingKey reports whether key belongs to system-wide settings.
+func IsGlobalSettingKey(key string) bool {
+	_, ok := globalSettingDefaults()[key]
+	return ok
+}
+
+// IsUserSettingKey reports whether key belongs to per-user preference settings.
+func IsUserSettingKey(key string) bool {
+	_, ok := userSettingDefaults()[key]
+	return ok
+}
+
+func (s *Store) ensureDefaultSettings(ctx context.Context) error {
+	for k, v := range globalSettingDefaults() {
+		if _, err := s.DB.ExecContext(ctx, `INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)`, k, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// GetGlobalSettings returns global system settings merged with defaults.
+func (s *Store) GetGlobalSettings(ctx context.Context) (map[string]string, error) {
+	res := globalSettingDefaults()
+	rows, err := s.DB.QueryContext(ctx, `SELECT key, value FROM settings`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		if IsGlobalSettingKey(k) {
+			res[k] = v
+		}
+	}
+	return res, rows.Err()
+}
+
+// GetUserSettings returns per-user preferences merged with defaults.
+func (s *Store) GetUserSettings(ctx context.Context, userID int64) (map[string]string, error) {
+	res := userSettingDefaults()
+	rows, err := s.DB.QueryContext(ctx, `SELECT key, value FROM user_settings WHERE user_id = ?`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		if IsUserSettingKey(k) {
+			res[k] = v
+		}
+	}
+	return res, rows.Err()
+}
+
+// GetEffectiveSettings returns user preferences plus global settings when isAdmin is true.
+func (s *Store) GetEffectiveSettings(ctx context.Context, userID int64, isAdmin bool) (map[string]string, error) {
+	userMap, err := s.GetUserSettings(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !isAdmin {
+		return userMap, nil
+	}
+	globalMap, err := s.GetGlobalSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range globalMap {
+		userMap[k] = v
+	}
+	return userMap, nil
+}
+
+// GetSetting returns a single global setting value or default.
+func (s *Store) GetSetting(ctx context.Context, key string) string {
+	var v string
+	err := s.DB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+	if err == nil {
+		return v
+	}
+	return defaultSettingsMap()[key]
+}
+
+// UpdateSettingsForUser persists user keys to user_settings and global keys (admin only) to settings.
+func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin bool, updates map[string]string) error {
+	for k, v := range updates {
+		if IsGlobalSettingKey(k) && !isAdmin {
+			return ErrForbiddenSetting
+		}
+		if k == "default_read_mode" && !IsValidDefaultReadMode(v) {
+			return fmt.Errorf("%w: invalid default_read_mode %q", ErrInvalidSetting, v)
+		}
+		if k == "theme" && !isValidTheme(v) {
+			return fmt.Errorf("%w: invalid theme %q", ErrInvalidSetting, v)
+		}
+		if k == "font_family" && !isValidFontFamily(v) {
+			return fmt.Errorf("%w: invalid font_family %q", ErrInvalidSetting, v)
+		}
+		if k == "line_height" {
+			lh, err := strconv.ParseFloat(v, 64)
+			if err != nil || math.IsNaN(lh) || math.IsInf(lh, 0) || lh < 1.3 || lh > 2.4 {
+				return fmt.Errorf("%w: invalid line_height %q", ErrInvalidSetting, v)
+			}
+		}
+		if k == "content_width" {
+			cw, err := strconv.Atoi(v)
+			if err != nil || cw < 560 || cw > 1100 {
+				return fmt.Errorf("%w: invalid content_width %q", ErrInvalidSetting, v)
+			}
+		}
+		if k == "start_page" && !isValidStartPage(v) {
+			return fmt.Errorf("%w: invalid start_page %q", ErrInvalidSetting, v)
+		}
+		if k == "retention_days" || k == "unread_retention_days" {
+			days, err := strconv.Atoi(v)
+			if err != nil || days < 0 || (days > 0 && days < 3) || days > 3650 {
+				return fmt.Errorf("%w: %s 须为 0（不清理）或 3~3650 之间的天数", ErrInvalidSetting, k)
+			}
+		}
+		if (k == "archive_all_media" || k == "archive_media_on_save") && v != "true" && v != "false" {
+			return fmt.Errorf("%w: invalid boolean setting %s=%q", ErrInvalidSetting, k, v)
+		}
+		if k == "renderer_url" {
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "" {
+				if strings.ContainsAny(trimmed, "\r\n\x00") {
+					return fmt.Errorf("%w: invalid renderer_url", ErrInvalidSetting)
+				}
+				u, uErr := url.Parse(trimmed)
+				scheme := ""
+				if u != nil {
+					scheme = strings.ToLower(u.Scheme)
+				}
+				if uErr != nil || (scheme != "http" && scheme != "https") || u.Host == "" {
+					return fmt.Errorf("%w: renderer_url 须为合法的 http:// 或 https:// 地址", ErrInvalidSetting)
+				}
+			}
+		}
+		if k == "renderer_token" {
+			if len(v) > 512 || strings.ContainsAny(v, "\r\n\x00") {
+				return fmt.Errorf("%w: invalid renderer_token", ErrInvalidSetting)
+			}
+		}
+	}
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	userStmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO user_settings(user_id, key, value, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+	`)
+	if err != nil {
+		return err
+	}
+	defer userStmt.Close()
+
+	globalStmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO settings(key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+	`)
+	if err != nil {
+		return err
+	}
+	defer globalStmt.Close()
+
+	for k, v := range updates {
+		if IsUserSettingKey(k) {
+			if _, err := userStmt.ExecContext(ctx, userID, k, v); err != nil {
+				return err
+			}
+		} else if IsGlobalSettingKey(k) && isAdmin {
+			if _, err := globalStmt.ExecContext(ctx, k, v); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// SyncEntryFTS updates the FTS5 index row for an entry atomically.
+func (s *Store) SyncEntryFTS(ctx context.Context, entryID int64, title, summary, contentText, fulltextText string) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = ?`, entryID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO entries_fts(rowid, title, summary, content_text, fulltext_text) VALUES (?, ?, ?, ?, ?)`,
+		entryID, title, summary, contentText, fulltextText,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteFeedPreservingProtected deletes a user's feed and its unprotected entries while keeping saved/tagged/fulltext/archived entries intact.
+func (s *Store) DeleteFeedPreservingProtected(ctx context.Context, userID, feedID int64) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var feedTitle string
+	if err := tx.QueryRowContext(ctx, `SELECT title FROM feeds WHERE id = ? AND user_id = ?`, feedID, userID).Scan(&feedTitle); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE entries
+		SET feed_title_snapshot = CASE WHEN feed_title_snapshot = '' THEN ? ELSE feed_title_snapshot END,
+		    feed_id = NULL
+		WHERE feed_id = ? AND user_id = ?
+		  AND (
+			is_read_later = 1
+			OR is_media_pinned = 1
+			OR id IN (SELECT entry_id FROM entry_tags)
+		  )
+	`, feedTitle, feedID, userID); err != nil {
+		return err
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT id, content_html, fulltext_html, thumbnail_url FROM entries WHERE feed_id = ? AND user_id = ?`, feedID, userID)
+	if err != nil {
+		return err
+	}
+	var delIDs []int64
+	var assetTexts []string
+	for rows.Next() {
+		var id int64
+		var cHTML, fHTML, thumb string
+		if err := rows.Scan(&id, &cHTML, &fHTML, &thumb); err != nil {
+			rows.Close()
+			return err
+		}
+		delIDs = append(delIDs, id)
+		assetTexts = append(assetTexts, cHTML, fHTML, thumb)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, id := range delIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = ?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM entries WHERE id = ? AND user_id = ?`, id, userID); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM feeds WHERE id = ? AND user_id = ?`, feedID, userID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.CleanupUnreferencedAssets(ctx, ExtractAssetRelPaths(assetTexts...))
+	return nil
+}
+
+// DeleteUserAndCleanupFTS deletes a user account, all its FTS5 entries, cascades owned rows, and reclaims unreferenced assets.
+func (s *Store) DeleteUserAndCleanupFTS(ctx context.Context, userID int64) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var role string
+	if err := tx.QueryRowContext(ctx, `SELECT role FROM users WHERE id = ?`, userID).Scan(&role); err != nil {
+		return err
+	}
+	if role == "admin" {
+		return ErrProtectedAdmin
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT id, content_html, fulltext_html, thumbnail_url FROM entries WHERE user_id = ?`, userID)
+	if err != nil {
+		return err
+	}
+	var entryIDs []int64
+	var assetTexts []string
+	for rows.Next() {
+		var id int64
+		var cHTML, fHTML, thumb string
+		if err := rows.Scan(&id, &cHTML, &fHTML, &thumb); err != nil {
+			rows.Close()
+			return err
+		}
+		entryIDs = append(entryIDs, id)
+		assetTexts = append(assetTexts, cHTML, fHTML, thumb)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, eid := range entryIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = ?`, eid); err != nil {
+			return err
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND role != 'admin'`, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.CleanupUnreferencedAssets(ctx, ExtractAssetRelPaths(assetTexts...))
+	return nil
+}
+
+// PruneOldEntries deletes expired ordinary read and unread entries (never deleting read-later, tagged, or media-pinned entries),
+// then deletes any unreferenced local assets and runs incremental vacuum + optimize.
+func (s *Store) PruneOldEntries(ctx context.Context, readRetentionDays, unreadRetentionDays int) (int64, int, error) {
+	if readRetentionDays <= 0 && unreadRetentionDays <= 0 {
+		return 0, 0, nil
+	}
+	now := time.Now().UTC()
+	var clauses []string
+	var args []any
+	if readRetentionDays > 0 {
+		clauses = append(clauses, `(is_read = 1 AND published_at < ?)`)
+		args = append(args, now.AddDate(0, 0, -readRetentionDays))
+	}
+	if unreadRetentionDays > 0 {
+		clauses = append(clauses, `(is_read = 0 AND published_at < ?)`)
+		args = append(args, now.AddDate(0, 0, -unreadRetentionDays))
+	}
+
+	query := fmt.Sprintf(`
+		SELECT id, content_html, fulltext_html, thumbnail_url FROM entries
+		WHERE is_read_later = 0
+		  AND is_media_pinned = 0
+		  AND id NOT IN (SELECT entry_id FROM entry_tags)
+		  AND (%s)
+	`, strings.Join(clauses, " OR "))
+
+	rows, err := s.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return 0, 0, err
+	}
+	var ids []int64
+	var assetTexts []string
+	for rows.Next() {
+		var id int64
+		var cHTML, fHTML, thumb string
+		if err := rows.Scan(&id, &cHTML, &fHTML, &thumb); err != nil {
+			rows.Close()
+			return 0, 0, err
+		}
+		ids = append(ids, id)
+		assetTexts = append(assetTexts, cHTML, fHTML, thumb)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, 0, err
+	}
+	if len(ids) == 0 {
+		return 0, 0, nil
+	}
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var deleted int64
+	for _, id := range ids {
+		res, err := tx.ExecContext(ctx, `
+			DELETE FROM entries
+			WHERE id = ?
+			  AND is_read_later = 0
+			  AND is_media_pinned = 0
+			  AND id NOT IN (SELECT entry_id FROM entry_tags)
+		`, id)
+		if err != nil {
+			return 0, 0, err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			continue
+		}
+		deleted += n
+		if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = ?`, id); err != nil {
+			return 0, 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	removedAssets := s.CleanupUnreferencedAssets(ctx, ExtractAssetRelPaths(assetTexts...))
+	if deleted > 0 {
+		_, _ = s.DB.ExecContext(ctx, `PRAGMA incremental_vacuum(200)`)
+		_, _ = s.DB.ExecContext(ctx, `PRAGMA optimize`)
+	}
+	return deleted, removedAssets, nil
+}
+
+// Folder represents a subscription folder.
+type Folder struct {
+	ID        int64     `json:"id"`
+	UserID    int64     `json:"user_id"`
+	Name      string    `json:"name"`
+	SortOrder int       `json:"sort_order"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Feed represents an RSS/Atom/JSON subscription.
+type Feed struct {
+	ID                 int64      `json:"id"`
+	UserID             int64      `json:"user_id"`
+	FolderID           *int64     `json:"folder_id"`
+	Title              string     `json:"title"`
+	FeedURL            string     `json:"feed_url"`
+	SiteURL            string     `json:"site_url"`
+	Description        string     `json:"description"`
+	IconURL            string     `json:"icon_url"`
+	ETag               string     `json:"etag,omitempty"`
+	LastModified       string     `json:"last_modified,omitempty"`
+	AutoFulltext       bool       `json:"auto_fulltext"`
+	UseProxy           bool       `json:"use_proxy"`
+	DefaultView        string     `json:"default_view"`
+	IsPinned           bool       `json:"is_pinned"`
+	RefreshIntervalMin int        `json:"refresh_interval_min"`
+	LastFetchedAt      *time.Time `json:"last_fetched_at"`
+	NextFetchAt        *time.Time `json:"next_fetch_at"`
+	LastError          string     `json:"last_error"`
+	ErrorCount         int        `json:"error_count"`
+	ScraperSelector    string     `json:"scraper_selector"`
+	UserAgent          string     `json:"user_agent"`
+	RequestCookie      string     `json:"-"`
+	HasCookie          bool       `json:"has_cookie"`
+	UnreadCount        int        `json:"unread_count"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+}
+
+// Tag represents a user-defined article label.
+type Tag struct {
+	ID        int64     `json:"id"`
+	UserID    int64     `json:"user_id"`
+	Name      string    `json:"name"`
+	Color     string    `json:"color"`
+	Count     int       `json:"count"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Entry represents a feed article.
+type Entry struct {
+	ID              int64     `json:"id"`
+	UserID          int64     `json:"user_id"`
+	FeedID          int64     `json:"feed_id"`
+	FeedTitle       string    `json:"feed_title"`
+	FeedIconURL     string    `json:"feed_icon_url"`
+	FeedSiteURL     string    `json:"feed_site_url"`
+	GUID            string    `json:"guid"`
+	Title           string    `json:"title"`
+	URL             string    `json:"url"`
+	Author          string    `json:"author"`
+	Summary         string    `json:"summary"`
+	ContentHTML     string    `json:"content_html"`
+	FulltextHTML    string    `json:"fulltext_html"`
+	HasFulltext     bool      `json:"has_fulltext"`
+	ThumbnailURL    string    `json:"thumbnail_url"`
+	EnclosureURL    string    `json:"enclosure_url"`
+	EnclosureType   string    `json:"enclosure_type"`
+	EnclosureLength int64     `json:"enclosure_length"`
+	PublishedAt     time.Time `json:"published_at"`
+	IsRead          bool      `json:"is_read"`
+	IsReadLater     bool      `json:"is_read_later"`
+	IsMediaArchived bool      `json:"is_media_archived"`
+	IsMediaPinned   bool      `json:"is_media_pinned"`
+	CreatedAt       time.Time `json:"created_at"`
+	Tags            []Tag     `json:"tags"`
+}
+
+// EntryFilter specifies query filters for listing entries.
+type EntryFilter struct {
+	UserID     int64
+	Scope      string // "all", "read_later", "tag", "folder", "feed"
+	TargetID   int64
+	OnlyUnread bool
+	SortAsc    bool
+	Query      string
+	Limit      int
+	Offset     int
+}
+
+// ListEntries returns entries matching the filter along with total count.
+func (s *Store) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, int, error) {
+	if f.Limit <= 0 || f.Limit > 200 {
+		f.Limit = 50
+	}
+	if f.Offset < 0 {
+		f.Offset = 0
+	}
+
+	if f.UserID <= 0 {
+		return nil, 0, fmt.Errorf("user_id is required")
+	}
+
+	where := []string{"e.user_id = ?"}
+	args := []any{f.UserID}
+
+	switch f.Scope {
+	case "read_later":
+		where = append(where, "e.is_read_later = 1")
+	case "tag":
+		where = append(where, "EXISTS (SELECT 1 FROM entry_tags et JOIN tags tg ON tg.id = et.tag_id WHERE et.entry_id = e.id AND et.tag_id = ? AND tg.user_id = e.user_id)")
+		args = append(args, f.TargetID)
+	case "folder":
+		where = append(where, "f.folder_id = ?")
+		args = append(args, f.TargetID)
+	case "feed":
+		where = append(where, "e.feed_id = ?")
+		args = append(args, f.TargetID)
+	}
+
+	if f.OnlyUnread {
+		where = append(where, "e.is_read = 0")
+	}
+
+	q := strings.TrimSpace(f.Query)
+	if q != "" {
+		like := "%" + escapeLike(q) + "%"
+		ftsExpr := buildFTSQuery(q)
+		if ftsExpr != "" {
+			where = append(where, `(
+				e.id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?)
+				OR e.title LIKE ? ESCAPE '\'
+				OR e.summary LIKE ? ESCAPE '\'
+				OR e.content_html LIKE ? ESCAPE '\'
+				OR e.fulltext_html LIKE ? ESCAPE '\'
+			)`)
+			args = append(args, ftsExpr, like, like, like, like)
+		} else {
+			where = append(where, `(
+				e.title LIKE ? ESCAPE '\'
+				OR e.summary LIKE ? ESCAPE '\'
+				OR e.content_html LIKE ? ESCAPE '\'
+				OR e.fulltext_html LIKE ? ESCAPE '\'
+			)`)
+			args = append(args, like, like, like, like)
+		}
+	}
+
+	whereClause := ""
+	if len(where) > 0 {
+		whereClause = "WHERE " + strings.Join(where, " AND ")
+	}
+
+	var total int
+	countSQL := fmt.Sprintf(`SELECT COUNT(*) FROM entries e LEFT JOIN feeds f ON f.id = e.feed_id %s`, whereClause)
+	if err := s.DB.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	orderDir := "DESC"
+	if f.SortAsc {
+		orderDir = "ASC"
+	}
+	listSQL := fmt.Sprintf(`
+		SELECT %s
+		FROM entries e
+		LEFT JOIN feeds f ON f.id = e.feed_id
+		%s
+		ORDER BY e.published_at %s, e.id %s
+		LIMIT ? OFFSET ?
+	`, entrySelectColumns, whereClause, orderDir, orderDir)
+
+	listArgs := append(append([]any{}, args...), f.Limit, f.Offset)
+	rows, err := s.DB.QueryContext(ctx, listSQL, listArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var entries []Entry
+	var entryIDs []int64
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		entries = append(entries, e)
+		entryIDs = append(entryIDs, e.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	if len(entryIDs) > 0 {
+		tagMap, err := s.loadTagsForEntries(ctx, entryIDs)
+		if err != nil {
+			return nil, 0, err
+		}
+		for i := range entries {
+			if tags, ok := tagMap[entries[i].ID]; ok {
+				entries[i].Tags = tags
+			}
+		}
+	}
+	return entries, total, nil
+}
+
+// ListAllEntriesForUser returns all entries (with tags) belonging to userID, ordered newest first.
+func (s *Store) ListAllEntriesForUser(ctx context.Context, userID int64) ([]Entry, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("user_id is required")
+	}
+	query := fmt.Sprintf(`
+		SELECT %s
+		FROM entries e
+		LEFT JOIN feeds f ON f.id = e.feed_id
+		WHERE e.user_id = ?
+		ORDER BY e.published_at DESC, e.id DESC
+	`, entrySelectColumns)
+	rows, err := s.DB.QueryContext(ctx, query, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var entries []Entry
+	var entryIDs []int64
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, e)
+		entryIDs = append(entryIDs, e.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(entryIDs) > 0 {
+		tagMap, err := s.loadTagsForEntries(ctx, entryIDs)
+		if err != nil {
+			return nil, err
+		}
+		for i := range entries {
+			if tags, ok := tagMap[entries[i].ID]; ok {
+				entries[i].Tags = tags
+			}
+		}
+	}
+	if entries == nil {
+		entries = []Entry{}
+	}
+	return entries, nil
+}
+
+// GetEntry returns a single entry by ID (for internal background workers).
+func (s *Store) GetEntry(ctx context.Context, id int64) (*Entry, error) {
+	return s.getEntry(ctx, 0, id)
+}
+
+// GetEntryForUser returns a single entry owned by userID.
+func (s *Store) GetEntryForUser(ctx context.Context, userID, id int64) (*Entry, error) {
+	return s.getEntry(ctx, userID, id)
+}
+
+const entrySelectColumns = `e.id, e.user_id, COALESCE(e.feed_id, 0),
+       COALESCE(f.title, NULLIF(e.feed_title_snapshot, ''), '已归档订阅源'),
+       COALESCE(f.icon_url, ''), COALESCE(f.site_url, ''),
+       e.guid, e.title, e.url,
+       e.author, e.summary, e.content_html, e.fulltext_html, e.has_fulltext,
+       e.thumbnail_url, e.enclosure_url, e.enclosure_type, e.enclosure_length,
+       e.published_at, e.is_read, e.is_read_later, e.is_media_archived, e.is_media_pinned, e.created_at`
+
+func scanEntry(scanner interface{ Scan(dest ...any) error }) (Entry, error) {
+	var e Entry
+	var hasFT, isRead, isRL, isArch, isPinned int
+	if err := scanner.Scan(
+		&e.ID, &e.UserID, &e.FeedID, &e.FeedTitle, &e.FeedIconURL, &e.FeedSiteURL,
+		&e.GUID, &e.Title, &e.URL, &e.Author, &e.Summary,
+		&e.ContentHTML, &e.FulltextHTML, &hasFT,
+		&e.ThumbnailURL, &e.EnclosureURL, &e.EnclosureType, &e.EnclosureLength,
+		&e.PublishedAt, &isRead, &isRL, &isArch, &isPinned, &e.CreatedAt,
+	); err != nil {
+		return Entry{}, err
+	}
+	e.HasFulltext = hasFT != 0
+	e.IsRead = isRead != 0
+	e.IsReadLater = isRL != 0
+	e.IsMediaArchived = isArch != 0
+	e.IsMediaPinned = isPinned != 0
+	e.Tags = []Tag{}
+	return e, nil
+}
+
+func (s *Store) getEntry(ctx context.Context, userID, id int64) (*Entry, error) {
+	query := fmt.Sprintf(`
+		SELECT %s
+		FROM entries e
+		LEFT JOIN feeds f ON f.id = e.feed_id
+		WHERE e.id = ?`, entrySelectColumns)
+	args := []any{id}
+	if userID > 0 {
+		query += ` AND e.user_id = ?`
+		args = append(args, userID)
+	}
+	e, err := scanEntry(s.DB.QueryRowContext(ctx, query, args...))
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	tagMap, err := s.loadTagsForEntries(ctx, []int64{e.ID})
+	if err != nil {
+		return nil, err
+	}
+	if tags, ok := tagMap[e.ID]; ok {
+		e.Tags = tags
+	}
+	return &e, nil
+}
+
+func (s *Store) loadTagsForEntries(ctx context.Context, entryIDs []int64) (map[int64][]Tag, error) {
+	placeholders := make([]string, len(entryIDs))
+	args := make([]any, len(entryIDs))
+	for i, id := range entryIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	query := fmt.Sprintf(`
+		SELECT et.entry_id, t.id, t.user_id, t.name, t.color, t.created_at
+		FROM entry_tags et
+		JOIN tags t ON t.id = et.tag_id
+		WHERE et.entry_id IN (%s)
+		ORDER BY t.name ASC
+	`, strings.Join(placeholders, ","))
+	rows, err := s.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[int64][]Tag)
+	for rows.Next() {
+		var entryID int64
+		var t Tag
+		if err := rows.Scan(&entryID, &t.ID, &t.UserID, &t.Name, &t.Color, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		result[entryID] = append(result[entryID], t)
+	}
+	return result, rows.Err()
+}
+
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+func buildFTSQuery(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	var quoted []string
+	for _, f := range fields {
+		clean := strings.ReplaceAll(f, `"`, "")
+		if clean != "" {
+			quoted = append(quoted, `"`+clean+`"`)
+		}
+	}
+	return strings.Join(quoted, " ")
+}

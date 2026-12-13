@@ -1,0 +1,795 @@
+package fetcher
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/feedweir/feedweir/internal/db"
+	"github.com/feedweir/feedweir/internal/httputil"
+	"github.com/feedweir/feedweir/internal/media"
+	"github.com/feedweir/feedweir/internal/readability"
+	"github.com/mmcdole/gofeed"
+	"golang.org/x/net/html"
+)
+
+const maxFeedBytes = 10 * 1024 * 1024
+
+// DiscoveredFeed describes an automatically detected feed endpoint.
+type DiscoveredFeed struct {
+	Title       string `json:"title"`
+	FeedURL     string `json:"feed_url"`
+	SiteURL     string `json:"site_url"`
+	Description string `json:"description"`
+}
+
+// Service handles feed discovery, fetching, and scheduled background updates.
+type Service struct {
+	store                *db.Store
+	media                *media.Service
+	defaultProxy         string
+	defaultRendererURL   string
+	defaultRendererToken string
+	allowPrivate         bool
+	bgMu                 sync.RWMutex
+	bgCtx                context.Context
+	mediaSem             chan struct{}
+	schedWG              sync.WaitGroup
+	mediaWG              sync.WaitGroup
+}
+
+// NewService constructs a fetcher Service.
+func NewService(store *db.Store, defaultProxy string, allowPrivate bool) *Service {
+	return &Service{
+		store:        store,
+		defaultProxy: defaultProxy,
+		allowPrivate: allowPrivate,
+		bgCtx:        context.Background(),
+		mediaSem:     make(chan struct{}, 4),
+	}
+}
+
+// SetRendererDefaults configures optional fallback external renderer defaults from environment config.
+func (s *Service) SetRendererDefaults(rendererURL, rendererToken string) {
+	s.defaultRendererURL = strings.TrimSpace(rendererURL)
+	s.defaultRendererToken = strings.TrimSpace(rendererToken)
+}
+
+func (s *Service) effectiveRenderer(ctx context.Context) (string, string) {
+	rURL := strings.TrimSpace(s.store.GetSetting(ctx, "renderer_url"))
+	if rURL == "" {
+		rURL = s.defaultRendererURL
+	}
+	rTok := strings.TrimSpace(s.store.GetSetting(ctx, "renderer_token"))
+	if rTok == "" {
+		rTok = s.defaultRendererToken
+	}
+	return rURL, rTok
+}
+
+// ShouldRetryWithProxy reports whether a direct fetch failure should be retried once via the global proxy.
+func ShouldRetryWithProxy(err error, statusCode int) bool {
+	if statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests || (statusCode >= 500 && statusCode <= 599) {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var upErr *readability.UpstreamStatusError
+	if errors.As(err, &upErr) {
+		c := upErr.StatusCode
+		if c == http.StatusForbidden || c == http.StatusTooManyRequests || (c >= 500 && c <= 599) {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "no such host") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "tls:") ||
+		strings.Contains(msg, "x509:")
+}
+
+func computeBackoffDuration(intervalMin, errorCount int, retryAfter string) time.Duration {
+	if intervalMin <= 0 {
+		intervalMin = 30
+	}
+	base := time.Duration(intervalMin) * time.Minute
+	shift := errorCount
+	if shift < 0 {
+		shift = 0
+	}
+	if shift > 6 {
+		shift = 6
+	}
+	backoff := base << shift
+	const maxBackoff = 24 * time.Hour
+	if backoff > maxBackoff || backoff <= 0 {
+		backoff = maxBackoff
+	}
+	if ra := strings.TrimSpace(retryAfter); ra != "" {
+		var raDur time.Duration
+		if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+			raDur = time.Duration(secs) * time.Second
+		} else if t, err := http.ParseTime(ra); err == nil {
+			raDur = time.Until(t)
+		}
+		if raDur > backoff {
+			if raDur > maxBackoff {
+				raDur = maxBackoff
+			}
+			backoff = raDur
+		}
+	}
+	return backoff
+}
+
+func BuildAllowedCookieHosts(rawURLs ...string) []string {
+	var hosts []string
+	seen := make(map[string]struct{})
+	for _, raw := range rawURLs {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if h == "" {
+			continue
+		}
+		if _, ok := seen[h]; !ok {
+			seen[h] = struct{}{}
+			hosts = append(hosts, h)
+		}
+	}
+	return hosts
+}
+
+// SetMediaService attaches the media service used for automatic image localization.
+func (s *Service) SetMediaService(m *media.Service) {
+	s.media = m
+}
+
+func (s *Service) backgroundContext() context.Context {
+	s.bgMu.RLock()
+	ctx := s.bgCtx
+	s.bgMu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (s *Service) enqueueMediaArchive(entryID int64, feedProxy, globalProxy string) {
+	if s.media == nil || entryID <= 0 {
+		return
+	}
+	parentCtx := s.backgroundContext()
+	if parentCtx.Err() != nil {
+		return
+	}
+	s.mediaWG.Add(1)
+	go func() {
+		defer s.mediaWG.Done()
+		select {
+		case s.mediaSem <- struct{}{}:
+			defer func() { <-s.mediaSem }()
+		case <-parentCtx.Done():
+			return
+		}
+		jobCtx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
+		defer cancel()
+		_, _ = s.media.ArchiveEntryMediaWithFallback(jobCtx, entryID, feedProxy, globalProxy, s.allowPrivate)
+	}()
+}
+
+func (s *Service) effectiveProxy(ctx context.Context, useProxy bool) string {
+	if !useProxy {
+		return ""
+	}
+	if p := strings.TrimSpace(s.store.GetSetting(ctx, "proxy_url")); p != "" {
+		return p
+	}
+	return s.defaultProxy
+}
+
+func (s *Service) globalProxy(ctx context.Context) string {
+	if p := strings.TrimSpace(s.store.GetSetting(ctx, "proxy_url")); p != "" {
+		return p
+	}
+	return s.defaultProxy
+}
+
+// DiscoverFeed checks if rawURL is a feed or extracts <link rel="alternate"> feeds from an HTML page.
+func (s *Service) DiscoverFeed(ctx context.Context, rawURL string, useProxy bool) ([]DiscoveredFeed, error) {
+	parsed, err := httputil.ValidateURL(rawURL, s.allowPrivate)
+	if err != nil {
+		return nil, err
+	}
+	globalProxy := s.globalProxy(ctx)
+	proxyURL := ""
+	if useProxy {
+		proxyURL = globalProxy
+	}
+
+	doDiscoverReq := func(pURL string) (*http.Response, error) {
+		client, err := httputil.NewClient(httputil.ClientOptions{
+			ProxyURL:       pURL,
+			Timeout:        20 * time.Second,
+			AllowPrivateIP: s.allowPrivate,
+		})
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "FeedWeir/1.0 (+https://github.com/feedweir/feedweir)")
+		return client.Do(req)
+	}
+
+	resp, err := doDiscoverReq(proxyURL)
+	if proxyURL == "" && globalProxy != "" {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		if ShouldRetryWithProxy(err, status) {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			resp, err = doDiscoverReq(globalProxy)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFeedBytes))
+	if err != nil {
+		return nil, err
+	}
+
+	finalURL := parsed
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL
+	}
+
+	// 1. Try parsing directly as RSS/Atom/JSON Feed
+	fp := gofeed.NewParser()
+	if feed, err := fp.Parse(bytes.NewReader(body)); err == nil && feed != nil && (feed.Title != "" || len(feed.Items) > 0) {
+		siteURL := strings.TrimSpace(feed.Link)
+		if siteURL == "" {
+			siteURL = finalURL.Scheme + "://" + finalURL.Host
+		}
+		return []DiscoveredFeed{{
+			Title:       fallbackStr(strings.TrimSpace(feed.Title), finalURL.Host),
+			FeedURL:     finalURL.String(),
+			SiteURL:     siteURL,
+			Description: strings.TrimSpace(feed.Description),
+		}}, nil
+	}
+
+	// 2. Parse HTML <link rel="alternate">
+	doc, err := html.Parse(bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse HTML or feed")
+	}
+
+	var results []DiscoveredFeed
+	seen := make(map[string]bool)
+	pageTitle := ""
+
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "title" && n.FirstChild != nil && pageTitle == "" {
+			pageTitle = strings.TrimSpace(n.FirstChild.Data)
+		}
+		if n.Type == html.ElementNode && n.Data == "link" {
+			var rel, typ, href, title string
+			for _, a := range n.Attr {
+				switch strings.ToLower(a.Key) {
+				case "rel":
+					rel = strings.ToLower(a.Val)
+				case "type":
+					typ = strings.ToLower(a.Val)
+				case "href":
+					href = strings.TrimSpace(a.Val)
+				case "title":
+					title = strings.TrimSpace(a.Val)
+				}
+			}
+			if strings.Contains(rel, "alternate") && href != "" &&
+				(strings.Contains(typ, "rss") || strings.Contains(typ, "atom") || strings.Contains(typ, "feed+json") || strings.Contains(typ, "xml")) {
+				if refURL, err := url.Parse(href); err == nil {
+					resolved := finalURL.ResolveReference(refURL).String()
+					if !seen[resolved] {
+						seen[resolved] = true
+						results = append(results, DiscoveredFeed{
+							Title:   fallbackStr(title, fallbackStr(pageTitle, finalURL.Host)),
+							FeedURL: resolved,
+							SiteURL: finalURL.Scheme + "://" + finalURL.Host,
+						})
+					}
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+
+	if len(results) == 0 {
+		return nil, fmt.Errorf("no RSS/Atom/JSON feed found at %s", rawURL)
+	}
+	return results, nil
+}
+
+// FetchFeed fetches a single feed by ID, updates ETag/Last-Modified/backoff, upserts new entries, and optionally fetches fulltext.
+func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
+	var feed db.Feed
+	var autoFT, useProxy int
+	err := s.store.DB.QueryRowContext(ctx, `
+		SELECT id, user_id, title, feed_url, site_url, icon_url, etag, last_modified,
+		       auto_fulltext, use_proxy, refresh_interval_min, error_count,
+		       scraper_selector, user_agent, request_cookie
+		FROM feeds WHERE id = ?
+	`, feedID).Scan(
+		&feed.ID, &feed.UserID, &feed.Title, &feed.FeedURL, &feed.SiteURL, &feed.IconURL,
+		&feed.ETag, &feed.LastModified, &autoFT, &useProxy, &feed.RefreshIntervalMin, &feed.ErrorCount,
+		&feed.ScraperSelector, &feed.UserAgent, &feed.RequestCookie,
+	)
+	if err != nil {
+		return 0, err
+	}
+	feed.AutoFulltext = autoFT != 0
+	feed.UseProxy = useProxy != 0
+
+	parsed, err := httputil.ValidateURL(feed.FeedURL, s.allowPrivate)
+	if err != nil {
+		s.recordFeedError(ctx, feed.ID, feed.RefreshIntervalMin, feed.ErrorCount, err, "")
+		return 0, err
+	}
+
+	globalProxy := s.globalProxy(ctx)
+	proxyURL := ""
+	if feed.UseProxy {
+		proxyURL = globalProxy
+	}
+	allowedCookieHosts := BuildAllowedCookieHosts(feed.FeedURL, feed.SiteURL)
+	ua := strings.TrimSpace(feed.UserAgent)
+	if ua == "" {
+		ua = "FeedWeir/1.0 (+https://github.com/feedweir/feedweir)"
+	}
+
+	doFetchReq := func(pURL string) (*http.Response, error) {
+		client, cErr := httputil.NewClient(httputil.ClientOptions{
+			ProxyURL:       pURL,
+			Timeout:        25 * time.Second,
+			AllowPrivateIP: s.allowPrivate,
+		})
+		if cErr != nil {
+			return nil, cErr
+		}
+		baseRedirect := client.CheckRedirect
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if baseRedirect != nil {
+				if rErr := baseRedirect(req, via); rErr != nil {
+					return rErr
+				}
+			}
+			if !readability.HostMatchesAllowed(req.URL.Hostname(), allowedCookieHosts) {
+				req.Header.Del("Cookie")
+			}
+			return nil
+		}
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("User-Agent", ua)
+		if cookie := strings.TrimSpace(feed.RequestCookie); cookie != "" && readability.HostMatchesAllowed(parsed.Hostname(), allowedCookieHosts) {
+			req.Header.Set("Cookie", cookie)
+		}
+		if feed.ETag != "" {
+			req.Header.Set("If-None-Match", feed.ETag)
+		}
+		if feed.LastModified != "" {
+			req.Header.Set("If-Modified-Since", feed.LastModified)
+		}
+		return client.Do(req)
+	}
+
+	resp, err := doFetchReq(proxyURL)
+	usedProxyURL := proxyURL
+	if proxyURL == "" && globalProxy != "" {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		if ShouldRetryWithProxy(err, status) {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			usedProxyURL = globalProxy
+			resp, err = doFetchReq(globalProxy)
+		}
+	}
+	if err != nil {
+		s.recordFeedError(ctx, feed.ID, feed.RefreshIntervalMin, feed.ErrorCount, err, "")
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	intervalMin := feed.RefreshIntervalMin
+	if intervalMin <= 0 {
+		intervalMin = 30
+	}
+	nextNormal := time.Now().UTC().Add(time.Duration(intervalMin) * time.Minute)
+
+	if resp.StatusCode == http.StatusNotModified {
+		_, _ = s.store.DB.ExecContext(ctx, `
+			UPDATE feeds SET last_fetched_at = CURRENT_TIMESTAMP, next_fetch_at = ?, last_error = '', error_count = 0, updated_at = CURRENT_TIMESTAMP
+			WHERE id = ?
+		`, nextNormal, feed.ID)
+		return 0, nil
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		fetchErr := fmt.Errorf("HTTP %d", resp.StatusCode)
+		s.recordFeedError(ctx, feed.ID, intervalMin, feed.ErrorCount, fetchErr, resp.Header.Get("Retry-After"))
+		return 0, fetchErr
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFeedBytes))
+	if err != nil {
+		s.recordFeedError(ctx, feed.ID, intervalMin, feed.ErrorCount, err, "")
+		return 0, err
+	}
+
+	fp := gofeed.NewParser()
+	parsedFeed, err := fp.Parse(bytes.NewReader(body))
+	if err != nil {
+		s.recordFeedError(ctx, feed.ID, intervalMin, feed.ErrorCount, err, "")
+		return 0, err
+	}
+
+	newETag := strings.TrimSpace(resp.Header.Get("ETag"))
+	newLastMod := strings.TrimSpace(resp.Header.Get("Last-Modified"))
+	siteURL := httputil.SafeExternalURL(feed.SiteURL)
+	if siteURL == "" && parsedFeed.Link != "" {
+		siteURL = httputil.SafeExternalURL(parsedFeed.Link)
+	}
+	iconURL := httputil.SafeExternalURL(feed.IconURL)
+	if iconURL == "" && parsedFeed.Image != nil {
+		iconURL = httputil.SafeExternalURL(parsedFeed.Image.URL)
+	}
+	desc := strings.TrimSpace(parsedFeed.Description)
+
+	insertedCount := 0
+	var insertedIDs []int64
+	var newFulltextQueue []struct {
+		id  int64
+		url string
+	}
+
+	baseFallback := siteURL
+	if baseFallback == "" {
+		baseFallback = parsed.Scheme + "://" + parsed.Host
+	}
+
+	for _, item := range parsedFeed.Items {
+		if ctx.Err() != nil {
+			return insertedCount, ctx.Err()
+		}
+		guid := strings.TrimSpace(item.GUID)
+		if guid == "" {
+			guid = strings.TrimSpace(item.Link)
+		}
+		if guid == "" {
+			guid = strings.TrimSpace(item.Title)
+		}
+		if guid == "" {
+			continue
+		}
+
+		title := fallbackStr(strings.TrimSpace(item.Title), "(无标题)")
+		entryURL := httputil.SafeExternalURL(resolveLink(baseFallback, item.Link))
+		author := extractAuthor(item)
+
+		rawContent := item.Content
+		if strings.TrimSpace(rawContent) == "" {
+			rawContent = item.Description
+		}
+		resolvedBase := entryURL
+		if resolvedBase == "" {
+			resolvedBase = baseFallback
+		}
+		rawContent = resolveHTMLRelativeURLs(rawContent, resolvedBase)
+		if baseParsed, err := url.Parse(resolvedBase); err == nil {
+			rawContent = readability.NormalizeImages(rawContent, baseParsed)
+		}
+		cleanContent := readability.SanitizeHTML(rawContent)
+		plain := readability.ExtractPlainText(cleanContent)
+		summary := buildSummary(item.Description, plain)
+
+		thumb := httputil.SafeExternalURL(resolveLink(resolvedBase, extractThumbnail(item, cleanContent)))
+		encURL, encType, encLen := extractEnclosure(item)
+		encURL = httputil.SafeExternalURL(resolveLink(resolvedBase, encURL))
+
+		pub := time.Now().UTC()
+		if item.PublishedParsed != nil {
+			pub = item.PublishedParsed.UTC()
+		} else if item.UpdatedParsed != nil {
+			pub = item.UpdatedParsed.UTC()
+		}
+
+		res, err := s.store.DB.ExecContext(ctx, `
+			INSERT OR IGNORE INTO entries(
+				user_id, feed_id, guid, title, url, author, summary, content_html,
+				thumbnail_url, enclosure_url, enclosure_type, enclosure_length, published_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, feed.UserID, feed.ID, guid, title, entryURL, author, summary, cleanContent, thumb, encURL, encType, encLen, pub)
+		if err != nil {
+			continue
+		}
+		affected, _ := res.RowsAffected()
+		if affected > 0 {
+			insertedCount++
+			entryID, _ := res.LastInsertId()
+			insertedIDs = append(insertedIDs, entryID)
+			_ = s.store.SyncEntryFTS(ctx, entryID, title, summary, plain, "")
+			if feed.AutoFulltext && entryURL != "" {
+				newFulltextQueue = append(newFulltextQueue, struct {
+					id  int64
+					url string
+				}{id: entryID, url: entryURL})
+			}
+		}
+	}
+
+	// Commit feed metadata (ETag / Last-Modified / next_fetch_at) only after all items are persisted.
+	if _, err := s.store.DB.ExecContext(ctx, `
+		UPDATE feeds
+		SET etag = ?, last_modified = ?, site_url = ?, icon_url = ?, description = ?,
+		    last_fetched_at = CURRENT_TIMESTAMP, next_fetch_at = ?, last_error = '', error_count = 0, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ?
+	`, newETag, newLastMod, siteURL, iconURL, desc, nextNormal, feed.ID); err != nil {
+		return insertedCount, err
+	}
+
+	rendererURL, rendererToken := s.effectiveRenderer(ctx)
+	for _, job := range newFulltextQueue {
+		if ctx.Err() != nil {
+			break
+		}
+		ftOpts := readability.FetchOptions{
+			ProxyURL:           usedProxyURL,
+			AllowPrivate:       s.allowPrivate,
+			UserAgent:          feed.UserAgent,
+			Cookie:             feed.RequestCookie,
+			AllowedCookieHosts: allowedCookieHosts,
+			ScraperSelector:    feed.ScraperSelector,
+		}
+		ft, ftErr := readability.FetchAndExtractWithOptions(ctx, job.url, ftOpts)
+		if ftErr != nil && ftOpts.ProxyURL == "" && globalProxy != "" && ShouldRetryWithProxy(ftErr, 0) {
+			ftOpts.ProxyURL = globalProxy
+			ft, ftErr = readability.FetchAndExtractWithOptions(ctx, job.url, ftOpts)
+		}
+		if ftErr != nil && rendererURL != "" {
+			ft, ftErr = readability.FetchViaRenderer(ctx, rendererURL, rendererToken, job.url, ftOpts)
+		}
+		if ftErr == nil && ft != nil {
+			_, _ = s.store.DB.ExecContext(ctx, `
+				UPDATE entries SET fulltext_html = ?, has_fulltext = 1 WHERE id = ?
+			`, ft.ContentHTML, job.id)
+			if e, err := s.store.GetEntry(ctx, job.id); err == nil && e != nil {
+				_ = s.store.SyncEntryFTS(ctx, e.ID, e.Title, e.Summary, readability.ExtractPlainText(e.ContentHTML), ft.PlainText)
+			}
+		}
+	}
+
+	if s.media != nil && len(insertedIDs) > 0 && s.store.GetSetting(ctx, "archive_all_media") != "false" {
+		for _, entryID := range insertedIDs {
+			s.enqueueMediaArchive(entryID, usedProxyURL, globalProxy)
+		}
+	}
+
+	return insertedCount, nil
+}
+
+func (s *Service) recordFeedError(ctx context.Context, feedID int64, intervalMin, errorCount int, err error, retryAfter string) {
+	backoff := computeBackoffDuration(intervalMin, errorCount, retryAfter)
+	nextFetch := time.Now().UTC().Add(backoff)
+	_, _ = s.store.DB.ExecContext(ctx, `
+		UPDATE feeds
+		SET last_fetched_at = CURRENT_TIMESTAMP, next_fetch_at = ?, last_error = ?, error_count = error_count + 1, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ?
+	`, nextFetch, err.Error(), feedID)
+}
+
+func extractAuthor(item *gofeed.Item) string {
+	if item.Author != nil && strings.TrimSpace(item.Author.Name) != "" {
+		return strings.TrimSpace(item.Author.Name)
+	}
+	if len(item.Authors) > 0 && item.Authors[0] != nil {
+		return strings.TrimSpace(item.Authors[0].Name)
+	}
+	return ""
+}
+
+func extractThumbnail(item *gofeed.Item, cleanContent string) string {
+	if item.Image != nil && strings.TrimSpace(item.Image.URL) != "" {
+		return strings.TrimSpace(item.Image.URL)
+	}
+	for _, enc := range item.Enclosures {
+		if strings.HasPrefix(strings.ToLower(enc.Type), "image/") && strings.TrimSpace(enc.URL) != "" {
+			return strings.TrimSpace(enc.URL)
+		}
+	}
+	doc, err := html.Parse(strings.NewReader(cleanContent))
+	if err != nil {
+		return ""
+	}
+	var found string
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if found != "" {
+			return
+		}
+		if n.Type == html.ElementNode && n.Data == "img" {
+			for _, a := range n.Attr {
+				if a.Key == "src" && (strings.HasPrefix(a.Val, "http://") || strings.HasPrefix(a.Val, "https://")) {
+					found = strings.TrimSpace(a.Val)
+					return
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return found
+}
+
+func extractEnclosure(item *gofeed.Item) (string, string, int64) {
+	for _, enc := range item.Enclosures {
+		if strings.TrimSpace(enc.URL) != "" {
+			length, _ := strconv.ParseInt(strings.TrimSpace(enc.Length), 10, 64)
+			return strings.TrimSpace(enc.URL), strings.TrimSpace(enc.Type), length
+		}
+	}
+	return "", "", 0
+}
+
+func buildSummary(rawDesc, plainContent string) string {
+	text := readability.ExtractPlainText(rawDesc)
+	if text == "" {
+		text = plainContent
+	}
+	runes := []rune(text)
+	if len(runes) > 320 {
+		return string(runes[:320]) + "…"
+	}
+	return text
+}
+
+func fallbackStr(v, fb string) string {
+	if strings.TrimSpace(v) == "" {
+		return fb
+	}
+	return v
+}
+
+func resolveLink(baseRaw, relRaw string) string {
+	rel := strings.TrimSpace(relRaw)
+	if rel == "" {
+		return ""
+	}
+	base, err := url.Parse(baseRaw)
+	if err != nil {
+		return rel
+	}
+	ref, err := url.Parse(rel)
+	if err != nil {
+		return rel
+	}
+	return base.ResolveReference(ref).String()
+}
+
+func resolveHTMLRelativeURLs(rawHTML, baseRaw string) string {
+	if strings.TrimSpace(rawHTML) == "" || strings.TrimSpace(baseRaw) == "" {
+		return rawHTML
+	}
+	base, err := url.Parse(baseRaw)
+	if err != nil {
+		return rawHTML
+	}
+	doc, err := html.Parse(strings.NewReader(rawHTML))
+	if err != nil {
+		return rawHTML
+	}
+	changed := false
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			switch strings.ToLower(n.Data) {
+			case "img", "source":
+				for i := range n.Attr {
+					if n.Attr[i].Key == "src" {
+						if ref, err := url.Parse(strings.TrimSpace(n.Attr[i].Val)); err == nil && !ref.IsAbs() {
+							n.Attr[i].Val = base.ResolveReference(ref).String()
+							changed = true
+						}
+					}
+				}
+			case "video":
+				for i := range n.Attr {
+					if strings.EqualFold(n.Attr[i].Key, "poster") {
+						if ref, err := url.Parse(strings.TrimSpace(n.Attr[i].Val)); err == nil && !ref.IsAbs() {
+							n.Attr[i].Val = base.ResolveReference(ref).String()
+							changed = true
+						}
+					}
+				}
+			case "a":
+				for i := range n.Attr {
+					if n.Attr[i].Key == "href" {
+						if ref, err := url.Parse(strings.TrimSpace(n.Attr[i].Val)); err == nil && !ref.IsAbs() {
+							n.Attr[i].Val = base.ResolveReference(ref).String()
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	if !changed {
+		return rawHTML
+	}
+	var buf bytes.Buffer
+	var renderBody func(*html.Node)
+	renderBody = func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "body" {
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				_ = html.Render(&buf, c)
+			}
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			renderBody(c)
+		}
+	}
+	renderBody(doc)
+	if buf.Len() > 0 {
+		return buf.String()
+	}
+	return rawHTML
+}

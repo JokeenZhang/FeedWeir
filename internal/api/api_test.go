@@ -1,0 +1,1082 @@
+package api
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/feedweir/feedweir/internal/auth"
+	"github.com/feedweir/feedweir/internal/config"
+	"github.com/feedweir/feedweir/internal/db"
+	"github.com/feedweir/feedweir/internal/fetcher"
+	"github.com/feedweir/feedweir/internal/media"
+	"github.com/feedweir/feedweir/internal/webui"
+)
+
+func TestAPIEndToEndFlow(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	cfg := &config.Config{
+		DataDir:           dir,
+		AssetsDir:         filepath.Join(dir, "assets"),
+		BackupsDir:        filepath.Join(dir, "backups"),
+		ExportsDir:        filepath.Join(dir, "exports"),
+		AllowPrivateFeeds: true,
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Mock upstream RSS + article page
+	var upstreamURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rss.xml":
+			w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>测试播客与博客</title><link>%s</link>
+<item><guid>item-1</guid><title>第一期：聊聊 NAS 数据安全</title><link>%s/post-1</link><description>摘要内容</description></item>
+</channel></rss>`, upstreamURL, upstreamURL)
+		case "/post-1":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprint(w, `<html><head><title>NAS 数据安全</title></head><body><article><h1>NAS 数据安全</h1><p>这是一篇用于全文抓取测试的文章正文，包含足够的字符和段落以确保 Readability 准确识别主内容容器。</p><p>第二段继续补充自托管与本地备份的重要性。</p></article></body></html>`)
+		}
+	}))
+	defer upstream.Close()
+	upstreamURL = upstream.URL
+
+	authSvc := auth.NewService(store, false)
+	fetcherSvc := fetcher.NewService(store, "", true)
+	mediaSvc := media.NewService(store)
+	apiSrv := NewServer(cfg, store, authSvc, fetcherSvc, mediaSvc, webui.Handler())
+	defer apiSrv.Wait()
+
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+
+	// 1. Health check (public) & auth guard check
+	resp, err := client.Get(appSrv.URL + "/api/health")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("health check failed: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	resp, _ = client.Get(appSrv.URL + "/api/feeds")
+	if resp.StatusCode != 401 {
+		t.Fatalf("expected 401 before login, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 2. Setup initial user
+	setupBody := `{"username":"zzq","password":"strongpassword"}`
+	resp, err = client.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(setupBody))
+	if err != nil || resp.StatusCode != 201 {
+		t.Fatalf("setup failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	// 3. Create feed directly (triggers sync initial fetch)
+	feedPayload := fmt.Sprintf(`{"feed_url":"%s/rss.xml","title":"测试订阅"}`, upstream.URL)
+	resp, err = client.Post(appSrv.URL+"/api/feeds", "application/json", strings.NewReader(feedPayload))
+	if err != nil || resp.StatusCode != 201 {
+		t.Fatalf("create feed failed: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	// 4. List entries & test search
+	resp, err = client.Get(appSrv.URL + "/api/entries?q=数据安全")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("list entries failed: %v", err)
+	}
+	var listRes struct {
+		Entries []db.Entry `json:"entries"`
+		Total   int        `json:"total"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&listRes)
+	resp.Body.Close()
+	if listRes.Total != 1 || len(listRes.Entries) != 1 {
+		t.Fatalf("expected 1 entry matching '数据安全', got %+v", listRes)
+	}
+	entryID := listRes.Entries[0].ID
+
+	// 5. Fetch fulltext + mark read_later + attach tag
+	resp, err = client.Post(fmt.Sprintf("%s/api/entries/%d/fulltext", appSrv.URL, entryID), "application/json", nil)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("fetch fulltext failed: %v %v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	reqPatch, _ := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/entries/%d", appSrv.URL, entryID), strings.NewReader(`{"is_read_later":true}`))
+	reqPatch.Header.Set("Content-Type", "application/json")
+	resp, _ = client.Do(reqPatch)
+	if resp.StatusCode != 200 {
+		t.Fatalf("patch read_later failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 6. Trigger manual backup & verify list
+	resp, err = client.Post(appSrv.URL+"/api/backups", "application/json", nil)
+	if err != nil || resp.StatusCode != 201 {
+		t.Fatalf("create backup failed: %d err=%v", resp.StatusCode, err)
+	}
+	var bak db.BackupRecord
+	_ = json.NewDecoder(resp.Body).Decode(&bak)
+	resp.Body.Close()
+
+	resp, err = client.Get(fmt.Sprintf("%s/api/backups/%s/download", appSrv.URL, bak.Filename))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("download backup failed: %v", err)
+	}
+	resp.Body.Close()
+
+	// 7. Export archive ZIP
+	resp, err = client.Get(appSrv.URL + "/api/export/archive")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("export archive failed: %v", err)
+	}
+	var zipBuf bytes.Buffer
+	_, _ = zipBuf.ReadFrom(resp.Body)
+	resp.Body.Close()
+
+	zr, err := zip.NewReader(bytes.NewReader(zipBuf.Bytes()), int64(bufLen(&zipBuf)))
+	if err != nil || len(zr.File) < 4 {
+		t.Fatalf("invalid exported zip: len=%d err=%v", len(zr.File), err)
+	}
+
+	// 8. Test batch tags + 404 backup + CSRF Origin: null + delete feed preserving protected entry
+	resp, err = client.Post(appSrv.URL+"/api/tags", "application/json", strings.NewReader(`{"name":"精选"}`))
+	if err != nil || resp.StatusCode != 201 {
+		t.Fatalf("create tag failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	resp, _ = client.Get(appSrv.URL + "/api/tags")
+	var tagRes struct{ Tags []db.Tag `json:"tags"` }
+	_ = json.NewDecoder(resp.Body).Decode(&tagRes)
+	resp.Body.Close()
+	if len(tagRes.Tags) != 1 {
+		t.Fatalf("expected 1 tag, got %d", len(tagRes.Tags))
+	}
+
+	batchPayload := fmt.Sprintf(`{"entry_ids":[%d],"tag_id":%d}`, entryID, tagRes.Tags[0].ID)
+	resp, _ = client.Post(appSrv.URL+"/api/entries/batch-tags", "application/json", strings.NewReader(batchPayload))
+	if resp.StatusCode != 200 {
+		t.Fatalf("batch tags failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Missing backup download must return 404 JSON
+	resp, _ = client.Get(appSrv.URL + "/api/backups/feedweir-nonexistent.db/download")
+	if resp.StatusCode != 404 {
+		t.Fatalf("expected 404 for nonexistent backup, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// CSRF check: Origin: null must be blocked on POST
+	reqCSRF, _ := http.NewRequest(http.MethodPost, appSrv.URL+"/api/tags", strings.NewReader(`{"name":"csrf"}`))
+	reqCSRF.Header.Set("Content-Type", "application/json")
+	reqCSRF.Header.Set("Origin", "null")
+	resp, _ = client.Do(reqCSRF)
+	if resp.StatusCode != 403 {
+		t.Fatalf("expected 403 for Origin: null, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Delete feed -> protected entry MUST remain accessible
+	resp, _ = client.Get(appSrv.URL + "/api/feeds")
+	var feedsRes struct{ Feeds []db.Feed `json:"feeds"` }
+	_ = json.NewDecoder(resp.Body).Decode(&feedsRes)
+	resp.Body.Close()
+	reqDel, _ := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/api/feeds/%d", appSrv.URL, feedsRes.Feeds[0].ID), nil)
+	resp, _ = client.Do(reqDel)
+	if resp.StatusCode != 200 {
+		t.Fatalf("delete feed failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp, _ = client.Get(fmt.Sprintf("%s/api/entries/%d", appSrv.URL, entryID))
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected protected entry still readable after feed deletion, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func bufLen(b *bytes.Buffer) int { return b.Len() }
+
+func TestMultiUserIsolationAndAdminControls(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	cfg := &config.Config{
+		DataDir:           dir,
+		AssetsDir:         filepath.Join(dir, "assets"),
+		BackupsDir:        filepath.Join(dir, "backups"),
+		ExportsDir:        filepath.Join(dir, "exports"),
+		AllowPrivateFeeds: true,
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var upstreamURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rss.xml":
+			w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>AdminSecretFeed</title><link>%s</link>
+<item><guid>admin-1</guid><title>Admin Secret Article</title><link>%s/p1</link><description>AdminSecretBody</description></item>
+</channel></rss>`, upstreamURL, upstreamURL)
+		case "/alice.xml":
+			w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>AlicePublicFeed</title><link>%s</link>
+<item><guid>alice-1</guid><title>Alice Own Post</title><link>%s/p2</link><description>AliceBodyText</description></item>
+</channel></rss>`, upstreamURL, upstreamURL)
+		}
+	}))
+	defer upstream.Close()
+	upstreamURL = upstream.URL
+
+	authSvc := auth.NewService(store, false)
+	fetcherSvc := fetcher.NewService(store, "", true)
+	mediaSvc := media.NewService(store)
+	apiSrv := NewServer(cfg, store, authSvc, fetcherSvc, mediaSvc, webui.Handler())
+	defer apiSrv.Wait()
+
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	adminJar, _ := cookiejar.New(nil)
+	adminClient := &http.Client{Jar: adminJar}
+	aliceJar, _ := cookiejar.New(nil)
+	aliceClient := &http.Client{Jar: aliceJar}
+
+	// 1. Setup initial admin
+	resp, err := adminClient.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"admin","password":"adminpass1"}`))
+	if err != nil || resp.StatusCode != 201 {
+		t.Fatalf("admin setup failed: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	// Admin creates feed & read_later entry
+	resp, _ = adminClient.Post(appSrv.URL+"/api/feeds", "application/json", strings.NewReader(fmt.Sprintf(`{"feed_url":"%s/rss.xml","title":"AdminFeed"}`, upstream.URL)))
+	var adminFeed db.Feed
+	_ = json.NewDecoder(resp.Body).Decode(&adminFeed)
+	resp.Body.Close()
+
+	resp, _ = adminClient.Get(appSrv.URL + "/api/entries")
+	var adminEntries struct{ Entries []db.Entry `json:"entries"` }
+	_ = json.NewDecoder(resp.Body).Decode(&adminEntries)
+	resp.Body.Close()
+	adminEntryID := adminEntries.Entries[0].ID
+
+	// 2. Admin creates regular user alice
+	resp, err = adminClient.Post(appSrv.URL+"/api/admin/users", "application/json", strings.NewReader(`{"username":"alice","password":"alicepass1","role":"user"}`))
+	if err != nil || resp.StatusCode != 201 {
+		t.Fatalf("create user alice failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	var createRes struct{ User auth.User `json:"user"` }
+	_ = json.NewDecoder(resp.Body).Decode(&createRes)
+	resp.Body.Close()
+	aliceID := createRes.User.ID
+
+	// 3. Alice logs in and tests strict isolation + 403 admin guards
+	resp, err = aliceClient.Post(appSrv.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"alice","password":"alicepass1"}`))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("alice login failed: %v %v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	// Alice cannot call admin endpoints or backups or global settings
+	for _, path := range []string{"/api/admin/users", "/api/backups"} {
+		r, _ := aliceClient.Get(appSrv.URL + path)
+		if r.StatusCode != 403 {
+			t.Fatalf("expected 403 for alice on %s, got %d", path, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+	reqGlobalSet, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(`{"settings":{"proxy_url":"http://1.2.3.4:8080"}}`))
+	reqGlobalSet.Header.Set("Content-Type", "application/json")
+	resp, _ = aliceClient.Do(reqGlobalSet)
+	if resp.StatusCode != 403 {
+		t.Fatalf("expected 403 for alice modifying global settings, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// IDOR: Alice cannot view, edit, or delete admin's feed or entry
+	resp, _ = aliceClient.Get(fmt.Sprintf("%s/api/entries/%d", appSrv.URL, adminEntryID))
+	if resp.StatusCode != 404 {
+		t.Fatalf("IDOR failure: alice read admin entry got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	reqDelAdminFeed, _ := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/api/feeds/%d", appSrv.URL, adminFeed.ID), nil)
+	resp, _ = aliceClient.Do(reqDelAdminFeed)
+	if resp.StatusCode != 404 {
+		t.Fatalf("IDOR failure: alice delete admin feed got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Alice subscribes her own feed and checks export isolation
+	resp, _ = aliceClient.Post(appSrv.URL+"/api/feeds", "application/json", strings.NewReader(fmt.Sprintf(`{"feed_url":"%s/alice.xml","title":"AliceFeed"}`, upstream.URL)))
+	if resp.StatusCode != 201 {
+		t.Fatalf("alice create feed failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp, _ = aliceClient.Get(appSrv.URL + "/api/opml/export")
+	opmlBytes := new(bytes.Buffer)
+	_, _ = opmlBytes.ReadFrom(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(opmlBytes.String(), "AdminFeed") || !strings.Contains(opmlBytes.String(), "AliceFeed") {
+		t.Fatalf("OPML isolation leak: %s", opmlBytes.String())
+	}
+
+	// 4. Admin disables alice -> alice's existing session becomes 401 and login becomes 403
+	reqDisable, _ := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, aliceID), strings.NewReader(`{"disabled":true}`))
+	reqDisable.Header.Set("Content-Type", "application/json")
+	resp, _ = adminClient.Do(reqDisable)
+	if resp.StatusCode != 200 {
+		t.Fatalf("admin disable alice failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp, _ = aliceClient.Get(appSrv.URL + "/api/entries")
+	if resp.StatusCode != 401 {
+		t.Fatalf("expected 401 for disabled alice cookie, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp, _ = aliceClient.Post(appSrv.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"alice","password":"alicepass1"}`))
+	if resp.StatusCode != 403 {
+		t.Fatalf("expected 403 for disabled alice login, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 5. Admin deletes alice -> cleans up alice's entries & FTS without harming admin
+	reqDelAlice, _ := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, aliceID), nil)
+	resp, _ = adminClient.Do(reqDelAlice)
+	if resp.StatusCode != 200 {
+		t.Fatalf("delete alice failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp, _ = adminClient.Get(appSrv.URL + "/api/entries")
+	var remaining struct{ Entries []db.Entry `json:"entries"` }
+	_ = json.NewDecoder(resp.Body).Decode(&remaining)
+	resp.Body.Close()
+	if len(remaining.Entries) != 1 || remaining.Entries[0].ID != adminEntryID {
+		t.Fatalf("expected admin entry untouched, got %+v", remaining.Entries)
+	}
+}
+
+func TestMultiUserSecurityBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	cfg := &config.Config{
+		DataDir:           dir,
+		AssetsDir:         filepath.Join(dir, "assets"),
+		BackupsDir:        filepath.Join(dir, "backups"),
+		ExportsDir:        filepath.Join(dir, "exports"),
+		AllowPrivateFeeds: true,
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	adminAssetRel := "ab/" + strings.Repeat("c", 64) + ".png"
+	_ = os.MkdirAll(filepath.Join(store.AssetsDir, "ab"), 0o755)
+	_ = os.WriteFile(filepath.Join(store.AssetsDir, adminAssetRel), []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}, 0o644)
+
+	var upstreamURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/admin.xml":
+			w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>AdminFeed</title><link>%s</link>
+<item><guid>a-1</guid><title>AdminSecretTitle</title><link>%s/a1</link><description>AdminSecretBody &lt;img src="/api/media/asset/%s"&gt;</description></item>
+</channel></rss>`, upstreamURL, upstreamURL, adminAssetRel)
+		case "/alice.xml":
+			w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>AliceFeed</title><link>%s</link>
+<item><guid>al-1</guid><title>AliceArticle</title><link>%s/al1</link><description>AliceSecretUniquePhrase</description></item>
+</channel></rss>`, upstreamURL, upstreamURL)
+		}
+	}))
+	defer upstream.Close()
+	upstreamURL = upstream.URL
+
+	authSvc := auth.NewService(store, false)
+	fetcherSvc := fetcher.NewService(store, "", true)
+	mediaSvc := media.NewService(store)
+	apiSrv := NewServer(cfg, store, authSvc, fetcherSvc, mediaSvc, webui.Handler())
+	defer apiSrv.Wait()
+
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	adminJar, _ := cookiejar.New(nil)
+	adminClient := &http.Client{Jar: adminJar}
+	aliceJar, _ := cookiejar.New(nil)
+	aliceClient := &http.Client{Jar: aliceJar}
+
+	// Setup admin
+	resp, err := adminClient.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"admin","password":"adminpass1"}`))
+	if err != nil || resp.StatusCode != 201 {
+		t.Fatalf("setup failed: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	// Admin sets proxy_url, creates folder, tag, feed, and marks entry read_later
+	reqSetProxy, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(`{"settings":{"proxy_url":"http://secret-proxy:1080","theme":"light"}}`))
+	reqSetProxy.Header.Set("Content-Type", "application/json")
+	resp, _ = adminClient.Do(reqSetProxy)
+	resp.Body.Close()
+
+	resp, _ = adminClient.Post(appSrv.URL+"/api/folders", "application/json", strings.NewReader(`{"name":"AdminFolder"}`))
+	var adminFolder db.Folder
+	_ = json.NewDecoder(resp.Body).Decode(&adminFolder)
+	resp.Body.Close()
+
+	resp, _ = adminClient.Post(appSrv.URL+"/api/tags", "application/json", strings.NewReader(`{"name":"AdminTag"}`))
+	var adminTag db.Tag
+	_ = json.NewDecoder(resp.Body).Decode(&adminTag)
+	resp.Body.Close()
+
+	resp, _ = adminClient.Post(appSrv.URL+"/api/feeds", "application/json", strings.NewReader(fmt.Sprintf(`{"feed_url":"%s/admin.xml","folder_id":%d}`, upstream.URL, adminFolder.ID)))
+	resp.Body.Close()
+
+	resp, _ = adminClient.Get(appSrv.URL + "/api/entries")
+	var adminEntRes struct{ Entries []db.Entry `json:"entries"` }
+	_ = json.NewDecoder(resp.Body).Decode(&adminEntRes)
+	resp.Body.Close()
+	adminEntryID := adminEntRes.Entries[0].ID
+
+	// Mark admin entry as read_later so it would export in ZIP for admin
+	reqRL, _ := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/entries/%d", appSrv.URL, adminEntryID), strings.NewReader(`{"is_read_later":true}`))
+	reqRL.Header.Set("Content-Type", "application/json")
+	resp, _ = adminClient.Do(reqRL)
+	resp.Body.Close()
+
+	// Check Cache-Control on /api/media/asset/... is private
+	resp, err = adminClient.Get(appSrv.URL + "/api/media/asset/" + adminAssetRel)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("get media asset failed: %v %v", resp, err)
+	}
+	if cc := resp.Header.Get("Cache-Control"); !strings.HasPrefix(cc, "private") {
+		t.Fatalf("expected private Cache-Control on asset, got %q", cc)
+	}
+	resp.Body.Close()
+
+	// Create alice and log in
+	resp, _ = adminClient.Post(appSrv.URL+"/api/admin/users", "application/json", strings.NewReader(`{"username":"alice","password":"alicepass1","role":"user"}`))
+	var aliceCreated struct{ User auth.User `json:"user"` }
+	_ = json.NewDecoder(resp.Body).Decode(&aliceCreated)
+	resp.Body.Close()
+	aliceID := aliceCreated.User.ID
+
+	resp, _ = aliceClient.Post(appSrv.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"alice","password":"alicepass1"}`))
+	resp.Body.Close()
+
+	resp, _ = aliceClient.Post(appSrv.URL+"/api/feeds", "application/json", strings.NewReader(fmt.Sprintf(`{"feed_url":"%s/alice.xml"}`, upstream.URL)))
+	resp.Body.Close()
+	resp, _ = aliceClient.Get(appSrv.URL + "/api/entries")
+	var aliceEntRes struct{ Entries []db.Entry `json:"entries"` }
+	_ = json.NewDecoder(resp.Body).Decode(&aliceEntRes)
+	resp.Body.Close()
+	aliceEntryID := aliceEntRes.Entries[0].ID
+
+	resp, _ = aliceClient.Post(appSrv.URL+"/api/tags", "application/json", strings.NewReader(`{"name":"AliceTag"}`))
+	var aliceTag db.Tag
+	_ = json.NewDecoder(resp.Body).Decode(&aliceTag)
+	resp.Body.Close()
+
+	// 1. Settings isolation: alice omits proxy_url and theme change doesn't touch admin
+	resp, _ = aliceClient.Get(appSrv.URL + "/api/settings")
+	var aliceSet struct{ Settings map[string]string `json:"settings"` }
+	_ = json.NewDecoder(resp.Body).Decode(&aliceSet)
+	resp.Body.Close()
+	if _, hasProxy := aliceSet.Settings["proxy_url"]; hasProxy {
+		t.Fatalf("global proxy_url leaked to non-admin settings")
+	}
+	reqAliceTheme, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(`{"settings":{"theme":"dark"}}`))
+	reqAliceTheme.Header.Set("Content-Type", "application/json")
+	resp, _ = aliceClient.Do(reqAliceTheme)
+	resp.Body.Close()
+
+	resp, _ = adminClient.Get(appSrv.URL + "/api/settings")
+	var adminSet struct{ Settings map[string]string `json:"settings"` }
+	_ = json.NewDecoder(resp.Body).Decode(&adminSet)
+	resp.Body.Close()
+	if adminSet.Settings["theme"] != "light" {
+		t.Fatalf("alice theme change overwrote admin theme: got %q", adminSet.Settings["theme"])
+	}
+
+	// 2. Non-admin 403 checks on backups and admin user routes
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/backups", ""},
+		{http.MethodDelete, "/api/backups/feedweir-20260101-000000.db", ""},
+		{http.MethodGet, "/api/backups/feedweir-20260101-000000.db/download", ""},
+		{http.MethodPost, "/api/admin/users", `{"username":"bob","password":"bobpass1","role":"user"}`},
+		{http.MethodPatch, "/api/admin/users/1", `{"disabled":true}`},
+		{http.MethodDelete, "/api/admin/users/1", ""},
+	} {
+		req, _ := http.NewRequest(tc.method, appSrv.URL+tc.path, strings.NewReader(tc.body))
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		r, err := aliceClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.StatusCode != 403 {
+			t.Fatalf("expected 403 for %s %s, got %d", tc.method, tc.path, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+
+	// 3. Cross-user write / batch / FTS5 search IDOR checks
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+		want   int
+	}{
+		{http.MethodPatch, fmt.Sprintf("/api/entries/%d", adminEntryID), `{"is_read":true}`, 404},
+		{http.MethodPost, fmt.Sprintf("/api/entries/%d/fulltext", adminEntryID), ``, 404},
+		{http.MethodPost, fmt.Sprintf("/api/entries/%d/archive-media", adminEntryID), ``, 404},
+		{http.MethodPost, "/api/entries/batch-tags", fmt.Sprintf(`{"entry_ids":[%d],"tag_id":%d}`, aliceEntryID, adminTag.ID), 404},
+		{http.MethodPatch, fmt.Sprintf("/api/folders/%d", adminFolder.ID), `{"name":"Hack"}`, 404},
+		{http.MethodDelete, fmt.Sprintf("/api/folders/%d", adminFolder.ID), ``, 404},
+		{http.MethodPatch, fmt.Sprintf("/api/tags/%d", adminTag.ID), `{"name":"Hack"}`, 404},
+		{http.MethodDelete, fmt.Sprintf("/api/tags/%d", adminTag.ID), ``, 404},
+		{http.MethodPost, "/api/feeds", fmt.Sprintf(`{"feed_url":"%s/alice.xml","folder_id":%d}`, upstream.URL, adminFolder.ID), 400},
+	} {
+		req, _ := http.NewRequest(tc.method, appSrv.URL+tc.path, strings.NewReader(tc.body))
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		r, err := aliceClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.StatusCode != tc.want {
+			t.Fatalf("IDOR %s %s: expected %d, got %d", tc.method, tc.path, tc.want, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+
+	// mark-read & batch-tags with admin entry ID must NOT mutate admin entry
+	resp, _ = aliceClient.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(fmt.Sprintf(`{"entry_ids":[%d]}`, adminEntryID)))
+	resp.Body.Close()
+	resp, _ = aliceClient.Post(appSrv.URL+"/api/entries/batch-tags", "application/json", strings.NewReader(fmt.Sprintf(`{"entry_ids":[%d],"tag_id":%d}`, adminEntryID, aliceTag.ID)))
+	resp.Body.Close()
+
+	resp, _ = adminClient.Get(fmt.Sprintf("%s/api/entries/%d", appSrv.URL, adminEntryID))
+	var checkAdminEntry db.Entry
+	_ = json.NewDecoder(resp.Body).Decode(&checkAdminEntry)
+	resp.Body.Close()
+	if checkAdminEntry.IsRead || len(checkAdminEntry.Tags) != 0 {
+		t.Fatalf("alice mutated admin entry via batch endpoints: %+v", checkAdminEntry)
+	}
+
+	// Cross-user FTS5 search must return 0
+	resp, _ = aliceClient.Get(appSrv.URL + "/api/entries?q=AdminSecretBody")
+	var searchRes struct{ Total int `json:"total"` }
+	_ = json.NewDecoder(resp.Body).Decode(&searchRes)
+	resp.Body.Close()
+	if searchRes.Total != 0 {
+		t.Fatalf("alice FTS search saw admin content: total=%d", searchRes.Total)
+	}
+
+	// 4. Cross-user /api/export/archive ZIP isolation
+	resp, _ = aliceClient.Get(appSrv.URL + "/api/export/archive")
+	var aliceZip bytes.Buffer
+	_, _ = aliceZip.ReadFrom(resp.Body)
+	resp.Body.Close()
+	zr, err := zip.NewReader(bytes.NewReader(aliceZip.Bytes()), int64(aliceZip.Len()))
+	if err != nil {
+		t.Fatalf("read alice zip: %v", err)
+	}
+	for _, f := range zr.File {
+		if strings.Contains(f.Name, adminAssetRel) {
+			t.Fatalf("admin asset %s leaked into alice archive", f.Name)
+		}
+		rc, _ := f.Open()
+		var content bytes.Buffer
+		_, _ = content.ReadFrom(rc)
+		rc.Close()
+		if strings.Contains(content.String(), "AdminSecretTitle") || strings.Contains(content.String(), "secret-proxy") {
+			t.Fatalf("admin content/proxy leaked into alice archive file %s", f.Name)
+		}
+	}
+
+	// 5. Deleting alice cleans alice's rows out of entries_fts
+	reqDelAlice, _ := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/api/admin/users/%d", appSrv.URL, aliceID), nil)
+	resp, _ = adminClient.Do(reqDelAlice)
+	if resp.StatusCode != 200 {
+		t.Fatalf("delete alice failed: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	var ftsCnt int
+	if err := store.DB.QueryRow(`SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'AliceSecretUniquePhrase'`).Scan(&ftsCnt); err != nil {
+		t.Fatal(err)
+	}
+	if ftsCnt != 0 {
+		t.Fatalf("expected alice entries_fts cleaned up on user delete, got %d", ftsCnt)
+	}
+}
+
+func TestFetchFulltextSmartErrorsAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	cfg := &config.Config{
+		DataDir:           dir,
+		AssetsDir:         filepath.Join(dir, "assets"),
+		BackupsDir:        filepath.Join(dir, "backups"),
+		ExportsDir:        filepath.Join(dir, "exports"),
+		AllowPrivateFeeds: true,
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var upstreamURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rss.xml":
+			w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>FTFeed</title><link>%s</link>
+<item><guid>g-sogou</guid><title>SogouItem</title><link>http://weixin.sogou.com/weixin?type=2&amp;query=test</link><description><![CDATA[<p>%s</p>]]></description></item>
+<item><guid>g-waf</guid><title>WAFItem</title><link>%s/waf</link><description>short summary</description></item>
+<item><guid>g-gallery</guid><title>GalleryItem</title><link>%s/gallery</link><description>cover</description></item>
+</channel></rss>`, upstreamURL, strings.Repeat("这是一段完整的订阅源正文内容用于测试。", 10), upstreamURL, upstreamURL)
+		case "/waf":
+			w.WriteHeader(521)
+		case "/gallery":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><body><article><img src="/pic.jpg" alt="gallery"></article></body></html>`))
+		}
+	}))
+	defer upstream.Close()
+	upstreamURL = upstream.URL
+
+	authSvc := auth.NewService(store, false)
+	fetcherSvc := fetcher.NewService(store, "", true)
+	mediaSvc := media.NewService(store)
+	apiSrv := NewServer(cfg, store, authSvc, fetcherSvc, mediaSvc, webui.Handler())
+	defer apiSrv.Wait()
+
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	resp, _ := client.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"admin","password":"adminpass1"}`))
+	resp.Body.Close()
+
+	resp, _ = client.Post(appSrv.URL+"/api/feeds", "application/json", strings.NewReader(fmt.Sprintf(`{"feed_url":"%s/rss.xml"}`, upstream.URL)))
+	resp.Body.Close()
+
+	resp, _ = client.Get(appSrv.URL + "/api/entries")
+	var list struct{ Entries []db.Entry `json:"entries"` }
+	_ = json.NewDecoder(resp.Body).Decode(&list)
+	resp.Body.Close()
+
+	byGUID := make(map[string]int64)
+	for _, e := range list.Entries {
+		byGUID[e.GUID] = e.ID
+	}
+
+	// 1. Sogou search URL with full RSS body -> 422 friendly Chinese message
+	resp, err = client.Post(fmt.Sprintf("%s/api/entries/%d/fulltext", appSrv.URL, byGUID["g-sogou"]), "application/json", nil)
+	if err != nil || resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for sogou search link, got %v err=%v", resp.StatusCode, err)
+	}
+	var errBody map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&errBody)
+	resp.Body.Close()
+	if !strings.Contains(errBody["error"], "搜狗搜索页") {
+		t.Fatalf("unexpected sogou error message: %q", errBody["error"])
+	}
+
+	// 2. HTTP 521 upstream -> 502 with Chinese explanation including HTTP 521
+	resp, err = client.Post(fmt.Sprintf("%s/api/entries/%d/fulltext", appSrv.URL, byGUID["g-waf"]), "application/json", nil)
+	if err != nil || resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 for waf 521, got %v err=%v", resp.StatusCode, err)
+	}
+	errBody = map[string]string{}
+	_ = json.NewDecoder(resp.Body).Decode(&errBody)
+	resp.Body.Close()
+	if !strings.Contains(errBody["error"], "HTTP 521") || !strings.Contains(errBody["error"], "反爬") {
+		t.Fatalf("unexpected 521 error message: %q", errBody["error"])
+	}
+
+	// 3. Image gallery <article><img src="/pic.jpg"></article> -> 200 & has_fulltext=true
+	resp, err = client.Post(fmt.Sprintf("%s/api/entries/%d/fulltext", appSrv.URL, byGUID["g-gallery"]), "application/json", nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for gallery fallback, got %v err=%v", resp.StatusCode, err)
+	}
+	var updated db.Entry
+	_ = json.NewDecoder(resp.Body).Decode(&updated)
+	resp.Body.Close()
+	if !updated.HasFulltext || !strings.Contains(updated.FulltextHTML, upstream.URL+"/pic.jpg") {
+		t.Fatalf("expected gallery fulltext saved with resolved image URL, got %+v", updated)
+	}
+}
+
+func TestDefaultReadingModeAPIAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	cfg := &config.Config{
+		DataDir:           dir,
+		AssetsDir:         filepath.Join(dir, "assets"),
+		BackupsDir:        filepath.Join(dir, "backups"),
+		ExportsDir:        filepath.Join(dir, "exports"),
+		AllowPrivateFeeds: true,
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var upstreamURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>ModeFeed</title><link>%s</link></channel></rss>`, upstreamURL)
+	}))
+	defer upstream.Close()
+	upstreamURL = upstream.URL
+
+	authSvc := auth.NewService(store, false)
+	fetcherSvc := fetcher.NewService(store, "", true)
+	mediaSvc := media.NewService(store)
+	apiSrv := NewServer(cfg, store, authSvc, fetcherSvc, mediaSvc, webui.Handler())
+	defer apiSrv.Wait()
+
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	adminJar, _ := cookiejar.New(nil)
+	adminClient := &http.Client{Jar: adminJar}
+	aliceJar, _ := cookiejar.New(nil)
+	aliceClient := &http.Client{Jar: aliceJar}
+
+	resp, _ := adminClient.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"admin","password":"adminpass1"}`))
+	resp.Body.Close()
+	resp, _ = adminClient.Post(appSrv.URL+"/api/admin/users", "application/json", strings.NewReader(`{"username":"alice","password":"alicepass1","role":"user"}`))
+	resp.Body.Close()
+	resp, _ = aliceClient.Post(appSrv.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"alice","password":"alicepass1"}`))
+	resp.Body.Close()
+
+	// Create feed -> default_view defaults to "global"
+	resp, err = adminClient.Post(appSrv.URL+"/api/feeds", "application/json", strings.NewReader(fmt.Sprintf(`{"feed_url":"%s/rss.xml"}`, upstream.URL)))
+	if err != nil || resp.StatusCode != 201 {
+		t.Fatalf("create feed failed: %v %v", resp.StatusCode, err)
+	}
+	var feed db.Feed
+	_ = json.NewDecoder(resp.Body).Decode(&feed)
+	resp.Body.Close()
+	if feed.DefaultView != "global" {
+		t.Fatalf("expected default default_view='global', got %q", feed.DefaultView)
+	}
+
+	// Update feed default_view across valid options, and reject invalid with 400
+	for _, valid := range []string{"fulltext", "embed", "feed", "global"} {
+		req, _ := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/feeds/%d", appSrv.URL, feed.ID), strings.NewReader(fmt.Sprintf(`{"default_view":%q}`, valid)))
+		req.Header.Set("Content-Type", "application/json")
+		r, _ := adminClient.Do(req)
+		if r.StatusCode != 200 {
+			t.Fatalf("expected 200 for default_view=%s, got %d", valid, r.StatusCode)
+		}
+		var updated db.Feed
+		_ = json.NewDecoder(r.Body).Decode(&updated)
+		r.Body.Close()
+		if updated.DefaultView != valid {
+			t.Fatalf("expected updated default_view=%q, got %q", valid, updated.DefaultView)
+		}
+	}
+
+	reqBadFeed, _ := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/feeds/%d", appSrv.URL, feed.ID), strings.NewReader(`{"default_view":"bogus"}`))
+	reqBadFeed.Header.Set("Content-Type", "application/json")
+	resp, _ = adminClient.Do(reqBadFeed)
+	if resp.StatusCode != 400 {
+		t.Fatalf("expected 400 for invalid feed default_view, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Update user default_read_mode: invalid -> 400, valid -> persisted per user
+	reqBadMode, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(`{"settings":{"default_read_mode":"bogus"}}`))
+	reqBadMode.Header.Set("Content-Type", "application/json")
+	resp, _ = aliceClient.Do(reqBadMode)
+	if resp.StatusCode != 400 {
+		t.Fatalf("expected 400 for invalid default_read_mode, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	reqAliceMode, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(`{"settings":{"default_read_mode":"fulltext"}}`))
+	reqAliceMode.Header.Set("Content-Type", "application/json")
+	resp, _ = aliceClient.Do(reqAliceMode)
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200 updating alice default_read_mode, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp, _ = adminClient.Get(appSrv.URL + "/api/settings")
+	var adminSet struct{ Settings map[string]string `json:"settings"` }
+	_ = json.NewDecoder(resp.Body).Decode(&adminSet)
+	resp.Body.Close()
+	if adminSet.Settings["default_read_mode"] != "feed" {
+		t.Fatalf("expected admin default_read_mode still 'feed', got %q", adminSet.Settings["default_read_mode"])
+	}
+
+	// Pinning second feed puts it before alphabetically earlier feed in GET /api/feeds
+	resp2, _ := adminClient.Post(appSrv.URL+"/api/feeds", "application/json", strings.NewReader(fmt.Sprintf(`{"feed_url":"%s/z.xml","title":"ZetaFeed"}`, upstream.URL)))
+	var feed2 db.Feed
+	_ = json.NewDecoder(resp2.Body).Decode(&feed2)
+	resp2.Body.Close()
+
+	reqPin, _ := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/feeds/%d", appSrv.URL, feed2.ID), strings.NewReader(`{"is_pinned":true}`))
+	reqPin.Header.Set("Content-Type", "application/json")
+	respPin, _ := adminClient.Do(reqPin)
+	if respPin.StatusCode != 200 {
+		t.Fatalf("expected 200 pinning feed, got %d", respPin.StatusCode)
+	}
+	var pinnedFeed db.Feed
+	_ = json.NewDecoder(respPin.Body).Decode(&pinnedFeed)
+	respPin.Body.Close()
+	if !pinnedFeed.IsPinned {
+		t.Fatalf("expected IsPinned=true after PATCH")
+	}
+
+	respList, _ := adminClient.Get(appSrv.URL + "/api/feeds")
+	var listRes struct{ Feeds []db.Feed `json:"feeds"` }
+	_ = json.NewDecoder(respList.Body).Decode(&listRes)
+	respList.Body.Close()
+	if len(listRes.Feeds) < 2 || listRes.Feeds[0].ID != feed2.ID {
+		t.Fatalf("expected pinned ZetaFeed sorted first, got %+v", listRes.Feeds)
+	}
+
+	// Invalid line_height returns 400
+	reqBadLH, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(`{"settings":{"line_height":"9.5"}}`))
+	reqBadLH.Header.Set("Content-Type", "application/json")
+	respBadLH, _ := adminClient.Do(reqBadLH)
+	if respBadLH.StatusCode != 400 {
+		t.Fatalf("expected 400 for invalid line_height, got %d", respBadLH.StatusCode)
+	}
+	respBadLH.Body.Close()
+
+	// Retention min 3 days check & manual archive pinning + maintenance prune endpoint
+	for _, bad := range []string{`{"settings":{"retention_days":"2"}}`, `{"settings":{"unread_retention_days":"1"}}`} {
+		req, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(bad))
+		req.Header.Set("Content-Type", "application/json")
+		r, _ := adminClient.Do(req)
+		if r.StatusCode != 400 {
+			t.Fatalf("expected 400 for %s, got %d", bad, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+
+	reqRetOK, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(`{"settings":{"retention_days":"3","unread_retention_days":"3"}}`))
+	reqRetOK.Header.Set("Content-Type", "application/json")
+	respRetOK, _ := adminClient.Do(reqRetOK)
+	if respRetOK.StatusCode != 200 {
+		t.Fatalf("expected 200 for retention=3, got %d", respRetOK.StatusCode)
+	}
+	respRetOK.Body.Close()
+
+	oldPublished := time.Now().UTC().AddDate(0, 0, -10)
+	relAsset := "dd/" + strings.Repeat("d", 64) + ".png"
+	_ = os.MkdirAll(filepath.Join(cfg.AssetsDir, "dd"), 0o755)
+	_ = os.WriteFile(filepath.Join(cfg.AssetsDir, relAsset), []byte("old-png"), 0o644)
+
+	resExp, _ := store.DB.Exec(`
+		INSERT INTO entries(user_id, feed_id, guid, title, content_html, is_read, is_media_archived, published_at)
+		VALUES (1, ?, 'exp-api', 'OldAPI', ?, 0, 1, ?)
+	`, feed.ID, `<img src="/api/media/asset/`+relAsset+`">`, oldPublished)
+	_, _ = resExp.LastInsertId()
+
+	resKeep, _ := store.DB.Exec(`
+		INSERT INTO entries(user_id, feed_id, guid, title, content_html, is_read, published_at)
+		VALUES (1, ?, 'keep-api', 'PinnedAPI', '<p>hi</p>', 1, ?)
+	`, feed.ID, oldPublished)
+	keepID, _ := resKeep.LastInsertId()
+
+	// POST /api/entries/{id}/archive-media pins entry against pruning
+	respPinMedia, err := adminClient.Post(fmt.Sprintf("%s/api/entries/%d/archive-media", appSrv.URL, keepID), "application/json", nil)
+	if err != nil || respPinMedia.StatusCode != 200 {
+		t.Fatalf("expected 200 on manual archive-media, got %v %v", respPinMedia, err)
+	}
+	var archOut struct {
+		Entry db.Entry `json:"entry"`
+	}
+	_ = json.NewDecoder(respPinMedia.Body).Decode(&archOut)
+	respPinMedia.Body.Close()
+	if !archOut.Entry.IsMediaPinned {
+		t.Fatalf("expected is_media_pinned=true after manual archive-media, got %+v", archOut.Entry)
+	}
+
+	// Non-admin cannot run maintenance prune
+	respAlicePrune, _ := aliceClient.Post(appSrv.URL+"/api/maintenance/prune", "application/json", nil)
+	if respAlicePrune.StatusCode != 403 {
+		t.Fatalf("expected 403 for non-admin prune, got %d", respAlicePrune.StatusCode)
+	}
+	respAlicePrune.Body.Close()
+
+	// Admin runs prune -> deletes exp-api + relAsset, keeps keep-api
+	respPrune, err := adminClient.Post(appSrv.URL+"/api/maintenance/prune", "application/json", nil)
+	if err != nil || respPrune.StatusCode != 200 {
+		t.Fatalf("expected 200 on admin prune, got %v %v", respPrune, err)
+	}
+	var pruneOut struct {
+		PrunedEntries int64 `json:"pruned_entries"`
+		RemovedAssets int   `json:"removed_assets"`
+	}
+	_ = json.NewDecoder(respPrune.Body).Decode(&pruneOut)
+	respPrune.Body.Close()
+	if pruneOut.PrunedEntries != 1 || pruneOut.RemovedAssets != 1 {
+		t.Fatalf("expected 1 pruned entry and 1 removed asset, got %+v", pruneOut)
+	}
+	if _, statErr := os.Stat(filepath.Join(cfg.AssetsDir, relAsset)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected expired asset file removed, got err=%v", statErr)
+	}
+
+	// Custom selector validation, header injection rejection, Cookie masking + export redaction, & renderer fallback
+	for _, badBody := range []string{
+		`{"scraper_selector":"div[unclosed"}`,
+		`{"user_agent":"BadUA\r\nX-Injected: 1"}`,
+		`{"request_cookie":"sid=1\nbad"}`,
+	} {
+		req, _ := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/feeds/%d", appSrv.URL, feed.ID), strings.NewReader(badBody))
+		req.Header.Set("Content-Type", "application/json")
+		r, _ := adminClient.Do(req)
+		if r.StatusCode != 400 {
+			t.Fatalf("expected 400 for %s, got %d", badBody, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+
+	reqRule, _ := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/feeds/%d", appSrv.URL, feed.ID), strings.NewReader(`{
+		"scraper_selector": "div.only-main",
+		"user_agent": "FeedWeirCustom/2.0",
+		"request_cookie": "super_secret_cookie=xyz123"
+	}`))
+	reqRule.Header.Set("Content-Type", "application/json")
+	respRule, _ := adminClient.Do(reqRule)
+	if respRule.StatusCode != 200 {
+		t.Fatalf("expected 200 saving valid feed rules, got %d", respRule.StatusCode)
+	}
+	var rawRuleBuf bytes.Buffer
+	_, _ = rawRuleBuf.ReadFrom(respRule.Body)
+	respRule.Body.Close()
+	if strings.Contains(rawRuleBuf.String(), "super_secret_cookie") {
+		t.Fatalf("API JSON response leaked plaintext cookie: %s", rawRuleBuf.String())
+	}
+	var ruleFeed db.Feed
+	_ = json.Unmarshal(rawRuleBuf.Bytes(), &ruleFeed)
+	if !ruleFeed.HasCookie || ruleFeed.ScraperSelector != "div.only-main" || ruleFeed.UserAgent != "FeedWeirCustom/2.0" {
+		t.Fatalf("expected has_cookie=true & selector/UA returned, got %+v", ruleFeed)
+	}
+
+	// Verify export ZIP never leaks request_cookie
+	respZip, _ := adminClient.Get(appSrv.URL + "/api/export/archive")
+	var zipBuf bytes.Buffer
+	_, _ = zipBuf.ReadFrom(respZip.Body)
+	respZip.Body.Close()
+	zr, _ := zip.NewReader(bytes.NewReader(zipBuf.Bytes()), int64(zipBuf.Len()))
+	for _, f := range zr.File {
+		if f.Name == "metadata.json" {
+			rc, _ := f.Open()
+			var metaBuf bytes.Buffer
+			_, _ = metaBuf.ReadFrom(rc)
+			rc.Close()
+			if strings.Contains(metaBuf.String(), "super_secret_cookie") {
+				t.Fatalf("export metadata.json leaked plaintext request_cookie")
+			}
+		}
+	}
+
+	// Renderer fallback for JS-only fulltext entry
+	rendererSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer rtok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"html":"<html><head><title>Rendered</title></head><body><div class=\"only-main\"><p>Rendered body text extracted via Firecrawl fallback service.</p></div></body></html>"}}`))
+	}))
+	defer rendererSrv.Close()
+	_ = store.UpdateSettingsForUser(t.Context(), 1, true, map[string]string{
+		"renderer_url":   rendererSrv.URL,
+		"renderer_token": "rtok",
+	})
+	jsOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer jsOrigin.Close()
+	resJSEntry, _ := store.DB.Exec(`
+		INSERT INTO entries(user_id, feed_id, guid, title, url, published_at)
+		VALUES (1, ?, 'js-1', 'JSPage', ?, ?)
+	`, feed.ID, jsOrigin.URL+"/article", time.Now().UTC())
+	jsID, _ := resJSEntry.LastInsertId()
+	respFT, err := adminClient.Post(fmt.Sprintf("%s/api/entries/%d/fulltext", appSrv.URL, jsID), "application/json", nil)
+	if err != nil || respFT.StatusCode != 200 {
+		t.Fatalf("expected 200 from renderer fulltext fallback, got %v %v", respFT, err)
+	}
+	var jsUpdated db.Entry
+	_ = json.NewDecoder(respFT.Body).Decode(&jsUpdated)
+	respFT.Body.Close()
+	if !jsUpdated.HasFulltext || !strings.Contains(jsUpdated.FulltextHTML, "Rendered body text extracted via Firecrawl fallback service") {
+		t.Fatalf("expected rendered selector content saved, got %+v", jsUpdated)
+	}
+
+	// Clear cookie flag clears stored cookie
+	reqClearCookie, _ := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/feeds/%d", appSrv.URL, feed.ID), strings.NewReader(`{"clear_cookie":true}`))
+	reqClearCookie.Header.Set("Content-Type", "application/json")
+	respClear, _ := adminClient.Do(reqClearCookie)
+	var clearedFeed db.Feed
+	_ = json.NewDecoder(respClear.Body).Decode(&clearedFeed)
+	respClear.Body.Close()
+	if clearedFeed.HasCookie {
+		t.Fatalf("expected has_cookie=false after clear_cookie=true")
+	}
+}

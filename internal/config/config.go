@@ -1,0 +1,99 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// Config holds runtime configuration loaded from environment variables.
+type Config struct {
+	Addr              string
+	DataDir           string
+	AssetsDir         string
+	BackupsDir        string
+	ExportsDir        string
+	SQLiteCacheMB     int
+	SQLiteMmapMB      int
+	ProxyURL          string
+	RendererURL       string
+	RendererToken     string
+	SecureCookie      bool
+	AllowPrivateFeeds bool
+}
+
+func resolveDirEnv(envKey, fallback string) (string, error) {
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		raw = fallback
+	}
+	return filepath.Abs(raw)
+}
+
+func parseIntEnvClamped(envKey string, def, minVal, maxVal int) int {
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return def
+	}
+	if n < minVal {
+		return minVal
+	}
+	if n > maxVal {
+		return maxVal
+	}
+	return n
+}
+
+// Load reads environment variables and ensures required data directories exist.
+func Load() (*Config, error) {
+	addr := strings.TrimSpace(os.Getenv("FEEDWEIR_ADDR"))
+	if addr == "" {
+		addr = ":8080"
+	}
+	absDataDir, err := resolveDirEnv("FEEDWEIR_DATA_DIR", "./data")
+	if err != nil {
+		return nil, err
+	}
+	assetsDir, err := resolveDirEnv("FEEDWEIR_ASSETS_DIR", filepath.Join(absDataDir, "assets"))
+	if err != nil {
+		return nil, err
+	}
+	backupsDir, err := resolveDirEnv("FEEDWEIR_BACKUPS_DIR", filepath.Join(absDataDir, "backups"))
+	if err != nil {
+		return nil, err
+	}
+	exportsDir, err := resolveDirEnv("FEEDWEIR_EXPORTS_DIR", filepath.Join(absDataDir, "exports"))
+	if err != nil {
+		return nil, err
+	}
+
+	secureCookie := strings.EqualFold(strings.TrimSpace(os.Getenv("FEEDWEIR_SECURE_COOKIE")), "true")
+	allowPrivate := strings.EqualFold(strings.TrimSpace(os.Getenv("FEEDWEIR_ALLOW_PRIVATE_FEEDS")), "true")
+
+	cfg := &Config{
+		Addr:              addr,
+		DataDir:           absDataDir,
+		AssetsDir:         assetsDir,
+		BackupsDir:        backupsDir,
+		ExportsDir:        exportsDir,
+		SQLiteCacheMB:     parseIntEnvClamped("FEEDWEIR_SQLITE_CACHE_MB", 64, 2, 2048),
+		SQLiteMmapMB:      parseIntEnvClamped("FEEDWEIR_SQLITE_MMAP_MB", 0, 0, 4096),
+		ProxyURL:          strings.TrimSpace(os.Getenv("FEEDWEIR_PROXY_URL")),
+		RendererURL:       strings.TrimSpace(os.Getenv("FEEDWEIR_RENDERER_URL")),
+		RendererToken:     strings.TrimSpace(os.Getenv("FEEDWEIR_RENDERER_TOKEN")),
+		SecureCookie:      secureCookie,
+		AllowPrivateFeeds: allowPrivate,
+	}
+
+	for _, dir := range []string{cfg.DataDir, cfg.AssetsDir, cfg.BackupsDir, cfg.ExportsDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	return cfg, nil
+}
