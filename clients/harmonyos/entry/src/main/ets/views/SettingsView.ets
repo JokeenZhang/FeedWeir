@@ -1,0 +1,535 @@
+import { CircleIconButton, IconButtonMetrics } from '../components/CircleIconButton';
+import { HeaderGradientBlurOverlay } from '../components/HeaderGradientBlurOverlay';
+import { PageHeader } from '../components/PageHeader';
+import { ReaderTheme, ServerProfile, TokenSession } from '../model/Types';
+import { AppController } from '../state/AppController';
+
+@ComponentV2
+export struct SettingsView {
+  @Param @Require controller: AppController;
+  @Param showBack: boolean = true;
+  @Param bottomDockPadding: number = 0;
+  @Param useNativeTitleBar: boolean = false;
+  @Param nativeHeaderHeightVp: number = 0;
+  @Param externalScroller: Scroller | undefined = undefined;
+  @Event onClose: () => void = () => {};
+
+  @Local private tokens: TokenSession[] = [];
+  @Local private loadingTokens: boolean = false;
+  @Local private scrolledDown: boolean = false;
+  @Local private serverSheetOpen: boolean = false;
+  private readonly scroller: Scroller = new Scroller();
+
+  private activeScroller(): Scroller {
+    return this.externalScroller ?? this.scroller;
+  }
+
+  aboutToAppear(): void {
+    void this.loadTokens();
+  }
+
+  private headerHeight(): number {
+    if (this.useNativeTitleBar) {
+      return this.nativeHeaderHeightVp > 0 ? this.nativeHeaderHeightVp : this.controller.topAvoidVp + 56;
+    }
+    return this.controller.topAvoidVp + 62;
+  }
+
+  private async loadTokens(): Promise<void> {
+    this.loadingTokens = true;
+    try {
+      this.tokens = await this.controller.listTokens();
+    } catch {
+      this.tokens = [];
+    } finally {
+      this.loadingTokens = false;
+    }
+  }
+
+  private async handleRevokeToken(id: number): Promise<void> {
+    try {
+      await this.controller.revokeToken(id);
+      this.tokens = this.tokens.filter((t) => t.id !== id);
+      this.controller.showToast('已吊销该设备令牌');
+    } catch (err) {
+      this.controller.showToast((err as Error).message || '吊销失败');
+    }
+  }
+
+  private confirmLogout(): void {
+    this.getUIContext().showAlertDialog({
+      title: '确认退出登录？',
+      message: '退出后将清除本机登录令牌并回到服务器连接页面，本地已同步的文章副本不会破坏服务端数据。',
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: '取消',
+        action: () => {}
+      },
+      secondaryButton: {
+        value: '退出登录',
+        fontColor: $r('app.color.danger_text'),
+        action: () => {
+          void this.controller.logout();
+        }
+      }
+    });
+  }
+
+  private confirmClearCache(): void {
+    this.getUIContext().showAlertDialog({
+      title: '清理本地图片缓存？',
+      message: `将释放约 ${this.formatBytes(this.controller.cacheSizeBytes)} 缓存空间，文章图片在联网查看时会自动重新拉取。`,
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: '取消',
+        action: () => {}
+      },
+      secondaryButton: {
+        value: '确认清理',
+        fontColor: $r('app.color.danger_text'),
+        action: () => {
+          this.controller.clearMediaCache();
+        }
+      }
+    });
+  }
+
+  private formatBytes(bytes: number): string {
+    if (bytes < 1024) {
+      return `${bytes} B`;
+    }
+    if (bytes < 1024 * 1024) {
+      return `${(bytes / 1024).toFixed(1)} KB`;
+    }
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  @Builder
+  private serverSwitcherSheetBuilder() {
+    Column({ space: 12 }) {
+      PageHeader({
+        title: '切换服务器配置',
+        subtitle: `共 ${this.controller.profiles.length} 个已保存节点`,
+        titleSize: 18
+      })
+
+      ForEach(this.controller.profiles, (prof: ServerProfile) => {
+        Row({ space: 10 }) {
+          Column({ space: 2 }) {
+            Text(prof.name || prof.localUrl || prof.remoteUrl)
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_main'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(prof.activeUrl || prof.localUrl || prof.remoteUrl)
+              .fontSize(11)
+              .fontColor($r('app.color.text_muted'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Button(prof.id === this.controller.activeProfileId ? '当前' : '切换')
+            .type(ButtonType.Normal)
+            .fontSize(12)
+            .height(40)
+            .constraintSize({ minWidth: 58 })
+            .padding({ left: 12, right: 12 })
+            .borderRadius(10)
+            .backgroundColor(
+              prof.id === this.controller.activeProfileId
+                ? $r('app.color.accent_soft_bg')
+                : $r('app.color.accent_primary')
+            )
+            .fontColor(
+              prof.id === this.controller.activeProfileId
+                ? $r('app.color.accent_soft_text')
+                : $r('app.color.on_accent_text')
+            )
+            .enabled(prof.id !== this.controller.activeProfileId)
+            .stateStyles({
+              pressed: { .opacity(0.75) },
+              disabled: { .opacity(0.65) },
+              normal: { .opacity(1) }
+            })
+            .onClick(() => {
+              this.serverSheetOpen = false;
+              if (this.showBack) {
+                this.onClose();
+              }
+              void this.controller.connectProfile(prof.id);
+            })
+        }
+        .width('100%')
+        .padding(12)
+        .borderRadius(12)
+        .backgroundColor($r('app.color.surface_background'))
+        .border({ width: 0.5, color: $r('app.color.card_border') })
+      }, (prof: ServerProfile) => prof.id)
+    }
+    .width('100%')
+    .padding({ left: 20, right: 20, top: 12, bottom: this.controller.bottomAvoidVp + 24 })
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Top }) {
+      Scroll(this.activeScroller()) {
+        Column({ space: 14 }) {
+          // Spacer under floating HDS header
+          Column()
+            .width('100%')
+            .height(this.headerHeight())
+
+          // Account & Server Card
+          Column({ space: 12 }) {
+            Text('当前账号与服务器')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_main'))
+              .width('100%')
+
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text(`${this.controller.user?.username ?? '-'}`)
+                  .fontSize(15)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_main'))
+                Text(
+                  `${this.controller.user?.role === 'admin' ? '管理员' : '成员'} · ${this.controller.connectedUrl || '离线模式'}`
+                )
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_muted'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Button('退出登录')
+                .type(ButtonType.Normal)
+                .fontSize(12)
+                .height(40)
+                .padding({ left: 12, right: 12 })
+                .borderRadius(10)
+                .backgroundColor($r('app.color.danger_soft_bg'))
+                .fontColor($r('app.color.danger_text'))
+                .stateStyles({
+                  pressed: { .opacity(0.75) },
+                  normal: { .opacity(1) }
+                })
+                .onClick(() => {
+                  this.confirmLogout();
+                })
+            }
+            .width('100%')
+
+            if (this.controller.profiles.length > 0) {
+              Button(`切换服务器节点（${this.controller.profiles.length} 个配置）`)
+                .type(ButtonType.Normal)
+                .width('100%')
+                .height(40)
+                .fontSize(13)
+                .borderRadius(10)
+                .backgroundColor($r('app.color.surface_subtle'))
+                .fontColor($r('app.color.text_secondary'))
+                .stateStyles({
+                  pressed: { .opacity(0.75) },
+                  normal: { .opacity(1) }
+                })
+                .onClick(() => {
+                  this.serverSheetOpen = true;
+                })
+            }
+          }
+          .padding(16)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.surface_background'))
+          .border({ width: 0.5, color: $r('app.color.card_border') })
+
+          // Sync & Media Cache Card
+          Column({ space: 12 }) {
+            Text('离线同步与磁盘缓存')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_main'))
+              .width('100%')
+
+            Row({ space: 10 }) {
+              Button(this.controller.syncing ? '同步中...' : '增量同步')
+                .type(ButtonType.Normal)
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .borderRadius(10)
+                .backgroundColor($r('app.color.accent_primary'))
+                .fontColor($r('app.color.on_accent_text'))
+                .enabled(!this.controller.syncing)
+                .stateStyles({
+                  pressed: { .opacity(0.75) },
+                  disabled: { .opacity(0.45) },
+                  normal: { .opacity(1) }
+                })
+                .onClick(() => {
+                  void this.controller.syncNow(false);
+                })
+
+              Button('全量重建缓存')
+                .type(ButtonType.Normal)
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .borderRadius(10)
+                .backgroundColor($r('app.color.surface_subtle'))
+                .fontColor($r('app.color.text_secondary'))
+                .enabled(!this.controller.syncing)
+                .stateStyles({
+                  pressed: { .opacity(0.75) },
+                  disabled: { .opacity(0.45) },
+                  normal: { .opacity(1) }
+                })
+                .onClick(() => {
+                  void this.controller.syncNow(true);
+                })
+            }
+            .width('100%')
+
+            Row() {
+              Text(`本地图片缓存：${this.formatBytes(this.controller.cacheSizeBytes)}`)
+                .fontSize(13)
+                .fontColor($r('app.color.text_secondary'))
+              Blank()
+              Button('清理缓存')
+                .type(ButtonType.Normal)
+                .fontSize(12)
+                .height(40)
+                .padding({ left: 12, right: 12 })
+                .borderRadius(10)
+                .backgroundColor($r('app.color.surface_subtle'))
+                .fontColor($r('app.color.text_secondary'))
+                .stateStyles({
+                  pressed: { .opacity(0.75) },
+                  normal: { .opacity(1) }
+                })
+                .onClick(() => {
+                  this.confirmClearCache();
+                })
+            }
+            .width('100%')
+          }
+          .padding(16)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.surface_background'))
+          .border({ width: 0.5, color: $r('app.color.card_border') })
+
+          // Reading Typography Card
+          Column({ space: 12 }) {
+            Text('默认阅读排版')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_main'))
+              .width('100%')
+
+            Row({ space: 8 }) {
+              ForEach(['auto', 'light', 'sepia', 'dark'] as ReaderTheme[], (theme: ReaderTheme) => {
+                Button(theme === 'auto' ? '跟随系统' : theme === 'light' ? '纯白' : theme === 'sepia' ? '羊皮纸' : '夜间')
+                  .type(ButtonType.Normal)
+                  .layoutWeight(1)
+                  .height(40)
+                  .padding({ left: 4, right: 4 })
+                  .fontSize(12)
+                  .borderRadius(10)
+                  .backgroundColor(
+                    this.controller.readerTheme === theme
+                      ? $r('app.color.accent_primary')
+                      : $r('app.color.surface_subtle')
+                  )
+                  .fontColor(
+                    this.controller.readerTheme === theme
+                      ? $r('app.color.on_accent_text')
+                      : $r('app.color.text_secondary')
+                  )
+                  .stateStyles({
+                    pressed: { .opacity(0.75) },
+                    normal: { .opacity(1) }
+                  })
+                  .onClick(() => {
+                    this.controller.readerTheme = theme;
+                  })
+              }, (theme: ReaderTheme) => theme)
+            }
+            .width('100%')
+
+            Row({ space: 10 }) {
+              Text(`字号 ${this.controller.fontSize}px`)
+                .fontSize(13)
+                .fontColor($r('app.color.text_secondary'))
+                .width(84)
+              Slider({ value: this.controller.fontSize, min: 14, max: 24, step: 1 })
+                .layoutWeight(1)
+                .trackColor($r('app.color.surface_subtle'))
+                .selectedColor($r('app.color.accent_primary'))
+                .blockColor($r('app.color.accent_primary'))
+                .onChange((v: number) => {
+                  this.controller.fontSize = Math.round(v);
+                })
+            }
+            .width('100%')
+
+            Row({ space: 10 }) {
+              Text(`行距 ${this.controller.lineHeight.toFixed(2)}`)
+                .fontSize(13)
+                .fontColor($r('app.color.text_secondary'))
+                .width(84)
+              Slider({ value: this.controller.lineHeight * 100, min: 140, max: 210, step: 5 })
+                .layoutWeight(1)
+                .trackColor($r('app.color.surface_subtle'))
+                .selectedColor($r('app.color.accent_primary'))
+                .blockColor($r('app.color.accent_primary'))
+                .onChange((v: number) => {
+                  this.controller.lineHeight = Math.round(v) / 100;
+                })
+            }
+            .width('100%')
+          }
+          .padding(16)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.surface_background'))
+          .border({ width: 0.5, color: $r('app.color.card_border') })
+
+          // Active Client Sessions / Tokens
+          Column({ space: 10 }) {
+            Row() {
+              Text('已登录设备令牌')
+                .fontSize(15)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.text_main'))
+              Blank()
+              CircleIconButton({
+                symbol: $r('sys.symbol.arrow_clockwise'),
+                iconSize: IconButtonMetrics.INLINE_GLYPH_SIZE,
+                bgColor: $r('app.color.surface_subtle'),
+                iconColor: $r('app.color.text_secondary'),
+                enabledBtn: !this.loadingTokens,
+                label: '刷新令牌列表',
+                onTap: () => {
+                  void this.loadTokens();
+                }
+              })
+            }
+            .width('100%')
+
+            ForEach(this.tokens, (tok: TokenSession) => {
+              Row({ space: 8 }) {
+                Column({ space: 2 }) {
+                  Text(`${tok.client_name || tok.client_type}${tok.is_current ? ' (本机)' : ''}`)
+                    .fontSize(13)
+                    .fontWeight(tok.is_current ? FontWeight.Bold : FontWeight.Normal)
+                    .fontColor($r('app.color.text_main'))
+                  Text(`类型: ${tok.client_type} · 创建: ${tok.created_at.substring(0, 10)}`)
+                    .fontSize(11)
+                    .fontColor($r('app.color.text_muted'))
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+
+                if (!tok.is_current) {
+                  Button('吊销')
+                    .type(ButtonType.Normal)
+                    .fontSize(12)
+                    .height(40)
+                    .constraintSize({ minWidth: 54 })
+                    .padding({ left: 10, right: 10 })
+                    .borderRadius(10)
+                    .backgroundColor($r('app.color.danger_soft_bg'))
+                    .fontColor($r('app.color.danger_text'))
+                    .stateStyles({
+                      pressed: { .opacity(0.75) },
+                      normal: { .opacity(1) }
+                    })
+                    .onClick(() => {
+                      void this.handleRevokeToken(tok.id);
+                    })
+                }
+              }
+              .width('100%')
+              .padding({ top: 4, bottom: 4 })
+            }, (tok: TokenSession) => `tok_${tok.id}`)
+          }
+          .padding(16)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.surface_background'))
+          .border({ width: 0.5, color: $r('app.color.card_border') })
+
+          Column()
+            .width('100%')
+            .height(this.bottomDockPadding > 0 ? this.bottomDockPadding : this.controller.bottomAvoidVp + 24)
+        }
+        .padding({
+          left: Math.max(14, this.controller.leftCutoutVp),
+          right: Math.max(14, this.controller.rightCutoutVp)
+        })
+        .width('100%')
+        .constraintSize({ maxWidth: 680 })
+      }
+      .width('100%')
+      .height('100%')
+      .scrollBar(BarState.Off)
+      .backgroundColor($r('app.color.page_background'))
+      .onDidScroll(() => {
+        const y = this.activeScroller().currentOffset()?.yOffset ?? 0;
+        const next = Number.isFinite(y) && y > 8;
+        if (next !== this.scrolledDown) {
+          this.scrolledDown = next;
+        }
+      })
+
+      HeaderGradientBlurOverlay({
+        headerHeight: this.headerHeight(),
+        active: this.scrolledDown,
+        suppressed: false
+      })
+
+      if (!this.useNativeTitleBar) {
+        Column() {
+          PageHeader({
+            title: '设置',
+            subtitle: '账号、同步与阅读偏好',
+            titleSize: 20,
+            showBack: this.showBack,
+            onBack: () => {
+              this.onClose();
+            },
+            hasTrailing: false
+          })
+        }
+        .width('100%')
+        .padding({
+          left: Math.max(14, this.controller.leftCutoutVp),
+          right: Math.max(14, this.controller.rightCutoutVp),
+          top: this.controller.topAvoidVp + 6,
+          bottom: 6
+        })
+      }
+
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet(this.serverSheetOpen, this.serverSwitcherSheetBuilder(), {
+          detents: [SheetSize.FIT_CONTENT],
+          dragBar: true,
+          showClose: true,
+          backgroundColor: $r('app.color.page_background'),
+          onDisappear: () => {
+            this.serverSheetOpen = false;
+          }
+        })
+    }
+    .width('100%')
+    .height('100%')
+  }
+}

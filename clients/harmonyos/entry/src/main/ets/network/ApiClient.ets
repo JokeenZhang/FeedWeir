@@ -1,0 +1,214 @@
+import { http } from '@kit.NetworkKit';
+import {
+  AuthStatusResponse,
+  BootstrapResponse,
+  Entry,
+  ErrorResponse,
+  Feed,
+  LoginResponse,
+  MediaSignResponse,
+  OkResponse,
+  SyncChangesResponse,
+  SyncMutationsRequest,
+  SyncMutationsResponse,
+  TokenListResponse
+} from '../model/Types';
+import { normalizeServerUrl } from './ServerProbe';
+
+interface LoginPayload {
+  username: string;
+  password: string;
+  client_type: string;
+  client_name: string;
+}
+
+interface AddFeedPayload {
+  feed_url: string;
+}
+
+interface MarkReadPayload {
+  scope?: string;
+  target_id?: number;
+  entry_ids?: number[];
+}
+
+interface MediaSignRequestPayload {
+  paths: string[];
+}
+
+interface RefreshAllResponse {
+  queued: number;
+}
+
+export class HttpStatusError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export class ApiClient {
+  private baseUrl: string = '';
+  private token: string = '';
+  private onUnauthorized: (() => void) | null = null;
+
+  setConnection(baseUrl: string, token: string): void {
+    this.baseUrl = normalizeServerUrl(baseUrl);
+    this.token = token.trim();
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  getToken(): string {
+    return this.token;
+  }
+
+  setUnauthorizedHandler(cb: (() => void) | null): void {
+    this.onUnauthorized = cb;
+  }
+
+  private async request<T>(
+    method: http.RequestMethod,
+    path: string,
+    payloadJson?: string,
+    isPublicAuth: boolean = false
+  ): Promise<T> {
+    if (!this.baseUrl) {
+      throw new Error('尚未连接 FeedWeir 服务器');
+    }
+    const req = http.createHttp();
+    try {
+      const headers: Record<string, string> = {};
+      if (this.token.length > 0) {
+        headers['Authorization'] = `Bearer ${this.token}`;
+      }
+      if (payloadJson !== undefined) {
+        headers['Content-Type'] = 'application/json';
+      }
+      const resp = await req.request(`${this.baseUrl}${path}`, {
+        method,
+        header: headers,
+        extraData: payloadJson,
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 15000,
+        readTimeout: 45000
+      });
+      const rawBody = typeof resp.result === 'string' ? resp.result : '';
+      if (resp.responseCode < 200 || resp.responseCode >= 300) {
+        if (resp.responseCode === 401 && !isPublicAuth && this.onUnauthorized) {
+          this.onUnauthorized();
+        }
+        let msg = `请求失败 (HTTP ${resp.responseCode})`;
+        try {
+          const parsedErr = JSON.parse(rawBody) as ErrorResponse;
+          if (parsedErr.error) {
+            msg = parsedErr.error;
+          }
+        } catch {
+          // ignore invalid JSON error payload
+        }
+        throw new HttpStatusError(resp.responseCode, msg);
+      }
+      if (!rawBody) {
+        return JSON.parse('{}') as T;
+      }
+      return JSON.parse(rawBody) as T;
+    } finally {
+      req.destroy();
+    }
+  }
+
+  async authStatus(): Promise<AuthStatusResponse> {
+    return this.request<AuthStatusResponse>(http.RequestMethod.GET, '/api/auth/status', undefined, true);
+  }
+
+  async login(username: string, password: string, clientName: string): Promise<LoginResponse> {
+    const body: LoginPayload = {
+      username,
+      password,
+      client_type: 'harmonyos',
+      client_name: clientName
+    };
+    return this.request<LoginResponse>(http.RequestMethod.POST, '/api/auth/login', JSON.stringify(body), true);
+  }
+
+  async logout(): Promise<OkResponse> {
+    return this.request<OkResponse>(http.RequestMethod.POST, '/api/auth/logout', '{}', true);
+  }
+
+  async listTokens(): Promise<TokenListResponse> {
+    return this.request<TokenListResponse>(http.RequestMethod.GET, '/api/auth/tokens');
+  }
+
+  async revokeToken(id: number): Promise<OkResponse> {
+    return this.request<OkResponse>(http.RequestMethod.DELETE, `/api/auth/tokens/${id}`);
+  }
+
+  async bootstrap(): Promise<BootstrapResponse> {
+    return this.request<BootstrapResponse>(http.RequestMethod.GET, '/api/sync/bootstrap');
+  }
+
+  async syncChanges(
+    sinceSeq: number,
+    limit: number = 200,
+    includeContent: boolean = false
+  ): Promise<SyncChangesResponse> {
+    const inc = includeContent ? 'true' : 'false';
+    return this.request<SyncChangesResponse>(
+      http.RequestMethod.GET,
+      `/api/sync/changes?since_seq=${sinceSeq}&limit=${limit}&include_content=${inc}`
+    );
+  }
+
+  async syncMutations(reqBody: SyncMutationsRequest): Promise<SyncMutationsResponse> {
+    return this.request<SyncMutationsResponse>(
+      http.RequestMethod.POST,
+      '/api/sync/mutations',
+      JSON.stringify(reqBody)
+    );
+  }
+
+  async getEntry(id: number): Promise<Entry> {
+    return this.request<Entry>(http.RequestMethod.GET, `/api/entries/${id}`);
+  }
+
+  async fetchFulltext(id: number, force: boolean = false): Promise<Entry> {
+    const suffix = force ? '?force=true' : '';
+    return this.request<Entry>(http.RequestMethod.POST, `/api/entries/${id}/fulltext${suffix}`, '{}');
+  }
+
+  async markAllRead(scope: string, targetId: number): Promise<OkResponse> {
+    const body: MarkReadPayload = { scope, target_id: targetId };
+    return this.request<OkResponse>(http.RequestMethod.POST, '/api/entries/mark-read', JSON.stringify(body));
+  }
+
+  async createFeed(feedUrl: string): Promise<Feed> {
+    const body: AddFeedPayload = { feed_url: feedUrl };
+    return this.request<Feed>(http.RequestMethod.POST, '/api/feeds', JSON.stringify(body));
+  }
+
+  async refreshAllFeeds(): Promise<RefreshAllResponse> {
+    return this.request<RefreshAllResponse>(http.RequestMethod.POST, '/api/feeds/refresh-all', '{}');
+  }
+
+  async signMediaPath(relPath: string): Promise<string> {
+    const body: MediaSignRequestPayload = { paths: [relPath] };
+    const res = await this.request<MediaSignResponse>(
+      http.RequestMethod.POST,
+      '/api/media/sign',
+      JSON.stringify(body)
+    );
+    const signed = res.items && res.items.length > 0 ? res.items[0].signed_url : '';
+    if (!signed) {
+      return '';
+    }
+    if (signed.startsWith('http://') || signed.startsWith('https://')) {
+      return signed;
+    }
+    return `${this.baseUrl}${signed.startsWith('/') ? '' : '/'}${signed}`;
+  }
+}

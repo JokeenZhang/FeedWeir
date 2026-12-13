@@ -1,0 +1,118 @@
+import { PendingMutationRow, SyncMutationItem } from '../model/Types';
+import { ApiClient } from '../network/ApiClient';
+import { AccountDatabase } from '../storage/AccountDatabase';
+
+export class SyncEngine {
+  private db: AccountDatabase;
+  private api: ApiClient;
+  private inFlight: Promise<void> | null = null;
+  private pushInFlight: Promise<void> | null = null;
+  private pushDirty: boolean = false;
+
+  constructor(db: AccountDatabase, api: ApiClient) {
+    this.db = db;
+    this.api = api;
+  }
+
+  async sync(forceBootstrap: boolean = false): Promise<void> {
+    if (this.inFlight) {
+      return this.inFlight;
+    }
+    const run = this.executeSync(forceBootstrap).finally(() => {
+      this.inFlight = null;
+    });
+    this.inFlight = run;
+    return run;
+  }
+
+  private async executeSync(forceBootstrap: boolean): Promise<void> {
+    await this.pushPendingMutations();
+
+    const currentSeq = await this.db.getSyncSeq();
+    if (forceBootstrap || currentSeq <= 0) {
+      await this.runFullBootstrap();
+      return;
+    }
+
+    const mediaBackfilled = await this.db.getMeta('media_cols_backfilled');
+    if (mediaBackfilled !== '1') {
+      await this.pullChangesFrom(0, false);
+      await this.db.setMeta('media_cols_backfilled', '1');
+      return;
+    }
+
+    await this.pullChangesFrom(currentSeq, true);
+  }
+
+  async pushPendingMutations(): Promise<void> {
+    this.pushDirty = true;
+    if (this.pushInFlight) {
+      return this.pushInFlight;
+    }
+    const run = this.drainPendingMutationsLoop().finally(() => {
+      this.pushInFlight = null;
+    });
+    this.pushInFlight = run;
+    return run;
+  }
+
+  private async drainPendingMutationsLoop(): Promise<void> {
+    while (this.pushDirty) {
+      this.pushDirty = false;
+      const pending: PendingMutationRow[] = await this.db.listPendingMutations();
+      if (pending.length === 0) {
+        return;
+      }
+      const batchSize = 50;
+      for (let offset = 0; offset < pending.length; offset += batchSize) {
+        const slice = pending.slice(offset, offset + batchSize);
+        const items: SyncMutationItem[] = slice.map((row): SyncMutationItem => ({
+          client_mutation_id: row.clientMutationId,
+          op: row.op,
+          entry_id: row.entryId,
+          value: row.value,
+          client_ts: row.clientTs
+        }));
+        const resp = await this.api.syncMutations({ mutations: items });
+        const doneIds: string[] = [];
+        for (let i = 0; i < resp.results.length; i++) {
+          const res = resp.results[i];
+          const permanentReject =
+            res.error === 'entry not found' ||
+            res.error === 'unsupported op' ||
+            res.error === 'unsupported scope';
+          if (res.ok || permanentReject) {
+            doneIds.push(res.client_mutation_id);
+          }
+        }
+        await this.db.removePendingMutations(doneIds);
+      }
+    }
+  }
+
+  private async runFullBootstrap(): Promise<void> {
+    const boot = await this.api.bootstrap();
+    await this.db.applyBootstrapMetadata(boot);
+    await this.pullChangesFrom(0, false);
+    await this.db.setMeta('media_cols_backfilled', '1');
+  }
+
+  private async pullChangesFrom(startSeq: number, allowResetRetry: boolean): Promise<void> {
+    let cursorSeq = startSeq;
+    let hasMore = true;
+    let pages = 0;
+    while (hasMore && pages < 100) {
+      pages += 1;
+      const changes = await this.api.syncChanges(cursorSeq, 200, false);
+      if (changes.reset_required) {
+        if (allowResetRetry) {
+          await this.runFullBootstrap();
+        }
+        return;
+      }
+      await this.db.applyChanges(changes);
+      cursorSeq = changes.has_more ? changes.next_seq : changes.latest_seq;
+      hasMore = Boolean(changes.has_more);
+    }
+  }
+}

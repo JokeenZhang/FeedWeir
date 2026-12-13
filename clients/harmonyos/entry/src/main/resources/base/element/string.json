@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "讯堰 FeedWeir 主入口模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "讯堰 FeedWeir 阅读器"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "讯堰"
+    }
+  ]
+}
