@@ -43,7 +43,6 @@ interface Props {
   totalUnread: number
   readLaterCount: number
   annotationsCount: number
-  width?: number
   showFeedIcons: boolean
   themeSummaryLabel: string
   onOpenThemeSettings: () => void
@@ -79,7 +78,6 @@ export const Sidebar = memo(function Sidebar({
   totalUnread,
   readLaterCount,
   annotationsCount,
-  width,
   showFeedIcons,
   themeSummaryLabel,
   onOpenThemeSettings,
@@ -177,7 +175,6 @@ export const Sidebar = memo(function Sidebar({
 
   return (
     <aside
-      style={width ? { ['--fw-sidebar-w' as string]: `${width}px` } : undefined}
       className="flex h-full w-full flex-col border-r border-stone-200 bg-stone-100/70 dark:border-zinc-800 dark:bg-zinc-900/70 md:w-[var(--fw-sidebar-w,256px)] md:shrink-0"
     >
       {/* Header */}
@@ -225,7 +222,9 @@ export const Sidebar = memo(function Sidebar({
               <Inbox className="h-4 w-4" />
               全部
             </span>
-            {totalUnread > 0 && <span className="text-xs text-stone-500 dark:text-zinc-400">{totalUnread}</span>}
+            {totalUnread > 0 && (
+              <span className="shrink-0 text-xs tabular-nums text-stone-500 dark:text-zinc-400">{totalUnread}</span>
+            )}
           </button>
 
           <button
@@ -242,7 +241,7 @@ export const Sidebar = memo(function Sidebar({
               稍后阅读
             </span>
             {readLaterCount > 0 && (
-              <span className="text-xs text-stone-500 dark:text-zinc-400">{readLaterCount}</span>
+              <span className="shrink-0 text-xs tabular-nums text-stone-500 dark:text-zinc-400">{readLaterCount}</span>
             )}
           </button>
 
@@ -260,7 +259,7 @@ export const Sidebar = memo(function Sidebar({
               划线与笔记
             </span>
             {annotationsCount > 0 && (
-              <span className="text-xs text-stone-500 dark:text-zinc-400">{annotationsCount}</span>
+              <span className="shrink-0 text-xs tabular-nums text-stone-500 dark:text-zinc-400">{annotationsCount}</span>
             )}
           </button>
         </div>
@@ -281,7 +280,7 @@ export const Sidebar = memo(function Sidebar({
           {tags.map((t) => (
             <div
               key={t.id}
-              className={`group flex items-center justify-between rounded-lg px-2.5 py-1.5 transition ${
+              className={`group flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-1.5 transition ${
                 isSelected('tag', t.id)
                   ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
                   : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
@@ -295,13 +294,17 @@ export const Sidebar = memo(function Sidebar({
                 <TagIcon className="h-3.5 w-3.5 shrink-0" style={{ color: t.color }} />
                 <span className="truncate">{t.name}</span>
               </button>
-              <div className="flex items-center gap-1">
-                {t.count > 0 && <span className="text-xs text-stone-500">{t.count}</span>}
+              {t.count > 0 && (
+                <span className="shrink-0 text-xs tabular-nums text-stone-500 group-hover:hidden group-focus-within:hidden dark:text-zinc-400">
+                  {t.count}
+                </span>
+              )}
+              <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
                 <button
                   type="button"
                   onClick={() => onRenameTag(t)}
                   title="重命名标签"
-                  className="inline-flex rounded p-0.5 text-stone-400 opacity-0 transition hover:text-teal-600 focus:opacity-100 group-hover:opacity-100"
+                  className="inline-flex rounded p-0.5 text-stone-400 transition hover:text-teal-600"
                 >
                   <Pencil className="h-3 w-3" />
                 </button>
@@ -309,7 +312,7 @@ export const Sidebar = memo(function Sidebar({
                   type="button"
                   onClick={() => onDeleteTag(t.id)}
                   title="删除标签"
-                  className="inline-flex rounded p-0.5 text-stone-400 opacity-0 transition hover:text-red-500 focus:opacity-100 group-hover:opacity-100"
+                  className="inline-flex rounded p-0.5 text-stone-400 transition hover:text-red-500"
                 >
                   <Trash2 className="h-3 w-3" />
                 </button>
@@ -416,7 +419,7 @@ export const Sidebar = memo(function Sidebar({
             return (
               <div key={folder.id} className="mb-0.5">
                 <div
-                  className={`group flex items-center justify-between rounded-lg px-2 py-1.5 transition ${
+                  className={`group flex items-center justify-between gap-1.5 rounded-lg py-1.5 pl-2 pr-2.5 transition ${
                     isSelected('folder', folder.id)
                       ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
                       : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
@@ -437,8 +440,12 @@ export const Sidebar = memo(function Sidebar({
                     <FolderIcon className="h-3.5 w-3.5 shrink-0 text-stone-500" />
                     <span className="truncate font-medium">{folder.name}</span>
                   </button>
-                  <div className="flex items-center gap-1">
-                    {folderUnread > 0 && <span className="text-xs text-stone-500">{folderUnread}</span>}
+                  {folderUnread > 0 && (
+                    <span className="shrink-0 text-xs tabular-nums text-stone-500 group-hover:hidden group-focus-within:hidden dark:text-zinc-400">
+                      {folderUnread}
+                    </span>
+                  )}
+                  <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
                     <button
                       type="button"
                       onClick={(e) => {
@@ -446,7 +453,7 @@ export const Sidebar = memo(function Sidebar({
                         onRenameFolder(folder)
                       }}
                       title="重命名文件夹"
-                      className="inline-flex rounded p-0.5 text-stone-400 opacity-0 transition hover:text-teal-600 focus:opacity-100 group-hover:opacity-100"
+                      className="inline-flex rounded p-0.5 text-stone-400 transition hover:text-teal-600"
                     >
                       <Pencil className="h-3 w-3" />
                     </button>
@@ -457,14 +464,14 @@ export const Sidebar = memo(function Sidebar({
                         onDeleteFolder(folder)
                       }}
                       title="删除文件夹"
-                      className="inline-flex rounded p-0.5 text-stone-400 opacity-0 transition hover:text-red-500 focus:opacity-100 group-hover:opacity-100"
+                      className="inline-flex rounded p-0.5 text-stone-400 transition hover:text-red-500"
                     >
                       <Trash2 className="h-3 w-3" />
                     </button>
                   </div>
                 </div>
                 {expanded && (
-                  <div className="ml-4 space-y-0.5 border-l border-stone-200/80 pl-1.5 dark:border-zinc-800">
+                  <div className="ml-4 space-y-0.5 border-l border-stone-200/80 pl-1 dark:border-zinc-800">
                     {children.map((feed) => (
                       <FeedRow
                         key={feed.id}
@@ -633,7 +640,7 @@ const FeedRow = memo(function FeedRow({
   return (
     <div
       data-sidebar-feed-id={feed.id}
-      className={`group flex items-center justify-between rounded-lg px-2 py-1.5 transition ${
+      className={`group flex items-center justify-between gap-1.5 rounded-lg py-1.5 pl-2 pr-2.5 transition ${
         selected
           ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
           : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
@@ -665,10 +672,12 @@ const FeedRow = memo(function FeedRow({
           </span>
         )}
       </button>
-      <div className="flex items-center gap-1">
-        {feed.unread_count > 0 && (
-          <span className="text-xs text-stone-500 dark:text-zinc-400">{feed.unread_count}</span>
-        )}
+      {feed.unread_count > 0 && (
+        <span className="shrink-0 text-xs tabular-nums text-stone-500 group-hover:hidden group-focus-within:hidden dark:text-zinc-400">
+          {feed.unread_count}
+        </span>
+      )}
+      <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
         <button
           type="button"
           onClick={(e) => {
@@ -676,8 +685,8 @@ const FeedRow = memo(function FeedRow({
             onTogglePin(feed)
           }}
           title={feed.is_pinned ? '取消置顶' : '置顶订阅源'}
-          className={`inline-flex rounded p-0.5 transition hover:text-teal-600 focus:opacity-100 group-hover:opacity-100 ${
-            feed.is_pinned ? 'text-teal-600 opacity-100' : 'text-stone-400 opacity-0'
+          className={`inline-flex rounded p-0.5 transition hover:text-teal-600 ${
+            feed.is_pinned ? 'text-teal-600' : 'text-stone-400'
           }`}
         >
           <Pin className="h-3 w-3" />
@@ -689,7 +698,7 @@ const FeedRow = memo(function FeedRow({
             onEdit(feed)
           }}
           title="编辑订阅源"
-          className="inline-flex rounded p-0.5 text-stone-400 opacity-0 transition hover:text-stone-700 focus:opacity-100 group-hover:opacity-100 dark:hover:text-zinc-200"
+          className="inline-flex rounded p-0.5 text-stone-400 transition hover:text-stone-700 dark:hover:text-zinc-200"
         >
           <Settings className="h-3 w-3" />
         </button>
@@ -700,7 +709,7 @@ const FeedRow = memo(function FeedRow({
             onUnsubscribe(feed)
           }}
           title="退订此订阅源"
-          className="inline-flex rounded p-0.5 text-stone-400 opacity-0 transition hover:text-red-500 focus:opacity-100 group-hover:opacity-100"
+          className="inline-flex rounded p-0.5 text-stone-400 transition hover:text-red-500"
         >
           <Trash2 className="h-3 w-3" />
         </button>

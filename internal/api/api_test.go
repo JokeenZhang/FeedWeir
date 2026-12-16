@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -1277,6 +1278,7 @@ func TestGzipAPIMiddlewareAndStaticCacheHeaders(t *testing.T) {
 		AssetsDir:         filepath.Join(dir, "assets"),
 		BackupsDir:        filepath.Join(dir, "backups"),
 		ExportsDir:        filepath.Join(dir, "exports"),
+		CORSOrigins:       []string{"http://localhost:1420"},
 		AllowPrivateFeeds: true,
 	}
 	store, err := db.Open(dir)
@@ -1383,5 +1385,57 @@ func TestGzipAPIMiddlewareAndStaticCacheHeaders(t *testing.T) {
 	respRange.Body.Close()
 	if respRange.StatusCode != http.StatusPartialContent || respRange.Header.Get("Content-Encoding") != "" {
 		t.Fatalf("expected 206 without gzip, got status=%d encoding=%q", respRange.StatusCode, respRange.Header.Get("Content-Encoding"))
+	}
+
+	// Verify 204 No Content (CORS preflight) skips gzip and writes empty body
+	reqOpt, _ := http.NewRequest(http.MethodOptions, appSrv.URL+"/api/health", nil)
+	reqOpt.Header.Set("Origin", "http://localhost:1420")
+	reqOpt.Header.Set("Accept-Encoding", "gzip")
+	respOpt, err := rawClient.Do(reqOpt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	optBody, _ := io.ReadAll(respOpt.Body)
+	respOpt.Body.Close()
+	if respOpt.StatusCode != http.StatusNoContent || respOpt.Header.Get("Content-Encoding") != "" || len(optBody) != 0 {
+		t.Fatalf("expected 204 empty response without gzip, got status=%d encoding=%q body=%d", respOpt.StatusCode, respOpt.Header.Get("Content-Encoding"), len(optBody))
+	}
+
+	// Verify /api/export/archive skips gzip
+	reqExp, _ := http.NewRequest(http.MethodGet, appSrv.URL+"/api/export/archive", nil)
+	reqExp.Header.Set("Accept-Encoding", "gzip")
+	for _, c := range cookies {
+		reqExp.AddCookie(c)
+	}
+	respExp, err := rawClient.Do(reqExp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respExp.Body.Close()
+	if respExp.StatusCode != http.StatusOK || respExp.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("expected 200 without gzip on /api/export/archive, got status=%d encoding=%q", respExp.StatusCode, respExp.Header.Get("Content-Encoding"))
+	}
+
+	// Verify embedded webui.Handler() sets no-cache on index.html and immutable on /assets/*
+	reqIndex, _ := http.NewRequest(http.MethodGet, appSrv.URL+"/", nil)
+	respIndex, err := rawClient.Do(reqIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexBytes, _ := io.ReadAll(respIndex.Body)
+	respIndex.Body.Close()
+	if respIndex.StatusCode != http.StatusOK || !strings.Contains(respIndex.Header.Get("Cache-Control"), "no-cache") {
+		t.Fatalf("expected 200 no-cache on /, got status=%d cache=%q", respIndex.StatusCode, respIndex.Header.Get("Cache-Control"))
+	}
+	if m := regexp.MustCompile(`(/assets/[^"'\s>]+\.js)`).FindSubmatch(indexBytes); len(m) == 2 {
+		reqJS, _ := http.NewRequest(http.MethodGet, appSrv.URL+string(m[1]), nil)
+		respJS, err := rawClient.Do(reqJS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		respJS.Body.Close()
+		if respJS.StatusCode != http.StatusOK || !strings.Contains(respJS.Header.Get("Cache-Control"), "immutable") {
+			t.Fatalf("expected immutable Cache-Control on %s, got status=%d cache=%q", string(m[1]), respJS.StatusCode, respJS.Header.Get("Cache-Control"))
+		}
 	}
 }

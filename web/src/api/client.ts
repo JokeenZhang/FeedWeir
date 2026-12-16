@@ -186,7 +186,7 @@ export const api = {
     }),
   restoreFeed: (id: number) => request<Feed>(`/api/feeds/${id}/restore`, { method: 'POST' }),
   refreshFeed: (id: number) => request<{ inserted: number; feed: Feed }>(`/api/feeds/${id}/refresh`, { method: 'POST' }),
-  refreshAllFeeds: () => request<{ queued: number }>('/api/feeds/refresh-all', { method: 'POST' }),
+  refreshAllFeeds: () => request<{ queued: number; already_running?: boolean }>('/api/feeds/refresh-all', { method: 'POST' }),
 
   importOPML: (file: File) => {
     const fd = new FormData()

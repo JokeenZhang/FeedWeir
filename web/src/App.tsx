@@ -525,6 +525,11 @@ export default function App() {
         window.cancelAnimationFrame(resizeRafRef.current)
         resizeRafRef.current = null
       }
+      const el = shellRef.current
+      if (el) {
+        el.style.setProperty('--fw-sidebar-w', `${paneWidthsRef.current.sidebarWidth}px`)
+        el.style.setProperty('--fw-list-w', `${paneWidthsRef.current.listWidth}px`)
+      }
       resizeDragRef.current = null
       setResizingPane(null)
       setPaneWidths({ ...paneWidthsRef.current })
@@ -821,7 +826,7 @@ export default function App() {
     }
   }, [user, scope.scope, loadEntries, loadUserAnnotations])
 
-  const pollSyncChanges = useCallback(async () => {
+  const pollSyncChanges = useCallback(async (forceRefreshMetadata = false) => {
     if (!userRef.current || syncInFlightRef.current || !syncInitializedRef.current) return
     const epoch = sessionEpochRef.current
     syncInFlightRef.current = true
@@ -846,8 +851,10 @@ export default function App() {
         }
 
         const hasDeltas = res.entries.length > 0 || res.deleted_entry_ids.length > 0 || res.latest_seq > startSeq
-        if (hasDeltas) {
-          syncEpochRef.current += 1
+        if (hasDeltas || forceRefreshMetadata) {
+          if (hasDeltas) {
+            syncEpochRef.current += 1
+          }
           setFolders(res.folders)
           setFeeds(res.feeds)
           setTags(res.tags)
@@ -856,7 +863,7 @@ export default function App() {
           if (typeof res.annotations_count === 'number') {
             setAnnotationsCount(res.annotations_count)
           }
-          if (scopeRef.current.scope === 'annotations') {
+          if (hasDeltas && scopeRef.current.scope === 'annotations') {
             void loadUserAnnotations(0, false)
           }
         }
@@ -969,13 +976,11 @@ export default function App() {
     const delays = [2500, 6000, 12000, 22000, 38000, 60000]
     bgRefreshTimersRef.current = delays.map((ms, idx) =>
       window.setTimeout(() => {
-        void pollSyncChanges()
-        if (idx === 1 || idx === 3 || idx === delays.length - 1) {
-          void loadMetadata()
-        }
+        const refreshMeta = idx === 1 || idx === 3 || idx === delays.length - 1
+        void pollSyncChanges(refreshMeta)
       }, ms),
     )
-  }, [clearBackgroundRefreshTimers, pollSyncChanges, loadMetadata])
+  }, [clearBackgroundRefreshTimers, pollSyncChanges])
 
   const putEntryDetailCache = useCallback((entry: Entry) => {
     const cache = entryDetailCacheRef.current
@@ -1609,9 +1614,12 @@ export default function App() {
     } catch (err) {
       if (sessionEpochRef.current === epoch) {
         notifyError(err)
+        if (scope.scope === 'feed' && scope.targetId > 0) {
+          void pollSyncChanges(true)
+        }
       }
     }
-  }, [scope, handleRefreshAll, loadEntries, loadMetadata, notifyInfo, notifyError])
+  }, [scope, handleRefreshAll, loadEntries, loadMetadata, pollSyncChanges, notifyInfo, notifyError])
 
   const selectedIndex = useMemo(
     () => (selectedEntry ? entries.findIndex((e) => e.id === selectedEntry.id) : -1),

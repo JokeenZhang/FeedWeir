@@ -33,7 +33,6 @@ interface Props {
   isCustomFeed: boolean
   deviceKey: 'desktop' | 'mobile'
   sidebarCollapsed: boolean
-  width?: number
   onExpandSidebar: () => void
   onMobileBack: () => void
   onSelectEntry: (entry: Entry) => void
@@ -82,7 +81,6 @@ export const EntryList = memo(function EntryList({
   isCustomFeed,
   deviceKey,
   sidebarCollapsed,
-  width,
   onExpandSidebar,
   onMobileBack,
   onSelectEntry,
@@ -367,7 +365,6 @@ export const EntryList = memo(function EntryList({
 
   return (
     <section
-      style={width ? { ['--fw-list-w' as string]: `${width}px` } : undefined}
       className="relative flex h-full w-full flex-col border-r border-stone-200 bg-white dark:border-zinc-800 dark:bg-zinc-950 md:w-[var(--fw-list-w,384px)] md:shrink-0"
     >
       {/* Top Toolbar */}

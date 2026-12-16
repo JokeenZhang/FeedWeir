@@ -7,14 +7,14 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::http::{header, Request as HttpRequest, Response as HttpResponse, StatusCode};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{broadcast, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{broadcast, Semaphore};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
@@ -104,7 +104,7 @@ struct AppState {
     client: reqwest::Client,
     cache_dir: PathBuf,
     media_sem: Arc<Semaphore>,
-    media_inflight: Arc<AsyncMutex<HashMap<String, broadcast::Sender<Result<CachedMediaPayload, String>>>>>,
+    media_inflight: Arc<Mutex<HashMap<String, broadcast::Sender<Result<CachedMediaPayload, String>>>>>,
 }
 
 pub fn normalize_server_url(raw: &str) -> Option<String> {
@@ -717,19 +717,27 @@ fn prune_media_cache_dir(cache_dir: &Path, max_bytes: u64, low_water_bytes: u64)
     }
     let mut items = Vec::new();
     let mut total_bytes = 0u64;
+    let now = SystemTime::now();
     for ent in entries.flatten() {
         let path = ent.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("bin") {
-            continue;
-        }
+        let ext = path.extension().and_then(|s| s.to_str());
         let Ok(meta) = ent.metadata() else {
             continue;
         };
         if !meta.is_file() {
             continue;
         }
-        let size = meta.len();
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if ext == Some("tmp") {
+            if now.duration_since(mtime).unwrap_or_default() > Duration::from_secs(300) {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if ext != Some("bin") {
+            continue;
+        }
+        let size = meta.len();
         let ct_path = path.with_extension("ct");
         total_bytes = total_bytes.saturating_add(size);
         items.push(CacheItem {
@@ -794,6 +802,26 @@ fn build_media_http_response(payload: &CachedMediaPayload, is_immutable_asset: b
         .unwrap_or_else(|_| build_error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
 }
 
+struct InflightGuard {
+    map: Arc<Mutex<HashMap<String, broadcast::Sender<Result<CachedMediaPayload, String>>>>>,
+    key: String,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn build_media_cache_key(base_url: &str, token: &str, rel_with_query: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    let token_hash = format!("{:x}", hasher.finalize());
+    format!("{}|{}|{}", base_url, &token_hash[..16], rel_with_query)
+}
+
 async fn fetch_media_with_singleflight(
     state: &AppState,
     base_url: &str,
@@ -831,21 +859,31 @@ async fn fetch_media_with_singleflight(
 
     // Single-flight deduplication for concurrent non-Range requests to the same URL
     let mut inflight_tx: Option<broadcast::Sender<Result<CachedMediaPayload, String>>> = None;
+    let mut _inflight_guard: Option<InflightGuard> = None;
     if range_hdr.is_none() {
-        let mut map = state.media_inflight.lock().await;
-        if let Some(existing_tx) = map.get(cache_key) {
-            let mut rx = existing_tx.subscribe();
-            drop(map);
-            match rx.recv().await {
-                Ok(res) => return res,
-                Err(_) => {
-                    // Leader dropped unexpectedly; fall through and fetch directly
-                }
+        let existing_rx = {
+            let mut map = state
+                .media_inflight
+                .lock()
+                .map_err(|_| "inflight lock poisoned".to_string())?;
+            if let Some(existing_tx) = map.get(cache_key) {
+                Some(existing_tx.subscribe())
+            } else {
+                let (tx, _rx) = broadcast::channel(1);
+                map.insert(cache_key.to_string(), tx.clone());
+                inflight_tx = Some(tx);
+                _inflight_guard = Some(InflightGuard {
+                    map: state.media_inflight.clone(),
+                    key: cache_key.to_string(),
+                });
+                None
             }
-        } else {
-            let (tx, _rx) = broadcast::channel(1);
-            map.insert(cache_key.to_string(), tx.clone());
-            inflight_tx = Some(tx);
+        };
+        if let Some(mut rx) = existing_rx {
+            if let Ok(res) = rx.recv().await {
+                return res;
+            }
+            // Leader dropped unexpectedly; fall through and fetch directly
         }
     }
 
@@ -904,9 +942,9 @@ async fn fetch_media_with_singleflight(
             let ct_tmp = PathBuf::from(format!("{}.{}.{}.tmp", ct_path.display(), pid, seq));
             if tokio::fs::write(&bin_tmp, &bytes).await.is_ok()
                 && tokio::fs::write(&ct_tmp, &content_type).await.is_ok()
+                && tokio::fs::rename(&bin_tmp, &bin_path).await.is_ok()
+                && tokio::fs::rename(&ct_tmp, &ct_path).await.is_ok()
             {
-                let _ = tokio::fs::rename(&bin_tmp, &bin_path).await;
-                let _ = tokio::fs::rename(&ct_tmp, &ct_path).await;
                 if CACHE_WRITE_COUNT.fetch_add(1, Ordering::Relaxed) % MEDIA_CACHE_PRUNE_INTERVAL == 0 {
                     schedule_media_cache_prune(state.cache_dir.clone());
                 }
@@ -926,11 +964,8 @@ async fn fetch_media_with_singleflight(
     }
     .await;
 
+    drop(_inflight_guard);
     if let Some(tx) = inflight_tx {
-        {
-            let mut map = state.media_inflight.lock().await;
-            map.remove(cache_key);
-        }
         let _ = tx.send(fetch_res.clone());
     }
 
@@ -969,7 +1004,7 @@ fn handle_media_protocol(
         _ => uri_path.clone(),
     };
     let is_immutable_asset = uri_path.starts_with("/api/media/asset/");
-    let cache_key = format!("{}|{}", base_url, rel_with_query);
+    let cache_key = build_media_cache_key(&base_url, &token, &rel_with_query);
 
     tauri::async_runtime::spawn(async move {
         match fetch_media_with_singleflight(
@@ -1023,7 +1058,7 @@ pub fn run() {
                 client: client.clone(),
                 cache_dir,
                 media_sem: Arc::new(Semaphore::new(MEDIA_CONCURRENCY_LIMIT)),
-                media_inflight: Arc::new(AsyncMutex::new(HashMap::new())),
+                media_inflight: Arc::new(Mutex::new(HashMap::new())),
             });
 
             let handle = app.handle();
@@ -1199,9 +1234,20 @@ mod tests {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let h = hits_srv.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let _ = sock.read(&mut buf).await;
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
                     h.fetch_add(1, Ordering::SeqCst);
+                    if req_text.contains("/bad") {
+                        let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if req_text.to_ascii_lowercase().contains("range: bytes=0-2") {
+                        let resp = "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes 0-2/7\r\nAccept-Ranges: bytes\r\nContent-Length: 3\r\nConnection: close\r\n\r\nPNG";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     let body = b"PNGDATA";
                     let resp = format!(
@@ -1221,26 +1267,52 @@ mod tests {
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             cache_dir: cache_dir.clone(),
             media_sem: Arc::new(Semaphore::new(2)),
-            media_inflight: Arc::new(AsyncMutex::new(HashMap::new())),
+            media_inflight: Arc::new(Mutex::new(HashMap::new())),
         };
         let base = format!("http://{addr}");
         let rel = "/api/media/proxy?url=https://a.test/1.png";
-        let key = format!("{base}|{rel}");
+        let key_u1 = build_media_cache_key(&base, "user-token-1", rel);
+        let key_u2 = build_media_cache_key(&base, "user-token-2", rel);
+        assert_ne!(key_u1, key_u2);
+
         let (r1, r2, r3) = tokio::join!(
-            fetch_media_with_singleflight(&state, &base, "", rel, None, &key),
-            fetch_media_with_singleflight(&state, &base, "", rel, None, &key),
-            fetch_media_with_singleflight(&state, &base, "", rel, None, &key)
+            fetch_media_with_singleflight(&state, &base, "user-token-1", rel, None, &key_u1),
+            fetch_media_with_singleflight(&state, &base, "user-token-1", rel, None, &key_u1),
+            fetch_media_with_singleflight(&state, &base, "user-token-1", rel, None, &key_u1)
         );
         assert_eq!(r1.unwrap().bytes.as_slice(), b"PNGDATA");
         assert_eq!(r2.unwrap().bytes.as_slice(), b"PNGDATA");
         assert_eq!(r3.unwrap().bytes.as_slice(), b"PNGDATA");
         assert_eq!(hits.load(Ordering::SeqCst), 1, "expected 3 concurrent identical requests to deduplicate into 1 upstream hit");
-        assert!(state.media_inflight.lock().await.is_empty());
+        assert!(state.media_inflight.lock().unwrap().is_empty());
 
-        // Fourth request should hit disk cache with 0 additional upstream requests
-        let r4 = fetch_media_with_singleflight(&state, &base, "", rel, None, &key).await.unwrap();
+        // Fourth request for same user should hit disk cache with 0 additional upstream requests
+        let r4 = fetch_media_with_singleflight(&state, &base, "user-token-1", rel, None, &key_u1).await.unwrap();
         assert_eq!(r4.bytes.as_slice(), b"PNGDATA");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second user token on same server must NOT reuse first user's cache entry
+        let r_u2 = fetch_media_with_singleflight(&state, &base, "user-token-2", rel, None, &key_u2).await.unwrap();
+        assert_eq!(r_u2.bytes.as_slice(), b"PNGDATA");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Upstream 502 must NOT be persisted to disk cache and must clean inflight entry
+        let bad_rel = "/api/media/proxy?url=https://a.test/bad";
+        let bad_key = build_media_cache_key(&base, "user-token-1", bad_rel);
+        let bad_res = fetch_media_with_singleflight(&state, &base, "user-token-1", bad_rel, None, &bad_key).await.unwrap();
+        assert_eq!(bad_res.status, StatusCode::BAD_GATEWAY);
+        let (bad_bin, _) = cache_paths(&state.cache_dir, &bad_key);
+        assert!(!bad_bin.exists());
+        assert!(state.media_inflight.lock().unwrap().is_empty());
+
+        // Range request must bypass disk cache, preserve 206 + Content-Range, and emit no-store cache header
+        let range_res = fetch_media_with_singleflight(&state, &base, "user-token-1", rel, Some("bytes=0-2"), &key_u1).await.unwrap();
+        assert_eq!(range_res.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range_res.content_range.as_deref(), Some("bytes 0-2/7"));
+        assert_eq!(range_res.bytes.as_slice(), b"PNG");
+        let http_range = build_media_http_response(&range_res, true);
+        assert_eq!(http_range.headers().get(header::CACHE_CONTROL), None);
+
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 

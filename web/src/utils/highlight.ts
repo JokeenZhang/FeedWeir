@@ -81,7 +81,7 @@ function detectBlockLanguage(el: HTMLElement): string | null {
  * in <=8ms time slices so long technical articles do not freeze the main thread.
  * Returns a cancellation callback to abort pending work when switching articles.
  */
-export function highlightCodeBlocks(container: HTMLElement | null): () => void {
+export function highlightCodeBlocks(container: HTMLElement | null, onComplete?: () => void): () => void {
   if (!container) return () => {}
   const blocks = Array.from(container.querySelectorAll<HTMLElement>('pre code')).filter(
     (el) => el.dataset.highlighted !== 'yes',
@@ -108,10 +108,11 @@ export function highlightCodeBlocks(container: HTMLElement | null): () => void {
   void (async () => {
     const hljs = await getHljsCore()
     if (cancelled) return
-    await Promise.all(Array.from(langsNeeded).map((lang) => ensureLanguage(hljs, lang)))
+    await Promise.allSettled(Array.from(langsNeeded).map((lang) => ensureLanguage(hljs, lang)))
     if (cancelled) return
 
     let idx = 0
+    let highlightedAny = false
     const processChunk = () => {
       timerId = null
       if (cancelled) return
@@ -122,6 +123,7 @@ export function highlightCodeBlocks(container: HTMLElement | null): () => void {
         if (el.dataset.highlighted === 'yes' || !el.isConnected) continue
         try {
           hljs.highlightElement(el)
+          highlightedAny = true
         } catch {
           // ignore unhighlightable blocks
         }
@@ -129,6 +131,9 @@ export function highlightCodeBlocks(container: HTMLElement | null): () => void {
           timerId = window.setTimeout(processChunk, 0)
           return
         }
+      }
+      if (!cancelled && highlightedAny) {
+        onComplete?.()
       }
     }
 

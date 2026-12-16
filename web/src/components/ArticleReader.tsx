@@ -135,6 +135,7 @@ export const ArticleReader = memo(function ArticleReader({
   const annotationsLoadedEntryIdRef = useRef<number | null>(null)
   const mouseupTimerRef = useRef<number | null>(null)
   const pulseTimerRef = useRef<number | null>(null)
+  const [highlightVersion, setHighlightVersion] = useState(0)
   const [annotations, setAnnotations] = useState<EntryAnnotation[]>([])
   const [annotationsDrawerOpen, setAnnotationsDrawerOpen] = useState(false)
   const [selectionAnchor, setSelectionAnchor] = useState<SelectionAnchor | null>(null)
@@ -221,8 +222,6 @@ export const ArticleReader = memo(function ArticleReader({
     }, 1400)
   }, [])
 
-  const hasAnyAnnotationsRef = useRef(hasAnyAnnotations)
-  hasAnyAnnotationsRef.current = hasAnyAnnotations
   const focusAnnotationRef = useRef(focusAnnotation)
   focusAnnotationRef.current = focusAnnotation
 
@@ -244,7 +243,7 @@ export const ArticleReader = memo(function ArticleReader({
       setAnnotations([])
       return
     }
-    if (!hasAnyAnnotationsRef.current && !focusAnnotationRef.current && annotationSyncVersion === 0) {
+    if (!hasAnyAnnotations && !focusAnnotationRef.current && annotationSyncVersion === 0) {
       annotationsLoadedEntryIdRef.current = targetId
       setAnnotations((prev) => (prev.length === 0 ? prev : []))
       return
@@ -263,7 +262,7 @@ export const ArticleReader = memo(function ArticleReader({
           setAnnotations([])
         }
       })
-  }, [entry?.id, annotationSyncVersion])
+  }, [entry?.id, annotationSyncVersion, hasAnyAnnotations])
 
   useEffect(() => {
     if (!focusAnnotation || !entry) return
@@ -345,7 +344,9 @@ export const ArticleReader = memo(function ArticleReader({
     if (!container) return
     let cancelHighlight: (() => void) | null = null
     const rafId = window.requestAnimationFrame(() => {
-      cancelHighlight = highlightCodeBlocks(container)
+      cancelHighlight = highlightCodeBlocks(container, () => {
+        setHighlightVersion((v) => v + 1)
+      })
     })
 
     const onImgError = (e: Event) => {
@@ -386,7 +387,7 @@ export const ArticleReader = memo(function ArticleReader({
       }
     })
     return () => window.cancelAnimationFrame(rafId)
-  }, [renderedHTML, readMode, visibleAnnotations, entry?.id, scrollAndPulseMark])
+  }, [renderedHTML, readMode, visibleAnnotations, entry?.id, scrollAndPulseMark, highlightVersion])
 
   useEffect(() => {
     if (!showReadingProgress || !scrollRef.current || !progressFillRef.current) return
