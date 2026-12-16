@@ -1,5 +1,9 @@
 name: Build Desktop Installers
 
+# 推送 v* tag（且 tag 指向 main 上的提交）→ 建草稿 Release → macOS / Windows 并行打包上传
+# → 两个平台都成功后自动正式发布；任一平台失败则停在草稿，不对外发布。
+# 手动运行（非 tag）只打包，安装包从该次运行的 Artifacts 下载。
+
 on:
   push:
     tags: ["v*"]
@@ -10,8 +14,55 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  prepare:
+    name: Prepare release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      skip: ${{ steps.gate.outputs.skip }}
+      release_id: ${{ steps.release.outputs.id }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Release gate
+        id: gate
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]] && ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::warning::tag $GITHUB_REF_NAME 不在 main 上，跳过打包与发布"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 复用同 tag 的已有 Release（重跑场景），否则新建草稿
+      - name: Create draft release
+        id: release
+        if: steps.gate.outputs.skip == 'false' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n1)
+          if [[ -z "$id" ]]; then
+            prerelease=false
+            [[ "$TAG" == *-* ]] && prerelease=true
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$TAG" \
+              -f name="FeedWeir $TAG" \
+              -f body="桌面安装包（未签名）。macOS 首次打开请右键 → 打开；Windows 如遇 SmartScreen 选「仍要运行」。Docker 镜像：ghcr.io/jokeenzhang/feedweir:${TAG#v}" \
+              -F draft=true \
+              -F prerelease=$prerelease \
+              --jq .id)
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.name }})
+    needs: prepare
+    if: needs.prepare.outputs.skip == 'false'
     permissions:
       contents: write
     strategy:
@@ -55,20 +106,16 @@ jobs:
         working-directory: clients/desktop
         run: npm ci
 
-      - name: Build and upload to draft release
+      # 有 releaseId 时上传到 prepare 建好的草稿；手动运行时 releaseId 为空，只打包
+      - name: Build and upload
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: clients/desktop
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-          releaseName: "FeedWeir ${{ github.ref_name }}"
-          releaseBody: "桌面安装包（未签名）。macOS 首次打开请右键 → 打开；Windows 如遇 SmartScreen 选「仍要运行」。"
-          releaseDraft: true
-          prerelease: false
+          releaseId: ${{ needs.prepare.outputs.release_id }}
           args: ${{ matrix.args }}
 
-      # 手动运行（非 tag）时不建 Release，安装包从 Actions 运行页的 Artifacts 下载
       - name: Upload installers as artifact
         uses: actions/upload-artifact@v4
         with:
@@ -78,3 +125,17 @@ jobs:
             clients/desktop/src-tauri/target/**/release/bundle/msi/*.msi
             clients/desktop/src-tauri/target/**/release/bundle/nsis/*.exe
           if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.release_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false --jq '.html_url'
