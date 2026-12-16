@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/feedweir/feedweir/internal/db"
+	"github.com/feedweir/feedweir/internal/media"
 )
 
 func TestDiscoverAndFetchWithETagAndAutoFulltext(t *testing.T) {
@@ -166,4 +167,115 @@ func TestProxyFallbackExponentialBackoffAndCustomHeaders(t *testing.T) {
 	if err != nil || nCustom != 1 {
 		t.Fatalf("expected custom UA & Cookie feed fetch success, got n=%d err=%v", nCustom, err)
 	}
+}
+
+func TestBoundedMediaArchivePoolDedupeAndCap(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	svc := NewService(store, "", true)
+	svc.SetMediaService(media.NewService(store))
+
+	// Hold workers busy with an active worker count while inspecting queue dedupe and cap.
+	svc.mediaMu.Lock()
+	svc.mediaWorkers = mediaArchiveWorkers // simulate saturated workers without launching goroutines yet
+	for i := int64(1); i <= mediaArchiveQueueCap+25; i++ {
+		svc.mediaMu.Unlock()
+		svc.enqueueMediaArchive(i, "", "")
+		// Enqueue duplicate ID to verify dedupe.
+		svc.enqueueMediaArchive(1, "", "")
+		svc.mediaMu.Lock()
+	}
+	qLen := len(svc.mediaQueue)
+	pLen := len(svc.mediaPending)
+	svc.mediaWorkers = 0
+	svc.mediaMu.Unlock()
+
+	if qLen != mediaArchiveQueueCap || pLen != mediaArchiveQueueCap {
+		t.Fatalf("expected bounded deduped queue len=%d pending=%d, got q=%d pending=%d", mediaArchiveQueueCap, mediaArchiveQueueCap, qLen, pLen)
+	}
+
+	// Cancel background context so draining clears pending entries cleanly and Wait returns without hanging.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	svc.StartScheduler(cancelCtx)
+	cancel()
+	svc.enqueueMediaArchive(9999, "", "")
+	svc.Wait()
+
+	// Spin up workers manually on remaining queue items and confirm they drain cleanly under Wait().
+	svc.mediaMu.Lock()
+	for i := 0; i < mediaArchiveWorkers && len(svc.mediaQueue) > 0; i++ {
+		svc.mediaWorkers++
+		svc.mediaWG.Add(1)
+		go svc.runMediaWorker()
+	}
+	svc.mediaMu.Unlock()
+	svc.Wait()
+
+	svc.mediaMu.Lock()
+	if len(svc.mediaQueue) != 0 || len(svc.mediaPending) != 0 || svc.mediaWorkers != 0 {
+		svc.mediaMu.Unlock()
+		t.Fatalf("expected clean drain after Wait, got q=%d pending=%d workers=%d", len(svc.mediaQueue), len(svc.mediaPending), svc.mediaWorkers)
+	}
+	svc.mediaMu.Unlock()
+
+	// Exercise live worker spawning from enqueueMediaArchive, concurrency bound, archive execution, and re-enqueue cleanup.
+	svcLive := NewService(store, "", true)
+	svcLive.SetMediaService(media.NewService(store))
+
+	var imgActive atomic.Int32
+	var imgPeak atomic.Int32
+	var imgHits atomic.Int32
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := imgActive.Add(1)
+		for {
+			prev := imgPeak.Load()
+			if cur <= prev || imgPeak.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer imgActive.Add(-1)
+		imgHits.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0})
+	}))
+	defer imgSrv.Close()
+
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'h', 'admin')`)
+	fRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'LiveMedia', 'https://example.com/live.xml')`)
+	feedID, _ := fRes.LastInsertId()
+	entryIDs := make([]int64, 8)
+	for i := 0; i < len(entryIDs); i++ {
+		res, err := store.DB.ExecContext(ctx, `
+			INSERT INTO entries(user_id, feed_id, guid, title, content_html)
+			VALUES (1, ?, ?, ?, ?)
+		`, feedID, fmt.Sprintf("live-%d", i), fmt.Sprintf("Live %d", i), fmt.Sprintf(`<img src="%s/pic-%d.png">`, imgSrv.URL, i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		entryIDs[i], _ = res.LastInsertId()
+	}
+
+	for _, id := range entryIDs {
+		svcLive.enqueueMediaArchive(id, "", "")
+		svcLive.enqueueMediaArchive(id, "", "") // duplicate enqueue while active/queued
+	}
+	svcLive.Wait()
+
+	if imgHits.Load() != int32(len(entryIDs)) {
+		t.Fatalf("expected %d image downloads across deduped enqueue, got %d", len(entryIDs), imgHits.Load())
+	}
+	if imgPeak.Load() > mediaArchiveWorkers {
+		t.Fatalf("expected worker concurrency <= %d, got peak %d", mediaArchiveWorkers, imgPeak.Load())
+	}
+	// Verify pending map was cleared so finished entry ID can be re-enqueued cleanly and Wait drains.
+	svcLive.enqueueMediaArchive(entryIDs[0], "", "")
+	svcLive.Wait()
+	// Exercise refreshDueFeeds -> releaseIdleMemory path.
+	svcLive.refreshDueFeeds(ctx)
 }

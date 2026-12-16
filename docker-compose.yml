@@ -22,10 +22,15 @@ services:
       - FEEDWEIR_ASSETS_DIR=/assets
       - FEEDWEIR_BACKUPS_DIR=/backups
       - FEEDWEIR_EXPORTS_DIR=/exports
-      # SQLite 内存页缓存（MB，默认 64；SSD+大内存可调至 128，机械盘建议配合 64~128 减少唤醒）
-      - FEEDWEIR_SQLITE_CACHE_MB=${FEEDWEIR_SQLITE_CACHE_MB:-64}
+      # SQLite 内存页缓存（MB，默认 32，适配 512M NAS 容器；大内存可按需调至 64~128）
+      - FEEDWEIR_SQLITE_CACHE_MB=${FEEDWEIR_SQLITE_CACHE_MB:-32}
       # 仅当 /data 位于本地直连盘（非 NFS/SMB 网络挂载）时可设为 256 开启内存映射
       - FEEDWEIR_SQLITE_MMAP_MB=${FEEDWEIR_SQLITE_MMAP_MB:-0}
+      # 缩略图内存 LRU 上限（MB，默认 8；设为 0 可关闭缓存，上限 64）
+      - FEEDWEIR_THUMB_CACHE_MB=${FEEDWEIR_THUMB_CACHE_MB:-8}
+      # Go 运行时软内存上限与 GC 阈值（配合 mem_limit: 512m 防止 NAS 容器 OOM）
+      - GOMEMLIMIT=${FEEDWEIR_GOMEMLIMIT:-380MiB}
+      - GOGC=${FEEDWEIR_GOGC:-60}
       - FEEDWEIR_PROXY_URL=${FEEDWEIR_PROXY_URL:-}
       # 可选：外挂 JS 渲染服务（如 Firecrawl /v1/scrape），普通全文失败时自动回退
       - FEEDWEIR_RENDERER_URL=${FEEDWEIR_RENDERER_URL:-}

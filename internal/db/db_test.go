@@ -1487,4 +1487,54 @@ func TestBatchCleanupUnreferencedAssets(t *testing.T) {
 	}
 }
 
+func TestDefaultCacheWatermarkAndShrinkMemory(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open default store: %v", err)
+	}
+	defer store.Close()
+
+	var cacheSize int
+	if err := store.DB.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&cacheSize); err != nil {
+		t.Fatalf("query PRAGMA cache_size: %v", err)
+	}
+	if cacheSize != -32*1024 {
+		t.Fatalf("expected default cache_size=-32768 (32 MB), got %d", cacheSize)
+	}
+	if err := store.ShrinkMemory(ctx); err != nil {
+		t.Fatalf("ShrinkMemory failed: %v", err)
+	}
+
+	// Verify GetEntriesByIDsForUser across >500 SQL chunk boundary preserves order, ignores missing IDs, and deduplicates.
+	seedTestUser(t, store)
+	fRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'ChunkFeed', 'https://example.com/chunk.xml')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+	const total = 525
+	baseTime := time.Now().UTC().Add(-time.Hour)
+	for i := 0; i < total; i++ {
+		if _, err := store.DB.ExecContext(ctx, `
+			INSERT INTO entries(user_id, feed_id, guid, title, published_at)
+			VALUES (1, ?, ?, ?, ?)
+		`, feedID, fmt.Sprintf("chunk-guid-%d", i), fmt.Sprintf("Chunk Entry %d", i), baseTime.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := store.ListEntryIDsForUser(ctx, 1)
+	if err != nil || len(ids) != total {
+		t.Fatalf("ListEntryIDsForUser: len=%d err=%v", len(ids), err)
+	}
+	withDupAndMissing := append(append([]int64{999999}, ids...), ids[0], 888888)
+	gotEntries, err := store.GetEntriesByIDsForUser(ctx, 1, withDupAndMissing)
+	if err != nil {
+		t.Fatalf("GetEntriesByIDsForUser: %v", err)
+	}
+	if len(gotEntries) != total || gotEntries[0].ID != ids[0] || gotEntries[total-1].ID != ids[total-1] {
+		t.Fatalf("unexpected chunked fetch result len=%d first=%d last=%d", len(gotEntries), gotEntries[0].ID, gotEntries[len(gotEntries)-1].ID)
+	}
+}
+
 func strPtr(s string) *string { return &s }

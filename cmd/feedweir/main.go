@@ -44,6 +44,7 @@ func main() {
 	fetcherSvc := fetcher.NewService(store, cfg.ProxyURL, cfg.AllowPrivateFeeds)
 	fetcherSvc.SetRendererDefaults(cfg.RendererURL, cfg.RendererToken)
 	mediaSvc := media.NewService(store)
+	mediaSvc.SetThumbCacheMaxMB(cfg.ThumbCacheMB)
 	fetcherSvc.SetMediaService(mediaSvc)
 	apiSrv := api.NewServer(cfg, store, authSvc, fetcherSvc, mediaSvc, webui.Handler(), ctx)
 

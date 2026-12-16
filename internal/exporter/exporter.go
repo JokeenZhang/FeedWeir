@@ -18,29 +18,30 @@ import (
 	"github.com/feedweir/feedweir/internal/opml"
 )
 
+const (
+	exportEntryBatchSize = 100
+	exportSavedBatchSize = 50
+)
+
 var unsafeFilenameChars = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]+`)
 
-type archiveMetadataHeader struct {
-	ExportedAt  string               `json:"exported_at"`
-	App         string               `json:"app"`
-	UserID      int64                `json:"user_id"`
-	Folders     []db.Folder          `json:"folders"`
-	Feeds       []db.Feed            `json:"feeds"`
-	Tags        []db.Tag             `json:"tags"`
-	Settings    map[string]string    `json:"settings"`
-	Entries     []db.Entry           `json:"entries"`
-	Annotations []db.EntryAnnotation `json:"annotations"`
-}
-
-// PreparedArchive holds all validated user-scoped snapshot data ready to stream into a ZIP writer.
+// PreparedArchive holds lightweight metadata and entry IDs ready to stream into a ZIP writer.
 type PreparedArchive struct {
-	OPMLBytes []byte
-	Meta      archiveMetadataHeader
-	AssetsDir string
-	AssetList []string
+	ctx         context.Context
+	store       *db.Store
+	userID      int64
+	OPMLBytes   []byte
+	ExportedAt  string
+	Folders     []db.Folder
+	Feeds       []db.Feed
+	Tags        []db.Tag
+	Settings    map[string]string
+	Annotations []db.EntryAnnotation
+	entryIDs    []int64
+	AssetsDir   string
 }
 
-// PrepareArchive queries and validates all export data owned by userID before any HTTP headers are written.
+// PrepareArchive queries and validates lightweight export metadata owned by userID before any HTTP headers are written.
 func PrepareArchive(ctx context.Context, store *db.Store, userID int64) (*PreparedArchive, error) {
 	opmlBytes, err := opml.Export(ctx, store, userID)
 	if err != nil {
@@ -62,8 +63,11 @@ func PrepareArchive(ctx context.Context, store *db.Store, userID int64) (*Prepar
 	if err != nil {
 		return nil, err
 	}
+	if settings == nil {
+		settings = map[string]string{}
+	}
 	delete(settings, "webdav_password")
-	entries, err := store.ListAllEntriesForUser(ctx, userID)
+	entryIDs, err := store.ListEntryIDsForUser(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -71,15 +75,72 @@ func PrepareArchive(ctx context.Context, store *db.Store, userID int64) (*Prepar
 	if err != nil {
 		return nil, err
 	}
+	if annotations == nil {
+		annotations = []db.EntryAnnotation{}
+	}
 
-	// Only package offline assets actually referenced by this user's entries to prevent cross-user leakage.
+	return &PreparedArchive{
+		ctx:         ctx,
+		store:       store,
+		userID:      userID,
+		OPMLBytes:   opmlBytes,
+		ExportedAt:  time.Now().UTC().Format(time.RFC3339),
+		Folders:     folders,
+		Feeds:       feeds,
+		Tags:        tags,
+		Settings:    settings,
+		Annotations: annotations,
+		entryIDs:    entryIDs,
+		AssetsDir:   store.AssetsDir,
+	}, nil
+}
+
+func writeIndentedJSONField(w io.Writer, key string, val any, trailingComma bool) error {
+	keyBytes, err := json.Marshal(key)
+	if err != nil {
+		return err
+	}
+	valBytes, err := json.MarshalIndent(val, "  ", "  ")
+	if err != nil {
+		return err
+	}
+	suffix := "\n"
+	if trailingComma {
+		suffix = ",\n"
+	}
+	_, err = fmt.Fprintf(w, "  %s: %s%s", keyBytes, valBytes, suffix)
+	return err
+}
+
+// WriteZIP streams a PreparedArchive into w with bounded per-batch entry memory.
+func (p *PreparedArchive) WriteZIP(w io.Writer) error {
+	if p == nil || p.store == nil {
+		return fmt.Errorf("prepared archive store is required")
+	}
+	ctx := p.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	zw := zip.NewWriter(w)
+	// Leave zw unclosed on mid-stream errors so callers do not see a deceptive partial central directory.
+
+	if err := writeZipFile(zw, "subscriptions.opml", p.OPMLBytes); err != nil {
+		return err
+	}
+
+	annByEntry := make(map[int64][]db.EntryAnnotation)
+	for _, a := range p.Annotations {
+		annByEntry[a.EntryID] = append(annByEntry[a.EntryID], a)
+	}
+
 	seenAssets := make(map[string]bool)
 	var assetList []string
 	collectAssets := func(e db.Entry) {
 		for _, m := range db.ExtractAssetRelPaths(e.ContentHTML, e.FulltextHTML, e.ThumbnailURL) {
 			rel := filepath.FromSlash(m)
 			if !seenAssets[rel] {
-				full := filepath.Join(store.AssetsDir, rel)
+				full := filepath.Join(p.AssetsDir, rel)
 				if info, statErr := os.Stat(full); statErr == nil && !info.IsDir() {
 					seenAssets[rel] = true
 					assetList = append(assetList, rel)
@@ -87,93 +148,145 @@ func PrepareArchive(ctx context.Context, store *db.Store, userID int64) (*Prepar
 			}
 		}
 	}
-	for _, e := range entries {
-		collectAssets(e)
-	}
-
-	return &PreparedArchive{
-		OPMLBytes: opmlBytes,
-		Meta: archiveMetadataHeader{
-			ExportedAt:  time.Now().UTC().Format(time.RFC3339),
-			App:         "FeedWeir (讯堰)",
-			UserID:      userID,
-			Folders:     folders,
-			Feeds:       feeds,
-			Tags:        tags,
-			Settings:    settings,
-			Entries:     entries,
-			Annotations: annotations,
-		},
-		AssetsDir: store.AssetsDir,
-		AssetList: assetList,
-	}, nil
-}
-
-// WriteZIP writes a PreparedArchive to w.
-func (p *PreparedArchive) WriteZIP(w io.Writer) error {
-	zw := zip.NewWriter(w)
-
-	if err := writeZipFile(zw, "subscriptions.opml", p.OPMLBytes); err != nil {
-		_ = zw.Close()
-		return err
-	}
 
 	metaFile, err := zw.Create("metadata.json")
 	if err != nil {
-		_ = zw.Close()
 		return err
 	}
-	enc := json.NewEncoder(metaFile)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(p.Meta); err != nil {
-		_ = zw.Close()
+	if _, err := io.WriteString(metaFile, "{\n"); err != nil {
+		return err
+	}
+	if err := writeIndentedJSONField(metaFile, "exported_at", p.ExportedAt, true); err != nil {
+		return err
+	}
+	if err := writeIndentedJSONField(metaFile, "app", "FeedWeir (讯堰)", true); err != nil {
+		return err
+	}
+	if err := writeIndentedJSONField(metaFile, "user_id", p.userID, true); err != nil {
+		return err
+	}
+	if err := writeIndentedJSONField(metaFile, "folders", p.Folders, true); err != nil {
+		return err
+	}
+	if err := writeIndentedJSONField(metaFile, "feeds", p.Feeds, true); err != nil {
+		return err
+	}
+	if err := writeIndentedJSONField(metaFile, "tags", p.Tags, true); err != nil {
+		return err
+	}
+	if err := writeIndentedJSONField(metaFile, "settings", p.Settings, true); err != nil {
 		return err
 	}
 
-	annByEntry := make(map[int64][]db.EntryAnnotation)
-	for _, a := range p.Meta.Annotations {
-		annByEntry[a.EntryID] = append(annByEntry[a.EntryID], a)
+	if _, err := io.WriteString(metaFile, `  "entries": [`); err != nil {
+		return err
+	}
+	var savedEntryIDs []int64
+	totalEntries := 0
+	if err := p.forEachEntryBatch(ctx, p.entryIDs, exportEntryBatchSize, func(batch []db.Entry) error {
+		for _, e := range batch {
+			collectAssets(e)
+			if e.IsReadLater || e.IsMediaPinned || len(e.Tags) > 0 || len(annByEntry[e.ID]) > 0 {
+				savedEntryIDs = append(savedEntryIDs, e.ID)
+			}
+			b, err := json.MarshalIndent(e, "    ", "  ")
+			if err != nil {
+				return err
+			}
+			if totalEntries == 0 {
+				if _, err := io.WriteString(metaFile, "\n    "); err != nil {
+					return err
+				}
+			} else {
+				if _, err := io.WriteString(metaFile, ",\n    "); err != nil {
+					return err
+				}
+			}
+			if _, err := metaFile.Write(b); err != nil {
+				return err
+			}
+			totalEntries++
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if totalEntries == 0 {
+		if _, err := io.WriteString(metaFile, "],\n"); err != nil {
+			return err
+		}
+	} else {
+		if _, err := io.WriteString(metaFile, "\n  ],\n"); err != nil {
+			return err
+		}
+	}
+	if err := writeIndentedJSONField(metaFile, "annotations", p.Annotations, false); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(metaFile, "}\n"); err != nil {
+		return err
 	}
 
 	exportedMarkdownCount := 0
-	for _, e := range p.Meta.Entries {
-		entryAnns := annByEntry[e.ID]
-		if !e.IsReadLater && !e.IsMediaPinned && len(e.Tags) == 0 && len(entryAnns) == 0 {
-			continue
+	if err := p.forEachEntryBatch(ctx, savedEntryIDs, exportSavedBatchSize, func(batch []db.Entry) error {
+		for _, e := range batch {
+			md := renderEntryMarkdown(e, annByEntry[e.ID])
+			datePrefix := e.PublishedAt.Format("2006-01-02")
+			safeTitle := sanitizeFilename(e.Title)
+			if safeTitle == "" {
+				safeTitle = "untitled"
+			}
+			name := fmt.Sprintf("saved/%s-%s-%d.md", datePrefix, safeTitle, e.ID)
+			if err := writeZipFile(zw, name, []byte(md)); err != nil {
+				return err
+			}
+			exportedMarkdownCount++
 		}
-		md := renderEntryMarkdown(e, entryAnns)
-		datePrefix := e.PublishedAt.Format("2006-01-02")
-		safeTitle := sanitizeFilename(e.Title)
-		if safeTitle == "" {
-			safeTitle = "untitled"
-		}
-		name := fmt.Sprintf("saved/%s-%s-%d.md", datePrefix, safeTitle, e.ID)
-		if err := writeZipFile(zw, name, []byte(md)); err != nil {
-			_ = zw.Close()
-			return err
-		}
-		exportedMarkdownCount++
+		return nil
+	}); err != nil {
+		return err
 	}
 
-	for _, rel := range p.AssetList {
+	for _, rel := range assetList {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		fullPath := filepath.Join(p.AssetsDir, rel)
 		zipPath := filepath.ToSlash(filepath.Join("assets", rel))
 		if err := copyFileToZip(zw, zipPath, fullPath); err != nil {
-			_ = zw.Close()
 			return err
 		}
 	}
 
 	readme := fmt.Sprintf(
 		"讯堰 (FeedWeir) 个人全量便携归档\n导出时间 (UTC): %s\n订阅源数量: %d\n文章总数: %d\n已保存 Markdown 篇数 (稍后阅读/带标签/永久离线归档): %d\n离线图片文件数: %d\n\n文件说明:\n- subscriptions.opml: 标准 OPML 2.0 订阅文件，可导入任何 RSS 阅读器\n- metadata.json: 个人订阅、文件夹、标签、配置与文章结构化 JSON 数据\n- saved/*.md: 珍藏文章的独立 Markdown 副本（含 YAML Frontmatter），可直接由 Obsidian / 思源笔记打开\n- assets/*: 本地离线归档的图片附件，与 saved/*.md 相对路径自动关联\n",
-		p.Meta.ExportedAt, len(p.Meta.Feeds), len(p.Meta.Entries), exportedMarkdownCount, len(p.AssetList),
+		p.ExportedAt, len(p.Feeds), totalEntries, exportedMarkdownCount, len(assetList),
 	)
 	if err := writeZipFile(zw, "README.txt", []byte(readme)); err != nil {
-		_ = zw.Close()
 		return err
 	}
 
 	return zw.Close()
+}
+
+func (p *PreparedArchive) forEachEntryBatch(ctx context.Context, ids []int64, batchSize int, fn func([]db.Entry) error) error {
+	for start := 0; start < len(ids); start += batchSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := start + batchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		batch, err := p.store.GetEntriesByIDsForUser(ctx, p.userID, ids[start:end])
+		if err != nil {
+			return err
+		}
+		if err := fn(batch); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // BuildArchiveZIP writes a zero-lock-in archive for userID.

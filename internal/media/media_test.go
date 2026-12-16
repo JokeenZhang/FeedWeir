@@ -3,17 +3,22 @@ package media
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/feedweir/feedweir/internal/db"
@@ -650,5 +655,161 @@ func TestThumbnailDownsamplingServeAssetAndProxy(t *testing.T) {
 	svc.ProxyImage(recCachedProxy, reqCachedProxy, "")
 	if recCachedProxy.Code != http.StatusOK || recCachedProxy.Header().Get("Content-Type") != "image/jpeg" || recCachedProxy.Body.Len() != len(gifThumb) || proxyHits != 0 {
 		t.Fatalf("expected ProxyImage?thumb=1 cache hit, got code=%d ct=%s len=%d hits=%d", recCachedProxy.Code, recCachedProxy.Header().Get("Content-Type"), recCachedProxy.Body.Len(), proxyHits)
+	}
+}
+
+func TestThumbnailSingleFlightConcurrencyLimitAndCacheBudget(t *testing.T) {
+	svc := NewService(nil)
+	largePNG := makeTestPNG(640, 480)
+
+	// 1. Same-key concurrent requests deduplicate into a single decode.
+	var sameKeyLoads atomic.Int32
+	gate := make(chan struct{})
+	const callers = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b, ct, ok := svc.getOrBuildThumbnail(context.Background(), "same-key", func() ([]byte, string, bool) {
+				sameKeyLoads.Add(1)
+				<-gate
+				return largePNG, "image/png", true
+			})
+			if !ok || ct == "" || len(b) == 0 {
+				errs <- fmt.Errorf("unexpected thumb failure ok=%v ct=%q len=%d", ok, ct, len(b))
+			}
+		}()
+	}
+	// Give goroutines a moment to coalesce on same-key before releasing.
+	time.Sleep(20 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if sameKeyLoads.Load() != 1 {
+		t.Fatalf("expected single-flight to invoke loader once for same key, got %d", sameKeyLoads.Load())
+	}
+
+	// 2. Distinct keys respect thumbDecodeConcurrency semaphore bound.
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	const distinctKeys = 10
+	wg = sync.WaitGroup{}
+	for i := 0; i < distinctKeys; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			key := fmt.Sprintf("distinct-%d", idx)
+			_, _, ok := svc.getOrBuildThumbnail(context.Background(), key, func() ([]byte, string, bool) {
+				cur := active.Add(1)
+				for {
+					prev := maxActive.Load()
+					if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(25 * time.Millisecond)
+				active.Add(-1)
+				return largePNG, "image/png", true
+			})
+			if !ok {
+				t.Errorf("expected distinct key %d thumb success", idx)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if maxActive.Load() > thumbDecodeConcurrency {
+		t.Fatalf("expected concurrent decodes <= %d, got peak %d", thumbDecodeConcurrency, maxActive.Load())
+	}
+
+	// 3. Cache budget = 0 clears and disables caching; clamping limits negative/huge values.
+	if _, _, ok := svc.thumbCache.Get("same-key"); !ok {
+		t.Fatalf("expected same-key cached before budget reset")
+	}
+	svc.SetThumbCacheMaxMB(0)
+	if _, _, ok := svc.thumbCache.Get("same-key"); ok {
+		t.Fatalf("expected cache cleared when SetThumbCacheMaxMB(0)")
+	}
+	svc.thumbCache.Set("should-skip", []byte("abc"), "image/jpeg")
+	if _, _, ok := svc.thumbCache.Get("should-skip"); ok {
+		t.Fatalf("expected cache writes ignored when SetThumbCacheMaxMB(0)")
+	}
+	svc.SetThumbCacheMaxMB(128)
+	if svc.thumbCache.maxBytes != thumbCacheMaxAllowedMB*1024*1024 {
+		t.Fatalf("expected clamped maxBytes=%d, got %d", thumbCacheMaxAllowedMB*1024*1024, svc.thumbCache.maxBytes)
+	}
+
+	// 4. Truncated upstream body read fails cleanly and never builds/caches partial thumbnail.
+	brokenReader := io.MultiReader(bytes.NewReader([]byte{0x01, 0x02}), iotest.ErrReader(errors.New("upstream reset")))
+	if _, err := readBoundedImageBytes(largePNG[:16], brokenReader, maxImageBytes); err == nil {
+		t.Fatalf("expected error from readBoundedImageBytes on broken stream")
+	}
+
+	// 5. LRU eviction respects maxBytes without losing curBytes accounting; downsample preserves opaque colors.
+	smallCache := newThumbLRU(40, 10)
+	smallCache.Set("k1", bytes.Repeat([]byte{'a'}, 25), "image/jpeg")
+	smallCache.Set("k2", bytes.Repeat([]byte{'b'}, 25), "image/jpeg")
+	if _, _, ok := smallCache.Get("k1"); ok {
+		t.Fatalf("expected k1 evicted to respect 40-byte LRU budget")
+	}
+	if got, _, ok := smallCache.Get("k2"); !ok || len(got) != 25 || smallCache.curBytes != 25 {
+		t.Fatalf("expected k2 retained with curBytes=25, got ok=%v len=%d curBytes=%d", ok, len(got), smallCache.curBytes)
+	}
+	src := image.NewNRGBA(image.Rect(0, 0, 100, 50))
+	for y := 0; y < 50; y++ {
+		for x := 0; x < 100; x++ {
+			src.SetNRGBA(x, y, color.NRGBA{R: 220, G: 80, B: 40, A: 255})
+		}
+	}
+	down := downsampleNRGBA(src, 20, 10)
+	px := down.NRGBAAt(10, 5)
+	if px.R != 220 || px.G != 80 || px.B != 40 || px.A != 255 {
+		t.Fatalf("unexpected downsampleNRGBA pixel: %+v", px)
+	}
+
+	// 6. Leader context cancellation allows active follower to promote and succeed cleanly.
+	leaderCtx, leaderCancel := context.WithCancel(context.Background())
+	leaderAtGate := make(chan struct{})
+	var promotedCalls atomic.Int32
+	var leaderOK bool
+	var leaderWG sync.WaitGroup
+	for i := 0; i < thumbDecodeConcurrency; i++ {
+		svc.thumbSem <- struct{}{}
+	}
+	leaderWG.Add(1)
+	go func() {
+		defer leaderWG.Done()
+		close(leaderAtGate)
+		_, _, leaderOK = svc.getOrBuildThumbnail(leaderCtx, "leader-cancel-key", func() ([]byte, string, bool) {
+			promotedCalls.Add(1)
+			return largePNG, "image/png", true
+		})
+	}()
+	<-leaderAtGate
+	time.Sleep(15 * time.Millisecond)
+	followerDone := make(chan bool, 1)
+	go func() {
+		b, ct, ok := svc.getOrBuildThumbnail(context.Background(), "leader-cancel-key", func() ([]byte, string, bool) {
+			promotedCalls.Add(1)
+			return largePNG, "image/png", true
+		})
+		followerDone <- (ok && ct != "" && len(b) > 0)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	leaderCancel()
+	for i := 0; i < thumbDecodeConcurrency; i++ {
+		<-svc.thumbSem
+	}
+	leaderWG.Wait()
+	followerOK := <-followerDone
+	if leaderOK {
+		t.Fatalf("expected canceled leader to fail")
+	}
+	if !followerOK || promotedCalls.Load() != 1 {
+		t.Fatalf("expected active follower to promote after leader cancellation, followerOK=%v calls=%d", followerOK, promotedCalls.Load())
 	}
 }

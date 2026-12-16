@@ -2290,6 +2290,119 @@ func (s *Store) ListAllEntriesForUser(ctx context.Context, userID int64) ([]Entr
 	return entries, nil
 }
 
+// ListEntryIDsForUser returns entry IDs belonging to userID, ordered newest first.
+func (s *Store) ListEntryIDsForUser(ctx context.Context, userID int64) ([]int64, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("user_id is required")
+	}
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT id
+		FROM entries
+		WHERE user_id = ?
+		ORDER BY published_at DESC, id DESC
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	ids := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// GetEntriesByIDsForUser loads full entry rows (with tags) for a bounded slice of entry IDs, preserving input order.
+func (s *Store) GetEntriesByIDsForUser(ctx context.Context, userID int64, ids []int64) ([]Entry, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("user_id is required")
+	}
+	if len(ids) == 0 {
+		return []Entry{}, nil
+	}
+
+	const chunkSize = 500
+	byID := make(map[int64]Entry, len(ids))
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+
+		placeholders := make([]string, 0, len(chunk))
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, userID)
+		for _, id := range chunk {
+			placeholders = append(placeholders, "?")
+			args = append(args, id)
+		}
+
+		query := fmt.Sprintf(`
+			SELECT %s
+			FROM entries e
+			LEFT JOIN feeds f ON f.id = e.feed_id
+			WHERE e.user_id = ? AND e.id IN (%s)
+		`, entrySelectColumns, strings.Join(placeholders, ","))
+		rows, err := s.DB.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+
+		var foundIDs []int64
+		for rows.Next() {
+			e, err := scanEntry(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			byID[e.ID] = e
+			foundIDs = append(foundIDs, e.ID)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		// Close rows before querying tags because modernc SQLite uses MaxOpenConns(1).
+		_ = rows.Close()
+
+		if len(foundIDs) > 0 {
+			tagMap, err := s.loadTagsForEntries(ctx, foundIDs)
+			if err != nil {
+				return nil, err
+			}
+			for _, id := range foundIDs {
+				e := byID[id]
+				if tags, ok := tagMap[id]; ok {
+					e.Tags = tags
+				}
+				byID[id] = e
+			}
+		}
+	}
+
+	out := make([]Entry, 0, len(byID))
+	seen := make(map[int64]struct{}, len(byID))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		if e, ok := byID[id]; ok {
+			seen[id] = struct{}{}
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
 // GetEntry returns a single entry by ID (for internal background workers).
 func (s *Store) GetEntry(ctx context.Context, id int64) (*Entry, error) {
 	return s.getEntry(ctx, 0, id)

@@ -25,6 +25,8 @@ COPY --from=go-builder /feedweir /usr/local/bin/feedweir
 
 ENV FEEDWEIR_ADDR=:8080
 ENV FEEDWEIR_DATA_DIR=/data
+ENV GOMEMLIMIT=380MiB
+ENV GOGC=60
 VOLUME ["/data"]
 EXPOSE 8080
 

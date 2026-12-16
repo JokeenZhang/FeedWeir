@@ -22,7 +22,17 @@ import (
 	"golang.org/x/net/html"
 )
 
-const maxFeedBytes = 10 * 1024 * 1024
+const (
+	maxFeedBytes         = 10 * 1024 * 1024
+	mediaArchiveWorkers  = 4
+	mediaArchiveQueueCap = 256
+)
+
+type mediaArchiveJob struct {
+	entryID     int64
+	feedProxy   string
+	globalProxy string
+}
 
 // DiscoveredFeed describes an automatically detected feed endpoint.
 type DiscoveredFeed struct {
@@ -43,7 +53,10 @@ type Service struct {
 	dailyHook            func(context.Context)
 	bgMu                 sync.RWMutex
 	bgCtx                context.Context
-	mediaSem             chan struct{}
+	mediaMu              sync.Mutex
+	mediaQueue           []mediaArchiveJob
+	mediaPending         map[int64]struct{}
+	mediaWorkers         int
 	schedWG              sync.WaitGroup
 	mediaWG              sync.WaitGroup
 }
@@ -55,7 +68,7 @@ func NewService(store *db.Store, defaultProxy string, allowPrivate bool) *Servic
 		defaultProxy: defaultProxy,
 		allowPrivate: allowPrivate,
 		bgCtx:        context.Background(),
-		mediaSem:     make(chan struct{}, 4),
+		mediaPending: make(map[int64]struct{}),
 	}
 }
 
@@ -193,19 +206,68 @@ func (s *Service) enqueueMediaArchive(entryID int64, feedProxy, globalProxy stri
 	if parentCtx.Err() != nil {
 		return
 	}
-	s.mediaWG.Add(1)
-	go func() {
-		defer s.mediaWG.Done()
-		select {
-		case s.mediaSem <- struct{}{}:
-			defer func() { <-s.mediaSem }()
-		case <-parentCtx.Done():
+	s.mediaMu.Lock()
+	if s.mediaPending == nil {
+		s.mediaPending = make(map[int64]struct{})
+	}
+	if _, exists := s.mediaPending[entryID]; exists {
+		s.mediaMu.Unlock()
+		return
+	}
+	if len(s.mediaQueue) >= mediaArchiveQueueCap {
+		s.mediaMu.Unlock()
+		return
+	}
+	s.mediaPending[entryID] = struct{}{}
+	s.mediaQueue = append(s.mediaQueue, mediaArchiveJob{
+		entryID:     entryID,
+		feedProxy:   feedProxy,
+		globalProxy: globalProxy,
+	})
+	if s.mediaWorkers < mediaArchiveWorkers {
+		s.mediaWorkers++
+		s.mediaWG.Add(1)
+		go s.runMediaWorker()
+	}
+	s.mediaMu.Unlock()
+}
+
+func (s *Service) runMediaWorker() {
+	defer s.mediaWG.Done()
+	for {
+		parentCtx := s.backgroundContext()
+		s.mediaMu.Lock()
+		if parentCtx.Err() != nil {
+			for _, qj := range s.mediaQueue {
+				delete(s.mediaPending, qj.entryID)
+			}
+			s.mediaQueue = nil
+			s.mediaWorkers--
+			s.mediaMu.Unlock()
 			return
 		}
+		if len(s.mediaQueue) == 0 {
+			s.mediaWorkers--
+			s.mediaMu.Unlock()
+			return
+		}
+		job := s.mediaQueue[0]
+		copy(s.mediaQueue, s.mediaQueue[1:])
+		s.mediaQueue[len(s.mediaQueue)-1] = mediaArchiveJob{}
+		s.mediaQueue = s.mediaQueue[:len(s.mediaQueue)-1]
+		if len(s.mediaQueue) == 0 {
+			s.mediaQueue = nil
+		}
+		s.mediaMu.Unlock()
+
 		jobCtx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
-		defer cancel()
-		_, _ = s.media.ArchiveEntryMediaWithFallback(jobCtx, entryID, feedProxy, globalProxy, s.allowPrivate)
-	}()
+		_, _ = s.media.ArchiveEntryMediaWithFallback(jobCtx, job.entryID, job.feedProxy, job.globalProxy, s.allowPrivate)
+		cancel()
+
+		s.mediaMu.Lock()
+		delete(s.mediaPending, job.entryID)
+		s.mediaMu.Unlock()
+	}
 }
 
 func (s *Service) effectiveProxy(ctx context.Context, useProxy bool) string {

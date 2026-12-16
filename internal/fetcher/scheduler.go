@@ -3,6 +3,7 @@ package fetcher
 import (
 	"context"
 	"log"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"time"
@@ -105,6 +106,19 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 		ids[i] = c.id
 	}
 	s.RefreshFeedsConcurrent(ctx, ids, 6)
+	s.releaseIdleMemory(ctx)
+}
+
+func (s *Service) releaseIdleMemory(ctx context.Context) {
+	if s == nil || s.store == nil || ctx.Err() != nil {
+		return
+	}
+	shrinkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := s.store.ShrinkMemory(shrinkCtx); err != nil && ctx.Err() == nil {
+		log.Printf("sqlite shrink_memory error: %v", err)
+	}
+	debug.FreeOSMemory()
 }
 
 // RefreshFeedsConcurrent fetches the given feed IDs concurrently with a bounded worker pool.
@@ -155,7 +169,9 @@ func (s *Service) runMaintenanceLoop(ctx context.Context) {
 				continue
 			}
 
+			didWork := false
 			if lastPruneDay != today {
+				didWork = true
 				if _, _, err := s.store.PruneOldEntriesForAllUsers(ctx); err != nil {
 					log.Printf("prune old entries error: %v", err)
 				}
@@ -174,6 +190,7 @@ func (s *Service) runMaintenanceLoop(ctx context.Context) {
 				keepCount = 14
 			}
 			if enabled && lastBackupDay != today {
+				didWork = true
 				if _, err := s.store.CreateBackup(ctx, "auto", keepCount); err != nil {
 					log.Printf("auto backup error: %v", err)
 				} else {
@@ -186,9 +203,13 @@ func (s *Service) runMaintenanceLoop(ctx context.Context) {
 				hook := s.dailyHook
 				s.bgMu.RUnlock()
 				if hook != nil {
+					didWork = true
 					hook(ctx)
 				}
 				lastWebDAVDay = today
+			}
+			if didWork {
+				s.releaseIdleMemory(ctx)
 			}
 		}
 	}

@@ -65,7 +65,7 @@ func OpenWithOptions(opts Options) (*Store, error) {
 
 	cacheMB := opts.CacheSizeMB
 	if cacheMB <= 0 {
-		cacheMB = 64
+		cacheMB = 32
 	}
 	cacheKB := cacheMB * 1024
 
@@ -111,6 +111,15 @@ func OpenWithOptions(opts Options) (*Store, error) {
 		log.Printf("[db] migrated %d legacy assets into per-feed directories", migrated)
 	}
 	return store, nil
+}
+
+// ShrinkMemory asks SQLite to release unused page cache memory back to the allocator.
+func (s *Store) ShrinkMemory(ctx context.Context) error {
+	if s == nil || s.DB == nil {
+		return nil
+	}
+	_, err := s.DB.ExecContext(ctx, `PRAGMA shrink_memory`)
+	return err
 }
 
 // Close closes the underlying database connection.
