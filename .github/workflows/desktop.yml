@@ -49,10 +49,12 @@ jobs:
           if [[ -z "$id" ]]; then
             prerelease=false
             [[ "$TAG" == *-* ]] && prerelease=true
+            bash .github/scripts/release-notes.sh "$TAG" "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
+            cat "$RUNNER_TEMP/notes.md"
             id=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
               -f tag_name="$TAG" \
               -f name="FeedWeir $TAG" \
-              -f body="桌面安装包（未签名）。macOS 首次打开请右键 → 打开；Windows 如遇 SmartScreen 选「仍要运行」。Docker 镜像：ghcr.io/jokeenzhang/feedweir:${TAG#v}" \
+              -F body=@"$RUNNER_TEMP/notes.md" \
               -F draft=true \
               -F prerelease=$prerelease \
               --jq .id)
