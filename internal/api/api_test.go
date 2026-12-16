@@ -1080,3 +1080,187 @@ func TestDefaultReadingModeAPIAndValidation(t *testing.T) {
 		t.Fatalf("expected has_cookie=false after clear_cookie=true")
 	}
 }
+
+func TestPhaseCFeedCleanupRestoreAndUserRetentionAPI(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	cfg := &config.Config{
+		DataDir:           dir,
+		AssetsDir:         filepath.Join(dir, "assets"),
+		BackupsDir:        filepath.Join(dir, "backups"),
+		ExportsDir:        filepath.Join(dir, "exports"),
+		AllowPrivateFeeds: true,
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	authSvc := auth.NewService(store, false)
+	mediaSvc := media.NewService(store)
+	fetchSvc := fetcher.NewService(store, "", true)
+	srv := NewServer(cfg, store, authSvc, fetchSvc, mediaSvc, webui.Handler())
+	defer srv.Wait()
+	appSrv := httptest.NewServer(srv.Handler())
+	defer appSrv.Close()
+
+	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>PhaseC</title><link>https://example.com</link><item><guid>pc-1</guid><title>Item 1</title><link>https://example.com/1</link></item></channel></rss>`))
+	}))
+	defer feedSrv.Close()
+
+	// Setup admin + user alice
+	_, _ = http.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"admin","password":"password123"}`))
+	jarAdmin, _ := cookiejar.New(nil)
+	adminClient := &http.Client{Jar: jarAdmin}
+	_, _ = adminClient.Post(appSrv.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"admin","password":"password123"}`))
+	_, _ = adminClient.Post(appSrv.URL+"/api/admin/users", "application/json", strings.NewReader(`{"username":"alice","password":"password123","role":"user"}`))
+
+	jarAlice, _ := cookiejar.New(nil)
+	aliceClient := &http.Client{Jar: jarAlice}
+	_, _ = aliceClient.Post(appSrv.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"alice","password":"password123"}`))
+
+	// Alice subscribes to a feed -> 1 entry fetched
+	respSub, err := aliceClient.Post(appSrv.URL+"/api/feeds", "application/json", strings.NewReader(fmt.Sprintf(`{"feed_url":%q,"title":"MySub"}`, feedSrv.URL+"/rss")))
+	if err != nil || respSub.StatusCode != 201 {
+		t.Fatalf("alice subscribe failed: %v %v", respSub, err)
+	}
+	var subFeed db.Feed
+	_ = json.NewDecoder(respSub.Body).Decode(&subFeed)
+	respSub.Body.Close()
+
+	// Invalid cleanup mode rejected with 400
+	reqBadDel, _ := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/api/feeds/%d?cleanup=invalid", appSrv.URL, subFeed.ID), nil)
+	respBadDel, _ := aliceClient.Do(reqBadDel)
+	if respBadDel.StatusCode != 400 {
+		t.Fatalf("expected 400 for invalid cleanup mode, got %d", respBadDel.StatusCode)
+	}
+	respBadDel.Body.Close()
+
+	// Soft unsubscribe (cleanup=none) -> active feeds list empty, unsubscribed list has 1, entry still visible in all
+	reqSoftDel, _ := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/api/feeds/%d?cleanup=none", appSrv.URL, subFeed.ID), nil)
+	respSoftDel, _ := aliceClient.Do(reqSoftDel)
+	if respSoftDel.StatusCode != 200 {
+		t.Fatalf("expected 200 on soft delete, got %d", respSoftDel.StatusCode)
+	}
+	respSoftDel.Body.Close()
+
+	respUnsub, _ := aliceClient.Get(appSrv.URL + "/api/feeds/unsubscribed")
+	var unsubOut struct {
+		Feeds []db.Feed `json:"feeds"`
+	}
+	_ = json.NewDecoder(respUnsub.Body).Decode(&unsubOut)
+	respUnsub.Body.Close()
+	if len(unsubOut.Feeds) != 1 || unsubOut.Feeds[0].ID != subFeed.ID || unsubOut.Feeds[0].EntryCount != 1 {
+		t.Fatalf("expected 1 unsubscribed feed with 1 entry, got %+v", unsubOut.Feeds)
+	}
+
+	// Re-subscribing via POST /api/feeds with trailing slash restores same feed ID in place (200)
+	respResub, _ := aliceClient.Post(appSrv.URL+"/api/feeds", "application/json", strings.NewReader(fmt.Sprintf(`{"feed_url":%q}`, feedSrv.URL+"/rss/")))
+	if respResub.StatusCode != 200 {
+		t.Fatalf("expected 200 restoring unsubscribed feed on POST /api/feeds, got %d", respResub.StatusCode)
+	}
+	var restoredFeed db.Feed
+	_ = json.NewDecoder(respResub.Body).Decode(&restoredFeed)
+	respResub.Body.Close()
+	if restoredFeed.ID != subFeed.ID || restoredFeed.UnsubscribedAt != nil {
+		t.Fatalf("expected restored feed ID %d, got %+v", subFeed.ID, restoredFeed)
+	}
+	srv.Wait()
+
+	// Admin sets max_user_retention_days=10 -> Alice setting 0 or 20 returns 400; setting 3 returns 200
+	reqCap, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(`{"settings":{"max_user_retention_days":"10"}}`))
+	reqCap.Header.Set("Content-Type", "application/json")
+	respCap, _ := adminClient.Do(reqCap)
+	if respCap.StatusCode != 200 {
+		t.Fatalf("expected 200 setting admin cap, got %d", respCap.StatusCode)
+	}
+	respCap.Body.Close()
+
+	for _, bad := range []string{`{"settings":{"user_retention_days":"0"}}`, `{"settings":{"user_retention_days":"25"}}`} {
+		req, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(bad))
+		req.Header.Set("Content-Type", "application/json")
+		r, _ := aliceClient.Do(req)
+		if r.StatusCode != 400 {
+			t.Fatalf("expected 400 for alice %s under cap=10, got %d", bad, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+
+	reqAliRet, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(`{"settings":{"user_retention_days":"3","user_unread_retention_days":"3"}}`))
+	reqAliRet.Header.Set("Content-Type", "application/json")
+	respAliRet, _ := aliceClient.Do(reqAliRet)
+	if respAliRet.StatusCode != 200 {
+		t.Fatalf("expected 200 setting alice retention=3, got %d", respAliRet.StatusCode)
+	}
+	respAliRet.Body.Close()
+
+	// Seed 5d old unread entry for Alice -> POST /api/me/prune removes it and returns retention_policy
+	oldTime := time.Now().UTC().AddDate(0, 0, -5)
+	var aliceID int64
+	_ = store.DB.QueryRow(`SELECT id FROM users WHERE username='alice'`).Scan(&aliceID)
+	_, _ = store.DB.Exec(`INSERT INTO entries(user_id, feed_id, guid, title, is_read, published_at) VALUES (?, ?, 'ali-old', 'OldAli', 0, ?)`,
+		aliceID, subFeed.ID, oldTime)
+	respMyPrune, err := aliceClient.Post(appSrv.URL+"/api/me/prune", "application/json", nil)
+	if err != nil || respMyPrune.StatusCode != 200 {
+		t.Fatalf("expected 200 on POST /api/me/prune, got %v %v", respMyPrune, err)
+	}
+	var myPruneOut struct {
+		PrunedEntries   int64                  `json:"pruned_entries"`
+		RetentionPolicy db.UserRetentionPolicy `json:"retention_policy"`
+	}
+	_ = json.NewDecoder(respMyPrune.Body).Decode(&myPruneOut)
+	respMyPrune.Body.Close()
+	if myPruneOut.PrunedEntries != 1 || myPruneOut.RetentionPolicy.MaxDays != 10 {
+		t.Fatalf("unexpected /api/me/prune response: %+v", myPruneOut)
+	}
+
+	// Cross-user isolation: admin cannot see, restore, or delete Alice's feed
+	reqSoft2, _ := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/api/feeds/%d?cleanup=none", appSrv.URL, subFeed.ID), nil)
+	rSoft2, _ := aliceClient.Do(reqSoft2)
+	rSoft2.Body.Close()
+
+	respAdminUnsub, _ := adminClient.Get(appSrv.URL + "/api/feeds/unsubscribed")
+	var admUnsub struct {
+		Feeds []db.Feed `json:"feeds"`
+	}
+	_ = json.NewDecoder(respAdminUnsub.Body).Decode(&admUnsub)
+	respAdminUnsub.Body.Close()
+	if len(admUnsub.Feeds) != 0 {
+		t.Fatalf("expected 0 unsubscribed feeds for admin, got %+v", admUnsub.Feeds)
+	}
+	respCrossRestore, _ := adminClient.Post(fmt.Sprintf("%s/api/feeds/%d/restore", appSrv.URL, subFeed.ID), "application/json", nil)
+	if respCrossRestore.StatusCode != 404 {
+		t.Fatalf("expected 404 on cross-user restore, got %d", respCrossRestore.StatusCode)
+	}
+	respCrossRestore.Body.Close()
+
+	// Test POST /api/feeds/{id}/restore then DELETE ?cleanup=all as Alice
+	respRestore, err := aliceClient.Post(fmt.Sprintf("%s/api/feeds/%d/restore", appSrv.URL, subFeed.ID), "application/json", nil)
+	if err != nil || respRestore.StatusCode != 200 {
+		t.Fatalf("expected 200 on POST /restore, got %v %v", respRestore, err)
+	}
+	respRestore.Body.Close()
+	srv.Wait()
+
+	reqDelAll, _ := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/api/feeds/%d?cleanup=all", appSrv.URL, subFeed.ID), nil)
+	respDelAll, err := aliceClient.Do(reqDelAll)
+	if err != nil || respDelAll.StatusCode != 200 {
+		t.Fatalf("expected 200 on DELETE ?cleanup=all, got %v %v", respDelAll, err)
+	}
+	respDelAll.Body.Close()
+
+	respAliStats, _ := aliceClient.Get(appSrv.URL + "/api/me/stats")
+	var aliStatsOut struct {
+		Stats db.StorageStats `json:"stats"`
+	}
+	_ = json.NewDecoder(respAliStats.Body).Decode(&aliStatsOut)
+	respAliStats.Body.Close()
+	if aliStatsOut.Stats.FeedCount != 0 || aliStatsOut.Stats.EntryCount != 0 {
+		t.Fatalf("expected all entries/feeds removed for alice after cleanup=all, got %+v", aliStatsOut.Stats)
+	}
+}

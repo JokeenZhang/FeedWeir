@@ -92,8 +92,9 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, onClose, onAd
     setSubmitting(true)
     try {
       const res = await api.importOPML(file)
+      const restoredPart = res.restored_feeds && res.restored_feeds > 0 ? `、恢复已退订 ${res.restored_feeds} 个` : ''
       setOpmlResult(
-        `导入完成：新增 ${res.imported_feeds} 个订阅源、${res.created_folders} 个文件夹（跳过重复 ${res.skipped_feeds} 个），后台已开始并发抓取。`,
+        `导入完成：新增 ${res.imported_feeds} 个订阅源${restoredPart}、${res.created_folders} 个文件夹（跳过重复 ${res.skipped_feeds} 个），后台已开始并发抓取。`,
       )
       onAdded({ isOpml: true })
     } catch (err) {

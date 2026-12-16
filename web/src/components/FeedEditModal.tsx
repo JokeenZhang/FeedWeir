@@ -8,7 +8,8 @@ interface Props {
   folders: Folder[]
   globalDefaultReadMode?: ReadMode
   onClose: () => void
-  onUpdated: (deleted?: boolean) => void
+  onUpdated: () => void
+  onRequestUnsubscribe: (feed: Feed) => void
 }
 
 const READ_MODE_LABELS: Record<ReadMode, string> = {
@@ -17,7 +18,7 @@ const READ_MODE_LABELS: Record<ReadMode, string> = {
   embed: '内嵌源网页',
 }
 
-export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', onClose, onUpdated }: Props) {
+export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', onClose, onUpdated, onRequestUnsubscribe }: Props) {
   const [title, setTitle] = useState('')
   const [folderId, setFolderId] = useState('')
   const [defaultView, setDefaultView] = useState<FeedDefaultView>('global')
@@ -31,7 +32,6 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
   const [clearCookie, setClearCookie] = useState(false)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -85,25 +85,9 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
     }
   }
 
-  const handleDelete = async () => {
-    if (
-      !window.confirm(
-        `确定取消订阅「${feed.title}」吗？\n\n未收藏的普通文章将被清理，但「稍后阅读」、带标签、已存全文或离线归档图片的文章会永久保留。`,
-      )
-    ) {
-      return
-    }
-    setDeleting(true)
-    setError('')
-    try {
-      await api.deleteFeed(feed.id)
-      onUpdated(true)
-      onClose()
-    } catch (err) {
-      setError((err as Error).message || '取消订阅失败')
-    } finally {
-      setDeleting(false)
-    }
+  const handleUnsubscribeClick = () => {
+    onClose()
+    onRequestUnsubscribe(feed)
   }
 
   return (
@@ -275,12 +259,12 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
           <div className="flex items-center justify-between pt-3">
             <button
               type="button"
-              disabled={saving || deleting}
-              onClick={handleDelete}
+              disabled={saving}
+              onClick={handleUnsubscribeClick}
               className="inline-flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-medium text-red-600 hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-950/40"
             >
               <Trash2 className="h-4 w-4" />
-              {deleting ? '删除中...' : '删除订阅'}
+              退订订阅…
             </button>
             <div className="flex gap-2">
               <button
@@ -292,7 +276,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
               </button>
               <button
                 type="submit"
-                disabled={saving || deleting}
+                disabled={saving}
                 className="rounded-lg bg-teal-600 px-4 py-2 font-medium text-white hover:bg-teal-700 disabled:opacity-50"
               >
                 {saving ? '保存中...' : '保存'}

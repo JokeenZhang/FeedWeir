@@ -1,44 +1,67 @@
 import {
-  ArrowLeft,
+  Archive,
   Ban,
+  Check,
   CheckCircle2,
+  Clock,
+  Cloud,
   Database,
   Download,
   FileArchive,
   HardDrive,
   KeyRound,
   Loader2,
+  LogOut,
+  MessageSquarePlus,
+  Palette,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldCheck,
   Trash2,
+  UploadCloud,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import { downloadAuthenticatedFile, isDesktopApp, isMacDesktopApp } from '../platform/bridge'
-import type { AdminUser, BackupRecord, SettingsMap, StorageStats, User } from '../types'
+import {
+  DARK_THEME_PRESETS,
+  DEFAULT_DARK_THEME_ID,
+  DEFAULT_LIGHT_THEME_ID,
+  LIGHT_THEME_PRESETS,
+  resolveThemeState,
+  type ThemePreset,
+} from '../themes/presets'
+import type { AdminUser, BackupRecord, Feed, RetentionPolicy, SettingsMap, StorageStats, User, WebDAVBackupFile } from '../types'
 import { formatBytes } from '../utils/viewConfig'
+
+export type SettingsSection = 'safety' | 'theme' | 'reader' | 'fetcher' | 'users' | 'account'
 
 interface Props {
   user: User
   settings: SettingsMap
+  prefersDark?: boolean
+  initialSection?: SettingsSection
+  disableEsc?: boolean
   onBack: () => void
-  onSettingsUpdated: (next: SettingsMap) => void
+  onCommitSettings: (patch: SettingsMap) => Promise<SettingsMap>
+  onFeedsChanged?: () => void
+  onLogout?: () => void
+  onOpenFeedback?: () => void
 }
 
-type Section = 'safety' | 'reader' | 'fetcher' | 'users' | 'account'
-
-const USER_SETTING_KEYS = [
-  'theme',
+const READER_SETTING_KEYS = [
   'font_size',
   'font_family',
   'line_height',
   'content_width',
   'lazy_load_images',
   'hide_toolbar_on_scroll',
+  'show_reading_progress',
   'click_to_page',
   'wrap_code_blocks',
   'show_feed_icons',
@@ -53,6 +76,7 @@ const GLOBAL_SETTING_KEYS = [
   'default_refresh_min',
   'retention_days',
   'unread_retention_days',
+  'max_user_retention_days',
   'archive_all_media',
   'archive_media_on_save',
   'backup_enabled',
@@ -60,16 +84,62 @@ const GLOBAL_SETTING_KEYS = [
   'backup_keep_count',
 ] as const
 
-export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Props) {
+const USER_RETENTION_KEYS = ['user_retention_days', 'user_unread_retention_days'] as const
+
+export function SettingsPage({
+  user,
+  settings,
+  prefersDark: prefersDarkProp,
+  initialSection = 'safety',
+  disableEsc = false,
+  onBack,
+  onCommitSettings,
+  onFeedsChanged,
+  onLogout,
+  onOpenFeedback,
+}: Props) {
   const isAdmin = user.role === 'admin'
-  const [section, setSection] = useState<Section>('safety')
+  const [section, setSection] = useState<SettingsSection>(initialSection)
   const [form, setForm] = useState<SettingsMap>(settings)
   const [saving, setSaving] = useState(false)
+  const [savingTheme, setSavingTheme] = useState(false)
   const [notice, setNotice] = useState('')
+  const themePatchSeqRef = useRef(0)
+  const dirtyKeysRef = useRef<Set<string>>(new Set())
+  const settingsRef = useRef(settings)
+  settingsRef.current = settings
+  const formRef = useRef(form)
+  formRef.current = form
   const [backups, setBackups] = useState<BackupRecord[]>([])
   const [stats, setStats] = useState<StorageStats | null>(null)
+  const [retentionPolicy, setRetentionPolicy] = useState<RetentionPolicy | null>(null)
+  const [unsubscribedFeeds, setUnsubscribedFeeds] = useState<Feed[]>([])
+  const [workingFeedIds, setWorkingFeedIds] = useState<Record<number, boolean>>({})
+  const workingFeedIdsRef = useRef<Set<number>>(new Set())
   const [creatingBackup, setCreatingBackup] = useState(false)
   const [pruning, setPruning] = useState(false)
+  const [pruningMy, setPruningMy] = useState(false)
+
+  // WebDAV personal backup/restore state
+  const [wdEnabled, setWdEnabled] = useState(false)
+  const [wdUrl, setWdUrl] = useState('')
+  const [wdUsername, setWdUsername] = useState('')
+  const [wdPassword, setWdPassword] = useState('')
+  const [wdHasPassword, setWdHasPassword] = useState(false)
+  const [wdClearPassword, setWdClearPassword] = useState(false)
+  const [wdPath, setWdPath] = useState('/FeedWeir')
+  const [wdMode, setWdMode] = useState<'profile' | 'full'>('profile')
+  const [wdKeepCount, setWdKeepCount] = useState('10')
+  const [wdLastBackupAt, setWdLastBackupAt] = useState('')
+  const [wdLastError, setWdLastError] = useState('')
+  const [wdFiles, setWdFiles] = useState<WebDAVBackupFile[]>([])
+  const [wdSaving, setWdSaving] = useState(false)
+  const [wdTesting, setWdTesting] = useState(false)
+  const [wdBackingUp, setWdBackingUp] = useState(false)
+  const [wdLoadingFiles, setWdLoadingFiles] = useState(false)
+  const [wdRestoringFile, setWdRestoringFile] = useState<string | null>(null)
+  const [wdRestoreTarget, setWdRestoreTarget] = useState<WebDAVBackupFile | null>(null)
+  const wdDirtyRef = useRef(false)
 
   // Admin user management state
   const [users, setUsers] = useState<AdminUser[]>([])
@@ -92,18 +162,62 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
   const [newPwd, setNewPwd] = useState('')
 
   useEffect(() => {
-    setForm(settings)
+    setForm((prev) => {
+      const next: SettingsMap = { ...settings }
+      dirtyKeysRef.current.forEach((k) => {
+        if (prev[k] !== undefined) next[k] = prev[k]
+      })
+      return next
+    })
   }, [settings])
+
+  useEffect(() => {
+    setSection(initialSection)
+  }, [initialSection])
+
+  useEffect(() => {
+    if (disableEsc) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        if (wdRestoreTarget) {
+          if (!wdRestoringFile) setWdRestoreTarget(null)
+          return
+        }
+        onBack()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [disableEsc, onBack, wdRestoreTarget, wdRestoringFile])
 
   const loadSafetyData = useCallback(async () => {
     try {
-      if (isAdmin) {
-        const res = await api.listBackups()
-        setBackups(res.backups)
-        setStats(res.stats)
-      } else {
-        const res = await api.getMyStats()
-        setStats(res.stats)
+      const [safetyRes, unsubRes, wdRes] = await Promise.all([
+        isAdmin ? api.listBackups() : api.getMyStats(),
+        api.listUnsubscribedFeeds(),
+        api.getWebDAVConfig().catch(() => null),
+      ])
+      if ('backups' in safetyRes && Array.isArray(safetyRes.backups)) {
+        setBackups(safetyRes.backups as BackupRecord[])
+      }
+      setStats(safetyRes.stats)
+      if (safetyRes.retention_policy) {
+        setRetentionPolicy(safetyRes.retention_policy)
+      }
+      setUnsubscribedFeeds(unsubRes.feeds)
+      if (wdRes?.config) {
+        if (!wdDirtyRef.current) {
+          setWdEnabled(wdRes.config.enabled)
+          setWdUrl(wdRes.config.url)
+          setWdUsername(wdRes.config.username)
+          setWdHasPassword(wdRes.config.has_password)
+          setWdClearPassword(false)
+          setWdPath(wdRes.config.path || '/FeedWeir')
+          setWdMode(wdRes.config.mode)
+          setWdKeepCount(String(wdRes.config.keep_count || 10))
+        }
+        setWdLastBackupAt(wdRes.config.last_backup_at || '')
+        setWdLastError(wdRes.config.last_error || '')
       }
     } catch (err) {
       setNotice((err as Error).message || '加载统计或备份信息失败')
@@ -135,13 +249,95 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
       for (const k of keys) {
         if (form[k] !== undefined) payload[k] = form[k]
       }
-      const res = await api.updateSettings(payload)
-      onSettingsUpdated(res.settings)
+      const nextSettings = await onCommitSettings(payload)
+      for (const k of keys) {
+        if (formRef.current[k] === payload[k]) {
+          dirtyKeysRef.current.delete(k)
+        }
+      }
+      setForm((prev) => {
+        const next: SettingsMap = { ...nextSettings }
+        dirtyKeysRef.current.forEach((k) => {
+          if (prev[k] !== undefined) next[k] = prev[k]
+        })
+        return next
+      })
       setNotice('配置已保存')
+      if (keys === GLOBAL_SETTING_KEYS || keys === USER_RETENTION_KEYS) {
+        await loadSafetyData()
+      }
     } catch (err) {
       setNotice((err as Error).message)
     } finally {
       setSaving(false)
+    }
+  }
+
+  const handleRunMyPruneNow = async () => {
+    setPruningMy(true)
+    setNotice('')
+    try {
+      const res = await api.runMyPrune()
+      setNotice(`已清理我的过期文章 ${res.pruned_entries} 篇，回收无引用图片 ${res.removed_assets} 个`)
+      if (res.retention_policy) {
+        setRetentionPolicy(res.retention_policy)
+      }
+      await loadSafetyData()
+      onFeedsChanged?.()
+    } catch (err) {
+      setNotice((err as Error).message || '执行个人清理失败')
+    } finally {
+      setPruningMy(false)
+    }
+  }
+
+  const setFeedWorking = (id: number, busy: boolean) => {
+    setWorkingFeedIds((prev) => {
+      if (busy) return { ...prev, [id]: true }
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }
+
+  const handleRestoreArchivedFeed = async (feed: Feed) => {
+    if (workingFeedIdsRef.current.has(feed.id)) return
+    workingFeedIdsRef.current.add(feed.id)
+    setFeedWorking(feed.id, true)
+    setNotice('')
+    try {
+      await api.restoreFeed(feed.id)
+      setNotice(`已恢复订阅「${feed.title}」及其历史文章`)
+      await loadSafetyData()
+      onFeedsChanged?.()
+    } catch (err) {
+      setNotice((err as Error).message || '恢复订阅失败')
+    } finally {
+      workingFeedIdsRef.current.delete(feed.id)
+      setFeedWorking(feed.id, false)
+    }
+  }
+
+  const handlePurgeArchivedFeed = async (feed: Feed, cleanup: 'unprotected' | 'all') => {
+    if (workingFeedIdsRef.current.has(feed.id)) return
+    const confirmMsg =
+      cleanup === 'all'
+        ? `确定彻底删除「${feed.title}」及名下全部 ${feed.entry_count ?? 0} 篇文章（含收藏和标签）吗？不可恢复。`
+        : `确定移除「${feed.title}」并清理普通文章吗？（仅保留稍后阅读、带标签或永久归档文章）`
+    if (!window.confirm(confirmMsg)) return
+    workingFeedIdsRef.current.add(feed.id)
+    setFeedWorking(feed.id, true)
+    setNotice('')
+    try {
+      await api.deleteFeed(feed.id, cleanup)
+      setNotice(cleanup === 'all' ? `已彻底清除「${feed.title}」全部数据` : `已清理并移除归档源「${feed.title}」`)
+      await loadSafetyData()
+      onFeedsChanged?.()
+    } catch (err) {
+      setNotice((err as Error).message || '清理归档源失败')
+    } finally {
+      workingFeedIdsRef.current.delete(feed.id)
+      setFeedWorking(feed.id, false)
     }
   }
 
@@ -178,10 +374,132 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
       const res = await api.runMaintenancePrune()
       setNotice(`清理完成：清除过期文章 ${res.pruned_entries} 篇，回收无引用图片 ${res.removed_assets} 个`)
       await loadSafetyData()
+      onFeedsChanged?.()
     } catch (err) {
       setNotice((err as Error).message || '执行清理失败')
     } finally {
       setPruning(false)
+    }
+  }
+
+  const handleSaveWebDAVConfig = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (wdSaving) return
+    setWdSaving(true)
+    setNotice('')
+    try {
+      const res = await api.updateWebDAVConfig({
+        enabled: wdEnabled,
+        url: wdUrl.trim(),
+        username: wdUsername.trim(),
+        password: wdPassword || undefined,
+        clear_password: wdClearPassword,
+        path: wdPath.trim() || '/FeedWeir',
+        mode: wdMode,
+        keep_count: Math.max(1, Math.min(100, Number(wdKeepCount) || 10)),
+      })
+      wdDirtyRef.current = false
+      setWdPassword('')
+      setWdClearPassword(false)
+      setWdEnabled(res.config.enabled)
+      setWdUrl(res.config.url)
+      setWdUsername(res.config.username)
+      setWdHasPassword(res.config.has_password)
+      setWdPath(res.config.path)
+      setWdMode(res.config.mode)
+      setWdKeepCount(String(res.config.keep_count))
+      setWdLastBackupAt(res.config.last_backup_at || '')
+      setWdLastError(res.config.last_error || '')
+      setNotice('WebDAV 个人备份配置已保存')
+    } catch (err) {
+      setNotice((err as Error).message || '保存 WebDAV 配置失败')
+    } finally {
+      setWdSaving(false)
+    }
+  }
+
+  const handleTestWebDAV = async () => {
+    if (wdTesting) return
+    setWdTesting(true)
+    setNotice('')
+    try {
+      await api.testWebDAV({
+        url: wdUrl.trim(),
+        username: wdUsername.trim(),
+        password: wdPassword || undefined,
+        clear_password: wdClearPassword,
+        path: wdPath.trim() || '/FeedWeir',
+      })
+      setNotice('WebDAV 连接与认证测试成功')
+    } catch (err) {
+      setNotice((err as Error).message || 'WebDAV 连接测试失败')
+    } finally {
+      setWdTesting(false)
+    }
+  }
+
+  const handleRunWebDAVBackupNow = async () => {
+    if (wdBackingUp) return
+    setWdBackingUp(true)
+    setNotice('')
+    try {
+      if (wdDirtyRef.current) {
+        const saved = await api.updateWebDAVConfig({
+          enabled: wdEnabled,
+          url: wdUrl.trim(),
+          username: wdUsername.trim(),
+          password: wdPassword || undefined,
+          clear_password: wdClearPassword,
+          path: wdPath.trim() || '/FeedWeir',
+          mode: wdMode,
+          keep_count: Math.max(1, Math.min(100, Number(wdKeepCount) || 10)),
+        })
+        wdDirtyRef.current = false
+        setWdPassword('')
+        setWdClearPassword(false)
+        setWdHasPassword(saved.config.has_password)
+      }
+      const res = await api.runWebDAVBackup(wdMode)
+      setNotice(`云端备份成功：${res.filename}（${formatBytes(res.size_bytes)}）`)
+      await Promise.all([loadSafetyData(), handleLoadWebDAVBackups()])
+    } catch (err) {
+      setNotice((err as Error).message || '执行 WebDAV 备份失败')
+      await loadSafetyData()
+    } finally {
+      setWdBackingUp(false)
+    }
+  }
+
+  const handleLoadWebDAVBackups = async () => {
+    if (wdLoadingFiles) return
+    setWdLoadingFiles(true)
+    try {
+      const res = await api.listWebDAVBackups()
+      setWdFiles(res.files || [])
+    } catch (err) {
+      setNotice((err as Error).message || '读取 WebDAV 云端备份列表失败')
+    } finally {
+      setWdLoadingFiles(false)
+    }
+  }
+
+  const handleConfirmWebDAVRestore = async () => {
+    if (!wdRestoreTarget || wdRestoringFile) return
+    const target = wdRestoreTarget
+    setWdRestoringFile(target.name)
+    setNotice('')
+    try {
+      const res = await api.restoreWebDAVBackup(target.name)
+      setWdRestoreTarget(null)
+      setNotice(
+        `已从云端备份恢复：更新个人设置 ${res.restored_settings} 项，新增订阅 ${res.imported_feeds} 个，恢复归档订阅 ${res.restored_feeds} 个，恢复标签 ${res.restored_tags} 个`,
+      )
+      await loadSafetyData()
+      onFeedsChanged?.()
+    } catch (err) {
+      setNotice((err as Error).message || '从 WebDAV 恢复失败')
+    } finally {
+      setWdRestoringFile(null)
     }
   }
 
@@ -270,11 +588,65 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
     }
   }
 
-  const setVal = (key: string, value: string) => setForm((prev) => ({ ...prev, [key]: value }))
+  const setVal = (key: string, value: string) => {
+    dirtyKeysRef.current.add(key)
+    setForm((prev) => ({ ...prev, [key]: value }))
+  }
+
+  const prefersDark =
+    prefersDarkProp !== undefined
+      ? prefersDarkProp
+      : typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)').matches
+        : false
+  const themeState = resolveThemeState(form, prefersDark)
+
+  const applyThemePatch = async (patch: SettingsMap, customNotice?: string) => {
+    const seq = ++themePatchSeqRef.current
+    const patchKeys = Object.keys(patch)
+    for (const k of patchKeys) {
+      dirtyKeysRef.current.delete(k)
+    }
+    setForm((prev) => ({ ...prev, ...patch }))
+    setSavingTheme(true)
+    setNotice('')
+    try {
+      const nextSettings = await onCommitSettings(patch)
+      if (seq !== themePatchSeqRef.current) return
+      setForm((prev) => {
+        const next: SettingsMap = { ...nextSettings }
+        dirtyKeysRef.current.forEach((k) => {
+          if (prev[k] !== undefined) next[k] = prev[k]
+        })
+        return next
+      })
+      setNotice(customNotice || '外观主题已更新')
+    } catch (err) {
+      if (seq !== themePatchSeqRef.current) return
+      setForm((prev) => {
+        const rolled = { ...prev }
+        const baseline = settingsRef.current
+        for (const k of patchKeys) {
+          if (baseline[k] !== undefined) {
+            rolled[k] = baseline[k]
+          } else {
+            delete rolled[k]
+          }
+        }
+        return rolled
+      })
+      setNotice((err as Error).message || '保存外观主题失败')
+    } finally {
+      if (seq === themePatchSeqRef.current) {
+        setSavingTheme(false)
+      }
+    }
+  }
 
   const navItems = [
     { id: 'safety' as const, label: isAdmin ? '数据安全中心' : '个人数据与导出', Icon: ShieldCheck },
-    { id: 'reader' as const, label: '阅读与墨水屏', Icon: FileArchive },
+    { id: 'theme' as const, label: '外观主题', Icon: Palette },
+    { id: 'reader' as const, label: '阅读与排版', Icon: FileArchive },
     ...(isAdmin
       ? [
           { id: 'users' as const, label: '用户管理', Icon: Users },
@@ -285,53 +657,88 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
   ]
 
   return (
-    <div className="flex h-full min-h-0 w-full flex-1 flex-col bg-stone-50 dark:bg-zinc-950">
-      <header
-        data-tauri-drag-region={isMacDesktopApp() ? '' : undefined}
-        className={`flex h-14 shrink-0 items-center justify-between border-b border-stone-200 bg-white px-4 dark:border-zinc-800 dark:bg-zinc-900 ${
-          isMacDesktopApp() ? 'pl-[80px]' : ''
-        }`}
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={isAdmin ? '系统设置与数据安全中心' : '个人设置'}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onBack()
+      }}
+      className="fixed inset-0 z-[45] flex items-center justify-center bg-black/45 md:p-4 md:backdrop-blur-[2px]"
+    >
+      <div
+        className="flex h-full w-full flex-col overflow-hidden bg-stone-50 dark:bg-zinc-950 md:h-[88vh] md:max-h-[860px] md:max-w-5xl md:rounded-2xl md:border md:border-stone-200 md:shadow-2xl md:dark:border-zinc-800"
       >
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={onBack}
-            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium text-stone-700 hover:bg-stone-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            返回阅读器
-          </button>
-          <span className="text-sm font-semibold text-stone-400">/</span>
-          <h1 className="text-base font-semibold">
-            {isAdmin ? '系统设置与数据安全中心' : `个人设置 (${user.username})`}
-          </h1>
-        </div>
-        {notice && (
-          <span className="rounded-lg bg-teal-50 px-3 py-1 text-xs font-medium text-teal-700 dark:bg-teal-950 dark:text-teal-300">
-            {notice}
-          </span>
-        )}
-      </header>
-
-      <div className="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 overflow-y-auto p-4 md:flex-row md:p-6">
-        {/* Left Nav */}
-        <nav className="flex shrink-0 flex-wrap gap-1 md:w-52 md:flex-col">
-          {navItems.map(({ id, label, Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setSection(id)}
-              className={`flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition ${
-                section === id
-                  ? 'bg-teal-600 text-white shadow-sm'
-                  : 'text-stone-600 hover:bg-stone-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800'
+        <header
+          data-tauri-drag-region={isMacDesktopApp() ? '' : undefined}
+          className={`flex h-14 shrink-0 items-center justify-between border-b border-stone-200 bg-white px-4 md:px-6 dark:border-zinc-800 dark:bg-zinc-900 ${
+            isMacDesktopApp() ? 'pl-[80px] md:pl-6' : ''
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <h1 className="truncate text-base font-semibold">
+              {isAdmin ? '系统设置与数据安全中心' : `个人设置 (${user.username})`}
+            </h1>
+            <span
+              className={`hidden shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium sm:inline-block ${
+                isAdmin
+                  ? 'bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300'
+                  : 'bg-stone-200 text-stone-700 dark:bg-zinc-800 dark:text-zinc-300'
               }`}
             >
-              <Icon className="h-4 w-4" />
-              {label}
+              {isAdmin ? '管理员' : '普通用户'}
+            </span>
+          </div>
+          <div className="flex items-center gap-2.5">
+            {notice && (
+              <span className="max-w-xs truncate rounded-lg bg-teal-50 px-3 py-1 text-xs font-medium text-teal-700 dark:bg-teal-950 dark:text-teal-300">
+                {notice}
+              </span>
+            )}
+            <kbd className="hidden rounded border border-stone-200 bg-stone-100 px-1.5 py-0.5 font-mono text-[11px] text-stone-500 md:inline-block dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-400">
+              Esc
+            </kbd>
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="关闭设置"
+              title="关闭设置 (Esc)"
+              className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+            >
+              <X className="h-5 w-5" />
             </button>
-          ))}
-        </nav>
+          </div>
+        </header>
+
+        <div className="mx-auto flex min-h-0 w-full flex-1 flex-col gap-5 overflow-y-auto p-4 md:flex-row md:p-6">
+          {/* Left Nav */}
+          <nav className="flex shrink-0 flex-wrap gap-1 md:w-52 md:flex-col">
+            {navItems.map(({ id, label, Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setSection(id)}
+                className={`flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition ${
+                  section === id
+                    ? 'bg-teal-600 text-white shadow-sm'
+                    : 'text-stone-600 hover:bg-stone-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                {label}
+              </button>
+            ))}
+            {onOpenFeedback && (
+              <button
+                type="button"
+                onClick={onOpenFeedback}
+                className="flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium text-stone-600 transition hover:bg-stone-200/70 md:mt-auto dark:text-zinc-300 dark:hover:bg-zinc-800"
+              >
+                <MessageSquarePlus className="h-4 w-4 text-teal-600" />
+                反馈与建议
+              </button>
+            )}
+          </nav>
 
         {/* Right Panel */}
         <div className="flex-1 space-y-6">
@@ -343,7 +750,7 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
                   {isAdmin ? (
                     <>
                       <StatCard label="SQLite 主库" value={formatBytes(stats.db_bytes)} sub={`${stats.entry_count} 篇文章`} />
-                      <StatCard label="全站受保护文章" value={String(stats.protected_count)} sub="稍后阅读/标签/永久归档免删" />
+                      <StatCard label="全站受保护文章" value={String(stats.protected_count)} sub="稍后阅读/标签/笔记/永久归档免删" />
                       <StatCard label="本地图片资产" value={formatBytes(stats.assets_bytes)} sub={`${stats.assets_count} 个本地文件`} />
                       <StatCard label="热备份快照" value={String(stats.backups_count)} sub={formatBytes(stats.backups_bytes)} />
                     </>
@@ -351,7 +758,7 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
                     <>
                       <StatCard label="我的订阅源" value={String(stats.feed_count)} sub="独立订阅空间" />
                       <StatCard label="我的文章" value={String(stats.entry_count)} sub={`未读 ${stats.unread_count} 篇`} />
-                      <StatCard label="受保护文章" value={String(stats.protected_count)} sub="稍后阅读/标签/永久归档免删" />
+                      <StatCard label="受保护文章" value={String(stats.protected_count)} sub="稍后阅读/标签/笔记/永久归档免删" />
                       <StatCard label="已转内链文章" value={String(stats.media_archived_count)} sub="配图已存本地" />
                     </>
                   )}
@@ -388,6 +795,358 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
                 <p className="mt-2.5 text-[11px] text-stone-400">
                   归档包内含：subscriptions.opml + metadata.json + saved/*.md（含 YAML Frontmatter）+ 关联的离线图片 assets/*
                 </p>
+              </div>
+
+              {/* Per-user WebDAV backup & restore */}
+              <form
+                onSubmit={(e) => void handleSaveWebDAVConfig(e)}
+                className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h2 className="flex items-center gap-2 text-base font-semibold">
+                      <Cloud className="h-4 w-4 text-teal-600" />
+                      WebDAV 个人云备份与恢复
+                    </h2>
+                    <p className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
+                      支持将个人配置（阅读偏好、主题、视图与划线笔记）、订阅 OPML 与全量归档推送到自有 WebDAV 网盘（密码仅只写加密存储，不回显、不导出）。
+                    </p>
+                  </div>
+                  {wdLastBackupAt && (
+                    <span className="rounded-lg bg-stone-100 px-2.5 py-1 text-[11px] text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
+                      上次备份：{new Date(wdLastBackupAt).toLocaleString('zh-CN')}
+                    </span>
+                  )}
+                </div>
+
+                {wdLastError && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-300">
+                    最近备份异常：{wdLastError}
+                  </div>
+                )}
+
+                <div className="grid gap-4 text-sm sm:grid-cols-2">
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-xs text-stone-500">WebDAV 服务根地址</label>
+                    <input
+                      type="url"
+                      placeholder="https://dav.example.com/dav"
+                      value={wdUrl}
+                      onChange={(e) => {
+                        wdDirtyRef.current = true
+                        setWdUrl(e.target.value)
+                      }}
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-stone-500">账号 / 用户名</label>
+                    <input
+                      type="text"
+                      value={wdUsername}
+                      onChange={(e) => {
+                        wdDirtyRef.current = true
+                        setWdUsername(e.target.value)
+                      }}
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                    />
+                  </div>
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-xs text-stone-500">
+                      <span>应用密码</span>
+                      {wdHasPassword && (
+                        <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-stone-500">
+                          <input
+                            type="checkbox"
+                            checked={wdClearPassword}
+                            onChange={(e) => {
+                              wdDirtyRef.current = true
+                              setWdClearPassword(e.target.checked)
+                            }}
+                          />
+                          清除已存密码
+                        </label>
+                      )}
+                    </div>
+                    <input
+                      type="password"
+                      disabled={wdClearPassword}
+                      placeholder={wdHasPassword ? '已保存密码，留空保持不变' : '输入 WebDAV 密码或应用专用密码'}
+                      value={wdPassword}
+                      onChange={(e) => {
+                        wdDirtyRef.current = true
+                        setWdPassword(e.target.value)
+                      }}
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-stone-500">远端存放目录</label>
+                    <input
+                      type="text"
+                      placeholder="/FeedWeir"
+                      value={wdPath}
+                      onChange={(e) => {
+                        wdDirtyRef.current = true
+                        setWdPath(e.target.value)
+                      }}
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="mb-1 block text-xs text-stone-500">备份内容模式</label>
+                      <select
+                        value={wdMode}
+                        onChange={(e) => {
+                          wdDirtyRef.current = true
+                          setWdMode(e.target.value as 'profile' | 'full')
+                        }}
+                        className="w-full rounded-lg border border-stone-300 px-2.5 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-800"
+                      >
+                        <option value="profile">轻量快照 (配置+OPML+笔记)</option>
+                        <option value="full">全量归档 (.zip 含图片)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-stone-500">云端保留份数</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        value={wdKeepCount}
+                        onChange={(e) => {
+                          wdDirtyRef.current = true
+                          setWdKeepCount(e.target.value)
+                        }}
+                        className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                      />
+                    </div>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={wdEnabled}
+                        onChange={(e) => {
+                          wdDirtyRef.current = true
+                          setWdEnabled(e.target.checked)
+                        }}
+                      />
+                      <span>开启每日自动 WebDAV 个人备份</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={wdTesting}
+                    onClick={() => void handleTestWebDAV()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-3.5 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    {wdTesting ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                    测试连接
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={wdSaving}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+                  >
+                    {wdSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                    保存 WebDAV 配置
+                  </button>
+                  <button
+                    type="button"
+                    disabled={wdBackingUp}
+                    onClick={() => void handleRunWebDAVBackupNow()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-teal-600/40 bg-teal-50/70 px-3.5 py-2 text-sm font-medium text-teal-700 hover:bg-teal-100/70 disabled:opacity-50 dark:bg-teal-950/30 dark:text-teal-300 dark:hover:bg-teal-950/50"
+                  >
+                    {wdBackingUp ? <Loader2 className="h-4 w-4 animate-spin" /> : <UploadCloud className="h-4 w-4" />}
+                    立即备份到云端
+                  </button>
+                  <button
+                    type="button"
+                    disabled={wdLoadingFiles}
+                    onClick={() => void handleLoadWebDAVBackups()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-3.5 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    {wdLoadingFiles ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                    查看云端备份
+                  </button>
+                </div>
+
+                {wdFiles.length > 0 && (
+                  <div className="mt-2 divide-y divide-stone-100 rounded-xl border border-stone-200 text-xs dark:divide-zinc-800 dark:border-zinc-800">
+                    {wdFiles.map((wf) => (
+                      <div key={wf.name} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate font-mono font-medium text-stone-800 dark:text-zinc-100">{wf.name}</span>
+                            <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
+                              {wf.mode === 'full' ? '全量 ZIP' : '轻量配置'}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-stone-500">
+                            {formatBytes(wf.size)}
+                            {wf.modified_at && !wf.modified_at.startsWith('0001-')
+                              ? ` · ${new Date(wf.modified_at).toLocaleString('zh-CN')}`
+                              : ''}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={Boolean(wdRestoringFile)}
+                          onClick={() => setWdRestoreTarget(wf)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-stone-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-stone-700 disabled:opacity-50 dark:bg-zinc-700 dark:hover:bg-zinc-600"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          从该备份恢复
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </form>
+
+              {/* Per-user cache retention policy */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void saveFormKeys(USER_RETENTION_KEYS)
+                }}
+                className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h2 className="flex items-center gap-2 text-base font-semibold">
+                      <Clock className="h-4 w-4 text-teal-600" />
+                      个人文章缓存保留策略
+                    </h2>
+                    <p className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
+                      留空跟随全站默认；填 <code className="rounded bg-stone-100 px-1 dark:bg-zinc-800">0</code> 表示不自动清理；或填 <code className="rounded bg-stone-100 px-1 dark:bg-zinc-800">3~3650</code> 天。受保护文章（稍后阅读 / 标签 / 永久离线归档）始终免删。
+                    </p>
+                  </div>
+                  {retentionPolicy && (
+                    <span className="rounded-lg bg-stone-100 px-2.5 py-1 text-xs text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
+                      当前生效：已读 {retentionPolicy.effective_read_days === 0 ? '不清理' : `${retentionPolicy.effective_read_days} 天`} · 未读 {retentionPolicy.effective_unread_days === 0 ? '不清理' : `${retentionPolicy.effective_unread_days} 天`}
+                      {retentionPolicy.max_days > 0 ? `（上限 ${retentionPolicy.max_days} 天）` : ''}
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid gap-4 text-sm sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs text-stone-500">
+                      我的普通已读文章保留天数（留空跟随全站 {retentionPolicy?.global_read_days ?? 180} 天）
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={3650}
+                      placeholder={retentionPolicy ? `跟随全局 (${retentionPolicy.global_read_days} 天)` : '跟随全局'}
+                      value={form.user_retention_days ?? ''}
+                      onChange={(e) => setVal('user_retention_days', e.target.value)}
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-stone-500">
+                      我的普通未读文章保留天数（留空跟随全站 {retentionPolicy?.global_unread_days ?? 180} 天）
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={3650}
+                      placeholder={retentionPolicy ? `跟随全局 (${retentionPolicy.global_unread_days} 天)` : '跟随全局'}
+                      value={form.user_unread_retention_days ?? ''}
+                      onChange={(e) => setVal('user_unread_retention_days', e.target.value)}
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+                  >
+                    <Save className="h-4 w-4" />
+                    保存个人保留策略
+                  </button>
+                  <button
+                    type="button"
+                    disabled={pruningMy}
+                    onClick={() => void handleRunMyPruneNow()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-4 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    {pruningMy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                    立即清理我的过期文章
+                  </button>
+                </div>
+              </form>
+
+              {/* Soft-unsubscribed archived feeds */}
+              <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="flex items-center gap-2 text-base font-semibold">
+                      <Archive className="h-4 w-4 text-teal-600" />
+                      已退订归档源 ({unsubscribedFeeds.length})
+                    </h2>
+                    <p className="text-xs text-stone-500 dark:text-zinc-400">
+                      退订时选择「保留全部历史数据」的订阅源会归档于此；恢复订阅或重新导入 OPML 时将自动无损衔接历史文章且不重复抓取。
+                    </p>
+                  </div>
+                </div>
+                {unsubscribedFeeds.length === 0 ? (
+                  <p className="py-5 text-center text-sm text-stone-400">暂无保留历史数据的已退订订阅源。</p>
+                ) : (
+                  <div className="divide-y divide-stone-100 text-sm dark:divide-zinc-800">
+                    {unsubscribedFeeds.map((uf) => {
+                      const busy = Boolean(workingFeedIds[uf.id])
+                      return (
+                        <div key={uf.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-medium text-stone-900 dark:text-zinc-100">{uf.title}</div>
+                            <div className="truncate text-xs text-stone-500 dark:text-zinc-400">
+                              {uf.feed_url} · {uf.entry_count ?? 0} 篇历史文章
+                              {uf.unsubscribed_at ? ` · 退订于 ${new Date(uf.unsubscribed_at).toLocaleString('zh-CN')}` : ''}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleRestoreArchivedFeed(uf)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+                            >
+                              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+                              恢复订阅
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handlePurgeArchivedFeed(uf, 'unprotected')}
+                              className="rounded-lg border border-stone-200 px-2.5 py-1.5 text-xs text-stone-600 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                            >
+                              删普通文章
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handlePurgeArchivedFeed(uf, 'all')}
+                              className="rounded-lg border border-red-200 px-2.5 py-1.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50 dark:border-red-900/50 dark:text-red-400 dark:hover:bg-red-950/30"
+                            >
+                              彻底删除
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
               </div>
 
               {isAdmin && stats?.data_dir && (
@@ -458,6 +1217,22 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
                           onChange={(e) => setVal('backup_hour', e.target.value)}
                           className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
                         />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label className="mb-1 block text-xs text-stone-500">
+                          普通用户个人保留天数上限（0 = 不限制，最小 3 天，默认 0）
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={3650}
+                          value={form.max_user_retention_days ?? '0'}
+                          onChange={(e) => setVal('max_user_retention_days', e.target.value)}
+                          className="w-full rounded-lg border border-stone-300 px-3 py-2 sm:w-64 dark:border-zinc-700 dark:bg-zinc-800"
+                        />
+                        <p className="mt-1 text-[11px] text-stone-400">
+                          大于 0 时限制普通用户（含个人覆盖设置）的最大保留天数，且禁止其设为 0（不清理）。
+                        </p>
                       </div>
                       <div className="flex flex-col justify-center gap-2 sm:col-span-2">
                         <label className="flex cursor-pointer items-center gap-2">
@@ -715,15 +1490,218 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
             </>
           )}
 
+          {section === 'theme' && (
+            <div className="space-y-5">
+              <div className="rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="flex items-center gap-2 text-base font-semibold">
+                      <Palette className="h-4 w-4 text-teal-600" />
+                      外观主题与墨水屏
+                    </h2>
+                    <p className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
+                      当前生效：<span className="font-medium text-stone-800 dark:text-zinc-200">{themeState.summaryLabel}</span>
+                      {!themeState.eink && (
+                        <>
+                          {' '}· 浅色首选「{themeState.lightPreset.name}」/ 深色首选「{themeState.darkPreset.name}」
+                        </>
+                      )}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={savingTheme}
+                    onClick={() =>
+                      void applyThemePatch(
+                        {
+                          theme_mode: 'auto',
+                          light_theme: DEFAULT_LIGHT_THEME_ID,
+                          dark_theme: DEFAULT_DARK_THEME_ID,
+                          eink_mode: 'false',
+                        },
+                        '已恢复默认外观主题',
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 px-2.5 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    恢复默认
+                  </button>
+                </div>
+
+                <div className="mt-4 divide-y divide-stone-100 rounded-xl border border-stone-200/80 dark:divide-zinc-800 dark:border-zinc-800">
+                  <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                    <div>
+                      <div className="font-medium text-stone-900 dark:text-zinc-100">自动切换</div>
+                      <div className="text-xs text-stone-500 dark:text-zinc-400">
+                        跟随系统浅色 / 深色外观自动切换下面选定的浅色与深色主题
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={!themeState.eink && themeState.mode === 'auto'}
+                      disabled={savingTheme}
+                      onChange={(e) => {
+                        const checked = e.target.checked
+                        const nextMode = checked ? 'auto' : prefersDark ? 'dark' : 'light'
+                        void applyThemePatch(
+                          {
+                            theme_mode: nextMode,
+                            eink_mode: 'false',
+                          },
+                          checked ? '已开启跟随系统自动切换' : `已锁定为${nextMode === 'dark' ? '深色' : '浅色'}外观`,
+                        )
+                      }}
+                      className="h-4 w-4 accent-teal-600"
+                    />
+                  </label>
+
+                  <div className="px-4 py-3">
+                    <label className="flex cursor-pointer items-center justify-between gap-4">
+                      <div>
+                        <div className="font-medium text-stone-900 dark:text-zinc-100">电子墨水屏幕</div>
+                        <div className="text-xs text-stone-500 dark:text-zinc-400">
+                          纯黑白高对比度显示，关闭过渡动画、毛玻璃与阴影，适合墨水屏与电纸书设备
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={themeState.eink}
+                        disabled={savingTheme}
+                        onChange={(e) => {
+                          const enabled = e.target.checked
+                          void applyThemePatch(
+                            { eink_mode: String(enabled) },
+                            enabled ? '已开启电子墨水屏模式' : '已退出电子墨水屏模式',
+                          )
+                        }}
+                        className="h-4 w-4 accent-teal-600"
+                      />
+                    </label>
+                    <label className="mt-2.5 flex cursor-pointer items-center gap-2 border-t border-stone-100 pt-2.5 text-xs text-stone-600 dark:border-zinc-800 dark:text-zinc-400">
+                      <input
+                        type="checkbox"
+                        checked={form.click_to_page === 'true'}
+                        disabled={savingTheme}
+                        onChange={(e) =>
+                          void applyThemePatch(
+                            { click_to_page: String(e.target.checked) },
+                            e.target.checked ? '已开启单击页面翻页' : '已关闭单击页面翻页',
+                          )
+                        }
+                        className="h-3.5 w-3.5 accent-teal-600"
+                      />
+                      <span>联动开启「单击页面翻页」（点击正文上下区域快速翻页）</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="mb-3 flex items-center justify-between">
+                  <div>
+                    <h3 className="font-semibold text-stone-900 dark:text-zinc-100">浅色主题 (16 套)</h3>
+                    <p className="text-xs text-stone-500 dark:text-zinc-400">
+                      {themeState.mode === 'auto'
+                        ? '系统处于浅色模式时生效'
+                        : '点击立即应用该浅色主题'}
+                    </p>
+                  </div>
+                  <span className="text-xs font-medium text-stone-500">{themeState.lightPreset.name}</span>
+                </div>
+                <div className="grid grid-cols-4 gap-2.5 sm:gap-3">
+                  {LIGHT_THEME_PRESETS.map((preset) => {
+                    const selected =
+                      !themeState.eink &&
+                      themeState.lightPreset.id === preset.id &&
+                      (themeState.mode === 'light' || themeState.mode === 'auto')
+                    const isPreferred = themeState.lightPreset.id === preset.id
+                    return (
+                      <ThemeSwatchCard
+                        key={preset.id}
+                        preset={preset}
+                        selected={selected}
+                        preferred={isPreferred}
+                        disabled={savingTheme}
+                        onSelect={() => {
+                          const keepAuto = themeState.mode === 'auto'
+                          const noticeMsg =
+                            keepAuto && prefersDark
+                              ? `已设「${preset.name}」为浅色首选（当前系统为深色模式）`
+                              : `已切换浅色主题：${preset.name}`
+                          void applyThemePatch(
+                            {
+                              light_theme: preset.id,
+                              eink_mode: 'false',
+                              ...(keepAuto ? {} : { theme_mode: 'light' }),
+                            },
+                            noticeMsg,
+                          )
+                        }}
+                      />
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="mb-3 flex items-center justify-between">
+                  <div>
+                    <h3 className="font-semibold text-stone-900 dark:text-zinc-100">深色主题 (16 套)</h3>
+                    <p className="text-xs text-stone-500 dark:text-zinc-400">
+                      {themeState.mode === 'auto'
+                        ? '系统处于深色模式时生效'
+                        : '点击立即应用该深色主题'}
+                    </p>
+                  </div>
+                  <span className="text-xs font-medium text-stone-500">{themeState.darkPreset.name}</span>
+                </div>
+                <div className="grid grid-cols-4 gap-2.5 sm:gap-3">
+                  {DARK_THEME_PRESETS.map((preset) => {
+                    const selected =
+                      !themeState.eink &&
+                      themeState.darkPreset.id === preset.id &&
+                      (themeState.mode === 'dark' || themeState.mode === 'auto')
+                    const isPreferred = themeState.darkPreset.id === preset.id
+                    return (
+                      <ThemeSwatchCard
+                        key={preset.id}
+                        preset={preset}
+                        selected={selected}
+                        preferred={isPreferred}
+                        disabled={savingTheme}
+                        onSelect={() => {
+                          const keepAuto = themeState.mode === 'auto'
+                          const noticeMsg =
+                            keepAuto && !prefersDark
+                              ? `已设「${preset.name}」为深色首选（当前系统为浅色模式）`
+                              : `已切换深色主题：${preset.name}`
+                          void applyThemePatch(
+                            {
+                              dark_theme: preset.id,
+                              eink_mode: 'false',
+                              ...(keepAuto ? {} : { theme_mode: 'dark' }),
+                            },
+                            noticeMsg,
+                          )
+                        }}
+                      />
+                    )
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
           {section === 'reader' && (
             <form
               onSubmit={(e) => {
                 e.preventDefault()
-                void saveFormKeys(USER_SETTING_KEYS)
+                void saveFormKeys(READER_SETTING_KEYS)
               }}
               className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
             >
-              <h2 className="text-base font-semibold">个人阅读器与墨水屏选项</h2>
+              <h2 className="text-base font-semibold">阅读排版与交互设置</h2>
               <div className="grid gap-4 sm:grid-cols-3">
                 <div>
                   <label className="mb-1 block text-xs text-stone-500">默认阅读模式</label>
@@ -739,16 +1717,14 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
                 </div>
                 <div>
                   <label className="mb-1 block text-xs text-stone-500">外观主题</label>
-                  <select
-                    value={form.theme ?? 'auto'}
-                    onChange={(e) => setVal('theme', e.target.value)}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                  <button
+                    type="button"
+                    onClick={() => setSection('theme')}
+                    className="flex w-full items-center justify-between rounded-lg border border-stone-300 px-3 py-2 text-left hover:bg-stone-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700/70"
                   >
-                    <option value="auto">跟随系统</option>
-                    <option value="light">浅色模式</option>
-                    <option value="sepia">护眼纸质</option>
-                    <option value="dark">深色模式</option>
-                  </select>
+                    <span className="truncate">{themeState.summaryLabel}</span>
+                    <span className="ml-2 shrink-0 text-xs text-teal-600 dark:text-teal-400">配置 →</span>
+                  </button>
                 </div>
                 <div>
                   <label className="mb-1 block text-xs text-stone-500">正文字体</label>
@@ -824,6 +1800,14 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
                     onChange={(e) => setVal('hide_toolbar_on_scroll', String(e.target.checked))}
                   />
                   <span>向下滚动正文时隐藏顶部工具栏</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={form.show_reading_progress === 'true'}
+                    onChange={(e) => setVal('show_reading_progress', String(e.target.checked))}
+                  />
+                  <span>显示阅读器顶部进度条（中性灰）</span>
                 </label>
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
@@ -939,45 +1923,121 @@ export function SettingsPage({ user, settings, onBack, onSettingsUpdated }: Prop
           )}
 
           {section === 'account' && (
-            <form
-              onSubmit={handleChangePwd}
-              className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
-            >
-              <h2 className="text-base font-semibold">修改当前账号密码 ({user.username})</h2>
-              <div className="max-w-sm space-y-3">
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">当前密码</label>
-                  <input
-                    type="password"
-                    required
-                    value={curPwd}
-                    onChange={(e) => setCurPwd(e.target.value)}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  />
+            <div className="space-y-6">
+              <form
+                onSubmit={handleChangePwd}
+                className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
+              >
+                <h2 className="text-base font-semibold">修改当前账号密码 ({user.username})</h2>
+                <div className="max-w-sm space-y-3">
+                  <div>
+                    <label className="mb-1 block text-xs text-stone-500">当前密码</label>
+                    <input
+                      type="password"
+                      required
+                      value={curPwd}
+                      onChange={(e) => setCurPwd(e.target.value)}
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-stone-500">新密码（至少 6 位）</label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={newPwd}
+                      onChange={(e) => setNewPwd(e.target.value)}
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-teal-600 px-4 py-2 font-medium text-white hover:bg-teal-700"
+                  >
+                    更新密码
+                  </button>
                 </div>
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">新密码（至少 6 位）</label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    value={newPwd}
-                    onChange={(e) => setNewPwd(e.target.value)}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  />
+              </form>
+
+              {onLogout && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
+                  <div>
+                    <div className="font-semibold text-stone-900 dark:text-zinc-100">退出当前账号</div>
+                    <div className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
+                      注销当前浏览器或桌面端登录凭证，本地保留的订阅与文章数据不受影响。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onLogout}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-4 py-2 font-medium text-red-600 hover:bg-red-100 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-400 dark:hover:bg-red-950/50"
+                  >
+                    <LogOut className="h-4 w-4" />
+                    退出登录
+                  </button>
                 </div>
-                <button
-                  type="submit"
-                  className="rounded-xl bg-teal-600 px-4 py-2 font-medium text-white hover:bg-teal-700"
-                >
-                  更新密码
-                </button>
-              </div>
-            </form>
+              )}
+            </div>
           )}
         </div>
       </div>
     </div>
+
+    {wdRestoreTarget && (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="确认从 WebDAV 恢复个人配置与订阅"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+        onClick={() => {
+          if (!wdRestoringFile) setWdRestoreTarget(null)
+        }}
+      >
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="w-full max-w-md space-y-3 rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="text-base font-semibold">确认从云端备份恢复</h3>
+            <button
+              type="button"
+              disabled={Boolean(wdRestoringFile)}
+              onClick={() => setWdRestoreTarget(null)}
+              className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="rounded-xl bg-stone-50 p-3 text-xs text-stone-600 dark:bg-zinc-800/70 dark:text-zinc-300">
+            <div className="truncate font-mono font-medium text-stone-800 dark:text-zinc-100">{wdRestoreTarget.name}</div>
+            <p className="mt-1.5 leading-relaxed">
+              恢复过程为无损合并：将恢复个人阅读/主题/视图设置、导入并恢复已归档的订阅源与文件夹、恢复标签定义；不会删除当前已有的文章，也不会覆盖当前的 WebDAV 连接与密码配置。
+            </p>
+          </div>
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              disabled={Boolean(wdRestoringFile)}
+              onClick={() => setWdRestoreTarget(null)}
+              className="rounded-xl border border-stone-200 px-3.5 py-2 text-xs font-medium text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={Boolean(wdRestoringFile)}
+              onClick={() => void handleConfirmWebDAVRestore()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-xs font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+            >
+              {wdRestoringFile && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              开始恢复
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
+  </div>
   )
 }
 
@@ -988,5 +2048,61 @@ function StatCard({ label, value, sub }: { label: string; value: string; sub: st
       <div className="mt-1 text-xl font-bold text-stone-900 dark:text-zinc-100">{value}</div>
       <div className="mt-0.5 text-[11px] text-stone-400">{sub}</div>
     </div>
+  )
+}
+
+function ThemeSwatchCard({
+  preset,
+  selected,
+  preferred,
+  disabled,
+  onSelect,
+}: {
+  preset: ThemePreset
+  selected: boolean
+  preferred: boolean
+  disabled?: boolean
+  onSelect: () => void
+}) {
+  return (
+    <button
+      type="button"
+      data-theme-swatch="true"
+      aria-pressed={selected}
+      disabled={disabled}
+      onClick={onSelect}
+      title={preset.name}
+      style={{
+        backgroundColor: preset.surface,
+        color: preset.text,
+        borderColor: selected ? preset.accent : preset.border,
+      }}
+      className={`relative flex aspect-square flex-col items-center justify-center rounded-2xl border-2 p-2 transition hover:scale-[1.02] disabled:opacity-60 ${
+        selected ? 'ring-2 ring-teal-500/35' : ''
+      }`}
+    >
+      {preferred && (
+        <span
+          data-theme-swatch="true"
+          style={{
+            backgroundColor: preset.accent,
+            color: preset.mode === 'dark' ? '#09090b' : '#ffffff',
+          }}
+          className="absolute right-1.5 top-1.5 inline-flex h-4 w-4 items-center justify-center rounded-full"
+        >
+          <Check className="h-2.5 w-2.5 stroke-[3]" />
+        </span>
+      )}
+      <span data-theme-swatch="true" className="text-lg font-semibold tracking-tight sm:text-xl">
+        Aa
+      </span>
+      <span
+        data-theme-swatch="true"
+        style={{ color: preset.muted }}
+        className="mt-1 max-w-full truncate text-[10px] font-medium"
+      >
+        {preset.name}
+      </span>
+    </button>
   )
 }

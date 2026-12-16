@@ -82,10 +82,12 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("DELETE /api/folders/{id}", s.handleDeleteFolder)
 
 	priv.HandleFunc("GET /api/feeds", s.handleListFeeds)
+	priv.HandleFunc("GET /api/feeds/unsubscribed", s.handleListUnsubscribedFeeds)
 	priv.HandleFunc("POST /api/feeds/discover", s.handleDiscoverFeeds)
 	priv.HandleFunc("POST /api/feeds", s.handleCreateFeed)
 	priv.HandleFunc("PATCH /api/feeds/{id}", s.handleUpdateFeed)
 	priv.HandleFunc("DELETE /api/feeds/{id}", s.handleDeleteFeed)
+	priv.HandleFunc("POST /api/feeds/{id}/restore", s.handleRestoreFeed)
 	priv.HandleFunc("POST /api/feeds/{id}/refresh", s.handleRefreshFeed)
 	priv.HandleFunc("POST /api/feeds/refresh-all", s.handleRefreshAllFeeds)
 
@@ -99,6 +101,11 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("PATCH /api/entries/{id}", s.handleUpdateEntry)
 	priv.HandleFunc("POST /api/entries/{id}/fulltext", s.handleFetchFulltext)
 	priv.HandleFunc("POST /api/entries/{id}/archive-media", s.handleArchiveEntryMedia)
+	priv.HandleFunc("GET /api/annotations", s.handleListUserAnnotations)
+	priv.HandleFunc("GET /api/entries/{id}/annotations", s.handleListEntryAnnotations)
+	priv.HandleFunc("POST /api/entries/{id}/annotations", s.handleCreateEntryAnnotation)
+	priv.HandleFunc("PATCH /api/annotations/{id}", s.handleUpdateAnnotation)
+	priv.HandleFunc("DELETE /api/annotations/{id}", s.handleDeleteAnnotation)
 	priv.HandleFunc("POST /api/entries/{id}/tags", s.handleAttachEntryTag)
 	priv.HandleFunc("DELETE /api/entries/{id}/tags/{tagId}", s.handleDetachEntryTag)
 
@@ -110,8 +117,16 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("GET /api/settings", s.handleGetSettings)
 	priv.HandleFunc("PUT /api/settings", s.handleUpdateSettings)
 	priv.HandleFunc("GET /api/me/stats", s.handleMyStats)
+	priv.HandleFunc("POST /api/me/prune", s.handleRunMyPrune)
 	priv.HandleFunc("GET /api/export/archive", s.handleExportArchive)
 	priv.HandleFunc("POST /api/media/sign", s.handleSignMedia)
+
+	priv.HandleFunc("GET /api/webdav/config", s.handleGetWebDAVConfig)
+	priv.HandleFunc("PUT /api/webdav/config", s.handleUpdateWebDAVConfig)
+	priv.HandleFunc("POST /api/webdav/test", s.handleTestWebDAV)
+	priv.HandleFunc("POST /api/webdav/backup", s.handleRunWebDAVBackup)
+	priv.HandleFunc("GET /api/webdav/backups", s.handleListWebDAVBackups)
+	priv.HandleFunc("POST /api/webdav/restore", s.handleRestoreWebDAVBackup)
 
 	priv.HandleFunc("GET /api/sync/bootstrap", s.handleSyncBootstrap)
 	priv.HandleFunc("GET /api/sync/changes", s.handleSyncChanges)

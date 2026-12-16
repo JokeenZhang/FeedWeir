@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -103,6 +104,11 @@ func OpenWithOptions(opts Options) (*Store, error) {
 	if err := store.migrate(context.Background()); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	if migrated, migErr := store.MigrateLegacyAssetsToFeedDirs(context.Background()); migErr != nil {
+		log.Printf("[db] warning: legacy asset migration incomplete (%d migrated): %v", migrated, migErr)
+	} else if migrated > 0 {
+		log.Printf("[db] migrated %d legacy assets into per-feed directories", migrated)
 	}
 	return store, nil
 }

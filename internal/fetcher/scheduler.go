@@ -63,7 +63,7 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 		SELECT f.id, f.refresh_interval_min, f.last_fetched_at, f.next_fetch_at
 		FROM feeds f
 		JOIN users u ON u.id = f.user_id
-		WHERE u.disabled = 0
+		WHERE u.disabled = 0 AND f.unsubscribed_at IS NULL
 	`)
 	if err != nil {
 		return
@@ -141,7 +141,9 @@ func (s *Service) runMaintenanceLoop(ctx context.Context) {
 	ticker := time.NewTicker(15 * time.Minute)
 	defer ticker.Stop()
 
-	lastMaintenanceDay := ""
+	lastPruneDay := ""
+	lastBackupDay := ""
+	lastWebDAVDay := ""
 	for {
 		select {
 		case <-ctx.Done():
@@ -149,20 +151,21 @@ func (s *Service) runMaintenanceLoop(ctx context.Context) {
 		case now := <-ticker.C:
 			today := now.Format("2006-01-02")
 			backupHour, _ := strconv.Atoi(s.store.GetSetting(ctx, "backup_hour"))
-			if now.Hour() < backupHour || lastMaintenanceDay == today {
+			if now.Hour() < backupHour {
 				continue
 			}
 
-			readRetentionDays, _ := strconv.Atoi(s.store.GetSetting(ctx, "retention_days"))
-			unreadRetentionDays, _ := strconv.Atoi(s.store.GetSetting(ctx, "unread_retention_days"))
-			if readRetentionDays > 0 || unreadRetentionDays > 0 {
-				if _, _, err := s.store.PruneOldEntries(ctx, readRetentionDays, unreadRetentionDays); err != nil {
+			if lastPruneDay != today {
+				if _, _, err := s.store.PruneOldEntriesForAllUsers(ctx); err != nil {
 					log.Printf("prune old entries error: %v", err)
 				}
-			}
-
-			if _, _, err := s.store.SweepOrphanAssets(ctx, 15*time.Minute); err != nil {
-				log.Printf("sweep orphan assets error: %v", err)
+				if _, _, err := s.store.SweepOrphanAssets(ctx, 15*time.Minute); err != nil {
+					log.Printf("sweep orphan assets error: %v", err)
+				}
+				if _, err := s.store.CleanupOldProcessedMutations(ctx, 30*24*time.Hour); err != nil {
+					log.Printf("cleanup processed mutations error: %v", err)
+				}
+				lastPruneDay = today
 			}
 
 			enabled := s.store.GetSetting(ctx, "backup_enabled") == "true"
@@ -170,13 +173,23 @@ func (s *Service) runMaintenanceLoop(ctx context.Context) {
 			if keepCount <= 0 {
 				keepCount = 14
 			}
-			if enabled {
+			if enabled && lastBackupDay != today {
 				if _, err := s.store.CreateBackup(ctx, "auto", keepCount); err != nil {
 					log.Printf("auto backup error: %v", err)
-					continue
+				} else {
+					lastBackupDay = today
 				}
 			}
-			lastMaintenanceDay = today
+
+			if lastWebDAVDay != today {
+				s.bgMu.RLock()
+				hook := s.dailyHook
+				s.bgMu.RUnlock()
+				if hook != nil {
+					hook(ctx)
+				}
+				lastWebDAVDay = today
+			}
 		}
 	}
 }

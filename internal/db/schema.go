@@ -50,6 +50,39 @@ func isValidTheme(v string) bool {
 	}
 }
 
+func isValidThemeMode(v string) bool {
+	switch v {
+	case "auto", "light", "dark":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidLightTheme(v string) bool {
+	switch v {
+	case "pure-white", "rose-paper", "warm-sand", "cream-blue",
+		"blush-paper", "soft-amber", "parchment", "vintage-gold",
+		"cool-mint", "slate-mist", "olive-paper", "sage-light",
+		"warm-gray", "aqua-tint", "ice-blue", "blue-gray":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidDarkTheme(v string) bool {
+	switch v {
+	case "zinc-dark", "oled-black", "rose-dark", "espresso-dark",
+		"midnight-orange", "charcoal-pink", "obsidian-mint", "deep-jade",
+		"slate-mint", "teal-dark", "slate-blue", "olive-dark",
+		"forest-oled", "purple-night", "magenta-oled", "navy-gold":
+		return true
+	default:
+		return false
+	}
+}
+
 func isValidFontFamily(v string) bool {
 	switch v {
 	case "sans", "serif", "mono":
@@ -126,6 +159,7 @@ CREATE TABLE IF NOT EXISTS feeds (
 	scraper_selector TEXT NOT NULL DEFAULT '',
 	user_agent TEXT NOT NULL DEFAULT '',
 	request_cookie TEXT NOT NULL DEFAULT '',
+	unsubscribed_at DATETIME,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	UNIQUE(user_id, feed_url)
@@ -154,6 +188,8 @@ CREATE TABLE IF NOT EXISTS entries (
 	is_media_archived INTEGER NOT NULL DEFAULT 0,
 	is_media_pinned INTEGER NOT NULL DEFAULT 0,
 	sync_seq INTEGER NOT NULL DEFAULT 0,
+	read_updated_at DATETIME,
+	read_later_updated_at DATETIME,
 	updated_at DATETIME,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	UNIQUE(feed_id, guid)
@@ -180,6 +216,22 @@ CREATE TABLE IF NOT EXISTS entry_tags (
 	PRIMARY KEY (entry_id, tag_id)
 );
 
+CREATE TABLE IF NOT EXISTS entry_annotations (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+	view_mode TEXT NOT NULL DEFAULT 'feed' CHECK (view_mode IN ('feed', 'fulltext')),
+	quote_text TEXT NOT NULL,
+	prefix_context TEXT NOT NULL DEFAULT '',
+	suffix_context TEXT NOT NULL DEFAULT '',
+	color TEXT NOT NULL DEFAULT 'yellow' CHECK (color IN ('yellow', 'green', 'blue', 'pink')),
+	note TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_entry ON entry_annotations(user_id, entry_id, id ASC);
+CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_updated ON entry_annotations(user_id, updated_at DESC, id DESC);
+
 CREATE TABLE IF NOT EXISTS settings (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL,
@@ -187,6 +239,14 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 
 CREATE TABLE IF NOT EXISTS user_settings (
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	key TEXT NOT NULL,
+	value TEXT NOT NULL,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (user_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS user_secrets (
 	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 	key TEXT NOT NULL,
 	value TEXT NOT NULL,
@@ -214,6 +274,24 @@ CREATE TABLE IF NOT EXISTS deleted_entries (
 	deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	PRIMARY KEY (user_id, entry_id)
 );
+
+CREATE TABLE IF NOT EXISTS processed_mutations (
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	client_mutation_id TEXT NOT NULL,
+	sync_seq INTEGER NOT NULL DEFAULT 0,
+	processed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (user_id, client_mutation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_processed_mutations_processed_at ON processed_mutations(processed_at);
+
+CREATE TABLE IF NOT EXISTS asset_url_cache (
+	source_url TEXT PRIMARY KEY,
+	asset_path TEXT NOT NULL,
+	etag TEXT NOT NULL DEFAULT '',
+	last_modified TEXT NOT NULL DEFAULT '',
+	verified_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_asset_url_cache_asset_path ON asset_url_cache(asset_path);
 
 CREATE INDEX IF NOT EXISTS idx_deleted_entries_user_seq ON deleted_entries(user_id, sync_seq);
 
@@ -247,6 +325,12 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.ensureSyncTables(ctx); err != nil {
 			return err
 		}
+		if err := s.ensureAnnotationsTable(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureUserSecretsTable(ctx); err != nil {
+			return err
+		}
 		return s.ensureDefaultSettings(ctx)
 	}
 
@@ -264,6 +348,12 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		if err := s.ensureSyncTables(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureAnnotationsTable(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureUserSecretsTable(ctx); err != nil {
 			return err
 		}
 		return s.ensureDefaultSettings(ctx)
@@ -477,10 +567,22 @@ func (s *Store) migrateV1ToV2(ctx context.Context) error {
 	if err := s.ensureSessionColumns(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureFeedColumns(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureEntryColumns(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureSyncTables(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureAssetURLCacheTable(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureAnnotationsTable(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureUserSecretsTable(ctx); err != nil {
 		return err
 	}
 
@@ -539,6 +641,8 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 	hasMediaPinned := false
 	hasUpdatedAt := false
 	hasSyncSeq := false
+	hasReadUpdatedAt := false
+	hasReadLaterUpdatedAt := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
@@ -554,6 +658,10 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 				hasUpdatedAt = true
 			case "sync_seq":
 				hasSyncSeq = true
+			case "read_updated_at":
+				hasReadUpdatedAt = true
+			case "read_later_updated_at":
+				hasReadLaterUpdatedAt = true
 			}
 		}
 	}
@@ -592,6 +700,16 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 			return err
 		}
 	}
+	if !hasReadUpdatedAt {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN read_updated_at DATETIME`); err != nil {
+			return err
+		}
+	}
+	if !hasReadLaterUpdatedAt {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN read_later_updated_at DATETIME`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -610,6 +728,14 @@ func (s *Store) ensureSyncTables(ctx context.Context) error {
 			PRIMARY KEY (user_id, entry_id)
 		);
 		CREATE INDEX IF NOT EXISTS idx_deleted_entries_user_seq ON deleted_entries(user_id, sync_seq);
+		CREATE TABLE IF NOT EXISTS processed_mutations (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			client_mutation_id TEXT NOT NULL,
+			sync_seq INTEGER NOT NULL DEFAULT 0,
+			processed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, client_mutation_id)
+		);
+		CREATE INDEX IF NOT EXISTS idx_processed_mutations_processed_at ON processed_mutations(processed_at);
 	`); err != nil {
 		return err
 	}
@@ -691,6 +817,7 @@ func (s *Store) ensureFeedColumns(ctx context.Context) error {
 	hasScraperSelector := false
 	hasUserAgent := false
 	hasRequestCookie := false
+	hasUnsubscribedAt := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
@@ -710,6 +837,8 @@ func (s *Store) ensureFeedColumns(ctx context.Context) error {
 				hasUserAgent = true
 			case "request_cookie":
 				hasRequestCookie = true
+			case "unsubscribed_at":
+				hasUnsubscribedAt = true
 			}
 		}
 	}
@@ -744,28 +873,96 @@ func (s *Store) ensureFeedColumns(ctx context.Context) error {
 			return err
 		}
 	}
+	if !hasUnsubscribedAt {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE feeds ADD COLUMN unsubscribed_at DATETIME`); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func (s *Store) ensureAssetURLCacheTable(ctx context.Context) error {
+	_, err := s.DB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS asset_url_cache (
+			source_url TEXT PRIMARY KEY,
+			asset_path TEXT NOT NULL,
+			etag TEXT NOT NULL DEFAULT '',
+			last_modified TEXT NOT NULL DEFAULT '',
+			verified_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE INDEX IF NOT EXISTS idx_asset_url_cache_asset_path ON asset_url_cache(asset_path);
+	`)
+	return err
+}
+
+func (s *Store) ensureAnnotationsTable(ctx context.Context) error {
+	_, err := s.DB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS entry_annotations (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+			view_mode TEXT NOT NULL DEFAULT 'feed' CHECK (view_mode IN ('feed', 'fulltext')),
+			quote_text TEXT NOT NULL,
+			prefix_context TEXT NOT NULL DEFAULT '',
+			suffix_context TEXT NOT NULL DEFAULT '',
+			color TEXT NOT NULL DEFAULT 'yellow' CHECK (color IN ('yellow', 'green', 'blue', 'pink')),
+			note TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_entry ON entry_annotations(user_id, entry_id, id ASC);
+		CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_updated ON entry_annotations(user_id, updated_at DESC, id DESC);
+	`)
+	return err
+}
+
+func (s *Store) ensureUserSecretsTable(ctx context.Context) error {
+	_, err := s.DB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS user_secrets (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			key TEXT NOT NULL,
+			value TEXT NOT NULL,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, key)
+		);
+	`)
+	return err
+}
+
+// CleanupOldProcessedMutations deletes expired idempotency keys older than maxAge.
+func (s *Store) CleanupOldProcessedMutations(ctx context.Context, maxAge time.Duration) (int64, error) {
+	if maxAge <= 0 {
+		return 0, nil
+	}
+	cutoff := time.Now().UTC().Add(-maxAge)
+	res, err := s.DB.ExecContext(ctx, `DELETE FROM processed_mutations WHERE processed_at < ?`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 func globalSettingDefaults() map[string]string {
 	return map[string]string{
-		"proxy_url":             "",
-		"renderer_url":          "",
-		"renderer_token":        "",
-		"default_refresh_min":   "30",
-		"retention_days":        "180",
-		"unread_retention_days": "180",
-		"archive_all_media":     "true",
-		"archive_media_on_save": "true",
-		"backup_enabled":        "true",
-		"backup_hour":           "3",
-		"backup_keep_count":     "14",
+		"proxy_url":               "",
+		"renderer_url":            "",
+		"renderer_token":          "",
+		"default_refresh_min":     "30",
+		"retention_days":          "180",
+		"unread_retention_days":   "180",
+		"max_user_retention_days": "0",
+		"archive_all_media":       "true",
+		"archive_media_on_save":   "true",
+		"backup_enabled":          "true",
+		"backup_hour":             "3",
+		"backup_keep_count":       "14",
 	}
 }
 
 func userSettingDefaults() map[string]string {
 	defaultViewDesktop, _ := json.Marshal(map[string]any{
-		"layout":             "list",
+		"layout":             "magazine",
 		"sort_asc":           false,
 		"mark_read_on_scroll": false,
 		"show_thumbnail":     true,
@@ -774,7 +971,7 @@ func userSettingDefaults() map[string]string {
 		"only_unread":        false,
 	})
 	defaultViewMobile, _ := json.Marshal(map[string]any{
-		"layout":             "list",
+		"layout":             "magazine",
 		"sort_asc":           false,
 		"mark_read_on_scroll": false,
 		"show_thumbnail":     true,
@@ -784,6 +981,10 @@ func userSettingDefaults() map[string]string {
 	})
 	return map[string]string{
 		"theme":                  "auto",
+		"theme_mode":             "auto",
+		"light_theme":            "pure-white",
+		"dark_theme":             "zinc-dark",
+		"eink_mode":              "false",
 		"font_size":              "17",
 		"font_family":            "sans",
 		"line_height":            "1.78",
@@ -794,7 +995,16 @@ func userSettingDefaults() map[string]string {
 		"click_to_page":          "false",
 		"wrap_code_blocks":       "true",
 		"show_feed_icons":        "true",
-		"custom_css":             "",
+		"show_reading_progress":      "false",
+		"user_retention_days":        "",
+		"user_unread_retention_days": "",
+		"webdav_enabled":             "false",
+		"webdav_url":                 "",
+		"webdav_username":            "",
+		"webdav_path":                "/FeedWeir",
+		"webdav_mode":                "profile",
+		"webdav_keep_count":          "10",
+		"custom_css":                 "",
 		"default_read_mode":      "feed",
 		"view_desktop_global":    string(defaultViewDesktop),
 		"view_mobile_global":     string(defaultViewMobile),
@@ -813,15 +1023,32 @@ func defaultSettingsMap() map[string]string {
 	return res
 }
 
+var (
+	globalSettingKeySet = func() map[string]struct{} {
+		m := make(map[string]struct{})
+		for k := range globalSettingDefaults() {
+			m[k] = struct{}{}
+		}
+		return m
+	}()
+	userSettingKeySet = func() map[string]struct{} {
+		m := make(map[string]struct{})
+		for k := range userSettingDefaults() {
+			m[k] = struct{}{}
+		}
+		return m
+	}()
+)
+
 // IsGlobalSettingKey reports whether key belongs to system-wide settings.
 func IsGlobalSettingKey(key string) bool {
-	_, ok := globalSettingDefaults()[key]
+	_, ok := globalSettingKeySet[key]
 	return ok
 }
 
 // IsUserSettingKey reports whether key belongs to per-user preference settings.
 func IsUserSettingKey(key string) bool {
-	_, ok := userSettingDefaults()[key]
+	_, ok := userSettingKeySet[key]
 	return ok
 }
 
@@ -857,6 +1084,7 @@ func (s *Store) GetGlobalSettings(ctx context.Context) (map[string]string, error
 // GetUserSettings returns per-user preferences merged with defaults.
 func (s *Store) GetUserSettings(ctx context.Context, userID int64) (map[string]string, error) {
 	res := userSettingDefaults()
+	seen := make(map[string]bool)
 	rows, err := s.DB.QueryContext(ctx, `SELECT key, value FROM user_settings WHERE user_id = ?`, userID)
 	if err != nil {
 		return nil, err
@@ -869,9 +1097,29 @@ func (s *Store) GetUserSettings(ctx context.Context, userID int64) (map[string]s
 		}
 		if IsUserSettingKey(k) {
 			res[k] = v
+			seen[k] = true
 		}
 	}
-	return res, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Smoothly derive theme_mode/light_theme for legacy records that only persisted "theme".
+	if !seen["theme_mode"] && seen["theme"] {
+		switch res["theme"] {
+		case "dark":
+			res["theme_mode"] = "dark"
+		case "light":
+			res["theme_mode"] = "light"
+		case "sepia":
+			res["theme_mode"] = "light"
+			if !seen["light_theme"] {
+				res["light_theme"] = "warm-sand"
+			}
+		case "auto":
+			res["theme_mode"] = "auto"
+		}
+	}
+	return res, nil
 }
 
 // GetEffectiveSettings returns user preferences plus global settings when isAdmin is true.
@@ -915,6 +1163,15 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 		if k == "theme" && !isValidTheme(v) {
 			return fmt.Errorf("%w: invalid theme %q", ErrInvalidSetting, v)
 		}
+		if k == "theme_mode" && !isValidThemeMode(v) {
+			return fmt.Errorf("%w: invalid theme_mode %q", ErrInvalidSetting, v)
+		}
+		if k == "light_theme" && !isValidLightTheme(v) {
+			return fmt.Errorf("%w: invalid light_theme %q", ErrInvalidSetting, v)
+		}
+		if k == "dark_theme" && !isValidDarkTheme(v) {
+			return fmt.Errorf("%w: invalid dark_theme %q", ErrInvalidSetting, v)
+		}
 		if k == "font_family" && !isValidFontFamily(v) {
 			return fmt.Errorf("%w: invalid font_family %q", ErrInvalidSetting, v)
 		}
@@ -933,14 +1190,100 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 		if k == "start_page" && !isValidStartPage(v) {
 			return fmt.Errorf("%w: invalid start_page %q", ErrInvalidSetting, v)
 		}
-		if k == "retention_days" || k == "unread_retention_days" {
-			days, err := strconv.Atoi(v)
+		if k == "retention_days" || k == "unread_retention_days" || k == "max_user_retention_days" {
+			days, err := strconv.Atoi(strings.TrimSpace(v))
 			if err != nil || days < 0 || (days > 0 && days < 3) || days > 3650 {
-				return fmt.Errorf("%w: %s 须为 0（不清理）或 3~3650 之间的天数", ErrInvalidSetting, k)
+				return fmt.Errorf("%w: %s 须为 0（不清理/不限）或 3~3650 之间的天数", ErrInvalidSetting, k)
 			}
 		}
-		if (k == "archive_all_media" || k == "archive_media_on_save") && v != "true" && v != "false" {
+		if k == "backup_hour" {
+			h, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil || h < 0 || h > 23 {
+				return fmt.Errorf("%w: backup_hour 须为 0~23 之间的整数", ErrInvalidSetting)
+			}
+		}
+		if k == "backup_keep_count" {
+			cnt, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil || cnt < 1 || cnt > 100 {
+				return fmt.Errorf("%w: backup_keep_count 须为 1~100 之间的整数", ErrInvalidSetting)
+			}
+		}
+		if k == "user_retention_days" || k == "user_unread_retention_days" {
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "" {
+				days, err := strconv.Atoi(trimmed)
+				if err != nil || days < 0 || (days > 0 && days < 3) || days > 3650 {
+					return fmt.Errorf("%w: %s 须留空（跟随全局）、0（不清理）或 3~3650 之间的天数", ErrInvalidSetting, k)
+				}
+				maxCapStr, hasPendingCap := updates["max_user_retention_days"]
+				if !hasPendingCap {
+					maxCapStr = s.GetSetting(ctx, "max_user_retention_days")
+				}
+				if maxCap, cErr := strconv.Atoi(strings.TrimSpace(maxCapStr)); cErr == nil && maxCap > 0 {
+					if days == 0 || days > maxCap {
+						return fmt.Errorf("%w: 管理员限制个人保留天数上限为 %d 天，不能设为 0 或超过上限", ErrInvalidSetting, maxCap)
+					}
+				}
+			}
+		}
+		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled") && v != "true" && v != "false" {
 			return fmt.Errorf("%w: invalid boolean setting %s=%q", ErrInvalidSetting, k, v)
+		}
+		if k == "webdav_url" {
+			trimmed := strings.TrimSpace(v)
+			if len(trimmed) > 512 || strings.ContainsAny(trimmed, "\r\n\x00") {
+				return fmt.Errorf("%w: invalid webdav_url", ErrInvalidSetting)
+			}
+			if trimmed != "" {
+				u, uErr := url.Parse(trimmed)
+				scheme := ""
+				if u != nil {
+					scheme = strings.ToLower(u.Scheme)
+				}
+				if uErr != nil || (scheme != "http" && scheme != "https") || u.Host == "" {
+					return fmt.Errorf("%w: webdav_url 须为合法的 http:// 或 https:// 地址", ErrInvalidSetting)
+				}
+			}
+		}
+		if k == "webdav_username" {
+			if len(v) > 256 || strings.ContainsAny(v, "\r\n\x00") {
+				return fmt.Errorf("%w: invalid webdav_username", ErrInvalidSetting)
+			}
+		}
+		if k == "webdav_path" {
+			trimmed := strings.TrimSpace(v)
+			if len(trimmed) > 256 || strings.ContainsAny(trimmed, "\r\n\x00\\") {
+				return fmt.Errorf("%w: invalid webdav_path", ErrInvalidSetting)
+			}
+			for _, seg := range strings.Split(trimmed, "/") {
+				if seg == ".." {
+					return fmt.Errorf("%w: webdav_path 不能包含 ..", ErrInvalidSetting)
+				}
+			}
+		}
+		if k == "webdav_mode" && v != "profile" && v != "full" {
+			return fmt.Errorf("%w: webdav_mode 须为 profile 或 full", ErrInvalidSetting)
+		}
+		if k == "webdav_keep_count" {
+			cnt, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil || cnt < 1 || cnt > 100 {
+				return fmt.Errorf("%w: webdav_keep_count 须为 1~100 之间的整数", ErrInvalidSetting)
+			}
+		}
+		if k == "view_feed_overrides" {
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(v), &obj); err != nil || obj == nil {
+				return fmt.Errorf("%w: invalid view_feed_overrides JSON", ErrInvalidSetting)
+			}
+		}
+		if k == "view_feed_overrides_patch" {
+			if len(v) > 65536 {
+				return fmt.Errorf("%w: view_feed_overrides_patch too large", ErrInvalidSetting)
+			}
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(v), &obj); err != nil || obj == nil {
+				return fmt.Errorf("%w: invalid view_feed_overrides_patch JSON", ErrInvalidSetting)
+			}
 		}
 		if k == "renderer_url" {
 			trimmed := strings.TrimSpace(v)
@@ -989,7 +1332,81 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 	}
 	defer globalStmt.Close()
 
+	effectiveUpdates := make(map[string]string, len(updates)+2)
 	for k, v := range updates {
+		switch k {
+		case "view_feed_overrides_patch":
+			continue
+		case "user_retention_days", "user_unread_retention_days", "retention_days", "unread_retention_days", "max_user_retention_days", "backup_hour", "backup_keep_count", "webdav_keep_count", "webdav_url", "webdav_path":
+			effectiveUpdates[k] = strings.TrimSpace(v)
+		default:
+			effectiveUpdates[k] = v
+		}
+	}
+	if patchRaw, hasPatch := updates["view_feed_overrides_patch"]; hasPatch {
+		var patchObj map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(patchRaw), &patchObj); err == nil {
+			baseRaw := effectiveUpdates["view_feed_overrides"]
+			if _, hasDirect := effectiveUpdates["view_feed_overrides"]; !hasDirect {
+				if qErr := tx.QueryRowContext(ctx, `SELECT value FROM user_settings WHERE user_id = ? AND key = 'view_feed_overrides'`, userID).Scan(&baseRaw); qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+					return qErr
+				}
+			}
+			merged := make(map[string]json.RawMessage)
+			if strings.TrimSpace(baseRaw) != "" {
+				_ = json.Unmarshal([]byte(baseRaw), &merged)
+			}
+			for key, rawVal := range patchObj {
+				trimmedVal := strings.TrimSpace(string(rawVal))
+				if trimmedVal == "" || trimmedVal == "null" {
+					delete(merged, key)
+				} else {
+					merged[key] = rawVal
+				}
+			}
+			mergedBytes, err := json.Marshal(merged)
+			if err != nil {
+				return err
+			}
+			effectiveUpdates["view_feed_overrides"] = string(mergedBytes)
+		}
+	}
+	if legacyTheme, hasLegacy := updates["theme"]; hasLegacy {
+		if _, hasMode := updates["theme_mode"]; !hasMode {
+			switch legacyTheme {
+			case "dark":
+				effectiveUpdates["theme_mode"] = "dark"
+			case "light":
+				effectiveUpdates["theme_mode"] = "light"
+			case "sepia":
+				effectiveUpdates["theme_mode"] = "light"
+				if _, hasLightTheme := updates["light_theme"]; !hasLightTheme {
+					effectiveUpdates["light_theme"] = "warm-sand"
+				}
+			case "auto":
+				effectiveUpdates["theme_mode"] = "auto"
+			}
+		}
+	} else if mode, hasMode := updates["theme_mode"]; hasMode {
+		switch mode {
+		case "dark":
+			effectiveUpdates["theme"] = "dark"
+		case "auto":
+			effectiveUpdates["theme"] = "auto"
+		case "light":
+			lightTheme, ok := updates["light_theme"]
+			if !ok {
+				_ = tx.QueryRowContext(ctx, `SELECT value FROM user_settings WHERE user_id = ? AND key = 'light_theme'`, userID).Scan(&lightTheme)
+			}
+			if lightTheme == "warm-sand" {
+				effectiveUpdates["theme"] = "sepia"
+			} else {
+				effectiveUpdates["theme"] = "light"
+			}
+		}
+	}
+
+	for k, v := range effectiveUpdates {
 		if IsUserSettingKey(k) {
 			if _, err := userStmt.ExecContext(ctx, userID, k, v); err != nil {
 				return err
@@ -1182,6 +1599,7 @@ func (s *Store) DeleteFeedPreservingProtected(ctx context.Context, userID, feedI
 			is_read_later = 1
 			OR is_media_pinned = 1
 			OR id IN (SELECT entry_id FROM entry_tags)
+			OR id IN (SELECT entry_id FROM entry_annotations)
 		  )
 		ORDER BY id ASC
 	`, feedID, userID)
@@ -1227,41 +1645,8 @@ func (s *Store) DeleteFeedPreservingProtected(ctx context.Context, userID, feedI
 		protStmt.Close()
 	}
 
-	rows, err := tx.QueryContext(ctx, `SELECT id, content_html, fulltext_html, thumbnail_url FROM entries WHERE feed_id = ? AND user_id = ?`, feedID, userID)
+	assets, err := deleteFeedEntriesTx(ctx, tx, userID, feedID)
 	if err != nil {
-		return err
-	}
-	var delIDs []int64
-	var assetTexts []string
-	for rows.Next() {
-		var id int64
-		var cHTML, fHTML, thumb string
-		if err := rows.Scan(&id, &cHTML, &fHTML, &thumb); err != nil {
-			rows.Close()
-			return err
-		}
-		delIDs = append(delIDs, id)
-		assetTexts = append(assetTexts, cHTML, fHTML, thumb)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	var deletedRefs []DeletedEntryRef
-	for _, id := range delIDs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = ?`, id); err != nil {
-			return err
-		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM entries WHERE id = ? AND user_id = ?`, id, userID)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			deletedRefs = append(deletedRefs, DeletedEntryRef{UserID: userID, EntryID: id})
-		}
-	}
-	if _, err := RecordDeletedEntriesTx(ctx, tx, deletedRefs); err != nil {
 		return err
 	}
 
@@ -1271,7 +1656,113 @@ func (s *Store) DeleteFeedPreservingProtected(ctx context.Context, userID, feedI
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.CleanupUnreferencedAssets(ctx, ExtractAssetRelPaths(assetTexts...))
+	s.CleanupUnreferencedAssets(ctx, assets)
+	return nil
+}
+
+func deleteFeedEntriesTx(ctx context.Context, tx *sql.Tx, userID, feedID int64) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, content_html, fulltext_html, thumbnail_url FROM entries WHERE feed_id = ? AND user_id = ?`, feedID, userID)
+	if err != nil {
+		return nil, err
+	}
+	var delIDs []int64
+	var assets AssetPathCollector
+	for rows.Next() {
+		var id int64
+		var cHTML, fHTML, thumb string
+		if err := rows.Scan(&id, &cHTML, &fHTML, &thumb); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		delIDs = append(delIDs, id)
+		assets.Add(cHTML, fHTML, thumb)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var deletedRefs []DeletedEntryRef
+	for _, id := range delIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = ?`, id); err != nil {
+			return nil, err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM entries WHERE id = ? AND user_id = ?`, id, userID)
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			deletedRefs = append(deletedRefs, DeletedEntryRef{UserID: userID, EntryID: id})
+		}
+	}
+	if _, err := RecordDeletedEntriesTx(ctx, tx, deletedRefs); err != nil {
+		return nil, err
+	}
+	return assets.Paths(), nil
+}
+
+// UnsubscribeFeedKeepData marks a feed unsubscribed while preserving all historical entries and assets.
+func (s *Store) UnsubscribeFeedKeepData(ctx context.Context, userID, feedID int64) error {
+	res, err := s.DB.ExecContext(ctx, `
+		UPDATE feeds
+		SET unsubscribed_at = COALESCE(unsubscribed_at, CURRENT_TIMESTAMP),
+		    is_pinned = 0,
+		    next_fetch_at = NULL,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND user_id = ?
+	`, feedID, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// RestoreUnsubscribedFeed reactivates an unsubscribed feed with all preserved historical entries intact.
+func (s *Store) RestoreUnsubscribedFeed(ctx context.Context, userID, feedID int64) error {
+	res, err := s.DB.ExecContext(ctx, `
+		UPDATE feeds
+		SET unsubscribed_at = NULL,
+		    next_fetch_at = NULL,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND user_id = ? AND unsubscribed_at IS NOT NULL
+	`, feedID, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// DeleteFeedAndAllEntries deletes a feed and every entry belonging to it (including protected ones), recording tombstones and reclaiming assets.
+func (s *Store) DeleteFeedAndAllEntries(ctx context.Context, userID, feedID int64) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM feeds WHERE id = ? AND user_id = ?`, feedID, userID).Scan(&exists); err != nil {
+		return err
+	}
+
+	assets, err := deleteFeedEntriesTx(ctx, tx, userID, feedID)
+	if err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM feeds WHERE id = ? AND user_id = ?`, feedID, userID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.CleanupUnreferencedAssets(ctx, assets)
 	return nil
 }
 
@@ -1296,7 +1787,7 @@ func (s *Store) DeleteUserAndCleanupFTS(ctx context.Context, userID int64) error
 		return err
 	}
 	var entryIDs []int64
-	var assetTexts []string
+	var assets AssetPathCollector
 	for rows.Next() {
 		var id int64
 		var cHTML, fHTML, thumb string
@@ -1305,7 +1796,7 @@ func (s *Store) DeleteUserAndCleanupFTS(ctx context.Context, userID int64) error
 			return err
 		}
 		entryIDs = append(entryIDs, id)
-		assetTexts = append(assetTexts, cHTML, fHTML, thumb)
+		assets.Add(cHTML, fHTML, thumb)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -1328,13 +1819,111 @@ func (s *Store) DeleteUserAndCleanupFTS(ctx context.Context, userID int64) error
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.CleanupUnreferencedAssets(ctx, ExtractAssetRelPaths(assetTexts...))
+	s.CleanupUnreferencedAssets(ctx, assets.Paths())
 	return nil
+}
+
+// UserRetentionPolicy describes the effective cache retention window for a user.
+type UserRetentionPolicy struct {
+	GlobalReadDays      int `json:"global_read_days"`
+	GlobalUnreadDays    int `json:"global_unread_days"`
+	MaxDays             int `json:"max_days"`
+	EffectiveReadDays   int `json:"effective_read_days"`
+	EffectiveUnreadDays int `json:"effective_unread_days"`
+}
+
+func clampRetentionDays(globalDays int, userVal string, maxCap int) int {
+	effective := globalDays
+	if trimmed := strings.TrimSpace(userVal); trimmed != "" {
+		if parsed, err := strconv.Atoi(trimmed); err == nil && parsed >= 0 {
+			effective = parsed
+		}
+	}
+	if maxCap > 0 && (effective == 0 || effective > maxCap) {
+		return maxCap
+	}
+	return effective
+}
+
+// ResolveUserRetentionPolicy computes effective read/unread retention days for userID, falling back to globals and clamping to admin max_user_retention_days.
+func (s *Store) ResolveUserRetentionPolicy(ctx context.Context, userID int64) (UserRetentionPolicy, error) {
+	globalMap, err := s.GetGlobalSettings(ctx)
+	if err != nil {
+		return UserRetentionPolicy{}, err
+	}
+	userMap, err := s.GetUserSettings(ctx, userID)
+	if err != nil {
+		return UserRetentionPolicy{}, err
+	}
+	globalRead, _ := strconv.Atoi(globalMap["retention_days"])
+	globalUnread, _ := strconv.Atoi(globalMap["unread_retention_days"])
+	maxCap, _ := strconv.Atoi(globalMap["max_user_retention_days"])
+
+	return UserRetentionPolicy{
+		GlobalReadDays:      globalRead,
+		GlobalUnreadDays:    globalUnread,
+		MaxDays:             maxCap,
+		EffectiveReadDays:   clampRetentionDays(globalRead, userMap["user_retention_days"], maxCap),
+		EffectiveUnreadDays: clampRetentionDays(globalUnread, userMap["user_unread_retention_days"], maxCap),
+	}, nil
 }
 
 // PruneOldEntries deletes expired ordinary read and unread entries (never deleting read-later, tagged, or media-pinned entries),
 // then deletes any unreferenced local assets and runs incremental vacuum + optimize.
 func (s *Store) PruneOldEntries(ctx context.Context, readRetentionDays, unreadRetentionDays int) (int64, int, error) {
+	return s.pruneOldEntriesFiltered(ctx, 0, readRetentionDays, unreadRetentionDays, true)
+}
+
+// PruneOldEntriesForUser prunes expired ordinary entries strictly for userID using the given day thresholds.
+func (s *Store) PruneOldEntriesForUser(ctx context.Context, userID int64, readRetentionDays, unreadRetentionDays int) (int64, int, error) {
+	if userID <= 0 {
+		return 0, 0, fmt.Errorf("user_id is required")
+	}
+	return s.pruneOldEntriesFiltered(ctx, userID, readRetentionDays, unreadRetentionDays, true)
+}
+
+// PruneOldEntriesForAllUsers resolves each user's retention policy (including admin cap) and prunes expired ordinary entries per user.
+func (s *Store) PruneOldEntriesForAllUsers(ctx context.Context) (int64, int, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT id FROM users ORDER BY id ASC`)
+	if err != nil {
+		return 0, 0, err
+	}
+	var userIDs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, 0, err
+		}
+		userIDs = append(userIDs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, 0, err
+	}
+
+	var totalDeleted int64
+	var totalAssets int
+	for _, uid := range userIDs {
+		policy, err := s.ResolveUserRetentionPolicy(ctx, uid)
+		if err != nil {
+			return totalDeleted, totalAssets, err
+		}
+		del, assets, err := s.pruneOldEntriesFiltered(ctx, uid, policy.EffectiveReadDays, policy.EffectiveUnreadDays, false)
+		if err != nil {
+			return totalDeleted, totalAssets, err
+		}
+		totalDeleted += del
+		totalAssets += assets
+	}
+	if totalDeleted > 0 {
+		_, _ = s.DB.ExecContext(ctx, `PRAGMA incremental_vacuum(200)`)
+		_, _ = s.DB.ExecContext(ctx, `PRAGMA optimize`)
+	}
+	return totalDeleted, totalAssets, nil
+}
+
+func (s *Store) pruneOldEntriesFiltered(ctx context.Context, userID int64, readRetentionDays, unreadRetentionDays int, runVacuum bool) (int64, int, error) {
 	if readRetentionDays <= 0 && unreadRetentionDays <= 0 {
 		return 0, 0, nil
 	}
@@ -1350,13 +1939,20 @@ func (s *Store) PruneOldEntries(ctx context.Context, readRetentionDays, unreadRe
 		args = append(args, now.AddDate(0, 0, -unreadRetentionDays))
 	}
 
+	userFilter := ""
+	if userID > 0 {
+		userFilter = "user_id = ? AND "
+		args = append([]any{userID}, args...)
+	}
+
 	query := fmt.Sprintf(`
 		SELECT id, user_id, content_html, fulltext_html, thumbnail_url FROM entries
-		WHERE is_read_later = 0
+		WHERE %sis_read_later = 0
 		  AND is_media_pinned = 0
 		  AND id NOT IN (SELECT entry_id FROM entry_tags)
+		  AND id NOT IN (SELECT entry_id FROM entry_annotations)
 		  AND (%s)
-	`, strings.Join(clauses, " OR "))
+	`, userFilter, strings.Join(clauses, " OR "))
 
 	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -1367,7 +1963,7 @@ func (s *Store) PruneOldEntries(ctx context.Context, readRetentionDays, unreadRe
 		userID int64
 	}
 	var candidates []pruneCandidate
-	var assetTexts []string
+	var assets AssetPathCollector
 	for rows.Next() {
 		var c pruneCandidate
 		var cHTML, fHTML, thumb string
@@ -1376,7 +1972,7 @@ func (s *Store) PruneOldEntries(ctx context.Context, readRetentionDays, unreadRe
 			return 0, 0, err
 		}
 		candidates = append(candidates, c)
-		assetTexts = append(assetTexts, cHTML, fHTML, thumb)
+		assets.Add(cHTML, fHTML, thumb)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -1401,6 +1997,7 @@ func (s *Store) PruneOldEntries(ctx context.Context, readRetentionDays, unreadRe
 			  AND is_read_later = 0
 			  AND is_media_pinned = 0
 			  AND id NOT IN (SELECT entry_id FROM entry_tags)
+			  AND id NOT IN (SELECT entry_id FROM entry_annotations)
 		`, c.id)
 		if err != nil {
 			return 0, 0, err
@@ -1421,8 +2018,8 @@ func (s *Store) PruneOldEntries(ctx context.Context, readRetentionDays, unreadRe
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err
 	}
-	removedAssets := s.CleanupUnreferencedAssets(ctx, ExtractAssetRelPaths(assetTexts...))
-	if deleted > 0 {
+	removedAssets := s.CleanupUnreferencedAssets(ctx, assets.Paths())
+	if runVacuum && deleted > 0 {
 		_, _ = s.DB.ExecContext(ctx, `PRAGMA incremental_vacuum(200)`)
 		_, _ = s.DB.ExecContext(ctx, `PRAGMA optimize`)
 	}
@@ -1464,6 +2061,8 @@ type Feed struct {
 	RequestCookie      string     `json:"-"`
 	HasCookie          bool       `json:"has_cookie"`
 	UnreadCount        int        `json:"unread_count"`
+	EntryCount         int        `json:"entry_count,omitempty"`
+	UnsubscribedAt     *time.Time `json:"unsubscribed_at,omitempty"`
 	CreatedAt          time.Time  `json:"created_at"`
 	UpdatedAt          time.Time  `json:"updated_at"`
 }
@@ -1545,7 +2144,7 @@ func (s *Store) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, int, e
 		where = append(where, "EXISTS (SELECT 1 FROM entry_tags et JOIN tags tg ON tg.id = et.tag_id WHERE et.entry_id = e.id AND et.tag_id = ? AND tg.user_id = e.user_id)")
 		args = append(args, f.TargetID)
 	case "folder":
-		where = append(where, "f.folder_id = ?")
+		where = append(where, "f.folder_id = ? AND f.unsubscribed_at IS NULL")
 		args = append(args, f.TargetID)
 	case "feed":
 		where = append(where, "e.feed_id = ?")

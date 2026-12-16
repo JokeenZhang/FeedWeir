@@ -72,10 +72,18 @@ func (s *Server) handleMyStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"stats": stats})
+	policy, _ := s.store.ResolveUserRetentionPolicy(r.Context(), user.ID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stats":            stats,
+		"retention_policy": policy,
+	})
 }
 
 func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
 	backups, err := s.store.ListBackups(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -86,9 +94,11 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	policy, _ := s.store.ResolveUserRetentionPolicy(r.Context(), user.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"backups": backups,
-		"stats":   stats,
+		"backups":          backups,
+		"stats":            stats,
+		"retention_policy": policy,
 	})
 }
 
@@ -132,9 +142,7 @@ func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRunMaintenancePrune(w http.ResponseWriter, r *http.Request) {
-	readDays, _ := strconv.Atoi(s.store.GetSetting(r.Context(), "retention_days"))
-	unreadDays, _ := strconv.Atoi(s.store.GetSetting(r.Context(), "unread_retention_days"))
-	pruned, removedFromPrune, err := s.store.PruneOldEntries(r.Context(), readDays, unreadDays)
+	pruned, removedFromPrune, err := s.store.PruneOldEntriesForAllUsers(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -147,6 +155,33 @@ func (s *Server) handleRunMaintenancePrune(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pruned_entries": pruned,
 		"removed_assets": removedFromPrune + sweptCount,
+	})
+}
+
+func (s *Server) handleRunMyPrune(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	policy, err := s.store.ResolveUserRetentionPolicy(r.Context(), user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	pruned, removedAssets, err := s.store.PruneOldEntriesForUser(
+		r.Context(),
+		user.ID,
+		policy.EffectiveReadDays,
+		policy.EffectiveUnreadDays,
+	)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pruned_entries":   pruned,
+		"removed_assets":   removedAssets,
+		"retention_policy": policy,
 	})
 }
 

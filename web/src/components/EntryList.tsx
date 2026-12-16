@@ -14,7 +14,7 @@ import {
   Tag as TagIcon,
   X,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { isMacDesktopApp, openExternalURL } from '../platform/bridge'
 import type { Entry, ScopeState, Tag, ViewConfig } from '../types'
 import { formatRelativeTime, proxyImageURL, safeExternalURL } from '../utils/viewConfig'
@@ -26,7 +26,6 @@ interface Props {
   allTags: Tag[]
   total: number
   loading: boolean
-  focused?: boolean
   selectedEntryId: number | null
   searchQuery: string
   onSearchChange: (q: string) => void
@@ -34,10 +33,12 @@ interface Props {
   isCustomFeed: boolean
   deviceKey: 'desktop' | 'mobile'
   sidebarCollapsed: boolean
+  width?: number
   onExpandSidebar: () => void
   onMobileBack: () => void
   onSelectEntry: (entry: Entry) => void
   onToggleRead: (entry: Entry) => void
+  onJumpToFeed?: (feedId: number, feedTitle: string) => void
   onMarkAboveRead: () => void
   onMarkAllRead: () => void
   onBatchMarkRead: (entryIds: number[]) => Promise<void>
@@ -48,16 +49,15 @@ interface Props {
   isStartPage: boolean
   onSetStartPage: () => void
   onLoadMore: () => void
-  onScrollMarkRead: (entryId: number) => void
+  onScrollMarkRead: (entryId: number) => Promise<boolean> | boolean | void
 }
 
-export function EntryList({
+export const EntryList = memo(function EntryList({
   scope,
   entries,
   allTags,
   total,
   loading,
-  focused,
   selectedEntryId,
   searchQuery,
   onSearchChange,
@@ -65,10 +65,12 @@ export function EntryList({
   isCustomFeed,
   deviceKey,
   sidebarCollapsed,
+  width,
   onExpandSidebar,
   onMobileBack,
   onSelectEntry,
   onToggleRead,
+  onJumpToFeed,
   onMarkAboveRead,
   onMarkAllRead,
   onBatchMarkRead,
@@ -89,11 +91,21 @@ export function EntryList({
   const [batchTagId, setBatchTagId] = useState<string>('')
   const listContainerRef = useRef<HTMLDivElement | null>(null)
   const seenAboveRef = useRef<Set<number>>(new Set())
+  const entriesRef = useRef(entries)
+  entriesRef.current = entries
+
+  const entryListKey = useMemo(() => entries.map((e) => e.id).join(','), [entries])
+
+  useEffect(() => {
+    setBatchSelected([])
+  }, [scope.scope, scope.targetId])
 
   useEffect(() => {
     seenAboveRef.current.clear()
-    setBatchSelected([])
-  }, [scope.scope, scope.targetId])
+    if (listContainerRef.current) {
+      listContainerRef.current.scrollTop = 0
+    }
+  }, [scope.scope, scope.targetId, viewConfig.sort_asc])
 
   useEffect(() => {
     if (!viewConfig.mark_read_on_scroll) return
@@ -111,9 +123,13 @@ export function EntryList({
             !seenAboveRef.current.has(id)
           ) {
             seenAboveRef.current.add(id)
-            const entry = entries.find((e) => e.id === id)
+            const entry = entriesRef.current.find((e) => e.id === id)
             if (entry && !entry.is_read) {
-              onScrollMarkRead(id)
+              void Promise.resolve(onScrollMarkRead(id)).then((ok) => {
+                if (ok === false) {
+                  seenAboveRef.current.delete(id)
+                }
+              })
             }
           }
         }
@@ -124,7 +140,7 @@ export function EntryList({
     const items = root.querySelectorAll('[data-entry-id]')
     items.forEach((el) => observer.observe(el))
     return () => observer.disconnect()
-  }, [entries, viewConfig.mark_read_on_scroll, onScrollMarkRead])
+  }, [entryListKey, viewConfig.mark_read_on_scroll, onScrollMarkRead])
 
   const toggleBatchId = (id: number) => {
     setBatchSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
@@ -145,18 +161,6 @@ export function EntryList({
     setBatchMode(false)
   }
 
-  const isColumns = viewConfig.layout === 'columns'
-  const isGrid = viewConfig.layout === 'grid'
-  const isMag = viewConfig.layout === 'magazine'
-  const isList = viewConfig.layout === 'list'
-
-  const containerWidth = isColumns ? 'md:w-[30rem]' : 'md:w-96'
-  const layoutClasses = isGrid
-    ? 'grid grid-cols-1 gap-3 p-3 sm:grid-cols-2'
-    : isColumns
-      ? 'grid grid-cols-2 gap-2 p-2.5'
-      : 'divide-y divide-stone-100 dark:divide-zinc-800/80'
-
   const remainingToLoad = viewConfig.only_unread
     ? Math.max(0, total - entries.filter((e) => !e.is_read).length)
     : Math.max(0, total - entries.length)
@@ -164,9 +168,8 @@ export function EntryList({
 
   return (
     <section
-      className={`relative flex h-full w-full flex-col border-r border-stone-200 bg-white dark:border-zinc-800 dark:bg-zinc-950 ${containerWidth} md:shrink-0 ${
-        focused ? 'ring-2 ring-inset ring-teal-500/40' : ''
-      }`}
+      style={width ? { ['--fw-list-w' as string]: `${width}px` } : undefined}
+      className="relative flex h-full w-full flex-col border-r border-stone-200 bg-white dark:border-zinc-800 dark:bg-zinc-950 md:w-[var(--fw-list-w,384px)] md:shrink-0"
     >
       {/* Top Toolbar */}
       <div
@@ -201,7 +204,7 @@ export function EntryList({
           <span className="shrink-0 text-xs text-stone-400">{total}</span>
         </div>
 
-        <div className="flex items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
             onClick={() => {
@@ -233,18 +236,38 @@ export function EntryList({
           >
             <CheckCheck className="h-4 w-4" />
           </button>
-          <button
-            type="button"
-            onClick={() => setViewOpen((v) => !v)}
-            title="视图选项"
-            className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
-          >
-            <SlidersHorizontal className="h-4 w-4" />
-          </button>
           <div className="relative">
             <button
               type="button"
-              onClick={() => setMenuOpen((v) => !v)}
+              onClick={() => {
+                setMenuOpen(false)
+                setViewOpen((v) => !v)
+              }}
+              title="视图选项"
+              className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+                viewOpen || isCustomFeed ? 'text-teal-600' : 'text-stone-500'
+              }`}
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+            </button>
+            <ViewOptionsPopover
+              open={viewOpen}
+              scope={scope}
+              config={viewConfig}
+              isCustomFeed={isCustomFeed}
+              deviceKey={deviceKey}
+              onClose={() => setViewOpen(false)}
+              onChange={onUpdateViewConfig}
+              onResetToGlobal={onResetFeedOverride}
+            />
+          </div>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setViewOpen(false)
+                setMenuOpen((v) => !v)
+              }}
               title="更多操作"
               className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
             >
@@ -288,14 +311,6 @@ export function EntryList({
                     <Home className="h-3.5 w-3.5" />
                     {isStartPage ? '当前为起始页 ✓' : '设为起始页'}
                   </button>
-                  <label className="flex cursor-pointer items-center justify-between px-3 py-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800">
-                    <span>只显示未读 (B)</span>
-                    <input
-                      type="checkbox"
-                      checked={viewConfig.only_unread}
-                      onChange={(e) => onUpdateViewConfig({ ...viewConfig, only_unread: e.target.checked }, isCustomFeed)}
-                    />
-                  </label>
                 </div>
               </>
             )}
@@ -376,19 +391,7 @@ export function EntryList({
         </div>
       )}
 
-      {/* View Options Popover */}
-      <ViewOptionsPopover
-        open={viewOpen}
-        scope={scope}
-        config={viewConfig}
-        isCustomFeed={isCustomFeed}
-        deviceKey={deviceKey}
-        onClose={() => setViewOpen(false)}
-        onChange={onUpdateViewConfig}
-        onResetToGlobal={onResetFeedOverride}
-      />
-
-      {/* Entries */}
+      {/* Entries (Magazine layout only) */}
       <div ref={listContainerRef} className="flex-1 overflow-y-auto">
         {loading && entries.length === 0 ? (
           <div className="flex h-40 items-center justify-center text-stone-400">
@@ -400,7 +403,7 @@ export function EntryList({
             <p className="mt-1 text-xs">试试点击右上角刷新或添加新订阅源</p>
           </div>
         ) : (
-          <div className={layoutClasses}>
+          <div className="divide-y divide-stone-100 dark:divide-zinc-800/80">
             {entries.map((entry) => {
               const selected = entry.id === selectedEntryId
               const isChecked = batchSelected.includes(entry.id)
@@ -424,11 +427,7 @@ export function EntryList({
                     }
                     onSelectEntry(entry)
                   }}
-                  className={`group cursor-pointer transition ${
-                    isGrid || isColumns
-                      ? 'rounded-xl border border-stone-200/80 p-3 dark:border-zinc-800'
-                      : 'px-3.5 py-3'
-                  } ${
+                  className={`feedweir-entry-item group cursor-pointer px-3.5 py-3 transition ${
                     selected && !batchMode
                       ? 'bg-teal-50/90 dark:bg-teal-950/35'
                       : isChecked
@@ -436,18 +435,6 @@ export function EntryList({
                         : 'hover:bg-stone-50 dark:hover:bg-zinc-900/60'
                   } ${entry.is_read ? 'opacity-65' : ''}`}
                 >
-                  {isGrid && viewConfig.show_thumbnail && thumb && (
-                    <img
-                      src={thumb}
-                      alt=""
-                      loading="lazy"
-                      className="mb-2.5 h-32 w-full rounded-lg object-cover"
-                      onError={(e) => {
-                        e.currentTarget.style.display = 'none'
-                      }}
-                    />
-                  )}
-
                   <div className="flex items-start justify-between gap-2.5">
                     {batchMode && (
                       <input
@@ -460,18 +447,55 @@ export function EntryList({
                     )}
                     <div className="min-w-0 flex-1">
                       <div className="mb-1 flex items-center gap-1.5 text-[11px] text-stone-500 dark:text-zinc-400">
-                        {!entry.is_read && <Circle className="h-2 w-2 shrink-0 fill-teal-500 text-teal-500" />}
-                        <span className="truncate font-medium">{entry.feed_title}</span>
+                        {!batchMode ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onToggleRead(entry)
+                            }}
+                            title={entry.is_read ? '标记为未读 (,)' : '标记为已读 (,)'}
+                            aria-label={entry.is_read ? '标记为未读' : '标记为已读'}
+                            className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-opacity ${
+                              entry.is_read
+                                ? 'text-stone-400 opacity-0 hover:bg-stone-200/70 group-hover:opacity-100 focus:opacity-100 dark:hover:bg-zinc-800'
+                                : 'text-teal-600 opacity-100 hover:bg-teal-100/70 dark:text-teal-400 dark:hover:bg-teal-950/60'
+                            }`}
+                          >
+                            <Circle className={`h-2.5 w-2.5 ${entry.is_read ? '' : 'fill-current'}`} />
+                          </button>
+                        ) : (
+                          !entry.is_read && (
+                            <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+                              <Circle className="h-2.5 w-2.5 fill-teal-500 text-teal-500" />
+                            </span>
+                          )
+                        )}
+                        {onJumpToFeed && entry.feed_id > 0 && !(scope.scope === 'feed' && scope.targetId === entry.feed_id) ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onJumpToFeed(entry.feed_id, entry.feed_title)
+                            }}
+                            title={`跳转到订阅源：${entry.feed_title}`}
+                            className="truncate font-medium hover:text-teal-700 hover:underline dark:hover:text-teal-400"
+                          >
+                            {entry.feed_title}
+                          </button>
+                        ) : (
+                          <span className="truncate font-medium">{entry.feed_title}</span>
+                        )}
                         <span>·</span>
                         <span className="shrink-0">{formatRelativeTime(entry.published_at)}</span>
                         {hasAudio && <Headphones className="h-3 w-3 shrink-0 text-teal-600" />}
                       </div>
 
-                      <h3 className={`line-clamp-2 font-medium leading-snug text-stone-900 dark:text-zinc-100 ${isColumns ? 'text-[13px]' : 'text-[14px]'}`}>
+                      <h3 className="line-clamp-2 text-[14px] font-medium leading-snug text-stone-900 dark:text-zinc-100">
                         {entry.title}
                       </h3>
 
-                      {!isColumns && viewConfig.summary_lines > 0 && entry.summary && (
+                      {viewConfig.summary_lines > 0 && entry.summary && (
                         <p
                           className="mt-1 text-xs leading-relaxed text-stone-500 dark:text-zinc-400"
                           style={{
@@ -486,42 +510,17 @@ export function EntryList({
                       )}
                     </div>
 
-                    {isMag && viewConfig.show_thumbnail && thumb && (
+                    {viewConfig.show_thumbnail && thumb && (
                       <img
                         src={thumb}
                         alt=""
                         loading="lazy"
+                        decoding="async"
                         className="h-16 w-20 shrink-0 rounded-lg object-cover"
                         onError={(e) => {
                           e.currentTarget.style.display = 'none'
                         }}
                       />
-                    )}
-
-                    {isList && viewConfig.show_thumbnail && thumb && (
-                      <img
-                        src={thumb}
-                        alt=""
-                        loading="lazy"
-                        className="h-12 w-12 shrink-0 rounded-md object-cover"
-                        onError={(e) => {
-                          e.currentTarget.style.display = 'none'
-                        }}
-                      />
-                    )}
-
-                    {!batchMode && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onToggleRead(entry)
-                        }}
-                        title={entry.is_read ? '标记为未读 (,)' : '标记为已读 (,)'}
-                        className="mt-0.5 hidden shrink-0 rounded p-1 text-stone-400 hover:bg-stone-200/70 group-hover:inline-flex dark:hover:bg-zinc-800"
-                      >
-                        <Circle className={`h-3 w-3 ${entry.is_read ? '' : 'fill-current text-teal-600'}`} />
-                      </button>
                     )}
                   </div>
                 </div>
@@ -545,4 +544,4 @@ export function EntryList({
       </div>
     </section>
   )
-}
+})

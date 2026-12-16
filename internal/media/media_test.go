@@ -333,3 +333,180 @@ func TestSignAndVerifyMediaPath(t *testing.T) {
 		t.Fatalf("expected expired HMAC signature to fail verification")
 	}
 }
+
+func TestAssetURLCacheHitAnd304Revalidation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'h', 'admin')`)
+
+	pngBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02}
+	pngBytesV2 := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x99}
+	var netHits, cond304Hits int
+	serveV2NoETag := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		netHits++
+		if serveV2NoETag {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytesV2)
+			return
+		}
+		if r.Header.Get("If-None-Match") == `"v1-etag"` {
+			cond304Hits++
+			// Deliberately omit ETag on 304 to verify preserved validator
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("ETag", `"v1-etag"`)
+		_, _ = w.Write(pngBytes)
+	}))
+	defer srv.Close()
+
+	fRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'ImgCache', 'https://example.com/rss')`)
+	feedID, _ := fRes.LastInsertId()
+	imgURL := srv.URL + "/shared.png"
+	eRes1, _ := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'c1', 'C1', ?)`,
+		feedID, fmt.Sprintf(`<img src="%s">`, imgURL))
+	eID1, _ := eRes1.LastInsertId()
+	eRes2, _ := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'c2', 'C2', ?)`,
+		feedID, fmt.Sprintf(`<img src="%s">`, imgURL))
+	eID2, _ := eRes2.LastInsertId()
+	eRes3, _ := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'c3', 'C3', ?)`,
+		feedID, fmt.Sprintf(`<img src="%s">`, imgURL))
+	eID3, _ := eRes3.LastInsertId()
+
+	svc := NewService(store)
+	// 1. First entry hits origin once and populates asset_url_cache
+	n1, err := svc.ArchiveEntryMedia(ctx, eID1, "", true)
+	if err != nil || n1 != 1 || netHits != 1 {
+		t.Fatalf("expected 1 download + 1 hit, got n=%d hits=%d err=%v", n1, netHits, err)
+	}
+	// 2. Second entry within 7d TTL reuses cached asset with 0 HTTP hits
+	n2, err := svc.ArchiveEntryMedia(ctx, eID2, "", true)
+	if err != nil || n2 != 1 || netHits != 1 {
+		t.Fatalf("expected cache hit with netHits remaining 1, got n=%d hits=%d err=%v", n2, netHits, err)
+	}
+
+	// 3. Age cache record past 7d TTL -> third entry sends If-None-Match and handles 304
+	oldVerified := time.Now().UTC().Add(-10 * 24 * time.Hour)
+	_, _ = store.DB.ExecContext(ctx, `UPDATE asset_url_cache SET verified_at = ? WHERE source_url = ?`, oldVerified, imgURL)
+	n3, err := svc.ArchiveEntryMedia(ctx, eID3, "", true)
+	if err != nil || n3 != 1 || netHits != 2 || cond304Hits != 1 {
+		t.Fatalf("expected conditional 304 revalidation, got n=%d hits=%d 304s=%d err=%v", n3, netHits, cond304Hits, err)
+	}
+	if after304, _ := store.GetAssetURLCache(ctx, imgURL); after304 == nil || after304.ETag != `"v1-etag"` {
+		t.Fatalf("expected 304 without ETag header to preserve existing v1 ETag, got %+v", after304)
+	}
+
+	// 4. Deleting asset file invalidates cache row and forces fresh download
+	cached, err := store.GetAssetURLCache(ctx, imgURL)
+	if err != nil || cached == nil {
+		t.Fatalf("expected cache row present: %v", err)
+	}
+	rel := strings.TrimPrefix(cached.AssetPath, "/api/media/asset/")
+	_ = os.Remove(filepath.Join(store.AssetsDir, filepath.FromSlash(rel)))
+	eRes4, _ := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'c4', 'C4', ?)`,
+		feedID, fmt.Sprintf(`<img src="%s">`, imgURL))
+	eID4, _ := eRes4.LastInsertId()
+	n4, err := svc.ArchiveEntryMedia(ctx, eID4, "", true)
+	if err != nil || n4 != 1 || netHits != 3 {
+		t.Fatalf("expected re-download after missing file, got n=%d hits=%d err=%v", n4, netHits, err)
+	}
+
+	// Verify 200 with changed bytes & empty ETag clears old ETag
+	if afterRefetch, _ := store.GetAssetURLCache(ctx, imgURL); afterRefetch == nil || afterRefetch.ETag != `"v1-etag"` {
+		t.Fatalf("expected v1 ETag after re-fetch, got %+v", afterRefetch)
+	}
+	serveV2NoETag = true
+	_, _ = store.DB.ExecContext(ctx, `UPDATE asset_url_cache SET verified_at = ? WHERE source_url = ?`, oldVerified, imgURL)
+	eRes5, _ := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'c5', 'C5', ?)`,
+		feedID, fmt.Sprintf(`<img src="%s">`, imgURL))
+	eID5, _ := eRes5.LastInsertId()
+	n5, err := svc.ArchiveEntryMedia(ctx, eID5, "", true)
+	if err != nil || n5 != 1 {
+		t.Fatalf("expected 200 content change re-download: n=%d err=%v", n5, err)
+	}
+	if afterV2, _ := store.GetAssetURLCache(ctx, imgURL); afterV2 == nil || afterV2.ETag != "" || afterV2.AssetPath == cached.AssetPath {
+		t.Fatalf("expected old ETag cleared when 200 returned different asset without ETag, got %+v (old path=%s)", afterV2, cached.AssetPath)
+	}
+}
+
+func TestPerFeedAssetArchiveAndUnicodeSignedURL(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'hash', 'admin')`)
+
+	pngBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer srv.Close()
+
+	fRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, '中文测试 / Feed', 'https://example.com/cn.xml')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+	expectedDir := db.BuildFeedAssetDir(feedID, "中文测试 / Feed")
+
+	eRes, _ := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'cn1', 'CN', ?)`,
+		feedID, fmt.Sprintf(`<img src="%s/pic.png">`, srv.URL))
+	entryID, _ := eRes.LastInsertId()
+
+	svc := NewService(store)
+	archived, err := svc.ArchiveEntryMedia(ctx, entryID, "", true)
+	if err != nil || archived != 1 {
+		t.Fatalf("ArchiveEntryMedia failed: n=%d err=%v", archived, err)
+	}
+
+	var savedHTML string
+	if err := store.DB.QueryRowContext(ctx, `SELECT content_html FROM entries WHERE id = ?`, entryID).Scan(&savedHTML); err != nil {
+		t.Fatal(err)
+	}
+	expectedPrefix := "/api/media/asset/" + expectedDir + "/"
+	if !strings.Contains(savedHTML, expectedPrefix) {
+		t.Fatalf("expected archived HTML to reference %q, got %q", expectedPrefix, savedHTML)
+	}
+
+	// Verify file exists on disk under readable feed dir
+	relPaths := db.ExtractAssetRelPaths(savedHTML)
+	if len(relPaths) != 1 || !strings.HasPrefix(relPaths[0], expectedDir+"/") {
+		t.Fatalf("expected extracted asset rel path under %q, got %+v", expectedDir, relPaths)
+	}
+	if _, err := os.Stat(filepath.Join(store.AssetsDir, filepath.FromSlash(relPaths[0]))); err != nil {
+		t.Fatalf("expected archived file on disk: %v", err)
+	}
+
+	// SignMediaPath & VerifyMediaRequest round-trip with Unicode Chinese directory path
+	rawAssetPath := "/api/media/asset/" + relPaths[0]
+	signed, _, err := svc.SignMediaPath(ctx, 1, rawAssetPath, time.Hour)
+	if err != nil {
+		t.Fatalf("SignMediaPath: %v", err)
+	}
+	if !strings.Contains(signed, "%E4%B8%AD%E6%96%87") {
+		t.Fatalf("expected EscapedPath for Unicode directory, got %q", signed)
+	}
+	req := httptest.NewRequest(http.MethodGet, signed, nil)
+	uid, ok := svc.VerifyMediaRequest(ctx, req)
+	if !ok || uid != 1 {
+		t.Fatalf("expected VerifyMediaRequest to succeed for Unicode signed path %q (parsed Path=%q), got uid=%d ok=%v", signed, req.URL.Path, uid, ok)
+	}
+}

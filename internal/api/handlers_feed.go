@@ -165,7 +165,7 @@ func (s *Server) listFeedsForUser(ctx context.Context, userID int64) ([]db.Feed,
 		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0) AS unread_count,
 		       f.created_at, f.updated_at
 		FROM feeds f
-		WHERE f.user_id = ?
+		WHERE f.user_id = ? AND f.unsubscribed_at IS NULL
 		ORDER BY f.is_pinned DESC, f.title COLLATE NOCASE ASC, f.id ASC
 	`, userID)
 	if err != nil {
@@ -210,10 +210,16 @@ func (s *Server) handleListFeeds(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	annotationsCount, err := s.store.CountUserAnnotations(r.Context(), user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"feeds":            feeds,
-		"total_unread":     totalUnread,
-		"read_later_count": readLaterCount,
+		"feeds":             feeds,
+		"total_unread":      totalUnread,
+		"read_later_count":  readLaterCount,
+		"annotations_count": annotationsCount,
 	})
 }
 
@@ -299,6 +305,88 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 	}
 	if interval <= 0 {
 		interval = 30
+	}
+
+	// Check canonical duplicate across active/unsubscribed feeds for this user (prefer active rows).
+	canonKey := opml.CanonicalFeedURLKey(feedURL)
+	var existingID int64
+	var existingUnsub sql.NullTime
+	existingRows, qErr := s.store.DB.QueryContext(r.Context(), `
+		SELECT id, feed_url, unsubscribed_at
+		FROM feeds
+		WHERE user_id = ?
+		ORDER BY (unsubscribed_at IS NOT NULL) ASC, id ASC
+	`, user.ID)
+	if qErr != nil {
+		writeErr(w, http.StatusInternalServerError, qErr.Error())
+		return
+	}
+	for existingRows.Next() {
+		var eid int64
+		var eurl string
+		var unsub sql.NullTime
+		if scanErr := existingRows.Scan(&eid, &eurl, &unsub); scanErr != nil {
+			existingRows.Close()
+			writeErr(w, http.StatusInternalServerError, scanErr.Error())
+			return
+		}
+		if opml.CanonicalFeedURLKey(eurl) == canonKey {
+			existingID = eid
+			existingUnsub = unsub
+			break
+		}
+	}
+	existingRows.Close()
+	if err := existingRows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if existingID > 0 {
+		if !existingUnsub.Valid {
+			writeErr(w, http.StatusConflict, "该订阅源已存在")
+			return
+		}
+		// Restore previously unsubscribed feed in place while preserving its historical entries.
+		titleArg := strings.TrimSpace(body.Title)
+		siteArg := strings.TrimSpace(body.SiteURL)
+		selArg := strings.TrimSpace(body.ScraperSelector)
+		uaArg := strings.TrimSpace(body.UserAgent)
+		cookieArg := strings.TrimSpace(body.RequestCookie)
+		if _, uErr := s.store.DB.ExecContext(r.Context(), `
+			UPDATE feeds
+			SET unsubscribed_at = NULL,
+			    folder_id = COALESCE(?, folder_id),
+			    title = CASE WHEN ? != '' THEN ? ELSE title END,
+			    site_url = CASE WHEN ? != '' THEN ? ELSE site_url END,
+			    auto_fulltext = ?,
+			    use_proxy = ?,
+			    default_view = ?,
+			    refresh_interval_min = ?,
+			    scraper_selector = CASE WHEN ? != '' THEN ? ELSE scraper_selector END,
+			    user_agent = CASE WHEN ? != '' THEN ? ELSE user_agent END,
+			    request_cookie = CASE WHEN ? != '' THEN ? ELSE request_cookie END,
+			    next_fetch_at = NULL,
+			    updated_at = CURRENT_TIMESTAMP
+			WHERE id = ? AND user_id = ?
+		`, body.FolderID, titleArg, titleArg, siteArg, siteArg,
+			boolToInt(body.AutoFulltext), boolToInt(body.UseProxy), defaultView, interval,
+			selArg, selArg, uaArg, uaArg, cookieArg, cookieArg,
+			existingID, user.ID); uErr != nil {
+			writeErr(w, http.StatusInternalServerError, uErr.Error())
+			return
+		}
+		fetchCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		_, _ = s.fetcher.FetchFeed(fetchCtx, existingID)
+		cancel()
+
+		feed, gErr := s.getFeedByID(r.Context(), user.ID, existingID)
+		if gErr != nil {
+			writeErr(w, http.StatusInternalServerError, gErr.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, feed)
+		return
 	}
 
 	res, err := s.store.DB.ExecContext(r.Context(), `
@@ -491,7 +579,22 @@ func (s *Server) handleDeleteFeed(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid feed id")
 		return
 	}
-	if err := s.store.DeleteFeedPreservingProtected(r.Context(), user.ID, id); err != nil {
+	cleanup := strings.TrimSpace(r.URL.Query().Get("cleanup"))
+	if cleanup == "" {
+		cleanup = "unprotected"
+	}
+	switch cleanup {
+	case "none":
+		err = s.store.UnsubscribeFeedKeepData(r.Context(), user.ID, id)
+	case "unprotected":
+		err = s.store.DeleteFeedPreservingProtected(r.Context(), user.ID, id)
+	case "all":
+		err = s.store.DeleteFeedAndAllEntries(r.Context(), user.ID, id)
+	default:
+		writeErr(w, http.StatusBadRequest, "无效的 cleanup 参数（支持 none / unprotected / all）")
+		return
+	}
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, "feed not found")
 			return
@@ -499,7 +602,90 @@ func (s *Server) handleDeleteFeed(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cleanup": cleanup})
+}
+
+func (s *Server) handleListUnsubscribedFeeds(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	rows, err := s.store.DB.QueryContext(r.Context(), `
+		SELECT f.id, f.user_id, f.folder_id, f.title, f.feed_url, f.site_url, f.description, f.icon_url,
+		       f.auto_fulltext, f.use_proxy, f.default_view, f.is_pinned, f.refresh_interval_min,
+		       f.last_fetched_at, f.next_fetch_at, f.last_error, f.error_count,
+		       f.scraper_selector, f.user_agent, (CASE WHEN f.request_cookie != '' THEN 1 ELSE 0 END) AS has_cookie,
+		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0) AS unread_count,
+		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id) AS entry_count,
+		       f.unsubscribed_at, f.created_at, f.updated_at
+		FROM feeds f
+		WHERE f.user_id = ? AND f.unsubscribed_at IS NOT NULL
+		ORDER BY f.unsubscribed_at DESC, f.id DESC
+	`, user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+	list := []db.Feed{}
+	for rows.Next() {
+		var f db.Feed
+		var autoFT, useProxy, isPinned, hasCookie int
+		if err := rows.Scan(
+			&f.ID, &f.UserID, &f.FolderID, &f.Title, &f.FeedURL, &f.SiteURL, &f.Description, &f.IconURL,
+			&autoFT, &useProxy, &f.DefaultView, &isPinned, &f.RefreshIntervalMin,
+			&f.LastFetchedAt, &f.NextFetchAt, &f.LastError, &f.ErrorCount,
+			&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.EntryCount,
+			&f.UnsubscribedAt, &f.CreatedAt, &f.UpdatedAt,
+		); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		f.AutoFulltext = autoFT != 0
+		f.UseProxy = useProxy != 0
+		f.IsPinned = isPinned != 0
+		f.HasCookie = hasCookie != 0
+		list = append(list, f)
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"feeds": list})
+}
+
+func (s *Server) handleRestoreFeed(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid feed id")
+		return
+	}
+	if err := s.store.RestoreUnsubscribedFeed(r.Context(), user.ID, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "unsubscribed feed not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.bgWG.Add(1)
+	go func(feedID int64) {
+		defer s.bgWG.Done()
+		ctx, cancel := context.WithTimeout(s.baseCtx, 20*time.Second)
+		defer cancel()
+		_, _ = s.fetcher.FetchFeed(ctx, feedID)
+	}(id)
+
+	feed, err := s.getFeedByID(r.Context(), user.ID, id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, feed)
 }
 
 func (s *Server) handleRefreshFeed(w http.ResponseWriter, r *http.Request) {
@@ -512,12 +698,17 @@ func (s *Server) handleRefreshFeed(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid feed id")
 		return
 	}
-	if _, err := s.getFeedByID(r.Context(), user.ID, id); err != nil {
+	existing, err := s.getFeedByID(r.Context(), user.ID, id)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, "feed not found")
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if existing.UnsubscribedAt != nil {
+		writeErr(w, http.StatusBadRequest, "该订阅源已退订，请先恢复订阅")
 		return
 	}
 	n, err := s.fetcher.FetchFeed(r.Context(), id)
@@ -538,7 +729,7 @@ func (s *Server) handleRefreshAllFeeds(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, map[string]any{"queued": 0, "already_running": true})
 		return
 	}
-	rows, err := s.store.DB.QueryContext(r.Context(), `SELECT id FROM feeds WHERE user_id = ?`, user.ID)
+	rows, err := s.store.DB.QueryContext(r.Context(), `SELECT id FROM feeds WHERE user_id = ? AND unsubscribed_at IS NULL`, user.ID)
 	if err != nil {
 		s.refreshingUsers.Delete(user.ID)
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -646,13 +837,13 @@ func (s *Server) getFeedByID(ctx context.Context, userID, id int64) (*db.Feed, e
 		       f.last_fetched_at, f.next_fetch_at, f.last_error, f.error_count,
 		       f.scraper_selector, f.user_agent, (CASE WHEN f.request_cookie != '' THEN 1 ELSE 0 END) AS has_cookie,
 		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0) AS unread_count,
-		       f.created_at, f.updated_at
+		       f.unsubscribed_at, f.created_at, f.updated_at
 		FROM feeds f WHERE f.id = ? AND f.user_id = ?
 	`, id, userID).Scan(
 		&f.ID, &f.UserID, &f.FolderID, &f.Title, &f.FeedURL, &f.SiteURL, &f.Description, &f.IconURL,
 		&autoFT, &useProxy, &f.DefaultView, &isPinned, &f.RefreshIntervalMin,
 		&f.LastFetchedAt, &f.NextFetchAt, &f.LastError, &f.ErrorCount,
-		&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.CreatedAt, &f.UpdatedAt,
+		&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.UnsubscribedAt, &f.CreatedAt, &f.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err

@@ -3,12 +3,16 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -383,6 +387,22 @@ func TestMigrateV1ToV2PreservesData(t *testing.T) {
 	if _, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'Blog', 'https://example.com/rss')`, u2ID); err != nil {
 		t.Fatalf("user 2 same feed_url failed: %v", err)
 	}
+	// Verify migrated v1 feeds table immediately has unsubscribed_at column & Phase D tables/columns exist
+	if stats, err := store.GetUserStorageStats(ctx, 1); err != nil || stats.FeedCount != 1 {
+		t.Fatalf("expected unsubscribed_at available immediately after v1->v2 upgrade, stats=%+v err=%v", stats, err)
+	}
+	if _, err := store.CreateEntryAnnotation(ctx, 1, 1, EntryAnnotation{ViewMode: "feed", QuoteText: "V1 quote"}); err != nil {
+		t.Fatalf("expected entry_annotations available after v1->v2 upgrade: %v", err)
+	}
+	if err := store.SetUserSecret(ctx, 1, SecretWebDAVPassword, "v1-pass"); err != nil {
+		t.Fatalf("expected user_secrets available after v1->v2 upgrade: %v", err)
+	}
+	if _, err := store.CleanupOldProcessedMutations(ctx, 24*time.Hour); err != nil {
+		t.Fatalf("expected processed_mutations available after v1->v2 upgrade: %v", err)
+	}
+	if _, err := store.DB.ExecContext(ctx, `UPDATE entries SET read_updated_at = CURRENT_TIMESTAMP, read_later_updated_at = CURRENT_TIMESTAMP WHERE id = 1`); err != nil {
+		t.Fatalf("expected read_updated_at & read_later_updated_at columns available after v1->v2 upgrade: %v", err)
+	}
 }
 
 func TestPruneOldEntriesKeepsFTSWhenProtectedAndDeleteBackup(t *testing.T) {
@@ -591,6 +611,7 @@ func TestEnsureFeedColumnsAndDefaultReadModeSetting(t *testing.T) {
 		"retention_days":        "3",
 		"unread_retention_days": "180",
 		"archive_all_media":     "true",
+		"show_reading_progress": "true",
 	}); err != nil {
 		t.Fatalf("expected valid typography/start_page/retention settings accepted, got %v", err)
 	}
@@ -600,6 +621,7 @@ func TestEnsureFeedColumnsAndDefaultReadModeSetting(t *testing.T) {
 		{"unread_retention_days": "2"},
 		{"retention_days": "-1"},
 		{"archive_all_media": "maybe"},
+		{"show_reading_progress": "yes"},
 	} {
 		if err := store.UpdateSettingsForUser(ctx, 1, true, badRet); !errors.Is(err, ErrInvalidSetting) {
 			t.Fatalf("expected ErrInvalidSetting for %+v, got %v", badRet, err)
@@ -726,3 +748,743 @@ func TestEnsureFeedFetchRuleColumnsAndRendererSettingValidation(t *testing.T) {
 		t.Fatalf("expected valid renderer settings accepted, got %v", err)
 	}
 }
+
+func TestAssetPathCollectorAndDeleteCleanupAssets(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. AssetPathCollector: empty input, multi-call dedup, order preservation, and independent string backing
+	var empty AssetPathCollector
+	empty.Add("", "no asset refs here")
+	if len(empty.Paths()) != 0 {
+		t.Fatalf("expected empty paths, got %v", empty.Paths())
+	}
+
+	relA := "aa/" + strings.Repeat("a", 64) + ".png"
+	relB := "bb/" + strings.Repeat("b", 64) + ".jpg"
+	bigHTML1 := strings.Repeat("x", 1024) + `<img src="/api/media/asset/` + relA + `">` + `<img src="/api/media/asset/` + relB + `">`
+	bigHTML2 := `<img src="/api/media/asset/` + relB + `"><img src="/api/media/asset/` + relA + `">`
+
+	var collector AssetPathCollector
+	collector.Add(bigHTML1)
+	collector.Add(bigHTML2)
+	want := []string{relA, relB}
+	if !reflect.DeepEqual(collector.Paths(), want) {
+		t.Fatalf("expected paths %v, got %v", want, collector.Paths())
+	}
+	// Verify returned string does not alias bigHTML1 backing bytes
+	baseStart := uintptr(unsafe.Pointer(unsafe.StringData(bigHTML1)))
+	baseEnd := baseStart + uintptr(len(bigHTML1))
+	gotStart := uintptr(unsafe.Pointer(unsafe.StringData(collector.Paths()[0])))
+	if gotStart >= baseStart && gotStart < baseEnd {
+		t.Fatalf("expected cloned asset path detached from source HTML backing array")
+	}
+
+	// 2. DeleteFeedPreservingProtected & DeleteUserAndCleanupFTS asset cleanup
+	s := openTestStore(t)
+	seedTestUser(t, s)
+	u2Res, err := s.DB.ExecContext(ctx, `INSERT INTO users(username, password_hash, role) VALUES ('bob', 'h2', 'user')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobID, _ := u2Res.LastInsertId()
+
+	f1Res, _ := s.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'AdminFeed', 'https://example.com/a.xml')`)
+	adminFeedID, _ := f1Res.LastInsertId()
+	f2Res, _ := s.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'BobFeed', 'https://example.com/b.xml')`, bobID)
+	bobFeedID, _ := f2Res.LastInsertId()
+
+	exclFeedRel := "11/" + strings.Repeat("1", 64) + ".png"
+	sharedFeedRel := "22/" + strings.Repeat("2", 64) + ".jpg"
+	bobExclRel := "33/" + strings.Repeat("3", 64) + ".webp"
+	for _, rel := range []string{exclFeedRel, sharedFeedRel, bobExclRel} {
+		full := filepath.Join(s.AssetsDir, filepath.FromSlash(rel))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte("img-"+rel), 0o644)
+	}
+
+	// Admin feed: unprotected entry references exclFeedRel + sharedFeedRel; protected read_later entry references sharedFeedRel
+	_, _ = s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'g1', 'Unprotected', ?)`,
+		adminFeedID, `<img src="/api/media/asset/`+exclFeedRel+`"><img src="/api/media/asset/`+sharedFeedRel+`">`)
+	_, _ = s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, fulltext_html, is_read_later) VALUES (1, ?, 'g2', 'Saved', ?, 1)`,
+		adminFeedID, `<img src="/api/media/asset/`+sharedFeedRel+`">`)
+
+	// Bob feed: references bobExclRel and sharedFeedRel
+	_, _ = s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (?, ?, 'bg1', 'BobPost', ?)`,
+		bobID, bobFeedID, `<img src="/api/media/asset/`+bobExclRel+`"><img src="/api/media/asset/`+sharedFeedRel+`">`)
+
+	if err := s.DeleteFeedPreservingProtected(ctx, 1, adminFeedID); err != nil {
+		t.Fatalf("DeleteFeedPreservingProtected: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.AssetsDir, filepath.FromSlash(exclFeedRel))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected exclusive feed asset deleted, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.AssetsDir, filepath.FromSlash(sharedFeedRel))); err != nil {
+		t.Fatalf("expected shared asset preserved after DeleteFeedPreservingProtected: %v", err)
+	}
+
+	if err := s.DeleteUserAndCleanupFTS(ctx, bobID); err != nil {
+		t.Fatalf("DeleteUserAndCleanupFTS: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.AssetsDir, filepath.FromSlash(bobExclRel))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected exclusive user asset deleted, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.AssetsDir, filepath.FromSlash(sharedFeedRel))); err != nil {
+		t.Fatalf("expected shared asset preserved after DeleteUserAndCleanupFTS: %v", err)
+	}
+}
+
+func TestThemeAndEinkSettings(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedTestUser(t, s)
+
+	// 1. Defaults contain theme_mode, light_theme, dark_theme, eink_mode alongside legacy theme
+	got, err := s.GetUserSettings(ctx, 1)
+	if err != nil {
+		t.Fatalf("GetUserSettings: %v", err)
+	}
+	if got["theme"] != "auto" || got["theme_mode"] != "auto" || got["light_theme"] != "pure-white" || got["dark_theme"] != "zinc-dark" || got["eink_mode"] != "false" {
+		t.Fatalf("unexpected theme defaults: %+v", got)
+	}
+
+	// 2. Reject invalid values
+	for _, bad := range []map[string]string{
+		{"theme_mode": "sepia"},
+		{"light_theme": "unknown-light"},
+		{"dark_theme": "unknown-dark"},
+		{"eink_mode": "yes"},
+	} {
+		if err := s.UpdateSettingsForUser(ctx, 1, true, bad); !errors.Is(err, ErrInvalidSetting) {
+			t.Fatalf("expected ErrInvalidSetting for %+v, got %v", bad, err)
+		}
+	}
+
+	// 3. Legacy sepia-only write directly into DB without theme_mode derives light + warm-sand
+	if _, err := s.DB.ExecContext(ctx, `INSERT OR REPLACE INTO user_settings(user_id, key, value) VALUES (1, 'theme', 'sepia')`); err != nil {
+		t.Fatalf("seed legacy theme: %v", err)
+	}
+	legacyGot, err := s.GetUserSettings(ctx, 1)
+	if err != nil {
+		t.Fatalf("GetUserSettings legacy: %v", err)
+	}
+	if legacyGot["theme"] != "sepia" || legacyGot["theme_mode"] != "light" || legacyGot["light_theme"] != "warm-sand" {
+		t.Fatalf("expected derived light+warm-sand for legacy sepia, got %+v", legacyGot)
+	}
+
+	// 4. Legacy UpdateSettingsForUser syncs theme_mode/light_theme, and new keys persist + sync theme
+	if err := s.UpdateSettingsForUser(ctx, 1, false, map[string]string{"theme": "dark"}); err != nil {
+		t.Fatalf("legacy theme=dark update failed: %v", err)
+	}
+	afterLegacyDark, err := s.GetUserSettings(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterLegacyDark["theme_mode"] != "dark" || afterLegacyDark["theme"] != "dark" {
+		t.Fatalf("expected theme_mode=dark synced from legacy theme, got %+v", afterLegacyDark)
+	}
+
+	if err := s.UpdateSettingsForUser(ctx, 1, false, map[string]string{
+		"theme_mode":  "light",
+		"light_theme": "warm-sand",
+		"dark_theme":  "oled-black",
+		"eink_mode":   "true",
+	}); err != nil {
+		t.Fatalf("new theme settings update failed: %v", err)
+	}
+	finalGot, err := s.GetUserSettings(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalGot["theme_mode"] != "light" || finalGot["light_theme"] != "warm-sand" || finalGot["dark_theme"] != "oled-black" || finalGot["eink_mode"] != "true" || finalGot["theme"] != "sepia" {
+		t.Fatalf("unexpected final theme settings: %+v", finalGot)
+	}
+
+	// 5. Updating only theme_mode=auto then switching back to theme_mode=light without light_theme preserves legacy theme=sepia when light_theme is still warm-sand
+	if err := s.UpdateSettingsForUser(ctx, 1, false, map[string]string{"theme_mode": "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateSettingsForUser(ctx, 1, false, map[string]string{"theme_mode": "light"}); err != nil {
+		t.Fatal(err)
+	}
+	revertedLight, err := s.GetUserSettings(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revertedLight["theme"] != "sepia" || revertedLight["light_theme"] != "warm-sand" {
+		t.Fatalf("expected legacy theme=sepia preserved from stored warm-sand, got %+v", revertedLight)
+	}
+}
+
+func TestFeedSoftUnsubscribeRestoreAndCleanupModes(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedTestUser(t, s)
+
+	fldRes, _ := s.DB.ExecContext(ctx, `INSERT INTO folders(user_id, name) VALUES (1, 'Tech')`)
+	folderID, _ := fldRes.LastInsertId()
+
+	fRes1, _ := s.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, folder_id, title, feed_url, is_pinned) VALUES (1, ?, 'FeedOne', 'https://example.com/one.xml', 1)`, folderID)
+	feed1ID, _ := fRes1.LastInsertId()
+	fRes2, _ := s.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, folder_id, title, feed_url) VALUES (1, ?, 'FeedTwo', 'https://example.com/two.xml')`, folderID)
+	feed2ID, _ := fRes2.LastInsertId()
+
+	assetExcl := "aa/" + strings.Repeat("a", 64) + ".png"
+	assetShared := "bb/" + strings.Repeat("b", 64) + ".png"
+	for _, rel := range []string{assetExcl, assetShared} {
+		full := filepath.Join(s.AssetsDir, filepath.FromSlash(rel))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte("data-"+rel), 0o644)
+	}
+
+	_, _ = s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'f1-1', 'KeepAllEntry', ?)`,
+		feed1ID, `<img src="/api/media/asset/`+assetShared+`">`)
+	_, _ = s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, is_read_later, content_html) VALUES (1, ?, 'f2-prot', 'ProtInTwo', 1, ?)`,
+		feed2ID, `<img src="/api/media/asset/`+assetShared+`">`)
+	_, _ = s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'f2-del', 'NormalInTwo', ?)`,
+		feed2ID, `<img src="/api/media/asset/`+assetExcl+`">`)
+
+	// 1. Soft unsubscribe FeedOne (cleanup=none): hides from folder view, keeps entries in All, clears pin
+	if err := s.UnsubscribeFeedKeepData(ctx, 1, feed1ID); err != nil {
+		t.Fatalf("UnsubscribeFeedKeepData: %v", err)
+	}
+	var isPinned int
+	var unsubAt sql.NullTime
+	if err := s.DB.QueryRowContext(ctx, `SELECT is_pinned, unsubscribed_at FROM feeds WHERE id = ?`, feed1ID).Scan(&isPinned, &unsubAt); err != nil || isPinned != 0 || !unsubAt.Valid {
+		t.Fatalf("expected pinned cleared & unsubscribed_at set, got pinned=%d valid=%v err=%v", isPinned, unsubAt.Valid, err)
+	}
+	folderEntries, folderTotal, err := s.ListEntries(ctx, EntryFilter{UserID: 1, Scope: "folder", TargetID: folderID})
+	if err != nil || folderTotal != 2 {
+		t.Fatalf("expected FeedOne hidden from folder scope (2 entries from FeedTwo), got total=%d entries=%+v err=%v", folderTotal, folderEntries, err)
+	}
+	_, allTotal, err := s.ListEntries(ctx, EntryFilter{UserID: 1, Scope: "all"})
+	if err != nil || allTotal != 3 {
+		t.Fatalf("expected all scope to still see all 3 entries, got total=%d err=%v", allTotal, err)
+	}
+
+	// 2. Restore FeedOne in place
+	if err := s.RestoreUnsubscribedFeed(ctx, 1, feed1ID); err != nil {
+		t.Fatalf("RestoreUnsubscribedFeed: %v", err)
+	}
+	_, folderAfterRestore, err := s.ListEntries(ctx, EntryFilter{UserID: 1, Scope: "folder", TargetID: folderID})
+	if err != nil || folderAfterRestore != 3 {
+		t.Fatalf("expected 3 folder entries after restore, got %d err=%v", folderAfterRestore, err)
+	}
+	if err := s.RestoreUnsubscribedFeed(ctx, 1, feed1ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows restoring already-active feed, got %v", err)
+	}
+
+	// 3. DeleteFeedAndAllEntries removes ALL entries (even protected read_later) & exclusive assets, keeping shared asset referenced by FeedOne
+	if err := s.DeleteFeedAndAllEntries(ctx, 1, feed2ID); err != nil {
+		t.Fatalf("DeleteFeedAndAllEntries: %v", err)
+	}
+	_, afterDelAll, err := s.ListEntries(ctx, EntryFilter{UserID: 1, Scope: "all"})
+	if err != nil || afterDelAll != 1 {
+		t.Fatalf("expected only FeedOne's 1 entry left after cleanup=all on FeedTwo, got total=%d err=%v", afterDelAll, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(s.AssetsDir, filepath.FromSlash(assetExcl))); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected exclusive asset removed, statErr=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(s.AssetsDir, filepath.FromSlash(assetShared))); statErr != nil {
+		t.Fatalf("expected shared asset kept because FeedOne still references it, statErr=%v", statErr)
+	}
+}
+
+func TestPerUserRetentionAndAdminCap(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedTestUser(t, s)
+	u2Res, _ := s.DB.ExecContext(ctx, `INSERT INTO users(username, password_hash, role) VALUES ('alice', 'h2', 'user')`)
+	aliceID, _ := u2Res.LastInsertId()
+
+	f1Res, _ := s.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'AFeed', 'https://example.com/a.xml')`)
+	f1ID, _ := f1Res.LastInsertId()
+	f2Res, _ := s.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'BFeed', 'https://example.com/b.xml')`, aliceID)
+	f2ID, _ := f2Res.LastInsertId()
+
+	// Admin sets global=30 and user cap=15
+	if err := s.UpdateSettingsForUser(ctx, 1, true, map[string]string{
+		"retention_days":          "30",
+		"unread_retention_days":   "30",
+		"max_user_retention_days": "15",
+	}); err != nil {
+		t.Fatalf("set admin retention & cap: %v", err)
+	}
+
+	// Alice cannot set 0 or >15 days when cap=15
+	for _, bad := range []map[string]string{
+		{"user_retention_days": "0"},
+		{"user_unread_retention_days": "20"},
+		{"user_retention_days": "2"},
+	} {
+		if err := s.UpdateSettingsForUser(ctx, aliceID, false, bad); !errors.Is(err, ErrInvalidSetting) {
+			t.Fatalf("expected ErrInvalidSetting for %+v under cap=15, got %v", bad, err)
+		}
+	}
+
+	// Alice sets custom 5 days read, leaves unread blank (inherits global 30 -> clamped to cap 15)
+	if err := s.UpdateSettingsForUser(ctx, aliceID, false, map[string]string{
+		"user_retention_days":        " 5 ",
+		"user_unread_retention_days": "",
+	}); err != nil {
+		t.Fatalf("alice valid retention update: %v", err)
+	}
+	policy, err := s.ResolveUserRetentionPolicy(ctx, aliceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if policy.EffectiveReadDays != 5 || policy.EffectiveUnreadDays != 15 || policy.MaxDays != 15 {
+		t.Fatalf("unexpected resolved policy for alice: %+v", policy)
+	}
+
+	// Seed 10-day-old read entry for both users: should be pruned ONLY for alice (5d), NOT for admin (clamped 15d)
+	tenDaysAgo := time.Now().UTC().AddDate(0, 0, -10)
+	twentyDaysAgo := time.Now().UTC().AddDate(0, 0, -20)
+	_, _ = s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, is_read, published_at) VALUES (1, ?, 'adm-10', 'Adm10', 1, ?)`, f1ID, tenDaysAgo)
+	_, _ = s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, is_read, published_at) VALUES (?, ?, 'ali-10', 'Ali10', 1, ?)`, aliceID, f2ID, tenDaysAgo)
+	_, _ = s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, is_read, published_at) VALUES (?, ?, 'ali-20', 'Ali20', 0, ?)`, aliceID, f2ID, twentyDaysAgo)
+
+	// User-scoped prune only deletes Alice's expired entries (both ali-10 read>5d and ali-20 unread>15d)
+	prunedAlice, _, err := s.PruneOldEntriesForUser(ctx, aliceID, policy.EffectiveReadDays, policy.EffectiveUnreadDays)
+	if err != nil || prunedAlice != 2 {
+		t.Fatalf("expected 2 entries pruned for alice, got %d err=%v", prunedAlice, err)
+	}
+	_, admTotal, _ := s.ListEntries(ctx, EntryFilter{UserID: 1, Scope: "all"})
+	_, aliTotal, _ := s.ListEntries(ctx, EntryFilter{UserID: aliceID, Scope: "all"})
+	if admTotal != 1 || aliTotal != 0 {
+		t.Fatalf("expected isolation admTotal=1 aliTotal=0, got %d / %d", admTotal, aliTotal)
+	}
+
+	// PruneOldEntriesForAllUsers handles remaining old items cleanly
+	twentyFiveDaysAgo := time.Now().UTC().AddDate(0, 0, -25)
+	_, _ = s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, is_read, published_at) VALUES (1, ?, 'adm-25', 'Adm25', 1, ?)`, f1ID, twentyFiveDaysAgo)
+	delAll, _, err := s.PruneOldEntriesForAllUsers(ctx)
+	if err != nil || delAll != 1 {
+		t.Fatalf("expected 1 admin entry pruned by PruneOldEntriesForAllUsers under cap 15d, got %d err=%v", delAll, err)
+	}
+}
+
+func TestEntryAnnotationsAndPruneProtection(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedTestUser(t, s)
+	u2Res, _ := s.DB.ExecContext(ctx, `INSERT INTO users(username, password_hash, role) VALUES ('bob', 'h2', 'user')`)
+	bobID, _ := u2Res.LastInsertId()
+
+	f1Res, _ := s.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'Feed1', 'https://example.com/1.xml')`)
+	f1ID, _ := f1Res.LastInsertId()
+	oldTime := time.Now().UTC().AddDate(0, 0, -200)
+	e1Res, _ := s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, is_read, published_at) VALUES (1, ?, 'g1', 'OldAnnotated', 1, ?)`, f1ID, oldTime)
+	e1ID, _ := e1Res.LastInsertId()
+	_, _ = s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, is_read, published_at) VALUES (1, ?, 'g2', 'OldPlain', 1, ?)`, f1ID, oldTime)
+
+	// Validation checks
+	if _, err := s.CreateEntryAnnotation(ctx, 1, e1ID, EntryAnnotation{QuoteText: "   "}); !errors.Is(err, ErrInvalidAnnotation) {
+		t.Fatalf("expected ErrInvalidAnnotation on empty quote, got %v", err)
+	}
+	if _, err := s.CreateEntryAnnotation(ctx, 1, e1ID, EntryAnnotation{QuoteText: "ok", Color: "red"}); !errors.Is(err, ErrInvalidAnnotation) {
+		t.Fatalf("expected ErrInvalidAnnotation on bad color, got %v", err)
+	}
+
+	// Create annotation
+	created, err := s.CreateEntryAnnotation(ctx, 1, e1ID, EntryAnnotation{
+		ViewMode:      "feed",
+		QuoteText:     "highlighted phrase",
+		PrefixContext: "before ",
+		SuffixContext: " after",
+		Color:         "blue",
+		Note:          "my note",
+	})
+	if err != nil || created.ID <= 0 || created.Color != "blue" || created.Note != "my note" {
+		t.Fatalf("CreateEntryAnnotation failed: %+v err=%v", created, err)
+	}
+
+	// Cross-user isolation
+	if _, err := s.ListEntryAnnotations(ctx, bobID, e1ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows listing another user's entry annotations, got %v", err)
+	}
+	if _, err := s.UpdateEntryAnnotation(ctx, bobID, created.ID, nil, strPtr("hack")); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows updating another user's annotation, got %v", err)
+	}
+
+	// Update annotation
+	newColor := "green"
+	newNote := "updated note"
+	updated, err := s.UpdateEntryAnnotation(ctx, 1, created.ID, &newColor, &newNote)
+	if err != nil || updated.Color != "green" || updated.Note != "updated note" {
+		t.Fatalf("UpdateEntryAnnotation failed: %+v err=%v", updated, err)
+	}
+
+	// Storage stats protected count & prune protection
+	stats, err := s.GetUserStorageStats(ctx, 1)
+	if err != nil || stats.ProtectedCount != 1 {
+		t.Fatalf("expected ProtectedCount=1 for annotated entry, got %+v err=%v", stats, err)
+	}
+	pruned, _, err := s.PruneOldEntriesForUser(ctx, 1, 30, 30)
+	if err != nil || pruned != 1 {
+		t.Fatalf("expected only OldPlain (1) pruned while OldAnnotated is protected, got pruned=%d err=%v", pruned, err)
+	}
+	// DeleteFeedPreservingProtected preserves OldAnnotated
+	if err := s.DeleteFeedPreservingProtected(ctx, 1, f1ID); err != nil {
+		t.Fatalf("DeleteFeedPreservingProtected: %v", err)
+	}
+	keptEntry, err := s.GetEntryForUser(ctx, 1, e1ID)
+	if err != nil || keptEntry == nil {
+		t.Fatalf("expected annotated entry preserved after DeleteFeedPreservingProtected, got %+v err=%v", keptEntry, err)
+	}
+
+	// Delete annotation cleanly
+	if err := s.DeleteEntryAnnotation(ctx, 1, created.ID); err != nil {
+		t.Fatalf("DeleteEntryAnnotation: %v", err)
+	}
+	listAfter, err := s.ListEntryAnnotations(ctx, 1, e1ID)
+	if err != nil || len(listAfter) != 0 {
+		t.Fatalf("expected empty annotations after delete, got %+v err=%v", listAfter, err)
+	}
+}
+
+func TestUserSecretsAndViewFeedOverridesPatch(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedTestUser(t, s)
+
+	// 1. Secrets never leak into GetUserSettings or GetEffectiveSettings
+	if err := s.SetUserSecret(ctx, 1, SecretWebDAVPassword, "super-secret-dav-pwd"); err != nil {
+		t.Fatalf("SetUserSecret: %v", err)
+	}
+	has, err := s.HasUserSecret(ctx, 1, SecretWebDAVPassword)
+	if err != nil || !has {
+		t.Fatalf("expected HasUserSecret=true, got %v err=%v", has, err)
+	}
+	gotSecret, err := s.GetUserSecret(ctx, 1, SecretWebDAVPassword)
+	if err != nil || gotSecret != "super-secret-dav-pwd" {
+		t.Fatalf("GetUserSecret mismatch: %q err=%v", gotSecret, err)
+	}
+	userSettings, err := s.GetUserSettings(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := userSettings[SecretWebDAVPassword]; exists {
+		t.Fatalf("secret leaked into GetUserSettings")
+	}
+	if err := s.DeleteUserSecret(ctx, 1, SecretWebDAVPassword); err != nil {
+		t.Fatal(err)
+	}
+	if hasAfter, _ := s.HasUserSecret(ctx, 1, SecretWebDAVPassword); hasAfter {
+		t.Fatalf("expected secret deleted")
+	}
+
+	// 2. Concurrent/sequential device patches to view_feed_overrides_patch preserve sibling keys
+	if err := s.UpdateSettingsForUser(ctx, 1, false, map[string]string{
+		"view_feed_overrides_patch": `{"desktop:10":{"layout":"grid","only_unread":true}}`,
+	}); err != nil {
+		t.Fatalf("patch desktop:10: %v", err)
+	}
+	if err := s.UpdateSettingsForUser(ctx, 1, false, map[string]string{
+		"view_feed_overrides_patch": `{"mobile:20":{"layout":"magazine"}}`,
+	}); err != nil {
+		t.Fatalf("patch mobile:20: %v", err)
+	}
+	afterPatch, _ := s.GetUserSettings(ctx, 1)
+	var obj map[string]map[string]any
+	if err := json.Unmarshal([]byte(afterPatch["view_feed_overrides"]), &obj); err != nil {
+		t.Fatalf("unmarshal view_feed_overrides: %v (%s)", err, afterPatch["view_feed_overrides"])
+	}
+	if obj["desktop:10"]["layout"] != "grid" || obj["mobile:20"]["layout"] != "magazine" {
+		t.Fatalf("expected both device overrides preserved after patch merge, got %+v", obj)
+	}
+
+	// Delete single key via null value
+	if err := s.UpdateSettingsForUser(ctx, 1, false, map[string]string{
+		"view_feed_overrides_patch": `{"desktop:10":null}`,
+	}); err != nil {
+		t.Fatalf("delete key via null patch: %v", err)
+	}
+	afterDel, _ := s.GetUserSettings(ctx, 1)
+	obj = nil
+	_ = json.Unmarshal([]byte(afterDel["view_feed_overrides"]), &obj)
+	if _, exists := obj["desktop:10"]; exists || obj["mobile:20"]["layout"] != "magazine" {
+		t.Fatalf("expected desktop:10 removed and mobile:20 preserved, got %+v", obj)
+	}
+}
+
+func TestReadableFeedAssetDirMigrationAndAnnotationsList(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedTestUser(t, s)
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (2, 'bob', 'hash', 'user')`)
+	if err != nil {
+		t.Fatalf("seed bob: %v", err)
+	}
+
+	// 1. BuildFeedAssetDir sanitization and ResolveFeedAssetDir stability across feed renames
+	dir1 := BuildFeedAssetDir(42, "中文 / 订阅:Feed*")
+	if strings.ContainsAny(dir1, "/\\:*?\"<>|") || !strings.HasPrefix(dir1, "feed-42_") {
+		t.Fatalf("unexpected BuildFeedAssetDir: %q", dir1)
+	}
+	oldDir := "feed-42_旧名字"
+	if err := os.MkdirAll(filepath.Join(s.AssetsDir, oldDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if resolved := ResolveFeedAssetDir(s.AssetsDir, 42, "新名字"); resolved != oldDir {
+		t.Fatalf("expected ResolveFeedAssetDir to reuse %q across renames, got %q", oldDir, resolved)
+	}
+
+	// 2. Legacy 2-hex bucket migration including shared image across two feeds
+	f1Res, err := s.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, '极客公园', 'https://a.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1ID, _ := f1Res.LastInsertId()
+	f2Res, err := s.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'BlogFinder', 'https://b.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2ID, _ := f2Res.LastInsertId()
+
+	hashA := strings.Repeat("a", 64) + ".png"
+	hashB := strings.Repeat("b", 64) + ".png"
+	hashOrphan := strings.Repeat("c", 64) + ".png"
+	legacyARel := "aa/" + hashA
+	legacyBRel := "bb/" + hashB
+	legacyOrphanRel := "cc/" + hashOrphan
+	for _, rel := range []string{legacyARel, legacyBRel, legacyOrphanRel} {
+		full := filepath.Join(s.AssetsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("PNGDATA-"+rel), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e1Res, err := s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html, fulltext_html, thumbnail_url) VALUES (1, ?, 'g1', '第一篇高亮文章', ?, ?, ?)`,
+		f1ID, `<p>hello</p><img src="/api/media/asset/`+legacyARel+`">`, `<p>fulltext</p><img src="/api/media/asset/`+legacyBRel+`">`, "/api/media/asset/"+legacyARel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1ID, _ := e1Res.LastInsertId()
+	e2Res, err := s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'g2', '第二篇共享图', ?)`,
+		f2ID, `<img src="/api/media/asset/`+legacyARel+`">`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2ID, _ := e2Res.LastInsertId()
+	eBobRes, err := s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (2, ?, 'gb', 'Bob文章', '<p>bob</p>')`, f1ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eBobID, _ := eBobRes.LastInsertId()
+
+	if err := s.UpsertAssetURLCache(ctx, AssetURLCacheEntry{
+		SourceURL: "https://img.example/shared.png",
+		AssetPath: "/api/media/asset/" + legacyARel,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.ExecContext(ctx, `DELETE FROM settings WHERE key = 'assets_layout_version'`); err != nil {
+		t.Fatal(err)
+	}
+
+	moved, err := s.MigrateLegacyAssetsToFeedDirs(ctx)
+	if err != nil {
+		t.Fatalf("MigrateLegacyAssetsToFeedDirs: %v", err)
+	}
+	if moved < 2 {
+		t.Fatalf("expected >= 2 migrated assets, got %d", moved)
+	}
+
+	f1Dir := BuildFeedAssetDir(f1ID, "极客公园")
+	f2Dir := BuildFeedAssetDir(f2ID, "BlogFinder")
+	if _, err := os.Stat(filepath.Join(s.AssetsDir, f1Dir, hashA)); err != nil {
+		t.Fatalf("expected shared asset copied/linked into feed 1 dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.AssetsDir, f2Dir, hashA)); err != nil {
+		t.Fatalf("expected shared asset copied/linked into feed 2 dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.AssetsDir, f1Dir, hashB)); err != nil {
+		t.Fatalf("expected fulltext asset migrated into feed 1 dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.AssetsDir, "aa")); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy aa/ bucket removed after migration, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.AssetsDir, "bb")); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy bb/ bucket removed after migration, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.AssetsDir, "cc")); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan legacy cc/ bucket removed after migration, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.AssetsDir, f1Dir, hashOrphan)); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan asset not copied into feed 1 dir, err=%v", err)
+	}
+	if cached, _ := s.GetAssetURLCache(ctx, "https://img.example/shared.png"); cached != nil {
+		t.Fatalf("expected stale asset_url_cache row cleaned after migration, got %+v", cached)
+	}
+	if ver := s.GetSetting(ctx, "assets_layout_version"); ver != "feed_v1" {
+		t.Fatalf("expected assets_layout_version=feed_v1, got %q", ver)
+	}
+
+	var e1HTML, e1Fulltext, e1Thumb, e2HTML string
+	if err := s.DB.QueryRowContext(ctx, `SELECT content_html, fulltext_html, thumbnail_url FROM entries WHERE id = ?`, e1ID).Scan(&e1HTML, &e1Fulltext, &e1Thumb); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB.QueryRowContext(ctx, `SELECT content_html FROM entries WHERE id = ?`, e2ID).Scan(&e2HTML); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(e1HTML, "/api/media/asset/"+f1Dir+"/"+hashA) || e1Thumb != "/api/media/asset/"+f1Dir+"/"+hashA {
+		t.Fatalf("unexpected feed 1 entry rewritten paths: html=%q thumb=%q", e1HTML, e1Thumb)
+	}
+	if !strings.Contains(e1Fulltext, "/api/media/asset/"+f1Dir+"/"+hashB) {
+		t.Fatalf("unexpected feed 1 entry rewritten fulltext path: %q", e1Fulltext)
+	}
+	if !strings.Contains(e2HTML, "/api/media/asset/"+f2Dir+"/"+hashA) {
+		t.Fatalf("unexpected feed 2 entry rewritten path: %q", e2HTML)
+	}
+	if again, err := s.MigrateLegacyAssetsToFeedDirs(ctx); err != nil || again != 0 {
+		t.Fatalf("expected idempotent 0 on second migration run, got (%d, %v)", again, err)
+	}
+
+	// 3. CountUserAnnotations & ListUserAnnotations pagination, search & user isolation
+	if _, err := s.CreateEntryAnnotation(ctx, 1, e1ID, EntryAnnotation{
+		ViewMode: "feed", Color: "yellow", QuoteText: "第一条重点摘录", Note: "架构笔记", PrefixContext: "a", SuffixContext: "b",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	if _, err := s.CreateEntryAnnotation(ctx, 1, e2ID, EntryAnnotation{
+		ViewMode: "fulltext", Color: "blue", QuoteText: "Rust 所有权规则 100%_val", Note: "稍后复习", PrefixContext: "c", SuffixContext: "d",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateEntryAnnotation(ctx, 2, eBobID, EntryAnnotation{
+		ViewMode: "feed", Color: "green", QuoteText: "Bob Secret", Note: "Rust private",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if cnt, err := s.CountUserAnnotations(ctx, 1); err != nil || cnt != 2 {
+		t.Fatalf("expected CountUserAnnotations(1)=2, got %d err=%v", cnt, err)
+	}
+	if cntBob, err := s.CountUserAnnotations(ctx, 2); err != nil || cntBob != 1 {
+		t.Fatalf("expected CountUserAnnotations(2)=1, got %d err=%v", cntBob, err)
+	}
+
+	page1, total, err := s.ListUserAnnotations(ctx, 1, "", 1, 0)
+	if err != nil || total != 2 || len(page1) != 1 || page1[0].EntryID != e2ID || page1[0].FeedTitle != "BlogFinder" {
+		t.Fatalf("unexpected ListUserAnnotations page 1: items=%+v total=%d err=%v", page1, total, err)
+	}
+	filtered, fTotal, err := s.ListUserAnnotations(ctx, 1, "100%_", 10, 0)
+	if err != nil || fTotal != 1 || len(filtered) != 1 || filtered[0].QuoteText != "Rust 所有权规则 100%_val" {
+		t.Fatalf("expected LIKE wildcard-escaped search for '100%%_', got items=%+v total=%d err=%v", filtered, fTotal, err)
+	}
+}
+
+func TestBatchCleanupUnreferencedAssets(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedTestUser(t, s)
+
+	fRes, err := s.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'BatchFeed', 'https://batch.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+	feedDir := BuildFeedAssetDir(feedID, "BatchFeed")
+
+	keptContentName := strings.Repeat("1", 64) + ".png"
+	keptContentRel := feedDir + "/" + keptContentName
+	keptFulltextName := strings.Repeat("d", 64) + ".png"
+	keptFulltextRel := feedDir + "/" + keptFulltextName
+	keptThumbName := strings.Repeat("e", 64) + ".png"
+	keptThumbRel := feedDir + "/" + keptThumbName
+	for _, rel := range []string{keptContentRel, keptFulltextRel, keptThumbRel} {
+		full := filepath.Join(s.AssetsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html, fulltext_html, thumbnail_url) VALUES (1, ?, 'b1', 'Keep', ?, ?, ?)`,
+		feedID,
+		`<img src="/api/media/asset/`+keptContentRel+`">`,
+		`<img src="/api/media/asset/`+keptFulltextRel+`">`,
+		"/api/media/asset/"+keptThumbRel,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	candidates := []string{keptContentRel, keptContentRel, keptFulltextRel, keptThumbRel, "../escape.png"}
+	orphanDir := BuildFeedAssetDir(999, "OrphanFeed")
+	var orphanRels []string
+	for i := 0; i < 10; i++ {
+		hexChar := fmt.Sprintf("%x", i+2)
+		name := strings.Repeat(hexChar, 64) + ".png"
+		rel := orphanDir + "/" + name
+		full := filepath.Join(s.AssetsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("orphan"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = s.UpsertAssetURLCache(ctx, AssetURLCacheEntry{
+			SourceURL: fmt.Sprintf("https://batch.example/o%d.png", i),
+			AssetPath: "/api/media/asset/" + rel,
+		})
+		candidates = append(candidates, rel)
+		orphanRels = append(orphanRels, rel)
+	}
+
+	// Cancelled context must safely abort batch scan without deleting anything
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if removedCancelled := s.CleanupUnreferencedAssets(cancelledCtx, candidates); removedCancelled != 0 {
+		t.Fatalf("expected 0 deletions on cancelled batch cleanup, got %d", removedCancelled)
+	}
+	for _, rel := range orphanRels {
+		if _, err := os.Stat(filepath.Join(s.AssetsDir, filepath.FromSlash(rel))); err != nil {
+			t.Fatalf("expected orphan %q preserved when batch scan aborted: %v", rel, err)
+		}
+	}
+
+	// Valid batch cleanup removes all 10 orphans while preserving content/fulltext/thumbnail references
+	removed := s.CleanupUnreferencedAssets(ctx, candidates)
+	if removed != 10 {
+		t.Fatalf("expected 10 unreferenced assets removed in batch path, got %d", removed)
+	}
+	for _, rel := range []string{keptContentRel, keptFulltextRel, keptThumbRel} {
+		if _, err := os.Stat(filepath.Join(s.AssetsDir, filepath.FromSlash(rel))); err != nil {
+			t.Fatalf("expected referenced asset %q preserved: %v", rel, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(s.AssetsDir, orphanDir)); !os.IsNotExist(err) {
+		t.Fatalf("expected empty orphan feed dir removed, err=%v", err)
+	}
+	if cached, _ := s.GetAssetURLCache(ctx, "https://batch.example/o0.png"); cached != nil {
+		t.Fatalf("expected asset_url_cache row cleaned for deleted orphan asset, got %+v", cached)
+	}
+
+	// Also test small (< 8) fast path leaves referenced files intact
+	if smallRemoved := s.CleanupUnreferencedAssets(ctx, []string{keptContentRel, keptFulltextRel, keptThumbRel}); smallRemoved != 0 {
+		t.Fatalf("expected 0 removed in small-batch check, got %d", smallRemoved)
+	}
+
+	// Verify MigrateLegacyAssetsToFeedDirs aborts cleanly without writing feed_v1 on cancelled context
+	_, _ = s.DB.ExecContext(ctx, `DELETE FROM settings WHERE key = 'assets_layout_version'`)
+	legacyFailRel := "dd/" + strings.Repeat("f", 64) + ".png"
+	legacyFailFull := filepath.Join(s.AssetsDir, filepath.FromSlash(legacyFailRel))
+	_ = os.MkdirAll(filepath.Dir(legacyFailFull), 0o755)
+	_ = os.WriteFile(legacyFailFull, []byte("orphan-dd"), 0o644)
+	if _, err := s.MigrateLegacyAssetsToFeedDirs(cancelledCtx); err == nil {
+		t.Fatalf("expected cancelled context error from MigrateLegacyAssetsToFeedDirs")
+	}
+	if ver := s.GetSetting(ctx, "assets_layout_version"); ver != "" {
+		t.Fatalf("expected assets_layout_version unset on migration error, got %q", ver)
+	}
+	if _, err := os.Stat(legacyFailFull); err != nil {
+		t.Fatalf("expected legacy asset %q preserved when migration aborted: %v", legacyFailRel, err)
+	}
+}
+
+func strPtr(s string) *string { return &s }

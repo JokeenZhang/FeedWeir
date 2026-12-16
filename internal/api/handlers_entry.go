@@ -117,15 +117,16 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback() }()
 
 	changed := false
+	now := time.Now().UTC()
 	if body.IsRead != nil {
-		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_read = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsRead), id, user.ID); err != nil {
+		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_read = ?, read_updated_at = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsRead), now, id, user.ID); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		changed = true
 	}
 	if body.IsReadLater != nil {
-		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_read_later = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsReadLater), id, user.ID); err != nil {
+		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_read_later = ?, read_later_updated_at = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsReadLater), now, id, user.ID); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -194,7 +195,7 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 		case "folder":
 			rows, err = tx.QueryContext(ctx, `
 				SELECT id FROM entries
-				WHERE user_id = ? AND is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE user_id = ? AND folder_id = ?)
+				WHERE user_id = ? AND is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE user_id = ? AND folder_id = ? AND unsubscribed_at IS NULL)
 			`, userID, userID, targetID)
 		case "tag":
 			rows, err = tx.QueryContext(ctx, `
@@ -229,16 +230,17 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 	if err != nil {
 		return 0, err
 	}
-	stmt, err := tx.PrepareContext(ctx, `UPDATE entries SET is_read = 1, sync_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`)
+	stmt, err := tx.PrepareContext(ctx, `UPDATE entries SET is_read = 1, read_updated_at = ?, sync_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`)
 	if err != nil {
 		return 0, err
 	}
 	defer stmt.Close()
 
+	now := time.Now().UTC()
 	var lastSeq int64
 	for i, id := range targetIDs {
 		seq := firstSeq + int64(i)
-		if _, err := stmt.ExecContext(ctx, seq, id, userID); err != nil {
+		if _, err := stmt.ExecContext(ctx, now, seq, id, userID); err != nil {
 			return 0, err
 		}
 		lastSeq = seq
@@ -307,7 +309,7 @@ func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
 		if len([]rune(readability.ExtractPlainText(entry.ContentHTML))) >= 120 {
 			writeErr(w, http.StatusUnprocessableEntity, "当前订阅源已包含完整正文，原文链接为搜狗搜索页无需抓取")
 		} else {
-			writeErr(w, http.StatusUnprocessableEntity, "原文链接为搜索跳转页，无法直接抓取网页全文，请点击右上角打开源网页")
+			writeErr(w, http.StatusUnprocessableEntity, "原文链接为搜索跳转页，无法直接抓取网页全文，请切换至「网页」模式查看")
 		}
 		return
 	}
@@ -399,7 +401,7 @@ func formatFulltextError(err error, contentHTML string) string {
 	if errors.As(err, &upErr) {
 		switch upErr.StatusCode {
 		case 403, 429, 520, 521, 522, 523:
-			return fmt.Sprintf("源站开启了反爬或访问验证（HTTP %d），无法直接抓取全文，建议点击右上角打开源网页", upErr.StatusCode)
+			return fmt.Sprintf("源站开启了反爬或访问验证（HTTP %d），无法直接抓取全文，建议切换至「网页」模式查看", upErr.StatusCode)
 		case 404, 410:
 			return fmt.Sprintf("原文页面不存在或已删除（HTTP %d）", upErr.StatusCode)
 		default:
@@ -408,16 +410,16 @@ func formatFulltextError(err error, contentHTML string) string {
 	}
 	if errors.Is(err, readability.ErrNonHTMLResponse) || errors.Is(err, readability.ErrEmptyContent) {
 		if len([]rune(readability.ExtractPlainText(contentHTML))) >= 120 {
-			return "当前订阅源已包含较完整正文，原网页未返回可解析内容，可直接阅读当前内容或打开源网页"
+			return "当前订阅源已包含较完整正文，原网页未返回可解析内容，可直接阅读当前内容或切换至「网页」模式"
 		}
-		return "原网页为空或未解析出正文内容，建议点击右上角打开源网页"
+		return "原网页为空或未解析出正文内容，建议切换至「网页」模式查看"
 	}
 	if errors.Is(err, httputil.ErrBlockedHost) {
 		return "原文地址指向受限内网地址，已按安全策略拦截"
 	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "x509:") || strings.Contains(msg, "tls:") {
-		return "源站 HTTPS 证书异常，无法安全抓取全文，建议直接打开源网页"
+		return "源站 HTTPS 证书异常，无法安全抓取全文，建议切换至「网页」模式"
 	}
 	var netErr net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) || strings.Contains(msg, "timeout") {

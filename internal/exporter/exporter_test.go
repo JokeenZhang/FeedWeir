@@ -152,3 +152,73 @@ func TestMultiUserArchiveIsolationAndMediaOnlyProtected(t *testing.T) {
 		t.Fatalf("expected saved/*.md for media-archived-only protected entry")
 	}
 }
+
+func TestAnnotationsAndSecretExclusionInExport(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'h', 'admin')`)
+	_ = store.SetUserSecret(ctx, 1, db.SecretWebDAVPassword, "never-export-secret-token")
+
+	fRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'NotesFeed', 'https://example.com/rss')`)
+	feedID, _ := fRes.LastInsertId()
+	eRes, _ := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, content_html, is_read_later, is_media_pinned, published_at)
+		VALUES (1, ?, 'ann-only', 'AnnotatedOnlyEntry', '<p>Line one.</p><p>Quote target here.</p>', 0, 0, ?)
+	`, feedID, time.Now().UTC())
+	entryID, _ := eRes.LastInsertId()
+
+	if _, err := store.CreateEntryAnnotation(ctx, 1, entryID, db.EntryAnnotation{
+		ViewMode:  "feed",
+		QuoteText: "Quote target here.",
+		Color:     "yellow",
+		Note:      "Very insightful line",
+	}); err != nil {
+		t.Fatalf("CreateEntryAnnotation: %v", err)
+	}
+
+	var buf bytes.Buffer
+	if err := BuildArchiveZIP(ctx, store, 1, &buf); err != nil {
+		t.Fatalf("BuildArchiveZIP: %v", err)
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(map[string]string)
+	for _, f := range zr.File {
+		rc, _ := f.Open()
+		b, _ := io.ReadAll(rc)
+		rc.Close()
+		files[f.Name] = string(b)
+	}
+
+	meta := files["metadata.json"]
+	if !strings.Contains(meta, "Very insightful line") || !strings.Contains(meta, "Quote target here.") {
+		t.Fatalf("expected annotations exported in metadata.json, got:\n%s", meta)
+	}
+	if strings.Contains(meta, "never-export-secret-token") || strings.Contains(meta, "webdav_password") {
+		t.Fatalf("WebDAV secret password leaked into metadata.json")
+	}
+
+	foundAnnotatedMD := false
+	for name, body := range files {
+		if strings.HasPrefix(name, "saved/") && strings.Contains(body, "AnnotatedOnlyEntry") {
+			foundAnnotatedMD = true
+			if !strings.Contains(body, "## 划线与笔记") || !strings.Contains(body, "> Quote target here.") || !strings.Contains(body, "- 笔记：Very insightful line") {
+				t.Fatalf("expected annotations section in saved markdown %s, got:\n%s", name, body)
+			}
+		}
+	}
+	if !foundAnnotatedMD {
+		t.Fatalf("expected annotated-only entry exported as saved/*.md")
+	}
+}

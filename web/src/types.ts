@@ -49,8 +49,20 @@ export interface Feed {
   user_agent?: string
   has_cookie?: boolean
   unread_count: number
+  entry_count?: number
+  unsubscribed_at?: string | null
   created_at: string
   updated_at: string
+}
+
+export type FeedCleanupMode = 'none' | 'unprotected' | 'all'
+
+export interface RetentionPolicy {
+  global_read_days: number
+  global_unread_days: number
+  max_days: number
+  effective_read_days: number
+  effective_unread_days: number
 }
 
 export interface Tag {
@@ -101,7 +113,7 @@ export interface ViewConfig {
 }
 
 export interface ScopeState {
-  scope: 'all' | 'read_later' | 'tag' | 'folder' | 'feed'
+  scope: 'all' | 'read_later' | 'annotations' | 'tag' | 'folder' | 'feed'
   targetId: number
   label: string
 }
@@ -132,3 +144,85 @@ export interface StorageStats {
 }
 
 export type SettingsMap = Record<string, string>
+
+export type AnnotationColor = 'yellow' | 'green' | 'blue' | 'pink'
+
+export interface EntryAnnotation {
+  id: number
+  user_id: number
+  entry_id: number
+  view_mode: 'feed' | 'fulltext'
+  quote_text: string
+  prefix_context: string
+  suffix_context: string
+  color: AnnotationColor
+  note: string
+  created_at: string
+  updated_at: string
+}
+
+export interface EntryAnnotationItem extends EntryAnnotation {
+  entry_title: string
+  entry_url: string
+  entry_published_at: string
+  feed_id: number
+  feed_title: string
+}
+
+export interface WebDAVConfig {
+  enabled: boolean
+  url: string
+  username: string
+  has_password: boolean
+  path: string
+  mode: 'profile' | 'full'
+  keep_count: number
+  last_backup_at?: string
+  last_error?: string
+}
+
+export interface WebDAVBackupFile {
+  name: string
+  mode: 'profile' | 'full'
+  size: number
+  modified_at: string
+}
+
+export interface WebDAVRestoreSummary {
+  filename: string
+  mode: 'profile' | 'full'
+  restored_settings: number
+  imported_feeds: number
+  restored_feeds: number
+  skipped_feeds: number
+  created_folders: number
+  restored_tags: number
+}
+
+export interface SyncBootstrapResponse {
+  server_version: string
+  user: User
+  sync_seq: number
+  total_unread: number
+  read_later_count: number
+  annotations_count?: number
+  folders: Folder[]
+  feeds: Feed[]
+  tags: Tag[]
+  settings: SettingsMap
+}
+
+export interface SyncChangesResponse {
+  entries: Entry[]
+  deleted_entry_ids: number[]
+  has_more: boolean
+  next_seq: number
+  latest_seq: number
+  reset_required: boolean
+  total_unread: number
+  read_later_count: number
+  annotations_count?: number
+  folders: Folder[]
+  feeds: Feed[]
+  tags: Tag[]
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -43,15 +44,47 @@ type Outline struct {
 	Outlines []Outline `xml:"outline,omitempty"`
 }
 
+// CanonicalFeedURLKey normalizes a feed URL for deduplication across case, default ports, fragments, and trailing slashes.
+func CanonicalFeedURLKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return trimmed
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Host)
+	if scheme == "http" && strings.HasSuffix(host, ":80") {
+		host = strings.TrimSuffix(host, ":80")
+	} else if scheme == "https" && strings.HasSuffix(host, ":443") {
+		host = strings.TrimSuffix(host, ":443")
+	}
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	var b strings.Builder
+	b.WriteString(scheme)
+	b.WriteString("://")
+	b.WriteString(host)
+	b.WriteString(path)
+	if u.RawQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(u.RawQuery)
+	}
+	return b.String()
+}
+
 // ImportResult summarizes OPML import counts.
 type ImportResult struct {
 	ImportedFeeds  int     `json:"imported_feeds"`
+	RestoredFeeds  int     `json:"restored_feeds"`
 	SkippedFeeds   int     `json:"skipped_feeds"`
 	CreatedFolders int     `json:"created_folders"`
 	NewFeedIDs     []int64 `json:"new_feed_ids"`
 }
 
-// Import parses an OPML stream and creates folders and feeds for userID while deduplicating by feed_url.
+// Import parses an OPML stream and creates folders and feeds for userID while deduplicating by normalized feed_url
+// and restoring previously unsubscribed feeds in place without duplicating historical entries.
 func Import(ctx context.Context, store *db.Store, userID int64, r io.Reader) (*ImportResult, error) {
 	data, err := io.ReadAll(io.LimitReader(r, 10*1024*1024))
 	if err != nil {
@@ -67,6 +100,44 @@ func Import(ctx context.Context, store *db.Store, userID int64, r io.Reader) (*I
 		defaultInterval = 30
 	}
 	res := &ImportResult{NewFeedIDs: []int64{}}
+
+	type existingFeedInfo struct {
+		id           int64
+		unsubscribed bool
+	}
+	existingByKey := make(map[string]existingFeedInfo)
+	fRows, err := store.DB.QueryContext(ctx, `
+		SELECT id, feed_url, unsubscribed_at
+		FROM feeds
+		WHERE user_id = ?
+		ORDER BY (unsubscribed_at IS NOT NULL) ASC, id ASC
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	for fRows.Next() {
+		var id int64
+		var fURL string
+		var unsub sql.NullTime
+		if scanErr := fRows.Scan(&id, &fURL, &unsub); scanErr != nil {
+			fRows.Close()
+			return nil, scanErr
+		}
+		key := CanonicalFeedURLKey(fURL)
+		if key != "" {
+			if _, exists := existingByKey[key]; !exists {
+				existingByKey[key] = existingFeedInfo{
+					id:           id,
+					unsubscribed: unsub.Valid,
+				}
+			}
+		}
+	}
+	fRows.Close()
+	if err := fRows.Err(); err != nil {
+		return nil, err
+	}
+	seenInFile := make(map[string]bool)
 
 	var walk func(outlines []Outline, folderID *int64) error
 	walk = func(outlines []Outline, folderID *int64) error {
@@ -88,14 +159,34 @@ func Import(ctx context.Context, store *db.Store, userID int64, r io.Reader) (*I
 			}
 
 			if xmlURL != "" {
-				var existingID int64
-				err := store.DB.QueryRowContext(ctx, `SELECT id FROM feeds WHERE user_id = ? AND feed_url = ?`, userID, xmlURL).Scan(&existingID)
-				if err == nil {
+				key := CanonicalFeedURLKey(xmlURL)
+				if seenInFile[key] {
 					res.SkippedFeeds++
 					continue
 				}
-				if err != sql.ErrNoRows {
-					return err
+				seenInFile[key] = true
+
+				if existing, ok := existingByKey[key]; ok {
+					if !existing.unsubscribed {
+						res.SkippedFeeds++
+						continue
+					}
+					// Restore unsubscribed feed in place, preserving its feed_id and historical entries.
+					if _, err := store.DB.ExecContext(ctx, `
+						UPDATE feeds
+						SET unsubscribed_at = NULL,
+						    folder_id = COALESCE(?, folder_id),
+						    next_fetch_at = NULL,
+						    updated_at = CURRENT_TIMESTAMP
+						WHERE id = ? AND user_id = ?
+					`, folderID, existing.id, userID); err != nil {
+						return err
+					}
+					existing.unsubscribed = false
+					existingByKey[key] = existing
+					res.RestoredFeeds++
+					res.NewFeedIDs = append(res.NewFeedIDs, existing.id)
+					continue
 				}
 
 				title := firstNonEmpty(name, xmlURL)
@@ -108,6 +199,7 @@ func Import(ctx context.Context, store *db.Store, userID int64, r io.Reader) (*I
 					return err
 				}
 				newID, _ := insertRes.LastInsertId()
+				existingByKey[key] = existingFeedInfo{id: newID, unsubscribed: false}
 				res.ImportedFeeds++
 				res.NewFeedIDs = append(res.NewFeedIDs, newID)
 			}
@@ -157,7 +249,7 @@ func Export(ctx context.Context, store *db.Store, userID int64) ([]byte, error) 
 	fRows, err := store.DB.QueryContext(ctx, `
 		SELECT folder_id, title, feed_url, site_url
 		FROM feeds
-		WHERE user_id = ?
+		WHERE user_id = ? AND unsubscribed_at IS NULL
 		ORDER BY id ASC
 	`, userID)
 	if err != nil {

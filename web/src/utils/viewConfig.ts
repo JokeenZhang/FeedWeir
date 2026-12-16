@@ -3,7 +3,7 @@ import { isRelativeMediaPath, resolveMediaURL } from '../platform/bridge'
 import type { Entry, Feed, ReadMode, ScopeState, SettingsMap, ViewConfig } from '../types'
 
 export const DEFAULT_VIEW_CONFIG: ViewConfig = {
-  layout: 'list',
+  layout: 'magazine',
   sort_asc: false,
   mark_read_on_scroll: false,
   show_thumbnail: true,
@@ -28,9 +28,10 @@ export function resolveViewConfig(
 ): { config: ViewConfig; isCustomFeed: boolean; deviceKey: 'desktop' | 'mobile' } {
   const deviceKey = isMobile ? 'mobile' : 'desktop'
   const globalKey = isMobile ? 'view_mobile_global' : 'view_desktop_global'
-  const globalCfg = {
+  const globalCfg: ViewConfig = {
     ...DEFAULT_VIEW_CONFIG,
     ...parseJSONSafe<Partial<ViewConfig>>(settings[globalKey], {}),
+    layout: 'magazine',
   }
 
   if (scope.scope === 'feed' && scope.targetId > 0) {
@@ -38,7 +39,7 @@ export function resolveViewConfig(
     const overrideKey = `${deviceKey}:${scope.targetId}`
     if (overrides[overrideKey]) {
       return {
-        config: { ...globalCfg, ...overrides[overrideKey] },
+        config: { ...globalCfg, ...overrides[overrideKey], layout: 'magazine' },
         isCustomFeed: true,
         deviceKey,
       }
@@ -102,11 +103,8 @@ export function resolveArticleReadMode(
     return { mode: 'feed', autoFetchFulltext: false }
   }
 
-  // effective === 'feed'
-  if (feedDefault === 'feed') {
-    return { mode: 'feed', autoFetchFulltext: false }
-  }
-  return { mode: hasSavedFulltext ? 'fulltext' : 'feed', autoFetchFulltext: false }
+  // effective === 'feed' (including global default 'feed' or per-feed override 'feed')
+  return { mode: 'feed', autoFetchFulltext: false }
 }
 
 export function proxyImageURL(rawURL: string, referer?: string): string {
@@ -189,11 +187,13 @@ const ALLOWED_READER_URI_RE =
 export function rewriteContentImages(html: string, referer: string, lazyLoad: boolean): string {
   if (!html) return ''
   try {
-    const clean = DOMPurify.sanitize(html, {
+    const frag = DOMPurify.sanitize(html, {
+      RETURN_DOM_FRAGMENT: true,
+      ADD_ATTR: ['data-orig-src', 'srcset', 'sizes', 'media', 'loading', 'poster'],
       ALLOWED_URI_REGEXP: ALLOWED_READER_URI_RE,
     })
-    const doc = new DOMParser().parseFromString(clean, 'text/html')
-    const imgs = doc.querySelectorAll('img')
+    if (!frag) return ''
+    const imgs = frag.querySelectorAll('img')
     imgs.forEach((img) => {
       const src = (img.getAttribute('src') || img.getAttribute('data-src') || '').trim()
       if (/^https?:\/\//i.test(src)) {
@@ -215,7 +215,7 @@ export function rewriteContentImages(html: string, referer: string, lazyLoad: bo
         img.setAttribute('loading', 'lazy')
       }
     })
-    doc.querySelectorAll('picture source').forEach((srcEl) => {
+    frag.querySelectorAll('picture source').forEach((srcEl) => {
       const src = (srcEl.getAttribute('src') || '').trim()
       if (src) {
         if (/^https?:\/\//i.test(src)) {
@@ -236,7 +236,7 @@ export function rewriteContentImages(html: string, referer: string, lazyLoad: bo
         }
       }
     })
-    doc.querySelectorAll('video[poster]').forEach((vid) => {
+    frag.querySelectorAll('video[poster]').forEach((vid) => {
       const poster = (vid.getAttribute('poster') || '').trim()
       if (/^https?:\/\//i.test(poster)) {
         vid.setAttribute('poster', proxyImageURL(poster, referer))
@@ -246,17 +246,16 @@ export function rewriteContentImages(html: string, referer: string, lazyLoad: bo
         vid.removeAttribute('poster')
       }
     })
-    doc.querySelectorAll('table').forEach((table) => {
+    frag.querySelectorAll('table').forEach((table) => {
       if (table.parentElement?.classList.contains('feedweir-table-wrap')) return
-      const wrap = doc.createElement('div')
+      const wrap = document.createElement('div')
       wrap.className = 'feedweir-table-wrap'
       table.parentNode?.insertBefore(wrap, table)
       wrap.appendChild(table)
     })
-    return DOMPurify.sanitize(doc.body.innerHTML, {
-      ADD_ATTR: ['data-orig-src', 'srcset', 'sizes', 'media', 'loading', 'poster'],
-      ALLOWED_URI_REGEXP: ALLOWED_READER_URI_RE,
-    })
+    const wrapper = document.createElement('div')
+    wrapper.appendChild(frag)
+    return wrapper.innerHTML
   } catch {
     return ''
   }

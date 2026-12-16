@@ -1,15 +1,18 @@
 import { Loader2, RefreshCw, Server } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, setTokenUpdatedHandler, setUnauthorizedHandler } from './api/client'
 import { AddFeedModal } from './components/AddFeedModal'
+import { AnnotationsList } from './components/AnnotationsList'
 import { ArticleReader } from './components/ArticleReader'
 import { GlobalPodcastBar } from './components/AudioPlayer'
 import { EntryList } from './components/EntryList'
+import { FeedbackModal } from './components/FeedbackModal'
 import { FeedEditModal } from './components/FeedEditModal'
 import { ShortcutsModal } from './components/ShortcutsModal'
 import { Sidebar } from './components/Sidebar'
+import { UnsubscribeModal } from './components/UnsubscribeModal'
 import { AuthPage } from './pages/AuthPage'
-import { SettingsPage } from './pages/SettingsPage'
+import { SettingsPage, type SettingsSection } from './pages/SettingsPage'
 import {
   type DesktopConfig,
   type ServerProfile,
@@ -23,7 +26,20 @@ import {
   syncNativeTheme,
   updateUnreadBadge,
 } from './platform/bridge'
-import type { Entry, Feed, Folder, PodcastTrack, ReadMode, ScopeState, SettingsMap, Tag, User, ViewConfig } from './types'
+import { applyThemeToDocument, resolveThemeState } from './themes/presets'
+import type {
+  Entry,
+  EntryAnnotationItem,
+  Feed,
+  Folder,
+  PodcastTrack,
+  ReadMode,
+  ScopeState,
+  SettingsMap,
+  Tag,
+  User,
+  ViewConfig,
+} from './types'
 import { buildAppURL, parseAppURL } from './utils/urlSync'
 import {
   normalizeReadMode,
@@ -37,6 +53,48 @@ import {
 
 type Pane = 'sidebar' | 'list' | 'article'
 
+const ENTRY_DETAIL_CACHE_LIMIT = 15
+const PANE_WIDTHS_STORAGE_KEY = 'feedweir.pane_widths'
+const DEFAULT_SIDEBAR_WIDTH = 256
+const DEFAULT_LIST_WIDTH = 384
+
+function loadSavedPaneWidths(): { sidebarWidth: number; listWidth: number } {
+  try {
+    const raw = window.localStorage.getItem(PANE_WIDTHS_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<{ sidebarWidth: unknown; listWidth: unknown }>
+      const sw = typeof parsed.sidebarWidth === 'number' ? parsed.sidebarWidth : Number.NaN
+      const lw = typeof parsed.listWidth === 'number' ? parsed.listWidth : Number.NaN
+      return {
+        sidebarWidth: Number.isFinite(sw) ? Math.max(180, Math.min(420, Math.round(sw))) : DEFAULT_SIDEBAR_WIDTH,
+        listWidth: Number.isFinite(lw) ? Math.max(280, Math.min(620, Math.round(lw))) : DEFAULT_LIST_WIDTH,
+      }
+    }
+  } catch {
+    // ignore storage failures
+  }
+  return { sidebarWidth: DEFAULT_SIDEBAR_WIDTH, listWidth: DEFAULT_LIST_WIDTH }
+}
+
+function stripEntryContent(e: Entry): Entry {
+  if (!e.content_html && !e.fulltext_html) return e
+  return { ...e, content_html: '', fulltext_html: '' }
+}
+
+function mergeEntryStateWithDetail(detail: Entry, latest: Entry): Entry {
+  return {
+    ...detail,
+    feed_id: latest.feed_id,
+    feed_title: latest.feed_title || detail.feed_title,
+    is_read: latest.is_read,
+    is_read_later: latest.is_read_later,
+    has_fulltext: Boolean(detail.has_fulltext && detail.fulltext_html.trim()),
+    is_media_archived: latest.is_media_archived,
+    is_media_pinned: latest.is_media_pinned,
+    tags: latest.tags,
+  }
+}
+
 export default function App() {
   const [authReady, setAuthReady] = useState(false)
   const [authError, setAuthError] = useState('')
@@ -44,7 +102,13 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null)
 
   const [pageMode, setPageMode] = useState<'reader' | 'settings'>('reader')
+  const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSection>('safety')
   const [isMobile, setIsMobile] = useState(() => window.innerWidth < 768)
+  const [prefersDark, setPrefersDark] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false,
+  )
   const [activePane, setActivePane] = useState<Pane>('list')
 
   const [settings, setSettings] = useState<SettingsMap>({})
@@ -54,6 +118,7 @@ export default function App() {
   const [tags, setTags] = useState<Tag[]>([])
   const [totalUnread, setTotalUnread] = useState(0)
   const [readLaterCount, setReadLaterCount] = useState(0)
+  const [annotationsCount, setAnnotationsCount] = useState(0)
 
   const [scope, setScope] = useState<ScopeState>({ scope: 'all', targetId: 0, label: '全部订阅源' })
   const [searchQuery, setSearchQuery] = useState('')
@@ -64,13 +129,36 @@ export default function App() {
   const [selectedEntry, setSelectedEntry] = useState<Entry | null>(null)
   const [readMode, setReadMode] = useState<ReadMode>('feed')
 
+  const [userAnnotations, setUserAnnotations] = useState<EntryAnnotationItem[]>([])
+  const [userAnnotationsTotal, setUserAnnotationsTotal] = useState(0)
+  const [loadingUserAnnotations, setLoadingUserAnnotations] = useState(false)
+  const [annotationsQuery, setAnnotationsQuery] = useState('')
+  const [debouncedAnnotationsQuery, setDebouncedAnnotationsQuery] = useState('')
+  const [focusAnnotation, setFocusAnnotation] = useState<{ id: number; viewMode: 'feed' | 'fulltext'; seq: number } | null>(null)
+  const focusAnnotationSeqRef = useRef(0)
+  const annotationsReqSeqRef = useRef(0)
+  const userAnnotationsRef = useRef<EntryAnnotationItem[]>(userAnnotations)
+  userAnnotationsRef.current = userAnnotations
+  const [annotationSyncVersion, setAnnotationSyncVersion] = useState(0)
+
+  const [{ sidebarWidth, listWidth }, setPaneWidths] = useState(() => loadSavedPaneWidths())
+  const paneWidthsRef = useRef({ sidebarWidth, listWidth })
+  paneWidthsRef.current = { sidebarWidth, listWidth }
+  const [resizingPane, setResizingPane] = useState<'sidebar' | 'list' | null>(null)
+  const resizeDragRef = useRef<{ pane: 'sidebar' | 'list'; startX: number; startWidth: number } | null>(null)
+
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const sidebarCollapsedRef = useRef(sidebarCollapsed)
+  sidebarCollapsedRef.current = sidebarCollapsed
   const [fullscreen, setFullscreen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [addFeedOpen, setAddFeedOpen] = useState(false)
   const [addFeedInitialTab, setAddFeedInitialTab] = useState<'feed' | 'opml'>('feed')
   const [editingFeed, setEditingFeed] = useState<Feed | null>(null)
+  const [unsubscribingFeed, setUnsubscribingFeed] = useState<Feed | null>(null)
   const [loadingFulltext, setLoadingFulltext] = useState(false)
+  const [loadingEntryDetail, setLoadingEntryDetail] = useState(false)
   const [archivingMedia, setArchivingMedia] = useState(false)
   const [activePodcast, setActivePodcast] = useState<PodcastTrack | null>(null)
   const [podcastPlayTrigger, setPodcastPlayTrigger] = useState(0)
@@ -105,14 +193,36 @@ export default function App() {
   const routeReqSeqRef = useRef(0)
   const userRef = useRef<User | null>(null)
   userRef.current = user
+  const scopeRef = useRef<ScopeState>(scope)
+  scopeRef.current = scope
+  const feedsRef = useRef<Feed[]>(feeds)
+  feedsRef.current = feeds
+  const settingsRef = useRef<SettingsMap>(settings)
+  settingsRef.current = settings
+  const entriesRef = useRef<Entry[]>(entries)
+  entriesRef.current = entries
+  const selectedEntryRef = useRef<Entry | null>(null)
+  selectedEntryRef.current = selectedEntry
   const selectedEntryIdRef = useRef<number | null>(null)
   selectedEntryIdRef.current = selectedEntry?.id ?? null
   const readModeRef = useRef<ReadMode>('feed')
   readModeRef.current = readMode
+  const sessionEpochRef = useRef(0)
+  const syncSeqRef = useRef(0)
+  const syncInitializedRef = useRef(false)
+  const syncInFlightRef = useRef(false)
+  const settingsMutationSeqRef = useRef(0)
+  const settingsInFlightRef = useRef(0)
+  const loadMetaSeqRef = useRef(0)
   const fulltextReqSeqRef = useRef(0)
+  const entryDetailReqSeqRef = useRef(0)
+  const manualReadModeSeqRef = useRef(0)
+  const manualToggleCountRef = useRef(0)
   const autoFetchFailedIdsRef = useRef<Set<number>>(new Set())
   const prefetchedIdsRef = useRef<Set<number>>(new Set())
   const fulltextPromiseMapRef = useRef<Map<number, Promise<Entry>>>(new Map())
+  const entryDetailCacheRef = useRef<Map<number, Entry>>(new Map())
+  const entryDetailPromiseMapRef = useRef<Map<number, Promise<Entry>>>(new Map())
 
   const clearBackgroundRefreshTimers = useCallback(() => {
     for (const id of bgRefreshTimersRef.current) {
@@ -129,14 +239,24 @@ export default function App() {
 
   const resetSessionState = useCallback(
     (clearURL = false) => {
+      sessionEpochRef.current += 1
+      syncSeqRef.current = 0
+      syncInitializedRef.current = false
+      syncInFlightRef.current = false
+      settingsMutationSeqRef.current += 1
+      loadMetaSeqRef.current += 1
       entryReqSeqRef.current += 1
       routeReqSeqRef.current += 1
       fulltextReqSeqRef.current += 1
+      entryDetailReqSeqRef.current += 1
+      manualReadModeSeqRef.current = entryDetailReqSeqRef.current
+      manualToggleCountRef.current += 1
       urlHydratedRef.current = false
       skipHistoryPushRef.current = false
       clearBackgroundRefreshTimers()
       setMetadataReady(false)
       setPageMode('reader')
+      setSettingsInitialSection('safety')
       setActivePane('list')
       setSettings({})
       setFolders([])
@@ -144,25 +264,41 @@ export default function App() {
       setTags([])
       setTotalUnread(0)
       setReadLaterCount(0)
+      setAnnotationsCount(0)
       setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
       setSearchQuery('')
       setDebouncedQuery('')
       setEntries([])
       setTotalEntries(0)
       setLoadingEntries(false)
+      setUserAnnotations([])
+      setUserAnnotationsTotal(0)
+      setLoadingUserAnnotations(false)
+      setAnnotationsQuery('')
+      setDebouncedAnnotationsQuery('')
+      setFocusAnnotation(null)
+      annotationsReqSeqRef.current += 1
+      focusAnnotationSeqRef.current += 1
+      setFocusAnnotation(null)
+      setAnnotationSyncVersion(0)
       setSelectedEntry(null)
       setReadMode('feed')
       autoFetchFailedIdsRef.current.clear()
       prefetchedIdsRef.current.clear()
       fulltextPromiseMapRef.current.clear()
+      entryDetailCacheRef.current.clear()
+      entryDetailPromiseMapRef.current.clear()
       setActivePodcast(null)
       setPodcastPlayTrigger(0)
       setFullscreen(false)
       setShortcutsOpen(false)
+      setFeedbackOpen(false)
       setAddFeedOpen(false)
       setAddFeedInitialTab('feed')
       setEditingFeed(null)
+      setUnsubscribingFeed(null)
       setLoadingFulltext(false)
+      setLoadingEntryDetail(false)
       setArchivingMedia(false)
       if (clearURL && (window.location.pathname !== '/' || window.location.search !== '' || window.location.hash !== '')) {
         window.history.replaceState(null, '', '/')
@@ -229,6 +365,58 @@ export default function App() {
     return () => clearTimeout(t)
   }, [searchQuery])
 
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedAnnotationsQuery(annotationsQuery.trim()), 250)
+    return () => clearTimeout(t)
+  }, [annotationsQuery])
+
+  // Three-pane desktop divider drag resize
+  useEffect(() => {
+    if (!resizingPane) return
+    document.body.style.userSelect = 'none'
+    document.body.style.cursor = 'col-resize'
+    const onMouseMove = (e: MouseEvent) => {
+      const drag = resizeDragRef.current
+      if (!drag) return
+      const delta = e.clientX - drag.startX
+      if (drag.pane === 'sidebar') {
+        const availMax = Math.max(180, window.innerWidth - paneWidthsRef.current.listWidth - 280)
+        const nextWidth = Math.max(180, Math.min(420, availMax, Math.round(drag.startWidth + delta)))
+        const next = { ...paneWidthsRef.current, sidebarWidth: nextWidth }
+        paneWidthsRef.current = next
+        setPaneWidths(next)
+      } else {
+        const sidebarUsed = sidebarCollapsedRef.current ? 0 : paneWidthsRef.current.sidebarWidth
+        const availMax = Math.max(280, window.innerWidth - sidebarUsed - 280)
+        const nextWidth = Math.max(280, Math.min(620, availMax, Math.round(drag.startWidth + delta)))
+        const next = { ...paneWidthsRef.current, listWidth: nextWidth }
+        paneWidthsRef.current = next
+        setPaneWidths(next)
+      }
+    }
+    const stopDrag = () => {
+      resizeDragRef.current = null
+      setResizingPane(null)
+      document.body.style.userSelect = ''
+      document.body.style.cursor = ''
+      try {
+        window.localStorage.setItem(PANE_WIDTHS_STORAGE_KEY, JSON.stringify(paneWidthsRef.current))
+      } catch {
+        // ignore storage failures
+      }
+    }
+    window.addEventListener('mousemove', onMouseMove)
+    window.addEventListener('mouseup', stopDrag)
+    window.addEventListener('blur', stopDrag)
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove)
+      window.removeEventListener('mouseup', stopDrag)
+      window.removeEventListener('blur', stopDrag)
+      document.body.style.userSelect = ''
+      document.body.style.cursor = ''
+    }
+  }, [resizingPane])
+
   // Track responsive mobile vs desktop for independent view configs
   useEffect(() => {
     const onResize = () => setIsMobile(window.innerWidth < 768)
@@ -236,22 +424,22 @@ export default function App() {
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
-  // Theme application (light / sepia / dark / auto)
+  // Theme application (32 light/dark presets + auto switch + e-ink mode)
   useEffect(() => {
-    const theme = settings.theme || 'auto'
-    const apply = () => {
-      const dark =
-        theme === 'dark' || (theme === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches)
-      const sepia = theme === 'sepia' && !dark
-      document.documentElement.classList.toggle('dark', dark)
-      document.documentElement.classList.toggle('sepia', sepia)
-      syncNativeTheme(theme)
-    }
-    apply()
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
-    mq.addEventListener('change', apply)
-    return () => mq.removeEventListener('change', apply)
-  }, [settings.theme])
+    const onChange = () => setPrefersDark(mq.matches)
+    onChange()
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+
+  const themeState = useMemo(() => resolveThemeState(settings, prefersDark), [settings, prefersDark])
+
+  useEffect(() => {
+    applyThemeToDocument(themeState)
+    syncNativeTheme(themeState.nativeTheme)
+  }, [themeState])
 
   const authenticateProbedProfile = useCallback(
     async (seq: number, probedUrl: string, profileId: string, token: string) => {
@@ -358,24 +546,54 @@ export default function App() {
     checkAuthStatus()
   }, [checkAuthStatus])
 
-  const loadMetadata = useCallback(async () => {
+  const handleCommitSettings = useCallback(async (patch: SettingsMap): Promise<SettingsMap> => {
+    const epoch = sessionEpochRef.current
+    const mutSeq = ++settingsMutationSeqRef.current
+    settingsInFlightRef.current += 1
     try {
-      const [folderRes, feedRes, tagRes, setRes] = await Promise.all([
-        api.listFolders(),
-        api.listFeeds(),
-        api.listTags(),
-        api.getSettings(),
-      ])
-      setFolders(folderRes.folders)
-      setFeeds(feedRes.feeds)
-      setTotalUnread(feedRes.total_unread)
-      setReadLaterCount(feedRes.read_later_count)
-      setTags(tagRes.tags)
-      setSettings(setRes.settings)
-    } catch (err) {
-      notifyError(err)
+      const res = await api.updateSettings(patch)
+      if (sessionEpochRef.current === epoch && mutSeq === settingsMutationSeqRef.current) {
+        setSettings(res.settings)
+      }
+      return res.settings
     } finally {
-      if (userRef.current) {
+      settingsInFlightRef.current = Math.max(0, settingsInFlightRef.current - 1)
+    }
+  }, [])
+
+  const loadMetadata = useCallback(async () => {
+    const epoch = sessionEpochRef.current
+    const loadSeq = ++loadMetaSeqRef.current
+    const mutSeqAtStart = settingsMutationSeqRef.current
+    const inFlightAtStart = settingsInFlightRef.current
+    try {
+      const bootRes = await api.syncBootstrap()
+      if (sessionEpochRef.current !== epoch || loadSeq !== loadMetaSeqRef.current) return
+      if (bootRes.sync_seq > syncSeqRef.current) {
+        syncSeqRef.current = bootRes.sync_seq
+      }
+      syncInitializedRef.current = true
+      setFolders(bootRes.folders)
+      setFeeds(bootRes.feeds)
+      setTotalUnread(bootRes.total_unread)
+      setReadLaterCount(bootRes.read_later_count)
+      if (typeof bootRes.annotations_count === 'number') {
+        setAnnotationsCount(bootRes.annotations_count)
+      }
+      setTags(bootRes.tags)
+      if (
+        inFlightAtStart === 0 &&
+        settingsInFlightRef.current === 0 &&
+        settingsMutationSeqRef.current === mutSeqAtStart
+      ) {
+        setSettings(bootRes.settings)
+      }
+    } catch (err) {
+      if (sessionEpochRef.current === epoch) {
+        notifyError(err)
+      }
+    } finally {
+      if (sessionEpochRef.current === epoch && userRef.current) {
         setMetadataReady(true)
       }
     }
@@ -394,7 +612,7 @@ export default function App() {
 
   const loadEntries = useCallback(
     async (offset = 0, append = false) => {
-      if (!user) return
+      if (!user || scope.scope === 'annotations') return
       const seq = ++entryReqSeqRef.current
       setLoadingEntries(true)
       try {
@@ -403,15 +621,17 @@ export default function App() {
           target_id: scope.targetId,
           only_unread: viewConfig.only_unread,
           sort_asc: viewConfig.sort_asc,
+          omit_content: true,
           q: debouncedQuery || undefined,
           limit: 50,
           offset,
         })
         if (seq !== entryReqSeqRef.current) return
         setEntries((prev) => {
-          if (!append) return res.entries
+          const nextRows = res.entries.map(stripEntryContent)
+          if (!append) return nextRows
           const seen = new Set(prev.map((p) => p.id))
-          return [...prev, ...res.entries.filter((n) => !seen.has(n.id))]
+          return [...prev, ...nextRows.filter((n) => !seen.has(n.id))]
         })
         setTotalEntries(res.total)
       } catch (err) {
@@ -423,11 +643,186 @@ export default function App() {
     [user, scope.scope, scope.targetId, viewConfig.only_unread, viewConfig.sort_asc, debouncedQuery, notifyError],
   )
 
+  const loadUserAnnotations = useCallback(
+    async (offset = 0, append = false) => {
+      if (!user || scope.scope !== 'annotations') return
+      const seq = ++annotationsReqSeqRef.current
+      setLoadingUserAnnotations(true)
+      try {
+        const res = await api.listUserAnnotations({
+          q: debouncedAnnotationsQuery || undefined,
+          limit: 50,
+          offset,
+        })
+        if (seq !== annotationsReqSeqRef.current) return
+        setUserAnnotations((prev) => {
+          if (!append) return res.annotations
+          const seen = new Set(prev.map((p) => p.id))
+          return [...prev, ...res.annotations.filter((n) => !seen.has(n.id))]
+        })
+        setUserAnnotationsTotal(res.total)
+        if (!debouncedAnnotationsQuery) {
+          setAnnotationsCount(res.total)
+        }
+      } catch (err) {
+        if (seq === annotationsReqSeqRef.current) notifyError(err)
+      } finally {
+        if (seq === annotationsReqSeqRef.current) setLoadingUserAnnotations(false)
+      }
+    },
+    [user, scope.scope, debouncedAnnotationsQuery, notifyError],
+  )
+
   useEffect(() => {
-    if (user && pageMode === 'reader') {
+    if (!user) return
+    if (scope.scope === 'annotations') {
+      void loadUserAnnotations(0, false)
+    } else {
       void loadEntries(0, false)
     }
-  }, [user, pageMode, loadEntries])
+  }, [user, scope.scope, loadEntries, loadUserAnnotations])
+
+  const pollSyncChanges = useCallback(async () => {
+    if (!userRef.current || syncInFlightRef.current || !syncInitializedRef.current) return
+    const epoch = sessionEpochRef.current
+    syncInFlightRef.current = true
+    try {
+      for (let page = 0; page < 5; page += 1) {
+        const startSeq = syncSeqRef.current
+        const res = await api.syncChanges(startSeq, 100, false)
+        if (!userRef.current || sessionEpochRef.current !== epoch) return
+
+        if (res.reset_required) {
+          syncSeqRef.current = res.latest_seq
+          void loadMetadata()
+          void loadEntries(0, false)
+          if (scopeRef.current.scope === 'annotations') {
+            void loadUserAnnotations(0, false)
+          }
+          return
+        }
+
+        if (res.next_seq > syncSeqRef.current) {
+          syncSeqRef.current = res.next_seq
+        }
+
+        const hasDeltas = res.entries.length > 0 || res.deleted_entry_ids.length > 0 || res.latest_seq > startSeq
+        if (hasDeltas) {
+          setFolders(res.folders)
+          setFeeds(res.feeds)
+          setTags(res.tags)
+          setTotalUnread(res.total_unread)
+          setReadLaterCount(res.read_later_count)
+          if (typeof res.annotations_count === 'number') {
+            setAnnotationsCount(res.annotations_count)
+          }
+          if (scopeRef.current.scope === 'annotations') {
+            void loadUserAnnotations(0, false)
+          }
+        }
+
+        if (res.entries.length > 0 || res.deleted_entry_ids.length > 0) {
+          const deltaMap = new Map<number, Entry>()
+          for (const d of res.entries) {
+            deltaMap.set(d.id, d)
+          }
+          const deletedSet = new Set<number>(res.deleted_entry_ids)
+
+          deletedSet.forEach((id) => entryDetailCacheRef.current.delete(id))
+          deltaMap.forEach((delta, id) => {
+            const cached = entryDetailCacheRef.current.get(id)
+            if (cached) {
+              if ((delta.has_fulltext && !cached.fulltext_html) || (delta.is_media_archived && !cached.is_media_archived)) {
+                entryDetailCacheRef.current.delete(id)
+              } else {
+                entryDetailCacheRef.current.set(id, mergeEntryStateWithDetail(cached, delta))
+              }
+            }
+          })
+
+          const existingIds = new Set(entriesRef.current.map((e) => e.id))
+          const hasBrandNewEntry = res.entries.some((d) => !existingIds.has(d.id))
+
+          const nextList = entriesRef.current
+            .filter((e) => !deletedSet.has(e.id))
+            .map((e) => {
+              const delta = deltaMap.get(e.id)
+              if (!delta) return e
+              return stripEntryContent({
+                ...e,
+                feed_id: delta.feed_id,
+                feed_title: delta.feed_title || e.feed_title,
+                title: delta.title || e.title,
+                summary: delta.summary ?? e.summary,
+                is_read: delta.is_read,
+                is_read_later: delta.is_read_later,
+                has_fulltext: delta.has_fulltext,
+                is_media_archived: delta.is_media_archived,
+                is_media_pinned: delta.is_media_pinned,
+                tags: delta.tags,
+              })
+            })
+          entriesRef.current = nextList
+          setEntries(nextList)
+
+          const curSelected = selectedEntryRef.current
+          if (curSelected) {
+            if (deletedSet.has(curSelected.id)) {
+              setSelectedEntry(null)
+            } else {
+              const delta = deltaMap.get(curSelected.id)
+              if (delta) {
+                const needsDetailRefresh =
+                  (delta.has_fulltext && !curSelected.fulltext_html) ||
+                  (delta.is_media_archived && !curSelected.is_media_archived)
+                setSelectedEntry((prev) => (prev && prev.id === delta.id ? mergeEntryStateWithDetail(prev, delta) : prev))
+                if (needsDetailRefresh) {
+                  void fetchEntryDetailDeduped(delta.id)
+                    .then((fresh) => {
+                      if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === fresh.id) {
+                        setSelectedEntry(fresh)
+                      }
+                    })
+                    .catch(() => {})
+                }
+              }
+            }
+          }
+
+          if (hasBrandNewEntry && entriesRef.current.length <= 50) {
+            void loadEntries(0, false)
+          }
+        }
+
+        if (!res.has_more) {
+          break
+        }
+      }
+    } catch {
+      // ignore transient background poll errors
+    } finally {
+      syncInFlightRef.current = false
+    }
+  }, [loadMetadata, loadEntries, loadUserAnnotations])
+
+  useEffect(() => {
+    if (!user) return
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void pollSyncChanges()
+      }
+    }
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void pollSyncChanges()
+      }
+    }, 45000)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [user, pollSyncChanges])
 
   const scheduleBackgroundReload = useCallback(() => {
     clearBackgroundRefreshTimers()
@@ -440,34 +835,93 @@ export default function App() {
     )
   }, [clearBackgroundRefreshTimers, loadMetadata, loadEntries])
 
-  const fetchFulltextDeduped = useCallback((entryId: number): Promise<Entry> => {
-    const existing = fulltextPromiseMapRef.current.get(entryId)
-    if (existing) return existing
-    const p = api.fetchFulltext(entryId).finally(() => {
-      fulltextPromiseMapRef.current.delete(entryId)
-    })
-    fulltextPromiseMapRef.current.set(entryId, p)
-    return p
+  const putEntryDetailCache = useCallback((entry: Entry) => {
+    const cache = entryDetailCacheRef.current
+    if (cache.has(entry.id)) {
+      cache.delete(entry.id)
+    }
+    cache.set(entry.id, entry)
+    while (cache.size > ENTRY_DETAIL_CACHE_LIMIT) {
+      const oldestKey = cache.keys().next().value
+      if (oldestKey === undefined) break
+      cache.delete(oldestKey)
+    }
   }, [])
+
+  const fetchEntryDetailDeduped = useCallback(
+    (entryId: number): Promise<Entry> => {
+      const existing = entryDetailPromiseMapRef.current.get(entryId)
+      if (existing) return existing
+      const epoch = sessionEpochRef.current
+      const p = api
+        .getEntry(entryId)
+        .then((detail) => {
+          if (sessionEpochRef.current === epoch && userRef.current) {
+            putEntryDetailCache(detail)
+          }
+          return detail
+        })
+        .finally(() => {
+          if (sessionEpochRef.current === epoch) {
+            entryDetailPromiseMapRef.current.delete(entryId)
+          }
+        })
+      entryDetailPromiseMapRef.current.set(entryId, p)
+      return p
+    },
+    [putEntryDetailCache],
+  )
+
+  const fetchFulltextDeduped = useCallback(
+    (entryId: number): Promise<Entry> => {
+      const existing = fulltextPromiseMapRef.current.get(entryId)
+      if (existing) return existing
+      const epoch = sessionEpochRef.current
+      const p = api
+        .fetchFulltext(entryId)
+        .then((updated) => {
+          if (sessionEpochRef.current === epoch && userRef.current) {
+            putEntryDetailCache(updated)
+          }
+          return updated
+        })
+        .finally(() => {
+          if (sessionEpochRef.current === epoch) {
+            fulltextPromiseMapRef.current.delete(entryId)
+          }
+        })
+      fulltextPromiseMapRef.current.set(entryId, p)
+      return p
+    },
+    [putEntryDetailCache],
+  )
 
   const triggerFulltextFetch = useCallback(
     async (entry: Entry, isAuto = false) => {
+      const epoch = sessionEpochRef.current
       const reqSeq = ++fulltextReqSeqRef.current
+      const manualToggleAtStart = manualToggleCountRef.current
       if (!isAuto) {
         autoFetchFailedIdsRef.current.delete(entry.id)
       }
       setLoadingFulltext(true)
       try {
         const updated = await fetchFulltextDeduped(entry.id)
-        if (!userRef.current) return
-        setEntries((prev) => prev.map((e) => (e.id === entry.id ? updated : e)))
+        if (!userRef.current || sessionEpochRef.current !== epoch) return
+        putEntryDetailCache(updated)
+        const stripped = stripEntryContent(updated)
+        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? stripped : e))
+        setEntries((prev) => prev.map((e) => (e.id === entry.id ? stripped : e)))
         if (selectedEntryIdRef.current === entry.id && reqSeq === fulltextReqSeqRef.current) {
+          entryDetailReqSeqRef.current += 1
+          setLoadingEntryDetail(false)
           setSelectedEntry(updated)
-          if (!isAuto || readModeRef.current === 'fulltext') {
+          if ((!isAuto && manualToggleCountRef.current === manualToggleAtStart) || readModeRef.current === 'fulltext') {
             setReadMode('fulltext')
           }
         }
       } catch (err) {
+        if (sessionEpochRef.current !== epoch) return
         if (isAuto) {
           autoFetchFailedIdsRef.current.add(entry.id)
           if (selectedEntryIdRef.current === entry.id && reqSeq === fulltextReqSeqRef.current) {
@@ -476,12 +930,12 @@ export default function App() {
         }
         notifyError(err)
       } finally {
-        if (reqSeq === fulltextReqSeqRef.current) {
+        if (sessionEpochRef.current === epoch && reqSeq === fulltextReqSeqRef.current) {
           setLoadingFulltext(false)
         }
       }
     },
-    [fetchFulltextDeduped, notifyError],
+    [fetchFulltextDeduped, putEntryDetailCache, notifyError],
   )
 
   const handleFetchFulltext = useCallback(
@@ -491,21 +945,86 @@ export default function App() {
     [triggerFulltextFetch],
   )
 
+  const handleChangeReadMode = useCallback((mode: ReadMode) => {
+    manualToggleCountRef.current += 1
+    manualReadModeSeqRef.current = entryDetailReqSeqRef.current
+    setReadMode(mode)
+  }, [])
+
   const openEntryWithDefaultMode = useCallback(
     (entry: Entry) => {
       fulltextReqSeqRef.current += 1
+      const detailSeq = ++entryDetailReqSeqRef.current
       setLoadingFulltext(false)
-      const resolved = resolveArticleReadMode(entry, feeds, settings)
-      setReadMode(resolved.mode)
+
+      const cachedDetail = entryDetailCacheRef.current.get(entry.id)
+      const cacheStale = Boolean(
+        cachedDetail &&
+          ((entry.has_fulltext && !cachedDetail.has_fulltext) ||
+            (entry.is_media_archived && !cachedDetail.is_media_archived)),
+      )
+      const hasContent = Boolean(entry.content_html || entry.fulltext_html)
+      const readyEntry = hasContent
+        ? entry
+        : cachedDetail && !cacheStale
+          ? mergeEntryStateWithDetail(cachedDetail, entry)
+          : null
+
+      if (readyEntry) {
+        putEntryDetailCache(readyEntry)
+        setLoadingEntryDetail(false)
+        const resolved = resolveArticleReadMode(readyEntry, feedsRef.current, settingsRef.current)
+        setReadMode(resolved.mode)
+        setSelectedEntry(readyEntry)
+        setActivePane('article')
+        if (resolved.autoFetchFulltext && !autoFetchFailedIdsRef.current.has(readyEntry.id)) {
+          void triggerFulltextFetch(readyEntry, true)
+        } else if (resolved.autoFetchFulltext && autoFetchFailedIdsRef.current.has(readyEntry.id)) {
+          setReadMode('feed')
+        }
+        return
+      }
+
+      const resolvedInitial = resolveArticleReadMode(entry, feedsRef.current, settingsRef.current)
+      setReadMode(resolvedInitial.mode)
       setSelectedEntry(entry)
       setActivePane('article')
-      if (resolved.autoFetchFulltext && !autoFetchFailedIdsRef.current.has(entry.id)) {
-        void triggerFulltextFetch(entry, true)
-      } else if (resolved.autoFetchFulltext && autoFetchFailedIdsRef.current.has(entry.id)) {
-        setReadMode('feed')
-      }
+      setLoadingEntryDetail(true)
+
+      const epoch = sessionEpochRef.current
+      void fetchEntryDetailDeduped(entry.id)
+        .then((detail) => {
+          if (
+            !userRef.current ||
+            sessionEpochRef.current !== epoch ||
+            detailSeq !== entryDetailReqSeqRef.current ||
+            selectedEntryIdRef.current !== entry.id
+          ) {
+            return
+          }
+          const latestRow = entriesRef.current.find((e) => e.id === entry.id) ?? entry
+          const merged = mergeEntryStateWithDetail(detail, latestRow)
+          putEntryDetailCache(merged)
+          setSelectedEntry(merged)
+          setLoadingEntryDetail(false)
+          if (manualReadModeSeqRef.current !== detailSeq) {
+            const resolved = resolveArticleReadMode(merged, feedsRef.current, settingsRef.current)
+            setReadMode(resolved.mode)
+            if (resolved.autoFetchFulltext && !autoFetchFailedIdsRef.current.has(merged.id)) {
+              void triggerFulltextFetch(merged, true)
+            } else if (resolved.autoFetchFulltext && autoFetchFailedIdsRef.current.has(merged.id)) {
+              setReadMode('feed')
+            }
+          }
+        })
+        .catch((err) => {
+          if (sessionEpochRef.current === epoch && detailSeq === entryDetailReqSeqRef.current) {
+            setLoadingEntryDetail(false)
+            notifyError(err)
+          }
+        })
     },
-    [feeds, settings, triggerFulltextFetch],
+    [fetchEntryDetailDeduped, putEntryDetailCache, triggerFulltextFetch, notifyError],
   )
 
   const applyRouteFromLocation = useCallback(
@@ -540,26 +1059,40 @@ export default function App() {
           const found = tags.find((t) => t.id === targetScope!.targetId)
           if (found) nextLabel = found.name
         }
-        setScope({ ...targetScope, label: nextLabel })
+        if (
+          scopeRef.current.scope !== targetScope.scope ||
+          scopeRef.current.targetId !== targetScope.targetId ||
+          scopeRef.current.label !== nextLabel
+        ) {
+          setScope({ ...targetScope, label: nextLabel })
+        }
       }
 
       if (parsed.entryId) {
-        const existing = entries.find((e) => e.id === parsed.entryId)
-        if (existing) {
-          openEntryWithDefaultMode(existing)
+        if (selectedEntryIdRef.current === parsed.entryId && selectedEntryRef.current) {
+          setActivePane('article')
         } else {
-          try {
-            const fetched = await api.getEntry(parsed.entryId)
-            if (!userRef.current || reqSeq !== routeReqSeqRef.current) return
-            skipHistoryPushRef.current = true
-            openEntryWithDefaultMode(fetched)
-          } catch {
-            if (!userRef.current || reqSeq !== routeReqSeqRef.current) return
-            setSelectedEntry(null)
-            setActivePane('list')
+          const existing = entriesRef.current.find((e) => e.id === parsed.entryId)
+          if (existing) {
+            openEntryWithDefaultMode(existing)
+          } else {
+            try {
+              const fetched = await fetchEntryDetailDeduped(parsed.entryId)
+              if (!userRef.current || reqSeq !== routeReqSeqRef.current) return
+              skipHistoryPushRef.current = true
+              openEntryWithDefaultMode(fetched)
+            } catch {
+              if (!userRef.current || reqSeq !== routeReqSeqRef.current) return
+              entryDetailReqSeqRef.current += 1
+              setLoadingEntryDetail(false)
+              setSelectedEntry(null)
+              setActivePane('list')
+            }
           }
         }
       } else {
+        entryDetailReqSeqRef.current += 1
+        setLoadingEntryDetail(false)
         setSelectedEntry(null)
         if (parsed.pageMode === 'reader') {
           setActivePane('list')
@@ -570,7 +1103,7 @@ export default function App() {
         urlHydratedRef.current = true
       }
     },
-    [entries, feeds, folders, tags, settings.start_page, openEntryWithDefaultMode],
+    [feeds, folders, tags, settings.start_page, openEntryWithDefaultMode, fetchEntryDetailDeduped],
   )
 
   useEffect(() => {
@@ -644,17 +1177,35 @@ export default function App() {
 
   const selectAndOpenEntry = useCallback(
     async (entry: Entry) => {
-      openEntryWithDefaultMode(entry)
-      if (!entry.is_read) {
+      const wasUnread = !entry.is_read
+      const nextEntry = wasUnread ? { ...entry, is_read: true } : entry
+      if (wasUnread) {
+        const cached = entryDetailCacheRef.current.get(entry.id)
+        if (cached) {
+          entryDetailCacheRef.current.set(entry.id, { ...cached, is_read: true })
+        }
+        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...e, is_read: true } : e))
         setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, is_read: true } : e)))
-        setSelectedEntry((prev) => (prev && prev.id === entry.id ? { ...prev, is_read: true } : prev))
         setTotalUnread((c) => Math.max(0, c - 1))
         setFeeds((prev) =>
           prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count - 1) } : f)),
         )
+      }
+      setFocusAnnotation(null)
+      openEntryWithDefaultMode(nextEntry)
+      if (wasUnread) {
+        const epoch = sessionEpochRef.current
         try {
           await api.updateEntry(entry.id, { is_read: true })
         } catch (err) {
+          if (sessionEpochRef.current !== epoch) return
+          const cached = entryDetailCacheRef.current.get(entry.id)
+          if (cached) {
+            entryDetailCacheRef.current.set(entry.id, { ...cached, is_read: false })
+          }
+          entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...e, is_read: false } : e))
+          setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, is_read: false } : e)))
+          setSelectedEntry((prev) => (prev && prev.id === entry.id ? { ...prev, is_read: false } : prev))
           notifyError(err)
           void loadMetadata()
         }
@@ -665,87 +1216,137 @@ export default function App() {
 
   const handleToggleRead = useCallback(
     async (entry: Entry) => {
+      const epoch = sessionEpochRef.current
       try {
         const updated = await api.updateEntry(entry.id, { is_read: !entry.is_read })
-        setEntries((prev) => prev.map((e) => (e.id === entry.id ? updated : e)))
-        setSelectedEntry((prev) => (prev?.id === entry.id ? updated : prev))
+        if (sessionEpochRef.current !== epoch) return
+        if (entryDetailCacheRef.current.has(updated.id) || selectedEntryIdRef.current === updated.id) {
+          putEntryDetailCache(updated)
+        }
+        const stripped = stripEntryContent(updated)
+        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? stripped : e))
+        setEntries((prev) => prev.map((e) => (e.id === entry.id ? stripped : e)))
+        if (selectedEntryIdRef.current === entry.id) {
+          if (updated.content_html || updated.fulltext_html) {
+            entryDetailReqSeqRef.current += 1
+            setLoadingEntryDetail(false)
+          }
+          setSelectedEntry((prev) => (prev?.id === entry.id ? updated : prev))
+        }
         void loadMetadata()
       } catch (err) {
-        notifyError(err)
+        if (sessionEpochRef.current === epoch) notifyError(err)
       }
     },
-    [loadMetadata, notifyError],
+    [loadMetadata, notifyError, putEntryDetailCache],
   )
 
   const handleToggleReadLater = useCallback(
     async (entry: Entry) => {
+      const epoch = sessionEpochRef.current
       try {
         const updated = await api.updateEntry(entry.id, { is_read_later: !entry.is_read_later })
-        setEntries((prev) => prev.map((e) => (e.id === entry.id ? updated : e)))
-        setSelectedEntry((prev) => (prev?.id === entry.id ? updated : prev))
+        if (sessionEpochRef.current !== epoch) return
+        if (entryDetailCacheRef.current.has(updated.id) || selectedEntryIdRef.current === updated.id) {
+          putEntryDetailCache(updated)
+        }
+        const stripped = stripEntryContent(updated)
+        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? stripped : e))
+        setEntries((prev) => prev.map((e) => (e.id === entry.id ? stripped : e)))
+        if (selectedEntryIdRef.current === entry.id) {
+          if (updated.content_html || updated.fulltext_html) {
+            entryDetailReqSeqRef.current += 1
+            setLoadingEntryDetail(false)
+          }
+          setSelectedEntry((prev) => (prev?.id === entry.id ? updated : prev))
+        }
         void loadMetadata()
       } catch (err) {
-        notifyError(err)
+        if (sessionEpochRef.current === epoch) notifyError(err)
       }
     },
-    [loadMetadata, notifyError],
+    [loadMetadata, notifyError, putEntryDetailCache],
   )
 
   const handleArchiveMedia = useCallback(
     async (entry: Entry) => {
+      const epoch = sessionEpochRef.current
       setArchivingMedia(true)
       try {
         const res = await api.archiveMedia(entry.id)
-        setEntries((prev) => prev.map((e) => (e.id === entry.id ? res.entry : e)))
-        setSelectedEntry((prev) => (prev?.id === entry.id ? res.entry : prev))
+        if (sessionEpochRef.current !== epoch) return
+        if (entryDetailCacheRef.current.has(res.entry.id) || selectedEntryIdRef.current === res.entry.id) {
+          putEntryDetailCache(res.entry)
+        }
+        setEntries((prev) => prev.map((e) => (e.id === entry.id ? stripEntryContent(res.entry) : e)))
+        if (selectedEntryIdRef.current === entry.id) {
+          entryDetailReqSeqRef.current += 1
+          setLoadingEntryDetail(false)
+          setSelectedEntry(res.entry)
+        }
       } catch (err) {
-        notifyError(err)
+        if (sessionEpochRef.current === epoch) {
+          notifyError(err)
+        }
       } finally {
-        setArchivingMedia(false)
+        if (sessionEpochRef.current === epoch) {
+          setArchivingMedia(false)
+        }
       }
     },
-    [notifyError],
+    [notifyError, putEntryDetailCache],
   )
 
   const handleToggleTag = useCallback(
     async (tagId: number, attached: boolean) => {
       if (!selectedEntry) return
+      const targetEntryId = selectedEntry.id
+      const epoch = sessionEpochRef.current
       try {
         const updated = attached
-          ? await api.detachTag(selectedEntry.id, tagId)
-          : await api.attachTag(selectedEntry.id, tagId)
-        setSelectedEntry(updated)
-        setEntries((prev) => prev.map((e) => (e.id === updated.id ? updated : e)))
+          ? await api.detachTag(targetEntryId, tagId)
+          : await api.attachTag(targetEntryId, tagId)
+        if (sessionEpochRef.current !== epoch) return
+        putEntryDetailCache(updated)
+        if (selectedEntryIdRef.current === targetEntryId) {
+          if (updated.content_html || updated.fulltext_html) {
+            entryDetailReqSeqRef.current += 1
+            setLoadingEntryDetail(false)
+          }
+          setSelectedEntry((prev) => (prev?.id === targetEntryId ? updated : prev))
+        }
+        const stripped = stripEntryContent(updated)
+        entriesRef.current = entriesRef.current.map((e) => (e.id === updated.id ? stripped : e))
+        setEntries((prev) => prev.map((e) => (e.id === updated.id ? stripped : e)))
         void loadMetadata()
       } catch (err) {
-        notifyError(err)
+        if (sessionEpochRef.current === epoch) {
+          notifyError(err)
+        }
       }
     },
-    [selectedEntry, loadMetadata, notifyError],
+    [selectedEntry, loadMetadata, notifyError, putEntryDetailCache],
   )
 
   const handleUpdateViewConfig = useCallback(
     async (next: ViewConfig, customForFeed: boolean) => {
       const globalKey = deviceKey === 'mobile' ? 'view_mobile_global' : 'view_desktop_global'
-      const overrides = parseJSONSafe<Record<string, Partial<ViewConfig>>>(settings.view_feed_overrides, {})
       const overrideKey = `${deviceKey}:${scope.targetId}`
 
       const patch: SettingsMap = {}
       if (scope.scope === 'feed' && scope.targetId > 0 && customForFeed) {
-        overrides[overrideKey] = next
-        patch.view_feed_overrides = JSON.stringify(overrides)
+        patch.view_feed_overrides_patch = JSON.stringify({ [overrideKey]: next })
       } else {
         patch[globalKey] = JSON.stringify(next)
       }
 
       try {
-        const res = await api.updateSettings(patch)
-        setSettings(res.settings)
+        await handleCommitSettings(patch)
       } catch (err) {
         notifyError(err)
       }
     },
-    [deviceKey, settings.view_feed_overrides, scope.scope, scope.targetId, notifyError],
+    [deviceKey, scope.scope, scope.targetId, handleCommitSettings, notifyError],
   )
 
   const handleResetFeedOverride = useCallback(async () => {
@@ -753,37 +1354,55 @@ export default function App() {
     const overrides = parseJSONSafe<Record<string, Partial<ViewConfig>>>(settings.view_feed_overrides, {})
     const overrideKey = `${deviceKey}:${scope.targetId}`
     if (!overrides[overrideKey]) return
-    delete overrides[overrideKey]
     try {
-      const res = await api.updateSettings({ view_feed_overrides: JSON.stringify(overrides) })
-      setSettings(res.settings)
+      await handleCommitSettings({ view_feed_overrides_patch: JSON.stringify({ [overrideKey]: null }) })
     } catch (err) {
       notifyError(err)
     }
-  }, [scope.scope, scope.targetId, deviceKey, settings.view_feed_overrides, notifyError])
+  }, [scope.scope, scope.targetId, deviceKey, settings.view_feed_overrides, handleCommitSettings, notifyError])
 
   const handleMarkAboveRead = useCallback(async () => {
-    if (entries.length === 0) return
-    const idx = selectedEntry ? entries.findIndex((e) => e.id === selectedEntry.id) : entries.length - 1
-    const targetIdx = idx >= 0 ? idx : entries.length - 1
-    const ids = entries.slice(0, targetIdx + 1).filter((e) => !e.is_read).map((e) => e.id)
+    const curEntries = entriesRef.current
+    if (curEntries.length === 0) return
+    const curSelectedId = selectedEntryIdRef.current
+    const idx = curSelectedId ? curEntries.findIndex((e) => e.id === curSelectedId) : curEntries.length - 1
+    const targetIdx = idx >= 0 ? idx : curEntries.length - 1
+    const ids = curEntries.slice(0, targetIdx + 1).filter((e) => !e.is_read).map((e) => e.id)
     if (ids.length === 0) return
+    const idSet = new Set(ids)
     try {
       await api.markRead({ entry_ids: ids })
+      for (const id of ids) {
+        const cached = entryDetailCacheRef.current.get(id)
+        if (cached) entryDetailCacheRef.current.set(id, { ...cached, is_read: true })
+      }
+      setSelectedEntry((prev) => (prev && idSet.has(prev.id) ? { ...prev, is_read: true } : prev))
       await Promise.all([loadEntries(0, false), loadMetadata()])
     } catch (err) {
       notifyError(err)
     }
-  }, [entries, selectedEntry, loadEntries, loadMetadata, notifyError])
+  }, [loadEntries, loadMetadata, notifyError])
 
   const handleMarkAllRead = useCallback(async () => {
     try {
       await api.markRead({ scope: scope.scope, target_id: scope.targetId })
+      entryDetailCacheRef.current.clear()
+      const curSelected = selectedEntryRef.current
+      if (curSelected && !curSelected.is_read) {
+        const epoch = sessionEpochRef.current
+        void fetchEntryDetailDeduped(curSelected.id)
+          .then((fresh) => {
+            if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === fresh.id) {
+              setSelectedEntry(fresh)
+            }
+          })
+          .catch(() => {})
+      }
       await Promise.all([loadEntries(0, false), loadMetadata()])
     } catch (err) {
       notifyError(err)
     }
-  }, [scope, loadEntries, loadMetadata, notifyError])
+  }, [scope, loadEntries, loadMetadata, notifyError, fetchEntryDetailDeduped])
 
   const handleRefresh = useCallback(async () => {
     try {
@@ -806,7 +1425,7 @@ export default function App() {
 
   const stepEntry = useCallback(
     (delta: number) => {
-      if (entries.length === 0) return
+      if (scopeRef.current.scope === 'annotations' || entries.length === 0) return
       const nextIdx =
         selectedIndex < 0
           ? delta > 0
@@ -823,18 +1442,17 @@ export default function App() {
       const current = Number(settings.font_size || 17)
       const next = Math.max(13, Math.min(28, current + delta))
       try {
-        const res = await api.updateSettings({ font_size: String(next) })
-        setSettings(res.settings)
+        await handleCommitSettings({ font_size: String(next) })
       } catch (err) {
         notifyError(err)
       }
     },
-    [settings.font_size, notifyError],
+    [settings.font_size, handleCommitSettings, notifyError],
   )
 
   // Global Keyboard Shortcuts (including H / L / ArrowLeft / ArrowRight)
   useEffect(() => {
-    if (!user || pageMode !== 'reader') return
+    if (!user || pageMode !== 'reader' || feedbackOpen || Boolean(unsubscribingFeed) || Boolean(editingFeed)) return
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement)?.isContentEditable) {
@@ -918,9 +1536,9 @@ export default function App() {
         if (selectedEntry) {
           e.preventDefault()
           if (readMode === 'fulltext') {
-            setReadMode('feed')
+            handleChangeReadMode('feed')
           } else if (selectedEntry.has_fulltext) {
-            setReadMode('fulltext')
+            handleChangeReadMode('fulltext')
           } else {
             void handleFetchFulltext(selectedEntry)
           }
@@ -958,6 +1576,9 @@ export default function App() {
   }, [
     user,
     pageMode,
+    feedbackOpen,
+    unsubscribingFeed,
+    editingFeed,
     activePane,
     isMobile,
     sidebarCollapsed,
@@ -974,34 +1595,54 @@ export default function App() {
     handleToggleRead,
     handleToggleReadLater,
     handleFetchFulltext,
+    handleChangeReadMode,
     readMode,
     handleChangeFontSize,
   ])
 
-  // Silent adjacent-entry fulltext prefetch when fulltext reading mode applies
+  // Silent adjacent-entry detail & fulltext prefetch
   useEffect(() => {
     if (!user || pageMode !== 'reader' || selectedIndex < 0) return
     const next = entries[selectedIndex + 1]
-    if (!next || next.has_fulltext || autoFetchFailedIdsRef.current.has(next.id) || prefetchedIdsRef.current.has(next.id)) {
+    if (!next) return
+
+    const resolved = resolveArticleReadMode(next, feeds, settings)
+    const needsFulltextPrefetch =
+      resolved.autoFetchFulltext &&
+      !next.has_fulltext &&
+      !autoFetchFailedIdsRef.current.has(next.id) &&
+      !prefetchedIdsRef.current.has(next.id)
+    const needsDetailPrewarm = !entryDetailCacheRef.current.has(next.id)
+
+    if (!needsFulltextPrefetch && !needsDetailPrewarm) {
       return
     }
-    const resolved = resolveArticleReadMode(next, feeds, settings)
-    if (!resolved.autoFetchFulltext) return
 
+    const epoch = sessionEpochRef.current
     const timer = window.setTimeout(() => {
-      if (!userRef.current) return
-      prefetchedIdsRef.current.add(next.id)
-      void fetchFulltextDeduped(next.id)
-        .then((updated) => {
-          if (!userRef.current) return
-          setEntries((prev) => prev.map((e) => (e.id === next.id ? updated : e)))
+      if (!userRef.current || sessionEpochRef.current !== epoch) return
+      if (needsFulltextPrefetch) {
+        prefetchedIdsRef.current.add(next.id)
+        void fetchFulltextDeduped(next.id)
+          .then((updated) => {
+            if (!userRef.current || sessionEpochRef.current !== epoch) return
+            putEntryDetailCache(updated)
+            setEntries((prev) => prev.map((e) => (e.id === next.id ? stripEntryContent(updated) : e)))
+            if (selectedEntryIdRef.current === next.id) {
+              setSelectedEntry(updated)
+            }
+          })
+          .catch(() => {
+            // silent background prefetch failure
+          })
+      } else if (needsDetailPrewarm) {
+        void fetchEntryDetailDeduped(next.id).catch(() => {
+          // silent background prewarm failure
         })
-        .catch(() => {
-          // silent background prefetch failure
-        })
-    }, 650)
+      }
+    }, needsFulltextPrefetch ? 650 : 350)
     return () => window.clearTimeout(timer)
-  }, [user, pageMode, selectedIndex, entries, feeds, settings, fetchFulltextDeduped])
+  }, [user, pageMode, selectedIndex, entries, feeds, settings, fetchFulltextDeduped, fetchEntryDetailDeduped, putEntryDetailCache])
 
   const handleSelectDesktopProfile = async (id: string) => {
     setDesktopAuthNotice('')
@@ -1076,6 +1717,403 @@ export default function App() {
       await connectDesktopProfile(nextCfg, nextId)
     }
   }
+
+  const handleUpdateReadingStyle = useCallback(
+    async (patch: SettingsMap) => {
+      try {
+        await handleCommitSettings(patch)
+      } catch (err) {
+        notifyError(err)
+      }
+    },
+    [handleCommitSettings, notifyError],
+  )
+
+  const handleTogglePinFeed = useCallback(
+    async (feed: Feed) => {
+      try {
+        await api.updateFeed(feed.id, { is_pinned: !feed.is_pinned })
+        await loadMetadata()
+      } catch (err) {
+        notifyError(err)
+      }
+    },
+    [loadMetadata, notifyError],
+  )
+
+  const handleSetStartPage = useCallback(async () => {
+    const startPage = serializeStartPage(scope)
+    try {
+      await handleCommitSettings({ start_page: startPage })
+      setToast(`已将「${scope.label}」设为起始页`)
+      setTimeout(() => setToast(''), 2500)
+    } catch (err) {
+      notifyError(err)
+    }
+  }, [scope, handleCommitSettings, notifyError])
+
+  const handleCreateFolder = useCallback(async () => {
+    const name = window.prompt('请输入新建文件夹名称：')
+    if (!name?.trim()) return
+    try {
+      await api.createFolder(name.trim())
+      void loadMetadata()
+    } catch (err) {
+      notifyError(err)
+    }
+  }, [loadMetadata, notifyError])
+
+  const handleRenameFolder = useCallback(
+    async (folder: Folder) => {
+      const name = window.prompt('重命名文件夹：', folder.name)
+      if (!name?.trim() || name.trim() === folder.name) return
+      try {
+        await api.updateFolder(folder.id, name.trim())
+        if (scopeRef.current.scope === 'folder' && scopeRef.current.targetId === folder.id) {
+          setScope({ ...scopeRef.current, label: name.trim() })
+        }
+        void loadMetadata()
+      } catch (err) {
+        notifyError(err)
+      }
+    },
+    [loadMetadata, notifyError],
+  )
+
+  const handleDeleteFolder = useCallback(
+    async (folder: Folder) => {
+      if (!window.confirm(`确定删除文件夹「${folder.name}」吗？（其下订阅源将移至未分类，不会被删除）`)) return
+      try {
+        await api.deleteFolder(folder.id)
+        if (scopeRef.current.scope === 'folder' && scopeRef.current.targetId === folder.id) {
+          setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
+        }
+        void loadMetadata()
+      } catch (err) {
+        notifyError(err)
+      }
+    },
+    [loadMetadata, notifyError],
+  )
+
+  const handleCreateTag = useCallback(async () => {
+    const name = window.prompt('请输入新建标签名称：')
+    if (!name?.trim()) return
+    try {
+      await api.createTag(name.trim())
+      void loadMetadata()
+    } catch (err) {
+      notifyError(err)
+    }
+  }, [loadMetadata, notifyError])
+
+  const handleRenameTag = useCallback(
+    async (tag: Tag) => {
+      const name = window.prompt('重命名标签：', tag.name)
+      if (!name?.trim() || name.trim() === tag.name) return
+      const nextName = name.trim()
+      try {
+        await api.updateTag(tag.id, { name: nextName })
+        if (scopeRef.current.scope === 'tag' && scopeRef.current.targetId === tag.id) {
+          setScope({ ...scopeRef.current, label: nextName })
+        }
+        entryDetailCacheRef.current.forEach((cached, id) => {
+          if (cached.tags.some((t) => t.id === tag.id)) {
+            entryDetailCacheRef.current.set(id, {
+              ...cached,
+              tags: cached.tags.map((t) => (t.id === tag.id ? { ...t, name: nextName } : t)),
+            })
+          }
+        })
+        setSelectedEntry((prev) =>
+          prev ? { ...prev, tags: prev.tags.map((t) => (t.id === tag.id ? { ...t, name: nextName } : t)) } : prev,
+        )
+        await Promise.all([loadMetadata(), loadEntries(0, false)])
+      } catch (err) {
+        notifyError(err)
+      }
+    },
+    [loadMetadata, loadEntries, notifyError],
+  )
+
+  const handleDeleteTag = useCallback(
+    async (id: number) => {
+      if (!window.confirm('确认删除该标签吗？（不会删除已关联的文章）')) return
+      try {
+        await api.deleteTag(id)
+        if (scopeRef.current.scope === 'tag' && scopeRef.current.targetId === id) {
+          setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
+        }
+        entryDetailCacheRef.current.forEach((cached, eid) => {
+          if (cached.tags.some((t) => t.id === id)) {
+            entryDetailCacheRef.current.set(eid, {
+              ...cached,
+              tags: cached.tags.filter((t) => t.id !== id),
+            })
+          }
+        })
+        setEntries((prev) =>
+          prev.map((e) => (e.tags.some((t) => t.id === id) ? { ...e, tags: e.tags.filter((t) => t.id !== id) } : e)),
+        )
+        setSelectedEntry((prev) =>
+          prev ? { ...prev, tags: prev.tags.filter((t) => t.id !== id) } : prev,
+        )
+        void loadMetadata()
+      } catch (err) {
+        notifyError(err)
+      }
+    },
+    [loadMetadata, notifyError],
+  )
+
+  const handleBatchMarkRead = useCallback(
+    async (entryIds: number[]) => {
+      try {
+        await api.markRead({ entry_ids: entryIds })
+        const idSet = new Set(entryIds)
+        for (const id of entryIds) {
+          const cached = entryDetailCacheRef.current.get(id)
+          if (cached) entryDetailCacheRef.current.set(id, { ...cached, is_read: true })
+        }
+        setSelectedEntry((prev) => (prev && idSet.has(prev.id) ? { ...prev, is_read: true } : prev))
+        await Promise.all([loadEntries(0, false), loadMetadata()])
+      } catch (err) {
+        notifyError(err)
+      }
+    },
+    [loadEntries, loadMetadata, notifyError],
+  )
+
+  const handleBatchAttachTag = useCallback(
+    async (entryIds: number[], tagId: number) => {
+      try {
+        await api.batchAttachTag(entryIds, tagId)
+        const idSet = new Set(entryIds)
+        for (const id of entryIds) {
+          entryDetailCacheRef.current.delete(id)
+        }
+        const curSelected = selectedEntryRef.current
+        if (curSelected && idSet.has(curSelected.id)) {
+          const epoch = sessionEpochRef.current
+          void fetchEntryDetailDeduped(curSelected.id)
+            .then((fresh) => {
+              if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === fresh.id) {
+                setSelectedEntry(fresh)
+              }
+            })
+            .catch(() => {})
+        }
+        await Promise.all([loadEntries(0, false), loadMetadata()])
+      } catch (err) {
+        notifyError(err)
+      }
+    },
+    [loadEntries, loadMetadata, notifyError, fetchEntryDetailDeduped],
+  )
+
+  const handleLoadMore = useCallback(() => {
+    const offset = viewConfig.only_unread
+      ? entriesRef.current.filter((e) => !e.is_read).length
+      : entriesRef.current.length
+    void loadEntries(offset, true)
+  }, [viewConfig.only_unread, loadEntries])
+
+  const handleLoadMoreAnnotations = useCallback(() => {
+    void loadUserAnnotations(userAnnotationsRef.current.length, true)
+  }, [loadUserAnnotations])
+
+  const handleSelectAnnotation = useCallback(
+    async (item: EntryAnnotationItem) => {
+      const seq = ++focusAnnotationSeqRef.current
+      if (selectedEntryRef.current?.id === item.entry_id) {
+        setFocusAnnotation({ id: item.id, viewMode: item.view_mode, seq })
+        setActivePane('article')
+        return
+      }
+      const cached =
+        entryDetailCacheRef.current.get(item.entry_id) ||
+        entriesRef.current.find((e) => e.id === item.entry_id)
+      if (cached) {
+        openEntryWithDefaultMode(cached)
+        setFocusAnnotation({ id: item.id, viewMode: item.view_mode, seq })
+        return
+      }
+      const epoch = sessionEpochRef.current
+      try {
+        const detail = await fetchEntryDetailDeduped(item.entry_id)
+        if (!userRef.current || sessionEpochRef.current !== epoch || seq !== focusAnnotationSeqRef.current) {
+          return
+        }
+        openEntryWithDefaultMode(detail)
+        setFocusAnnotation({ id: item.id, viewMode: item.view_mode, seq })
+      } catch (err) {
+        if (sessionEpochRef.current === epoch && seq === focusAnnotationSeqRef.current) {
+          notifyError(err)
+        }
+      }
+    },
+    [openEntryWithDefaultMode, fetchEntryDetailDeduped, notifyError],
+  )
+
+  const handleDeleteUserAnnotation = useCallback(
+    async (id: number) => {
+      const target = userAnnotationsRef.current.find((a) => a.id === id)
+      const epoch = sessionEpochRef.current
+      try {
+        await api.deleteAnnotation(id)
+        if (sessionEpochRef.current !== epoch) return
+        setUserAnnotations((prev) => prev.filter((a) => a.id !== id))
+        setUserAnnotationsTotal((prev) => Math.max(0, prev - 1))
+        setAnnotationsCount((prev) => Math.max(0, prev - 1))
+        if (target && selectedEntryRef.current?.id === target.entry_id) {
+          setAnnotationSyncVersion((v) => v + 1)
+        }
+      } catch (err) {
+        if (sessionEpochRef.current === epoch) {
+          notifyError(err)
+        }
+      }
+    },
+    [notifyError],
+  )
+
+  const handleAnnotationsChanged = useCallback(() => {
+    void loadMetadata()
+    if (scopeRef.current.scope === 'annotations') {
+      void loadUserAnnotations(0, false)
+    }
+  }, [loadMetadata, loadUserAnnotations])
+
+  const handleJumpToFeed = useCallback(
+    (feedId: number, feedTitle: string) => {
+      if (feedId <= 0) return
+      const found = feedsRef.current.find((f) => f.id === feedId)
+      if (!found) {
+        notifyError(new Error('该订阅源已退订或不存在'))
+        return
+      }
+      entryDetailReqSeqRef.current += 1
+      setLoadingEntryDetail(false)
+      setFocusAnnotation(null)
+      startTransition(() => {
+        setScope({ scope: 'feed', targetId: found.id, label: found.title || feedTitle })
+        setSelectedEntry(null)
+        setFullscreen(false)
+        setActivePane('list')
+      })
+    },
+    [notifyError],
+  )
+
+  const handleSelectScope = useCallback((s: ScopeState) => {
+    entryDetailReqSeqRef.current += 1
+    setLoadingEntryDetail(false)
+    setFocusAnnotation(null)
+    startTransition(() => {
+      setScope(s)
+      setSelectedEntry(null)
+      setActivePane('list')
+    })
+  }, [])
+
+  const handleToggleSidebarCollapse = useCallback(() => setSidebarCollapsed((v) => !v), [])
+  const handleExpandSidebar = useCallback(() => setSidebarCollapsed(false), [])
+  const handleMobileBackToSidebar = useCallback(() => setActivePane('sidebar'), [])
+  const handleBackToList = useCallback(() => setActivePane('list'), [])
+  const handleToggleFullscreen = useCallback(() => setFullscreen((v) => !v), [])
+  const handleOpenSettings = useCallback(() => {
+    setSettingsInitialSection('safety')
+    setPageMode('settings')
+  }, [])
+  const handleOpenThemeSettings = useCallback(() => {
+    setSettingsInitialSection('theme')
+    setPageMode('settings')
+  }, [])
+  const handleCloseSettings = useCallback(() => {
+    setPageMode('reader')
+    void loadMetadata()
+  }, [loadMetadata])
+  const handleOpenShortcuts = useCallback(() => setShortcutsOpen(true), [])
+  const handleOpenFeedback = useCallback(() => setFeedbackOpen(true), [])
+  const handleOpenAddFeed = useCallback((tab: 'feed' | 'opml' = 'feed') => {
+    setAddFeedInitialTab(tab)
+    setAddFeedOpen(true)
+  }, [])
+  const handlePrevEntry = useCallback(() => stepEntry(-1), [stepEntry])
+  const handleNextEntry = useCallback(() => stepEntry(1), [stepEntry])
+  const handleReaderToggleRead = useCallback(() => {
+    if (selectedEntry) void handleToggleRead(selectedEntry)
+  }, [selectedEntry, handleToggleRead])
+  const handleReaderToggleReadLater = useCallback(() => {
+    if (selectedEntry) void handleToggleReadLater(selectedEntry)
+  }, [selectedEntry, handleToggleReadLater])
+  const handleReaderFetchFulltext = useCallback(() => {
+    if (selectedEntry) void handleFetchFulltext(selectedEntry)
+  }, [selectedEntry, handleFetchFulltext])
+  const handleReaderArchiveMedia = useCallback(() => {
+    if (selectedEntry) void handleArchiveMedia(selectedEntry)
+  }, [selectedEntry, handleArchiveMedia])
+  const handlePlayPodcast = useCallback((track: PodcastTrack) => {
+    setActivePodcast(track)
+    setPodcastPlayTrigger((n) => n + 1)
+  }, [])
+  const handleScrollMarkRead = useCallback(
+    async (entryId: number): Promise<boolean> => {
+      const epoch = sessionEpochRef.current
+      const cached = entryDetailCacheRef.current.get(entryId)
+      if (cached) {
+        entryDetailCacheRef.current.set(entryId, { ...cached, is_read: true })
+      }
+      entriesRef.current = entriesRef.current.map((e) => (e.id === entryId ? { ...e, is_read: true } : e))
+      setEntries((prev) => prev.map((e) => (e.id === entryId ? { ...e, is_read: true } : e)))
+      setSelectedEntry((prev) => (prev && prev.id === entryId ? { ...prev, is_read: true } : prev))
+      try {
+        await api.updateEntry(entryId, { is_read: true })
+        if (sessionEpochRef.current === epoch) {
+          void loadMetadata()
+        }
+        return true
+      } catch (err) {
+        if (sessionEpochRef.current !== epoch) return true
+        const rollCached = entryDetailCacheRef.current.get(entryId)
+        if (rollCached) {
+          entryDetailCacheRef.current.set(entryId, { ...rollCached, is_read: false })
+        }
+        entriesRef.current = entriesRef.current.map((e) => (e.id === entryId ? { ...e, is_read: false } : e))
+        setEntries((prev) => prev.map((e) => (e.id === entryId ? { ...e, is_read: false } : e)))
+        setSelectedEntry((prev) => (prev && prev.id === entryId ? { ...prev, is_read: false } : prev))
+        notifyError(err)
+        return false
+      }
+    },
+    [loadMetadata, notifyError],
+  )
+  const handleSwitchServer = useCallback(() => {
+    desktopConnectSeqRef.current += 1
+    resetSessionState(true)
+    setUser(null)
+    setConnectedUrl('')
+    setAuthError('')
+    setDesktopAuthNotice('')
+    void syncActiveConnection('', '')
+  }, [resetSessionState])
+  const handleLogout = useCallback(async () => {
+    try {
+      await api.logout()
+    } finally {
+      resetSessionState(true)
+      setDesktopAuthNotice('')
+      setUser(null)
+    }
+  }, [resetSessionState])
+
+  const startPageSerialized = useMemo(() => serializeStartPage(scope), [scope])
+  const canJumpFromReader = Boolean(
+    selectedEntry &&
+      selectedEntry.feed_id > 0 &&
+      !(scope.scope === 'feed' && scope.targetId === selectedEntry.feed_id) &&
+      feeds.some((f) => f.id === selectedEntry.feed_id),
+  )
 
   if (!authReady) {
     return (
@@ -1152,153 +2190,6 @@ export default function App() {
     )
   }
 
-  const cycleTheme = async () => {
-    const order = ['auto', 'light', 'sepia', 'dark']
-    const cur = settings.theme || 'auto'
-    const next = order[(order.indexOf(cur) + 1) % order.length]
-    try {
-      const res = await api.updateSettings({ theme: next })
-      setSettings(res.settings)
-    } catch (err) {
-      notifyError(err)
-    }
-  }
-
-  const handleUpdateReadingStyle = async (patch: SettingsMap) => {
-    try {
-      const res = await api.updateSettings(patch)
-      setSettings(res.settings)
-    } catch (err) {
-      notifyError(err)
-    }
-  }
-
-  const handleTogglePinFeed = async (feed: Feed) => {
-    try {
-      await api.updateFeed(feed.id, { is_pinned: !feed.is_pinned })
-      await loadMetadata()
-    } catch (err) {
-      notifyError(err)
-    }
-  }
-
-  const handleSetStartPage = async () => {
-    const startPage = serializeStartPage(scope)
-    try {
-      const res = await api.updateSettings({ start_page: startPage })
-      setSettings(res.settings)
-      setToast(`已将「${scope.label}」设为起始页`)
-      setTimeout(() => setToast(''), 2500)
-    } catch (err) {
-      notifyError(err)
-    }
-  }
-
-  const handleCreateFolder = async () => {
-    const name = window.prompt('请输入新建文件夹名称：')
-    if (!name?.trim()) return
-    try {
-      await api.createFolder(name.trim())
-      void loadMetadata()
-    } catch (err) {
-      notifyError(err)
-    }
-  }
-
-  const handleRenameFolder = async (folder: Folder) => {
-    const name = window.prompt('重命名文件夹：', folder.name)
-    if (!name?.trim() || name.trim() === folder.name) return
-    try {
-      await api.updateFolder(folder.id, name.trim())
-      if (scope.scope === 'folder' && scope.targetId === folder.id) {
-        setScope({ ...scope, label: name.trim() })
-      }
-      void loadMetadata()
-    } catch (err) {
-      notifyError(err)
-    }
-  }
-
-  const handleDeleteFolder = async (folder: Folder) => {
-    if (!window.confirm(`确定删除文件夹「${folder.name}」吗？（其下订阅源将移至未分类，不会被删除）`)) return
-    try {
-      await api.deleteFolder(folder.id)
-      if (scope.scope === 'folder' && scope.targetId === folder.id) {
-        setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
-      }
-      void loadMetadata()
-    } catch (err) {
-      notifyError(err)
-    }
-  }
-
-  const handleCreateTag = async () => {
-    const name = window.prompt('请输入新建标签名称：')
-    if (!name?.trim()) return
-    try {
-      await api.createTag(name.trim())
-      void loadMetadata()
-    } catch (err) {
-      notifyError(err)
-    }
-  }
-
-  const handleRenameTag = async (tag: Tag) => {
-    const name = window.prompt('重命名标签：', tag.name)
-    if (!name?.trim() || name.trim() === tag.name) return
-    const nextName = name.trim()
-    try {
-      await api.updateTag(tag.id, { name: nextName })
-      if (scope.scope === 'tag' && scope.targetId === tag.id) {
-        setScope({ ...scope, label: nextName })
-      }
-      setSelectedEntry((prev) =>
-        prev ? { ...prev, tags: prev.tags.map((t) => (t.id === tag.id ? { ...t, name: nextName } : t)) } : prev,
-      )
-      await Promise.all([loadMetadata(), loadEntries(0, false)])
-    } catch (err) {
-      notifyError(err)
-    }
-  }
-
-  const handleDeleteTag = async (id: number) => {
-    if (!window.confirm('确认删除该标签吗？（不会删除已关联的文章）')) return
-    try {
-      await api.deleteTag(id)
-      if (scope.scope === 'tag' && scope.targetId === id) {
-        setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
-      }
-      void loadMetadata()
-    } catch (err) {
-      notifyError(err)
-    }
-  }
-
-  const handleBatchMarkRead = async (entryIds: number[]) => {
-    try {
-      await api.markRead({ entry_ids: entryIds })
-      await Promise.all([loadEntries(0, false), loadMetadata()])
-    } catch (err) {
-      notifyError(err)
-    }
-  }
-
-  const handleBatchAttachTag = async (entryIds: number[], tagId: number) => {
-    try {
-      await api.batchAttachTag(entryIds, tagId)
-      await Promise.all([loadEntries(0, false), loadMetadata()])
-    } catch (err) {
-      notifyError(err)
-    }
-  }
-
-  const handleLoadMore = () => {
-    const offset = viewConfig.only_unread
-      ? entries.filter((e) => !e.is_read).length
-      : entries.length
-    void loadEntries(offset, true)
-  }
-
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden">
       {toast && (
@@ -1313,114 +2204,159 @@ export default function App() {
       )}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {pageMode === 'settings' ? (
-          <SettingsPage
-            user={user}
-            settings={settings}
-            onBack={() => {
-              setPageMode('reader')
-              void loadMetadata()
-            }}
-            onSettingsUpdated={(next) => setSettings(next)}
-          />
-        ) : (
-          <>
         {!fullscreen && (!isMobile || activePane === 'sidebar') && (
           <Sidebar
             user={user}
             collapsed={sidebarCollapsed && !isMobile}
-            focused={!isMobile && activePane === 'sidebar'}
-            onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+            width={sidebarWidth}
+            onToggleCollapse={handleToggleSidebarCollapse}
             scope={scope}
-            onSelectScope={(s) => {
-              setScope(s)
-              setSelectedEntry(null)
-              setActivePane('list')
-            }}
+            onSelectScope={handleSelectScope}
             folders={folders}
             feeds={feeds}
             tags={tags}
             totalUnread={totalUnread}
             readLaterCount={readLaterCount}
+            annotationsCount={annotationsCount}
             showFeedIcons={settings.show_feed_icons !== 'false'}
-            theme={settings.theme || 'auto'}
-            onCycleTheme={cycleTheme}
-            onOpenSettings={() => setPageMode('settings')}
-            onOpenShortcuts={() => setShortcutsOpen(true)}
-            onOpenAddFeed={(tab = 'feed') => {
-              setAddFeedInitialTab(tab)
-              setAddFeedOpen(true)
-            }}
+            themeSummaryLabel={themeState.summaryLabel}
+            onOpenThemeSettings={handleOpenThemeSettings}
+            onOpenSettings={handleOpenSettings}
+            onOpenShortcuts={handleOpenShortcuts}
+            onOpenFeedback={handleOpenFeedback}
+            onOpenAddFeed={handleOpenAddFeed}
             onCreateFolder={handleCreateFolder}
             onRenameFolder={handleRenameFolder}
             onDeleteFolder={handleDeleteFolder}
             onCreateTag={handleCreateTag}
             onRenameTag={handleRenameTag}
             onDeleteTag={handleDeleteTag}
-            onEditFeed={(f) => setEditingFeed(f)}
-            onTogglePinFeed={(f) => void handleTogglePinFeed(f)}
+            onEditFeed={setEditingFeed}
+            onUnsubscribeFeed={setUnsubscribingFeed}
+            onTogglePinFeed={handleTogglePinFeed}
             onRefreshAll={handleRefresh}
             desktopMode={desktopMode}
-            onSwitchServer={() => {
-              desktopConnectSeqRef.current += 1
-              resetSessionState(true)
-              setUser(null)
-              setConnectedUrl('')
-              setAuthError('')
-              setDesktopAuthNotice('')
-              void syncActiveConnection('', '')
-            }}
+            onSwitchServer={handleSwitchServer}
             onNotifyError={notifyError}
-            onLogout={async () => {
+            onLogout={handleLogout}
+          />
+        )}
+
+        {!fullscreen && (!isMobile || activePane === 'sidebar') && !sidebarCollapsed && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整侧边栏宽度"
+            title="拖拽调整侧边栏宽度（双击恢复默认）"
+            onMouseDown={(e) => {
+              if (e.button !== 0) return
+              e.preventDefault()
+              resizeDragRef.current = {
+                pane: 'sidebar',
+                startX: e.clientX,
+                startWidth: paneWidthsRef.current.sidebarWidth,
+              }
+              setResizingPane('sidebar')
+            }}
+            onDoubleClick={() => {
+              const next = { ...paneWidthsRef.current, sidebarWidth: DEFAULT_SIDEBAR_WIDTH }
+              paneWidthsRef.current = next
+              setPaneWidths(next)
               try {
-                await api.logout()
-              } finally {
-                resetSessionState(true)
-                setDesktopAuthNotice('')
-                setUser(null)
+                window.localStorage.setItem(PANE_WIDTHS_STORAGE_KEY, JSON.stringify(next))
+              } catch {
+                // ignore storage failures
               }
             }}
+            className={`hidden md:block w-1.5 -mx-0.5 z-10 shrink-0 cursor-col-resize select-none transition-colors hover:bg-teal-500/35 ${
+              resizingPane === 'sidebar' ? 'bg-teal-500/50' : 'bg-transparent'
+            }`}
           />
         )}
 
         {!fullscreen && (!isMobile || activePane === 'list') && (
-          <EntryList
-            scope={scope}
-            entries={entries}
-            allTags={tags}
-            total={totalEntries}
-            loading={loadingEntries}
-            focused={!isMobile && activePane === 'list'}
-            selectedEntryId={selectedEntry?.id ?? null}
-            searchQuery={searchQuery}
-            onSearchChange={setSearchQuery}
-            viewConfig={viewConfig}
-            isCustomFeed={isCustomFeed}
-            deviceKey={deviceKey}
-            sidebarCollapsed={sidebarCollapsed}
-            onExpandSidebar={() => setSidebarCollapsed(false)}
-            onMobileBack={() => setActivePane('sidebar')}
-            onSelectEntry={selectAndOpenEntry}
-            onToggleRead={handleToggleRead}
-            onMarkAboveRead={handleMarkAboveRead}
-            onMarkAllRead={handleMarkAllRead}
-            onBatchMarkRead={handleBatchMarkRead}
-            onBatchAttachTag={handleBatchAttachTag}
-            onRefresh={handleRefresh}
-            onUpdateViewConfig={handleUpdateViewConfig}
-            onResetFeedOverride={handleResetFeedOverride}
-            isStartPage={(settings.start_page || 'all') === serializeStartPage(scope)}
-            onSetStartPage={() => void handleSetStartPage()}
-            onLoadMore={handleLoadMore}
-            onScrollMarkRead={async (entryId) => {
-              setEntries((prev) => prev.map((e) => (e.id === entryId ? { ...e, is_read: true } : e)))
+          scope.scope === 'annotations' ? (
+            <AnnotationsList
+              annotations={userAnnotations}
+              total={userAnnotationsTotal}
+              loading={loadingUserAnnotations}
+              searchQuery={annotationsQuery}
+              sidebarCollapsed={sidebarCollapsed}
+              width={listWidth}
+              selectedEntryId={selectedEntry?.id ?? null}
+              onSearchChange={setAnnotationsQuery}
+              onExpandSidebar={handleExpandSidebar}
+              onMobileBack={handleMobileBackToSidebar}
+              onSelectAnnotation={(item) => {
+                void handleSelectAnnotation(item)
+              }}
+              onDeleteAnnotation={handleDeleteUserAnnotation}
+              onLoadMore={handleLoadMoreAnnotations}
+            />
+          ) : (
+            <EntryList
+              scope={scope}
+              entries={entries}
+              allTags={tags}
+              total={totalEntries}
+              loading={loadingEntries}
+              selectedEntryId={selectedEntry?.id ?? null}
+              searchQuery={searchQuery}
+              onSearchChange={setSearchQuery}
+              viewConfig={viewConfig}
+              isCustomFeed={isCustomFeed}
+              deviceKey={deviceKey}
+              sidebarCollapsed={sidebarCollapsed}
+              width={listWidth}
+              onExpandSidebar={handleExpandSidebar}
+              onMobileBack={handleMobileBackToSidebar}
+              onSelectEntry={selectAndOpenEntry}
+              onToggleRead={handleToggleRead}
+              onJumpToFeed={handleJumpToFeed}
+              onMarkAboveRead={handleMarkAboveRead}
+              onMarkAllRead={handleMarkAllRead}
+              onBatchMarkRead={handleBatchMarkRead}
+              onBatchAttachTag={handleBatchAttachTag}
+              onRefresh={handleRefresh}
+              onUpdateViewConfig={handleUpdateViewConfig}
+              onResetFeedOverride={handleResetFeedOverride}
+              isStartPage={(settings.start_page || 'all') === startPageSerialized}
+              onSetStartPage={handleSetStartPage}
+              onLoadMore={handleLoadMore}
+              onScrollMarkRead={handleScrollMarkRead}
+            />
+          )
+        )}
+
+        {!fullscreen && (!isMobile || activePane === 'list') && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整文章列表宽度"
+            title="拖拽调整文章列表宽度（双击恢复默认）"
+            onMouseDown={(e) => {
+              if (e.button !== 0) return
+              e.preventDefault()
+              resizeDragRef.current = {
+                pane: 'list',
+                startX: e.clientX,
+                startWidth: paneWidthsRef.current.listWidth,
+              }
+              setResizingPane('list')
+            }}
+            onDoubleClick={() => {
+              const next = { ...paneWidthsRef.current, listWidth: DEFAULT_LIST_WIDTH }
+              paneWidthsRef.current = next
+              setPaneWidths(next)
               try {
-                await api.updateEntry(entryId, { is_read: true })
-                void loadMetadata()
-              } catch (err) {
-                notifyError(err)
+                window.localStorage.setItem(PANE_WIDTHS_STORAGE_KEY, JSON.stringify(next))
+              } catch {
+                // ignore storage failures
               }
             }}
+            className={`hidden md:block w-1.5 -mx-0.5 z-10 shrink-0 cursor-col-resize select-none transition-colors hover:bg-teal-500/35 ${
+              resizingPane === 'list' ? 'bg-teal-500/50' : 'bg-transparent'
+            }`}
           />
         )}
 
@@ -1430,34 +2366,77 @@ export default function App() {
             allTags={tags}
             settings={settings}
             fullscreen={fullscreen}
-            focused={!isMobile && activePane === 'article'}
             readMode={readMode}
-            onChangeReadMode={setReadMode}
-            hasPrev={selectedIndex > 0}
-            hasNext={selectedIndex >= 0 && selectedIndex < entries.length - 1}
+            onChangeReadMode={handleChangeReadMode}
+            hasPrev={scope.scope !== 'annotations' && selectedIndex > 0}
+            hasNext={scope.scope !== 'annotations' && selectedIndex >= 0 && selectedIndex < entries.length - 1}
             loadingFulltext={loadingFulltext}
+            loadingContent={loadingEntryDetail}
             archivingMedia={archivingMedia}
+            isResizing={resizingPane !== null}
+            focusAnnotation={focusAnnotation}
+            annotationSyncVersion={annotationSyncVersion}
             activePodcastEntryId={activePodcast?.entryId ?? null}
-            onBackToList={() => setActivePane('list')}
-            onPrev={() => stepEntry(-1)}
-            onNext={() => stepEntry(1)}
-            onToggleRead={() => selectedEntry && void handleToggleRead(selectedEntry)}
-            onToggleReadLater={() => selectedEntry && void handleToggleReadLater(selectedEntry)}
-            onFetchFulltext={() => selectedEntry && void handleFetchFulltext(selectedEntry)}
-            onArchiveMedia={() => selectedEntry && void handleArchiveMedia(selectedEntry)}
+            canJumpToFeed={canJumpFromReader}
+            onJumpToFeed={handleJumpToFeed}
+            onAnnotationsChanged={handleAnnotationsChanged}
+            onBackToList={handleBackToList}
+            onPrev={handlePrevEntry}
+            onNext={handleNextEntry}
+            onToggleRead={handleReaderToggleRead}
+            onToggleReadLater={handleReaderToggleReadLater}
+            onFetchFulltext={handleReaderFetchFulltext}
+            onArchiveMedia={handleReaderArchiveMedia}
             onToggleTag={handleToggleTag}
-            onToggleFullscreen={() => setFullscreen((v) => !v)}
+            onToggleFullscreen={handleToggleFullscreen}
             onChangeFontSize={handleChangeFontSize}
-            onUpdateReadingStyle={(patch) => void handleUpdateReadingStyle(patch)}
-            onPlayPodcast={(track) => {
-              setActivePodcast(track)
-              setPodcastPlayTrigger((n) => n + 1)
-            }}
+            onUpdateReadingStyle={handleUpdateReadingStyle}
+            onOpenThemeSettings={handleOpenThemeSettings}
+            onPlayPodcast={handlePlayPodcast}
           />
         )}
-          </>
-        )}
       </div>
+
+      {pageMode === 'settings' && (
+        <SettingsPage
+          user={user}
+          settings={settings}
+          prefersDark={prefersDark}
+          initialSection={settingsInitialSection}
+          disableEsc={feedbackOpen}
+          onBack={handleCloseSettings}
+          onCommitSettings={handleCommitSettings}
+          onFeedsChanged={() => {
+            entryDetailCacheRef.current.clear()
+            const cur = selectedEntryRef.current
+            if (cur) {
+              const eid = cur.id
+              const epoch = sessionEpochRef.current
+              void fetchEntryDetailDeduped(eid)
+                .then((fresh) => {
+                  if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
+                    setSelectedEntry(fresh)
+                  }
+                })
+                .catch(() => {
+                  if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
+                    entryDetailReqSeqRef.current += 1
+                    setLoadingEntryDetail(false)
+                    setSelectedEntry(null)
+                  }
+                })
+            }
+            void loadMetadata()
+            void loadEntries(0, false)
+            if (scopeRef.current.scope === 'annotations') {
+              void loadUserAnnotations(0, false)
+            }
+            setAnnotationSyncVersion((v) => v + 1)
+          }}
+          onLogout={handleLogout}
+          onOpenFeedback={handleOpenFeedback}
+        />
+      )}
 
       {activePodcast && (
         <GlobalPodcastBar
@@ -1469,10 +2448,12 @@ export default function App() {
               setPageMode('reader')
               openEntryWithDefaultMode(existing)
             } else {
-              void api.getEntry(entryId).then((fetched) => {
-                setPageMode('reader')
-                openEntryWithDefaultMode(fetched)
-              }).catch(notifyError)
+              void fetchEntryDetailDeduped(entryId)
+                .then((fetched) => {
+                  setPageMode('reader')
+                  openEntryWithDefaultMode(fetched)
+                })
+                .catch(notifyError)
             }
           }}
           onClose={() => setActivePodcast(null)}
@@ -1480,6 +2461,7 @@ export default function App() {
       )}
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <FeedbackModal open={feedbackOpen} onClose={() => setFeedbackOpen(false)} theme={themeState.summaryLabel} />
       <AddFeedModal
         open={addFeedOpen}
         initialTab={addFeedInitialTab}
@@ -1498,12 +2480,71 @@ export default function App() {
         folders={folders}
         globalDefaultReadMode={normalizeReadMode(settings.default_read_mode)}
         onClose={() => setEditingFeed(null)}
-        onUpdated={(deleted) => {
-          if (deleted && editingFeed && scope.scope === 'feed' && scope.targetId === editingFeed.id) {
-            setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
+        onRequestUnsubscribe={setUnsubscribingFeed}
+        onUpdated={() => {
+          entryDetailCacheRef.current.clear()
+          if (editingFeed && selectedEntryRef.current?.feed_id === editingFeed.id) {
+            const eid = selectedEntryRef.current.id
+            const epoch = sessionEpochRef.current
+            void fetchEntryDetailDeduped(eid)
+              .then((fresh) => {
+                if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
+                  setSelectedEntry(fresh)
+                }
+              })
+              .catch(() => {})
           }
           void loadMetadata()
           void loadEntries(0, false)
+          if (scopeRef.current.scope === 'annotations') {
+            void loadUserAnnotations(0, false)
+          }
+        }}
+      />
+      <UnsubscribeModal
+        feed={unsubscribingFeed}
+        onClose={() => setUnsubscribingFeed(null)}
+        onCompleted={(removedFeed, cleanup) => {
+          entryDetailCacheRef.current.clear()
+          if (scope.scope === 'feed' && scope.targetId === removedFeed.id) {
+            if (selectedEntryRef.current?.feed_id === removedFeed.id) {
+              entryDetailReqSeqRef.current += 1
+              setLoadingEntryDetail(false)
+              setSelectedEntry(null)
+            }
+            setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
+          } else if (cleanup !== 'none' && selectedEntryRef.current?.feed_id === removedFeed.id) {
+            const cur = selectedEntryRef.current
+            if (cleanup === 'all') {
+              entryDetailReqSeqRef.current += 1
+              setLoadingEntryDetail(false)
+              setSelectedEntry(null)
+            } else {
+              const eid = cur.id
+              const epoch = sessionEpochRef.current
+              void fetchEntryDetailDeduped(eid)
+                .then((fresh) => {
+                  if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
+                    setSelectedEntry(fresh)
+                  }
+                })
+                .catch(() => {
+                  if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
+                    entryDetailReqSeqRef.current += 1
+                    setLoadingEntryDetail(false)
+                    setSelectedEntry(null)
+                  }
+                })
+            }
+          }
+          void loadMetadata()
+          void loadEntries(0, false)
+          if (cleanup !== 'none') {
+            setAnnotationSyncVersion((v) => v + 1)
+            if (scopeRef.current.scope === 'annotations') {
+              void loadUserAnnotations(0, false)
+            }
+          }
         }}
       />
     </div>

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/feedweir/feedweir/internal/auth"
 	"github.com/feedweir/feedweir/internal/db"
@@ -46,17 +47,23 @@ func (s *Server) handleSyncBootstrap(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	annotationsCount, err := s.store.CountUserAnnotations(ctx, user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"server_version":   serverAPIVersion,
-		"user":             user,
-		"sync_seq":         syncSeq,
-		"total_unread":     totalUnread,
-		"read_later_count": readLaterCount,
-		"folders":          folders,
-		"feeds":            feeds,
-		"tags":             tags,
-		"settings":         settings,
+		"server_version":    serverAPIVersion,
+		"user":              user,
+		"sync_seq":          syncSeq,
+		"total_unread":      totalUnread,
+		"read_later_count":  readLaterCount,
+		"annotations_count": annotationsCount,
+		"folders":           folders,
+		"feeds":             feeds,
+		"tags":              tags,
+		"settings":          settings,
 	})
 }
 
@@ -100,6 +107,11 @@ func (s *Server) handleSyncChanges(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	annotationsCount, err := s.store.CountUserAnnotations(ctx, user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"entries":           changes.Entries,
@@ -110,6 +122,7 @@ func (s *Server) handleSyncChanges(w http.ResponseWriter, r *http.Request) {
 		"reset_required":    changes.ResetRequired,
 		"total_unread":      totalUnread,
 		"read_later_count":  readLaterCount,
+		"annotations_count": annotationsCount,
 		"folders":           folders,
 		"feeds":             feeds,
 		"tags":              tags,
@@ -132,6 +145,27 @@ type syncMutationResult struct {
 	OK               bool   `json:"ok"`
 	Error            string `json:"error,omitempty"`
 	SyncSeq          int64  `json:"sync_seq,omitempty"`
+	ConflictSkipped  bool   `json:"conflict_skipped,omitempty"`
+}
+
+func parseEffectiveClientTS(raw string, now time.Time) time.Time {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return now
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, trimmed)
+	if err != nil {
+		parsed, err = time.Parse(time.RFC3339, trimmed)
+		if err != nil {
+			return now
+		}
+	}
+	parsed = parsed.UTC()
+	maxFuture := now.Add(5 * time.Minute)
+	if parsed.After(maxFuture) {
+		return maxFuture
+	}
+	return parsed
 }
 
 func (s *Server) handleSyncMutations(w http.ResponseWriter, r *http.Request) {
@@ -171,11 +205,36 @@ func (s *Server) handleSyncMutations(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	now := time.Now().UTC()
 	results := make([]syncMutationResult, 0, len(body.Mutations))
 	var archiveCandidates []int64
 
 	for _, m := range body.Mutations {
 		resItem := syncMutationResult{ClientMutationID: m.ClientMutationID}
+		mutID := strings.TrimSpace(m.ClientMutationID)
+		if len(mutID) > 128 {
+			resItem.Error = "client_mutation_id exceeds maximum length of 128"
+			results = append(results, resItem)
+			continue
+		}
+		if mutID != "" {
+			var existingSeq int64
+			err := tx.QueryRowContext(ctx,
+				`SELECT sync_seq FROM processed_mutations WHERE user_id = ? AND client_mutation_id = ?`,
+				user.ID, mutID,
+			).Scan(&existingSeq)
+			if err == nil {
+				resItem.OK = true
+				resItem.SyncSeq = existingSeq
+				results = append(results, resItem)
+				continue
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+
 		switch m.Op {
 		case "set_read":
 			if m.EntryID <= 0 || m.Value == nil {
@@ -183,31 +242,52 @@ func (s *Server) handleSyncMutations(w http.ResponseWriter, r *http.Request) {
 				results = append(results, resItem)
 				continue
 			}
-			owned, err := entryOwnedInTx(ctx, tx, user.ID, m.EntryID)
-			if err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			if !owned {
+			var existingRead int
+			var readUpdatedAt sql.NullTime
+			err := tx.QueryRowContext(ctx,
+				`SELECT is_read, read_updated_at FROM entries WHERE id = ? AND user_id = ?`,
+				m.EntryID, user.ID,
+			).Scan(&existingRead, &readUpdatedAt)
+			if errors.Is(err, sql.ErrNoRows) {
 				resItem.Error = "entry not found"
 				results = append(results, resItem)
 				continue
 			}
-			valInt := boolToInt(*m.Value)
-			updRes, err := tx.ExecContext(ctx, `UPDATE entries SET is_read = ? WHERE id = ? AND user_id = ? AND is_read != ?`, valInt, m.EntryID, user.ID, valInt)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			if n, _ := updRes.RowsAffected(); n > 0 {
-				seq, err := db.TouchEntriesSyncSeqTx(ctx, tx, []int64{m.EntryID})
-				if err != nil {
-					writeErr(w, http.StatusInternalServerError, err.Error())
-					return
+			effTS := parseEffectiveClientTS(m.ClientTS, now)
+			if readUpdatedAt.Valid && effTS.Before(readUpdatedAt.Time.UTC()) {
+				resItem.OK = true
+				resItem.ConflictSkipped = true
+			} else {
+				valInt := boolToInt(*m.Value)
+				if existingRead != valInt {
+					if _, err := tx.ExecContext(ctx,
+						`UPDATE entries SET is_read = ?, read_updated_at = ? WHERE id = ? AND user_id = ?`,
+						valInt, effTS, m.EntryID, user.ID,
+					); err != nil {
+						writeErr(w, http.StatusInternalServerError, err.Error())
+						return
+					}
+					seq, err := db.TouchEntriesSyncSeqTx(ctx, tx, []int64{m.EntryID})
+					if err != nil {
+						writeErr(w, http.StatusInternalServerError, err.Error())
+						return
+					}
+					resItem.SyncSeq = seq
+				} else if !readUpdatedAt.Valid || effTS.After(readUpdatedAt.Time.UTC()) {
+					if _, err := tx.ExecContext(ctx,
+						`UPDATE entries SET read_updated_at = ? WHERE id = ? AND user_id = ?`,
+						effTS, m.EntryID, user.ID,
+					); err != nil {
+						writeErr(w, http.StatusInternalServerError, err.Error())
+						return
+					}
 				}
-				resItem.SyncSeq = seq
+				resItem.OK = true
 			}
-			resItem.OK = true
 
 		case "set_read_later":
 			if m.EntryID <= 0 || m.Value == nil {
@@ -215,34 +295,55 @@ func (s *Server) handleSyncMutations(w http.ResponseWriter, r *http.Request) {
 				results = append(results, resItem)
 				continue
 			}
-			owned, err := entryOwnedInTx(ctx, tx, user.ID, m.EntryID)
-			if err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			if !owned {
+			var existingRL int
+			var rlUpdatedAt sql.NullTime
+			err := tx.QueryRowContext(ctx,
+				`SELECT is_read_later, read_later_updated_at FROM entries WHERE id = ? AND user_id = ?`,
+				m.EntryID, user.ID,
+			).Scan(&existingRL, &rlUpdatedAt)
+			if errors.Is(err, sql.ErrNoRows) {
 				resItem.Error = "entry not found"
 				results = append(results, resItem)
 				continue
 			}
-			valInt := boolToInt(*m.Value)
-			updRes, err := tx.ExecContext(ctx, `UPDATE entries SET is_read_later = ? WHERE id = ? AND user_id = ? AND is_read_later != ?`, valInt, m.EntryID, user.ID, valInt)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			if n, _ := updRes.RowsAffected(); n > 0 {
-				seq, err := db.TouchEntriesSyncSeqTx(ctx, tx, []int64{m.EntryID})
-				if err != nil {
-					writeErr(w, http.StatusInternalServerError, err.Error())
-					return
+			effTS := parseEffectiveClientTS(m.ClientTS, now)
+			if rlUpdatedAt.Valid && effTS.Before(rlUpdatedAt.Time.UTC()) {
+				resItem.OK = true
+				resItem.ConflictSkipped = true
+			} else {
+				valInt := boolToInt(*m.Value)
+				if existingRL != valInt {
+					if _, err := tx.ExecContext(ctx,
+						`UPDATE entries SET is_read_later = ?, read_later_updated_at = ? WHERE id = ? AND user_id = ?`,
+						valInt, effTS, m.EntryID, user.ID,
+					); err != nil {
+						writeErr(w, http.StatusInternalServerError, err.Error())
+						return
+					}
+					seq, err := db.TouchEntriesSyncSeqTx(ctx, tx, []int64{m.EntryID})
+					if err != nil {
+						writeErr(w, http.StatusInternalServerError, err.Error())
+						return
+					}
+					resItem.SyncSeq = seq
+					if *m.Value {
+						archiveCandidates = append(archiveCandidates, m.EntryID)
+					}
+				} else if !rlUpdatedAt.Valid || effTS.After(rlUpdatedAt.Time.UTC()) {
+					if _, err := tx.ExecContext(ctx,
+						`UPDATE entries SET read_later_updated_at = ? WHERE id = ? AND user_id = ?`,
+						effTS, m.EntryID, user.ID,
+					); err != nil {
+						writeErr(w, http.StatusInternalServerError, err.Error())
+						return
+					}
 				}
-				resItem.SyncSeq = seq
-				if *m.Value {
-					archiveCandidates = append(archiveCandidates, m.EntryID)
-				}
+				resItem.OK = true
 			}
-			resItem.OK = true
 
 		case "attach_tag":
 			if m.EntryID <= 0 || m.TagID <= 0 {
@@ -333,6 +434,15 @@ func (s *Server) handleSyncMutations(w http.ResponseWriter, r *http.Request) {
 
 		default:
 			resItem.Error = "unsupported op"
+		}
+		if resItem.OK && mutID != "" {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT OR IGNORE INTO processed_mutations(user_id, client_mutation_id, sync_seq, processed_at) VALUES (?, ?, ?, ?)`,
+				user.ID, mutID, resItem.SyncSeq, now,
+			); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
 		}
 		results = append(results, resItem)
 	}

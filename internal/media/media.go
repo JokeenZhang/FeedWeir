@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -28,10 +27,10 @@ const (
 	maxImageBytes       = 15 * 1024 * 1024
 	DefaultMediaSignTTL = 2 * time.Hour
 	mediaHMACSecretKey  = "media_hmac_secret"
+	assetURLCacheTTL    = 7 * 24 * time.Hour
 )
 
 var (
-	validAssetPath    = regexp.MustCompile(`^[0-9a-f]{2}/[0-9a-f]{64}\.[a-z0-9]{1,8}$`)
 	allowedImageMIMEs = map[string]string{
 		"image/jpeg":               "jpg",
 		"image/jpg":                "jpg",
@@ -87,7 +86,7 @@ func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL st
 	if referer == "" {
 		referer = parsed.Scheme + "://" + parsed.Host + "/"
 	}
-	resp, err := doImageRequestWithRetry(r.Context(), client, parsed, referer, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+	resp, err := doImageRequestWithRetry(r.Context(), client, parsed, referer, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8", "", "")
 	if err != nil {
 		if errors.Is(err, httputil.ErrBlockedHost) {
 			http.Error(w, err.Error(), http.StatusForbidden)
@@ -141,8 +140,12 @@ func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL st
 
 // ServeAsset serves an archived offline image from /data/assets safely.
 func (s *Service) ServeAsset(w http.ResponseWriter, r *http.Request, prefix, filename string) {
+	if s == nil || s.store == nil || s.store.AssetsDir == "" {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
 	rel := prefix + "/" + filename
-	if !validAssetPath.MatchString(rel) {
+	if !db.IsValidAssetRelPath(rel) {
 		http.Error(w, "invalid asset path", http.StatusBadRequest)
 		return
 	}
@@ -194,6 +197,7 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 		})
 	}
 
+	feedDir := db.ResolveFeedAssetDir(s.store.AssetsDir, entry.FeedID, entry.FeedTitle)
 	downloaded := 0
 	urlCache := make(map[string]string)
 	fetchLocal := func(rawURL string) (string, bool) {
@@ -207,7 +211,7 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 		if cached, ok := urlCache[trimmed]; ok {
 			return cached, cached != ""
 		}
-		localPath, ok := s.downloadAssetWithFallback(ctx, client, fallbackClient, trimmed, entry.URL, allowPrivate)
+		localPath, ok := s.downloadAssetWithFallback(ctx, client, fallbackClient, trimmed, entry.URL, feedDir, allowPrivate)
 		if ok {
 			urlCache[trimmed] = localPath
 			downloaded++
@@ -445,7 +449,7 @@ func isAllowedMediaPath(p string, q url.Values) bool {
 	}
 	if strings.HasPrefix(p, "/api/media/asset/") {
 		rel := strings.TrimPrefix(p, "/api/media/asset/")
-		return validAssetPath.MatchString(rel)
+		return db.IsValidAssetRelPath(rel)
 	}
 	return false
 }
@@ -486,7 +490,7 @@ func (s *Service) SignMediaPath(ctx context.Context, userID int64, rawPath strin
 	q.Set("uid", strconv.FormatInt(userID, 10))
 	q.Set("exp", strconv.FormatInt(exp, 10))
 	q.Set("sig", sig)
-	return u.Path + "?" + q.Encode(), exp, nil
+	return u.EscapedPath() + "?" + q.Encode(), exp, nil
 }
 
 // VerifyMediaRequest checks a signed GET/HEAD media request and returns the embedded userID if valid.
@@ -531,7 +535,7 @@ func (s *Service) VerifyMediaRequest(ctx context.Context, r *http.Request) (int6
 	return uid, true
 }
 
-func doImageRequestWithRetry(ctx context.Context, client *http.Client, target *url.URL, referer, ua, accept string) (*http.Response, error) {
+func doImageRequestWithRetry(ctx context.Context, client *http.Client, target *url.URL, referer, ua, accept, etag, lastMod string) (*http.Response, error) {
 	makeReq := func(ref string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 		if err != nil {
@@ -545,6 +549,12 @@ func doImageRequestWithRetry(ctx context.Context, client *http.Client, target *u
 		}
 		if accept != "" {
 			req.Header.Set("Accept", accept)
+		}
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		if lastMod != "" {
+			req.Header.Set("If-Modified-Since", lastMod)
 		}
 		return req, nil
 	}
@@ -595,29 +605,90 @@ func pictureHasLocalizedImg(pic *html.Node) bool {
 	return false
 }
 
-func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbackClient *http.Client, rawURL, referer string, allowPrivate bool) (string, bool) {
+func (s *Service) resolveCachedAssetDiskPath(assetPath string) (string, bool) {
+	if !strings.HasPrefix(assetPath, "/api/media/asset/") || s.store == nil || s.store.AssetsDir == "" {
+		return "", false
+	}
+	rel := strings.TrimPrefix(assetPath, "/api/media/asset/")
+	if !db.IsValidAssetRelPath(rel) {
+		return "", false
+	}
+	absRoot, err := filepath.Abs(s.store.AssetsDir)
+	if err != nil {
+		return "", false
+	}
+	target := filepath.Join(absRoot, filepath.FromSlash(rel))
+	checkRel, err := filepath.Rel(absRoot, target)
+	if err != nil || strings.HasPrefix(checkRel, "..") {
+		return "", false
+	}
+	if _, statErr := os.Stat(target); statErr != nil {
+		return "", false
+	}
+	return target, true
+}
+
+func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbackClient *http.Client, rawURL, referer, feedDir string, allowPrivate bool) (string, bool) {
 	parsed, err := httputil.ValidateURL(rawURL, allowPrivate)
 	if err != nil {
 		return "", false
 	}
+	sourceURL := parsed.String()
+	expectedPrefix := "/api/media/asset/" + feedDir + "/"
+
+	var cached *db.AssetURLCacheEntry
+	var cachedDiskPath string
+	var condETag, condLastMod string
+	if entry, cErr := s.store.GetAssetURLCache(ctx, sourceURL); cErr == nil && entry != nil {
+		if strings.HasPrefix(entry.AssetPath, expectedPrefix) {
+			if diskPath, ok := s.resolveCachedAssetDiskPath(entry.AssetPath); ok {
+				if !entry.VerifiedAt.IsZero() && time.Since(entry.VerifiedAt) < assetURLCacheTTL {
+					now := time.Now()
+					_ = os.Chtimes(diskPath, now, now)
+					return entry.AssetPath, true
+				}
+				cached = entry
+				cachedDiskPath = diskPath
+				condETag = entry.ETag
+				condLastMod = entry.LastModified
+			} else {
+				s.store.DeleteAssetURLCacheByURL(ctx, sourceURL)
+			}
+		}
+	}
+
 	if referer == "" {
 		referer = parsed.Scheme + "://" + parsed.Host + "/"
 	}
 	const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	const accept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
 
-	resp, err := doImageRequestWithRetry(ctx, client, parsed, referer, ua, accept)
+	resp, err := doImageRequestWithRetry(ctx, client, parsed, referer, ua, accept, condETag, condLastMod)
 	if (err != nil || (resp != nil && resp.StatusCode >= 500)) && fallbackClient != nil {
 		if resp != nil {
 			resp.Body.Close()
 		}
-		resp, err = doImageRequestWithRetry(ctx, fallbackClient, parsed, referer, ua, accept)
+		resp, err = doImageRequestWithRetry(ctx, fallbackClient, parsed, referer, ua, accept, condETag, condLastMod)
 	}
 	if err != nil {
 		return "", false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+
+	if resp.StatusCode == http.StatusNotModified && cached != nil && cachedDiskPath != "" {
+		now := time.Now().UTC()
+		_ = os.Chtimes(cachedDiskPath, now, now)
+		_ = s.store.UpsertAssetURLCache(ctx, db.AssetURLCacheEntry{
+			SourceURL:    sourceURL,
+			AssetPath:    cached.AssetPath,
+			ETag:         strings.TrimSpace(resp.Header.Get("ETag")),
+			LastModified: strings.TrimSpace(resp.Header.Get("Last-Modified")),
+			VerifiedAt:   now,
+		})
+		return cached.AssetPath, true
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", false
 	}
 
@@ -632,10 +703,12 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 	}
 	sum := sha256.Sum256(data)
 	hexHash := hex.EncodeToString(sum[:])
-	prefix := hexHash[:2]
+	if feedDir == "" {
+		feedDir = hexHash[:2]
+	}
 	filename := hexHash + "." + ext
 
-	subDir := filepath.Join(s.store.AssetsDir, prefix)
+	subDir := filepath.Join(s.store.AssetsDir, feedDir)
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		return "", false
 	}
@@ -667,7 +740,15 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 		now := time.Now()
 		_ = os.Chtimes(target, now, now)
 	}
-	return "/api/media/asset/" + prefix + "/" + filename, true
+	assetURL := "/api/media/asset/" + feedDir + "/" + filename
+	_ = s.store.UpsertAssetURLCache(ctx, db.AssetURLCacheEntry{
+		SourceURL:    sourceURL,
+		AssetPath:    assetURL,
+		ETag:         strings.TrimSpace(resp.Header.Get("ETag")),
+		LastModified: strings.TrimSpace(resp.Header.Get("Last-Modified")),
+		VerifiedAt:   time.Now().UTC(),
+	})
+	return assetURL, true
 }
 
 func detectSafeExtension(data []byte, contentType string) string {

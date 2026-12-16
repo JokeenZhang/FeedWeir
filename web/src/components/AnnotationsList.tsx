@@ -1,0 +1,209 @@
+import {
+  ChevronLeft,
+  Highlighter,
+  Loader2,
+  PanelLeftOpen,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react'
+import { memo, useRef, useState } from 'react'
+import { isMacDesktopApp } from '../platform/bridge'
+import type { EntryAnnotationItem } from '../types'
+import { ANNOTATION_COLORS } from '../utils/annotations'
+import { formatRelativeTime } from '../utils/viewConfig'
+
+interface Props {
+  annotations: EntryAnnotationItem[]
+  total: number
+  loading: boolean
+  searchQuery: string
+  sidebarCollapsed: boolean
+  width?: number
+  selectedEntryId: number | null
+  onSearchChange: (q: string) => void
+  onExpandSidebar: () => void
+  onMobileBack: () => void
+  onSelectAnnotation: (item: EntryAnnotationItem) => void
+  onDeleteAnnotation: (id: number) => Promise<void>
+  onLoadMore: () => void
+}
+
+export const AnnotationsList = memo(function AnnotationsList({
+  annotations,
+  total,
+  loading,
+  searchQuery,
+  sidebarCollapsed,
+  width,
+  selectedEntryId,
+  onSearchChange,
+  onExpandSidebar,
+  onMobileBack,
+  onSelectAnnotation,
+  onDeleteAnnotation,
+  onLoadMore,
+}: Props) {
+  const [deletingIds, setDeletingIds] = useState<Record<number, boolean>>({})
+  const deletingIdsRef = useRef<Set<number>>(new Set())
+  const macDesktop = isMacDesktopApp()
+  const remaining = Math.max(0, total - annotations.length)
+
+  const handleDelete = async (e: React.MouseEvent, id: number) => {
+    e.stopPropagation()
+    if (deletingIdsRef.current.has(id)) return
+    deletingIdsRef.current.add(id)
+    setDeletingIds((prev) => ({ ...prev, [id]: true }))
+    try {
+      await onDeleteAnnotation(id)
+    } finally {
+      deletingIdsRef.current.delete(id)
+      setDeletingIds((prev) => {
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+    }
+  }
+
+  return (
+    <section
+      style={width ? { ['--fw-list-w' as string]: `${width}px` } : undefined}
+      className="relative flex h-full w-full flex-col border-r border-stone-200 bg-white dark:border-zinc-800 dark:bg-zinc-950 md:w-[var(--fw-list-w,384px)] md:shrink-0"
+    >
+      {/* Top Toolbar */}
+      <div
+        data-tauri-drag-region={macDesktop ? '' : undefined}
+        className={`flex h-12 shrink-0 items-center justify-between gap-2 border-b border-stone-200 px-3 dark:border-zinc-800 ${
+          macDesktop && sidebarCollapsed ? 'md:pl-[76px]' : ''
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onMobileBack}
+            className="rounded-lg p-1 text-stone-500 hover:bg-stone-100 md:hidden dark:hover:bg-zinc-800"
+            title="返回订阅栏"
+          >
+            <ChevronLeft className="h-5 w-5" />
+          </button>
+          {sidebarCollapsed && (
+            <button
+              type="button"
+              onClick={onExpandSidebar}
+              className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 md:inline-flex dark:hover:bg-zinc-800"
+              title="展开侧边栏 (U)"
+            >
+              <PanelLeftOpen className="h-4 w-4" />
+            </button>
+          )}
+          <Highlighter className="h-4 w-4 shrink-0 text-amber-500" />
+          <h1 className="truncate text-sm font-semibold">划线与笔记</h1>
+          <span className="shrink-0 text-xs text-stone-400">{total}</span>
+        </div>
+      </div>
+
+      {/* Search bar */}
+      <div className="flex items-center gap-2 border-b border-stone-200 bg-stone-50 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900">
+        <Search className="h-3.5 w-3.5 text-stone-400" />
+        <input
+          type="text"
+          value={searchQuery}
+          onChange={(e) => onSearchChange(e.target.value)}
+          placeholder="搜索划线原文、笔记内容或文章标题…"
+          className="flex-1 bg-transparent text-xs outline-none"
+        />
+        {searchQuery && (
+          <button
+            type="button"
+            onClick={() => onSearchChange('')}
+            className="text-stone-400 hover:text-stone-600"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
+      </div>
+
+      {/* List */}
+      <div className="flex-1 overflow-y-auto">
+        {loading && annotations.length === 0 ? (
+          <div className="flex h-40 items-center justify-center text-stone-400">
+            <Loader2 className="h-5 w-5 animate-spin" />
+          </div>
+        ) : annotations.length === 0 ? (
+          <div className="flex h-52 flex-col items-center justify-center px-6 text-center text-sm text-stone-400">
+            <Highlighter className="mb-2 h-8 w-8 opacity-40" />
+            <p>{searchQuery ? '没有匹配的划线或笔记' : '暂无划线或笔记'}</p>
+            <p className="mt-1 text-xs">在文章正文中选中任意文字即可划线或写想法，独立归集于此</p>
+          </div>
+        ) : (
+          <div className="divide-y divide-stone-100 dark:divide-zinc-800/80">
+            {annotations.map((item) => {
+              const dotClass = ANNOTATION_COLORS.find((c) => c.id === item.color)?.dotClass ?? 'bg-amber-400'
+              const isSelected = selectedEntryId === item.entry_id
+              return (
+                <div
+                  key={item.id}
+                  onClick={() => onSelectAnnotation(item)}
+                  className={`cursor-pointer px-3.5 py-3 transition ${
+                    isSelected
+                      ? 'bg-teal-50/90 dark:bg-teal-950/35'
+                      : 'hover:bg-stone-50 dark:hover:bg-zinc-900/60'
+                  }`}
+                >
+                  <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-zinc-400">
+                    <span className="inline-flex min-w-0 items-center gap-1.5">
+                      <span className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
+                      <span className="truncate font-medium text-teal-700 dark:text-teal-400">{item.feed_title}</span>
+                      <span>·</span>
+                      <span className="shrink-0">{formatRelativeTime(item.updated_at)}</span>
+                      <span className="rounded bg-stone-100 px-1 py-0.5 text-[10px] dark:bg-zinc-800">
+                        {item.view_mode === 'fulltext' ? '提取全文' : 'RSS原文'}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={Boolean(deletingIds[item.id])}
+                      onClick={(e) => void handleDelete(e, item.id)}
+                      title="删除这条划线/笔记"
+                      className="rounded p-1 text-stone-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-40 dark:hover:bg-red-950/40"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  <blockquote className="line-clamp-3 border-l-2 border-amber-400 pl-2.5 text-xs leading-relaxed text-stone-800 dark:text-zinc-200">
+                    {item.quote_text}
+                  </blockquote>
+
+                  {item.note && (
+                    <div className="mt-1.5 rounded-lg bg-stone-100/80 px-2.5 py-1.5 text-xs leading-relaxed text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-300">
+                      {item.note}
+                    </div>
+                  )}
+
+                  <div className="mt-1.5 truncate text-[11px] font-medium text-stone-500 dark:text-zinc-400">
+                    文章：{item.entry_title}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {remaining > 0 && (
+          <div className="p-3 text-center">
+            <button
+              type="button"
+              onClick={onLoadMore}
+              disabled={loading}
+              className="w-full rounded-lg border border-stone-200 py-2 text-xs font-medium text-stone-600 hover:bg-stone-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+            >
+              {loading ? '加载中…' : `显示更多 (剩余 ${remaining})`}
+            </button>
+          </div>
+        )}
+      </div>
+    </section>
+  )
+})

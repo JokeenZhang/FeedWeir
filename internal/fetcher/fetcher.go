@@ -40,6 +40,7 @@ type Service struct {
 	defaultRendererURL   string
 	defaultRendererToken string
 	allowPrivate         bool
+	dailyHook            func(context.Context)
 	bgMu                 sync.RWMutex
 	bgCtx                context.Context
 	mediaSem             chan struct{}
@@ -62,6 +63,13 @@ func NewService(store *db.Store, defaultProxy string, allowPrivate bool) *Servic
 func (s *Service) SetRendererDefaults(rendererURL, rendererToken string) {
 	s.defaultRendererURL = strings.TrimSpace(rendererURL)
 	s.defaultRendererToken = strings.TrimSpace(rendererToken)
+}
+
+// SetDailyMaintenanceHook registers an optional daily maintenance callback (e.g., per-user WebDAV backups).
+func (s *Service) SetDailyMaintenanceHook(fn func(context.Context)) {
+	s.bgMu.Lock()
+	s.dailyHook = fn
+	s.bgMu.Unlock()
 }
 
 func (s *Service) effectiveRenderer(ctx context.Context) (string, string) {

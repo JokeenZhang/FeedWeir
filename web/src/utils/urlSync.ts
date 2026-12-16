@@ -57,6 +57,10 @@ export function parseAppURL(pathname: string, search: string): ParsedRoute {
     return { pageMode: 'reader', scope: { scope: 'read_later', targetId: 0, label: '稍后阅读' } }
   }
 
+  if (cleanPath === '/annotations') {
+    return { pageMode: 'reader', scope: { scope: 'annotations', targetId: 0, label: '划线与笔记' } }
+  }
+
   return { pageMode: 'reader', scope: { scope: 'all', targetId: 0, label: '全部订阅源' } }
 }
 
@@ -84,6 +88,9 @@ export function buildAppURL(
   }
   if (scope.scope === 'read_later') {
     return '/read-later'
+  }
+  if (scope.scope === 'annotations') {
+    return '/annotations'
   }
   return '/'
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/fetcher"
 	"github.com/feedweir/feedweir/internal/media"
+	"github.com/feedweir/feedweir/internal/webdav"
 	"github.com/feedweir/feedweir/internal/webui"
 )
 
@@ -46,6 +47,9 @@ func main() {
 	fetcherSvc.SetMediaService(mediaSvc)
 	apiSrv := api.NewServer(cfg, store, authSvc, fetcherSvc, mediaSvc, webui.Handler(), ctx)
 
+	fetcherSvc.SetDailyMaintenanceHook(func(ctx context.Context) {
+		webdav.RunScheduledBackups(ctx, store, cfg.ProxyURL, cfg.AllowPrivateFeeds)
+	})
 	fetcherSvc.StartScheduler(ctx)
 
 	srv := &http.Server{

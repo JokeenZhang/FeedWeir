@@ -6,12 +6,13 @@ import {
   Download,
   Folder as FolderIcon,
   FolderPlus,
+  Highlighter,
   Inbox,
   Keyboard,
   LogOut,
-  Menu,
-  Moon,
+  MessageSquarePlus,
   MoreHorizontal,
+  Palette,
   PanelLeftClose,
   Pencil,
   Pin,
@@ -21,12 +22,11 @@ import {
   Server,
   Settings,
   ShieldCheck,
-  Sun,
   Tag as TagIcon,
   Trash2,
   Upload,
 } from 'lucide-react'
-import { useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { downloadAuthenticatedFile, isDesktopApp, isMacDesktopApp } from '../platform/bridge'
 import type { Feed, Folder, ScopeState, Tag, User } from '../types'
 import { proxyImageURL } from '../utils/viewConfig'
@@ -34,7 +34,6 @@ import { proxyImageURL } from '../utils/viewConfig'
 interface Props {
   user: User
   collapsed: boolean
-  focused?: boolean
   onToggleCollapse: () => void
   scope: ScopeState
   onSelectScope: (s: ScopeState) => void
@@ -43,11 +42,14 @@ interface Props {
   tags: Tag[]
   totalUnread: number
   readLaterCount: number
+  annotationsCount: number
+  width?: number
   showFeedIcons: boolean
-  theme: string
-  onCycleTheme: () => void
+  themeSummaryLabel: string
+  onOpenThemeSettings: () => void
   onOpenSettings: () => void
   onOpenShortcuts: () => void
+  onOpenFeedback: () => void
   onOpenAddFeed: (tab?: 'feed' | 'opml') => void
   onCreateFolder: () => void
   onRenameFolder: (folder: Folder) => void
@@ -56,6 +58,7 @@ interface Props {
   onRenameTag: (tag: Tag) => void
   onDeleteTag: (id: number) => void
   onEditFeed: (feed: Feed) => void
+  onUnsubscribeFeed: (feed: Feed) => void
   onTogglePinFeed: (feed: Feed) => void
   onRefreshAll: () => void
   onLogout: () => void
@@ -64,10 +67,9 @@ interface Props {
   onNotifyError?: (err: unknown) => void
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   user,
   collapsed,
-  focused,
   onToggleCollapse,
   scope,
   onSelectScope,
@@ -76,11 +78,14 @@ export function Sidebar({
   tags,
   totalUnread,
   readLaterCount,
+  annotationsCount,
+  width,
   showFeedIcons,
-  theme,
-  onCycleTheme,
+  themeSummaryLabel,
+  onOpenThemeSettings,
   onOpenSettings,
   onOpenShortcuts,
+  onOpenFeedback,
   onOpenAddFeed,
   onCreateFolder,
   onRenameFolder,
@@ -89,6 +94,7 @@ export function Sidebar({
   onRenameTag,
   onDeleteTag,
   onEditFeed,
+  onUnsubscribeFeed,
   onTogglePinFeed,
   onRefreshAll,
   onLogout,
@@ -96,10 +102,35 @@ export function Sidebar({
   onSwitchServer,
   onNotifyError,
 }: Props) {
-  const [menuOpen, setMenuOpen] = useState(false)
+  const [settingsMenuOpen, setSettingsMenuOpen] = useState(false)
   const [feedMenuOpen, setFeedMenuOpen] = useState(false)
   const [expandedFolders, setExpandedFolders] = useState<Record<number, boolean>>({})
   const [onlyUnreadFeeds, setOnlyUnreadFeeds] = useState(false)
+  const feedsRef = useRef(feeds)
+  feedsRef.current = feeds
+  const lastFocusedFeedIdRef = useRef<number>(0)
+
+  useEffect(() => {
+    if (scope.scope !== 'feed' || scope.targetId <= 0) {
+      lastFocusedFeedIdRef.current = 0
+      return
+    }
+    const targetFeed = feedsRef.current.find((f) => f.id === scope.targetId)
+    if (!targetFeed) return
+    if (lastFocusedFeedIdRef.current === scope.targetId) return
+    lastFocusedFeedIdRef.current = scope.targetId
+
+    if (targetFeed.folder_id) {
+      setExpandedFolders((prev) =>
+        prev[targetFeed.folder_id!] === false ? { ...prev, [targetFeed.folder_id!]: true } : prev,
+      )
+    }
+    const raf = window.requestAnimationFrame(() => {
+      const el = document.querySelector(`[data-sidebar-feed-id="${scope.targetId}"]`)
+      el?.scrollIntoView({ block: 'nearest' })
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [scope.scope, scope.targetId, feeds.length])
 
   if (collapsed) {
     return null
@@ -115,13 +146,10 @@ export function Sidebar({
   const isSelected = (s: ScopeState['scope'], id = 0) => scope.scope === s && scope.targetId === id
   const macDesktop = isMacDesktopApp()
 
-  const themeLabel = theme === 'dark' ? '深色' : theme === 'sepia' ? '纸质' : theme === 'light' ? '浅色' : '自动'
-
   return (
     <aside
-      className={`flex h-full w-full flex-col border-r border-stone-200 bg-stone-100/70 dark:border-zinc-800 dark:bg-zinc-900/70 md:w-64 md:shrink-0 ${
-        focused ? 'ring-2 ring-inset ring-teal-500/40' : ''
-      }`}
+      style={width ? { ['--fw-sidebar-w' as string]: `${width}px` } : undefined}
+      className="flex h-full w-full flex-col border-r border-stone-200 bg-stone-100/70 dark:border-zinc-800 dark:bg-zinc-900/70 md:w-[var(--fw-sidebar-w,256px)] md:shrink-0"
     >
       {/* Header */}
       <div
@@ -140,7 +168,7 @@ export function Sidebar({
             </span>
           )}
         </div>
-        <div className="relative flex items-center gap-0.5">
+        <div className="flex items-center gap-0.5">
           <button
             type="button"
             onClick={onToggleCollapse}
@@ -149,82 +177,6 @@ export function Sidebar({
           >
             <PanelLeftClose className="h-4 w-4" />
           </button>
-          <button
-            type="button"
-            onClick={() => setMenuOpen((v) => !v)}
-            title="主菜单"
-            className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-200/70 dark:text-zinc-400 dark:hover:bg-zinc-800"
-          >
-            <Menu className="h-4 w-4" />
-          </button>
-
-          {menuOpen && (
-            <>
-              <div className="fixed inset-0 z-30" onClick={() => setMenuOpen(false)} />
-              <div className="absolute right-0 top-10 z-40 w-48 rounded-xl border border-stone-200 bg-white py-1.5 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false)
-                    onOpenSettings()
-                  }}
-                  className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
-                >
-                  <ShieldCheck className="h-4 w-4 text-teal-600" />
-                  {user.role === 'admin' ? '设置与数据安全中心' : '个人设置与数据导出'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onCycleTheme()
-                  }}
-                  className="flex w-full items-center justify-between px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
-                >
-                  <span className="inline-flex items-center gap-2.5">
-                    {theme === 'dark' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
-                    主题
-                  </span>
-                  <span className="text-xs text-stone-500">{themeLabel}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false)
-                    onOpenShortcuts()
-                  }}
-                  className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
-                >
-                  <Keyboard className="h-4 w-4" />
-                  键盘快捷键
-                </button>
-                {desktopMode && onSwitchServer && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenuOpen(false)
-                      onSwitchServer()
-                    }}
-                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
-                  >
-                    <Server className="h-4 w-4 text-teal-600" />
-                    切换服务器
-                  </button>
-                )}
-                <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false)
-                    onLogout()
-                  }}
-                  className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
-                >
-                  <LogOut className="h-4 w-4" />
-                  退出登录
-                </button>
-              </div>
-            </>
-          )}
         </div>
       </div>
 
@@ -262,6 +214,24 @@ export function Sidebar({
             </span>
             {readLaterCount > 0 && (
               <span className="text-xs text-stone-500 dark:text-zinc-400">{readLaterCount}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectScope({ scope: 'annotations', targetId: 0, label: '划线与笔记' })}
+            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition ${
+              isSelected('annotations')
+                ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
+                : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <Highlighter className="h-4 w-4" />
+              划线与笔记
+            </span>
+            {annotationsCount > 0 && (
+              <span className="text-xs text-stone-500 dark:text-zinc-400">{annotationsCount}</span>
             )}
           </button>
         </div>
@@ -476,6 +446,7 @@ export function Sidebar({
                         showIcon={showFeedIcons}
                         onSelect={() => onSelectScope({ scope: 'feed', targetId: feed.id, label: feed.title })}
                         onEdit={() => onEditFeed(feed)}
+                        onUnsubscribe={() => onUnsubscribeFeed(feed)}
                         onTogglePin={() => onTogglePinFeed(feed)}
                       />
                     ))}
@@ -495,6 +466,7 @@ export function Sidebar({
                 showIcon={showFeedIcons}
                 onSelect={() => onSelectScope({ scope: 'feed', targetId: feed.id, label: feed.title })}
                 onEdit={() => onEditFeed(feed)}
+                onUnsubscribe={() => onUnsubscribeFeed(feed)}
                 onTogglePin={() => onTogglePinFeed(feed)}
               />
             ))}
@@ -502,42 +474,125 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Bottom Data Safety & User Role */}
-      <div className="shrink-0 space-y-1 border-t border-stone-200 p-2 dark:border-zinc-800">
-        <div className="flex items-center justify-between px-2.5 py-1 text-[11px] text-stone-500 dark:text-zinc-400">
-          <span className="truncate font-medium text-stone-700 dark:text-zinc-300">{user.username}</span>
-          <span
-            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-              user.role === 'admin'
-                ? 'bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300'
-                : 'bg-stone-200 text-stone-700 dark:bg-zinc-800 dark:text-zinc-300'
-            }`}
-          >
-            {user.role === 'admin' ? '管理员' : '普通用户'}
-          </span>
-        </div>
+      {/* Bottom Unified Settings & Account Menu */}
+      <div className="relative shrink-0 border-t border-stone-200 p-2 dark:border-zinc-800">
+        {settingsMenuOpen && (
+          <>
+            <div className="fixed inset-0 z-30" onClick={() => setSettingsMenuOpen(false)} />
+            <div className="absolute bottom-full left-2 right-2 z-40 mb-1.5 rounded-xl border border-stone-200 bg-white py-1.5 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsMenuOpen(false)
+                  onOpenSettings()
+                }}
+                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
+              >
+                <ShieldCheck className="h-4 w-4 text-teal-600" />
+                {user.role === 'admin' ? '设置与数据安全中心' : '个人设置与数据导出'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsMenuOpen(false)
+                  onOpenThemeSettings()
+                }}
+                className="flex w-full items-center justify-between px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  <Palette className="h-4 w-4 text-teal-600" />
+                  外观主题
+                </span>
+                <span className="max-w-[96px] truncate text-xs text-stone-500">{themeSummaryLabel}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsMenuOpen(false)
+                  onOpenShortcuts()
+                }}
+                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
+              >
+                <Keyboard className="h-4 w-4" />
+                键盘快捷键
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsMenuOpen(false)
+                  onOpenFeedback()
+                }}
+                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
+              >
+                <MessageSquarePlus className="h-4 w-4 text-teal-600" />
+                反馈与建议
+              </button>
+              {desktopMode && onSwitchServer && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsMenuOpen(false)
+                    onSwitchServer()
+                  }}
+                  className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
+                >
+                  <Server className="h-4 w-4 text-teal-600" />
+                  切换服务器
+                </button>
+              )}
+              <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsMenuOpen(false)
+                  onLogout()
+                }}
+                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
+              >
+                <LogOut className="h-4 w-4" />
+                退出登录
+              </button>
+            </div>
+          </>
+        )}
+
         <button
           type="button"
-          onClick={onOpenSettings}
-          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-stone-600 hover:bg-stone-200/70 dark:text-zinc-400 dark:hover:bg-zinc-800"
+          onClick={() => setSettingsMenuOpen((v) => !v)}
+          aria-expanded={settingsMenuOpen}
+          title="设置、反馈与账号菜单"
+          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition ${
+            settingsMenuOpen
+              ? 'bg-stone-200/80 text-stone-900 dark:bg-zinc-800 dark:text-zinc-100'
+              : 'text-stone-600 hover:bg-stone-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800'
+          }`}
         >
-          <span className="inline-flex items-center gap-1.5">
-            <ShieldCheck className="h-3.5 w-3.5 text-teal-600" />
-            {user.role === 'admin' ? '本地数据安全 · 备份与导出' : '个人设置 · 备份与导出'}
-          </span>
-          <Settings className="h-3.5 w-3.5" />
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-xs font-medium text-stone-800 dark:text-zinc-200">{user.username}</span>
+            <span
+              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                user.role === 'admin'
+                  ? 'bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300'
+                  : 'bg-stone-200 text-stone-700 dark:bg-zinc-800 dark:text-zinc-300'
+              }`}
+            >
+              {user.role === 'admin' ? '管理员' : '普通用户'}
+            </span>
+          </div>
+          <Settings className="h-4 w-4 shrink-0 text-stone-500 dark:text-zinc-400" />
         </button>
       </div>
     </aside>
   )
-}
+})
 
-function FeedRow({
+const FeedRow = memo(function FeedRow({
   feed,
   selected,
   showIcon,
   onSelect,
   onEdit,
+  onUnsubscribe,
   onTogglePin,
 }: {
   feed: Feed
@@ -545,10 +600,12 @@ function FeedRow({
   showIcon: boolean
   onSelect: () => void
   onEdit: () => void
+  onUnsubscribe: () => void
   onTogglePin: () => void
 }) {
   return (
     <div
+      data-sidebar-feed-id={feed.id}
       className={`group flex items-center justify-between rounded-lg px-2 py-1.5 transition ${
         selected
           ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
@@ -607,7 +664,18 @@ function FeedRow({
         >
           <Settings className="h-3 w-3" />
         </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            onUnsubscribe()
+          }}
+          title="退订此订阅源"
+          className="inline-flex rounded p-0.5 text-stone-400 opacity-0 transition hover:text-red-500 focus:opacity-100 group-hover:opacity-100"
+        >
+          <Trash2 className="h-3 w-3" />
+        </button>
       </div>
     </div>
   )
-}
+})

@@ -21,14 +21,15 @@ import (
 var unsafeFilenameChars = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]+`)
 
 type archiveMetadataHeader struct {
-	ExportedAt string            `json:"exported_at"`
-	App        string            `json:"app"`
-	UserID     int64             `json:"user_id"`
-	Folders    []db.Folder       `json:"folders"`
-	Feeds      []db.Feed         `json:"feeds"`
-	Tags       []db.Tag          `json:"tags"`
-	Settings   map[string]string `json:"settings"`
-	Entries    []db.Entry        `json:"entries"`
+	ExportedAt  string               `json:"exported_at"`
+	App         string               `json:"app"`
+	UserID      int64                `json:"user_id"`
+	Folders     []db.Folder          `json:"folders"`
+	Feeds       []db.Feed            `json:"feeds"`
+	Tags        []db.Tag             `json:"tags"`
+	Settings    map[string]string    `json:"settings"`
+	Entries     []db.Entry           `json:"entries"`
+	Annotations []db.EntryAnnotation `json:"annotations"`
 }
 
 // PreparedArchive holds all validated user-scoped snapshot data ready to stream into a ZIP writer.
@@ -61,7 +62,12 @@ func PrepareArchive(ctx context.Context, store *db.Store, userID int64) (*Prepar
 	if err != nil {
 		return nil, err
 	}
+	delete(settings, "webdav_password")
 	entries, err := store.ListAllEntriesForUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	annotations, err := store.ListAllAnnotationsForUser(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -88,14 +94,15 @@ func PrepareArchive(ctx context.Context, store *db.Store, userID int64) (*Prepar
 	return &PreparedArchive{
 		OPMLBytes: opmlBytes,
 		Meta: archiveMetadataHeader{
-			ExportedAt: time.Now().UTC().Format(time.RFC3339),
-			App:        "FeedWeir (讯堰)",
-			UserID:     userID,
-			Folders:    folders,
-			Feeds:      feeds,
-			Tags:       tags,
-			Settings:   settings,
-			Entries:    entries,
+			ExportedAt:  time.Now().UTC().Format(time.RFC3339),
+			App:         "FeedWeir (讯堰)",
+			UserID:      userID,
+			Folders:     folders,
+			Feeds:       feeds,
+			Tags:        tags,
+			Settings:    settings,
+			Entries:     entries,
+			Annotations: annotations,
 		},
 		AssetsDir: store.AssetsDir,
 		AssetList: assetList,
@@ -123,12 +130,18 @@ func (p *PreparedArchive) WriteZIP(w io.Writer) error {
 		return err
 	}
 
+	annByEntry := make(map[int64][]db.EntryAnnotation)
+	for _, a := range p.Meta.Annotations {
+		annByEntry[a.EntryID] = append(annByEntry[a.EntryID], a)
+	}
+
 	exportedMarkdownCount := 0
 	for _, e := range p.Meta.Entries {
-		if !e.IsReadLater && !e.IsMediaPinned && len(e.Tags) == 0 {
+		entryAnns := annByEntry[e.ID]
+		if !e.IsReadLater && !e.IsMediaPinned && len(e.Tags) == 0 && len(entryAnns) == 0 {
 			continue
 		}
-		md := renderEntryMarkdown(e)
+		md := renderEntryMarkdown(e, entryAnns)
 		datePrefix := e.PublishedAt.Format("2006-01-02")
 		safeTitle := sanitizeFilename(e.Title)
 		if safeTitle == "" {
@@ -186,7 +199,7 @@ func copyFileToZip(zw *zip.Writer, zipPath, diskPath string) error {
 	return err
 }
 
-func renderEntryMarkdown(e db.Entry) string {
+func renderEntryMarkdown(e db.Entry, anns []db.EntryAnnotation) string {
 	htmlBody := e.ContentHTML
 	if e.HasFulltext && strings.TrimSpace(e.FulltextHTML) != "" {
 		htmlBody = e.FulltextHTML
@@ -224,6 +237,19 @@ func renderEntryMarkdown(e db.Entry) string {
 	}
 	b.WriteString(strings.TrimSpace(mdBody))
 	b.WriteString("\n")
+	if len(anns) > 0 {
+		b.WriteString("\n## 划线与笔记\n\n")
+		for _, a := range anns {
+			lines := strings.Split(strings.TrimSpace(a.QuoteText), "\n")
+			for _, ln := range lines {
+				b.WriteString("> " + ln + "\n")
+			}
+			if note := strings.TrimSpace(a.Note); note != "" {
+				b.WriteString("\n- 笔记：" + note + "\n")
+			}
+			b.WriteString("\n")
+		}
+	}
 	return b.String()
 }
 
@@ -270,7 +296,7 @@ func loadFeeds(ctx context.Context, store *db.Store, userID int64) ([]db.Feed, e
 		       auto_fulltext, use_proxy, default_view, is_pinned, refresh_interval_min,
 		       last_fetched_at, next_fetch_at, last_error, error_count,
 		       scraper_selector, user_agent, created_at, updated_at
-		FROM feeds WHERE user_id = ? ORDER BY id ASC
+		FROM feeds WHERE user_id = ? AND unsubscribed_at IS NULL ORDER BY id ASC
 	`, userID)
 	if err != nil {
 		return nil, err

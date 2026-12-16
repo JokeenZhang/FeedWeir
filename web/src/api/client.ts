@@ -6,7 +6,28 @@ import {
   setDownloadUnauthorizedHandler,
   syncActiveConnection,
 } from '../platform/bridge'
-import type { AdminUser, BackupRecord, Entry, Feed, FeedDefaultView, Folder, SettingsMap, StorageStats, Tag, User } from '../types'
+import type {
+  AdminUser,
+  AnnotationColor,
+  BackupRecord,
+  Entry,
+  EntryAnnotation,
+  EntryAnnotationItem,
+  Feed,
+  FeedCleanupMode,
+  FeedDefaultView,
+  Folder,
+  RetentionPolicy,
+  SettingsMap,
+  StorageStats,
+  SyncBootstrapResponse,
+  SyncChangesResponse,
+  Tag,
+  User,
+  WebDAVBackupFile,
+  WebDAVConfig,
+  WebDAVRestoreSummary,
+} from '../types'
 
 let onUnauthorized: (() => void) | null = null
 let onTokenUpdated: ((token: string) => void) | null = null
@@ -125,7 +146,8 @@ export const api = {
     request<Folder>(`/api/folders/${id}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
   deleteFolder: (id: number) => request<{ ok: boolean }>(`/api/folders/${id}`, { method: 'DELETE' }),
 
-  listFeeds: () => request<{ feeds: Feed[]; total_unread: number; read_later_count: number }>('/api/feeds'),
+  listFeeds: () => request<{ feeds: Feed[]; total_unread: number; read_later_count: number; annotations_count?: number }>('/api/feeds'),
+  listUnsubscribedFeeds: () => request<{ feeds: Feed[] }>('/api/feeds/unsubscribed'),
   discoverFeeds: (url: string, use_proxy = false) =>
     request<{ feeds: Array<{ title: string; feed_url: string; site_url: string; description: string }> }>(
       '/api/feeds/discover',
@@ -158,14 +180,18 @@ export const api = {
       clear_cookie?: boolean
     },
   ) => request<Feed>(`/api/feeds/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
-  deleteFeed: (id: number) => request<{ ok: boolean }>(`/api/feeds/${id}`, { method: 'DELETE' }),
+  deleteFeed: (id: number, cleanup: FeedCleanupMode = 'unprotected') =>
+    request<{ ok: boolean; cleanup?: FeedCleanupMode }>(`/api/feeds/${id}?cleanup=${encodeURIComponent(cleanup)}`, {
+      method: 'DELETE',
+    }),
+  restoreFeed: (id: number) => request<Feed>(`/api/feeds/${id}/restore`, { method: 'POST' }),
   refreshFeed: (id: number) => request<{ inserted: number; feed: Feed }>(`/api/feeds/${id}/refresh`, { method: 'POST' }),
   refreshAllFeeds: () => request<{ queued: number }>('/api/feeds/refresh-all', { method: 'POST' }),
 
   importOPML: (file: File) => {
     const fd = new FormData()
     fd.append('file', file)
-    return request<{ imported_feeds: number; skipped_feeds: number; created_folders: number }>('/api/opml/import', {
+    return request<{ imported_feeds: number; restored_feeds?: number; skipped_feeds: number; created_folders: number }>('/api/opml/import', {
       method: 'POST',
       body: fd,
     })
@@ -176,6 +202,7 @@ export const api = {
     target_id?: number
     only_unread?: boolean
     sort_asc?: boolean
+    omit_content?: boolean
     q?: string
     limit?: number
     offset?: number
@@ -185,6 +212,7 @@ export const api = {
     if (params.target_id) sp.set('target_id', String(params.target_id))
     if (params.only_unread) sp.set('only_unread', 'true')
     if (params.sort_asc) sp.set('sort_asc', 'true')
+    if (params.omit_content) sp.set('omit_content', 'true')
     if (params.q) sp.set('q', params.q)
     if (params.limit) sp.set('limit', String(params.limit))
     if (params.offset) sp.set('offset', String(params.offset))
@@ -199,6 +227,38 @@ export const api = {
     request<Entry>(`/api/entries/${id}/fulltext${force ? '?force=true' : ''}`, { method: 'POST' }),
   archiveMedia: (id: number) =>
     request<{ archived_count: number; entry: Entry }>(`/api/entries/${id}/archive-media`, { method: 'POST' }),
+
+  listUserAnnotations: (params?: { q?: string; limit?: number; offset?: number }) => {
+    const sp = new URLSearchParams()
+    if (params?.q) sp.set('q', params.q)
+    if (params?.limit) sp.set('limit', String(params.limit))
+    if (params?.offset) sp.set('offset', String(params.offset))
+    const qs = sp.toString()
+    return request<{ annotations: EntryAnnotationItem[]; total: number }>(`/api/annotations${qs ? `?${qs}` : ''}`)
+  },
+  listAnnotations: (entryId: number) =>
+    request<{ annotations: EntryAnnotation[] }>(`/api/entries/${entryId}/annotations`),
+  createAnnotation: (
+    entryId: number,
+    payload: {
+      view_mode: 'feed' | 'fulltext'
+      quote_text: string
+      prefix_context?: string
+      suffix_context?: string
+      color?: AnnotationColor
+      note?: string
+    },
+  ) =>
+    request<EntryAnnotation>(`/api/entries/${entryId}/annotations`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateAnnotation: (id: number, payload: { color?: AnnotationColor; note?: string }) =>
+    request<EntryAnnotation>(`/api/annotations/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteAnnotation: (id: number) => request<{ ok: boolean }>(`/api/annotations/${id}`, { method: 'DELETE' }),
 
   listTags: () => request<{ tags: Tag[] }>('/api/tags'),
   createTag: (name: string, color = '#0ea5e9') =>
@@ -220,8 +280,46 @@ export const api = {
   updateSettings: (settings: SettingsMap) =>
     request<{ settings: SettingsMap }>('/api/settings', { method: 'PUT', body: JSON.stringify({ settings }) }),
 
-  getMyStats: () => request<{ stats: StorageStats }>('/api/me/stats'),
-  listBackups: () => request<{ backups: BackupRecord[]; stats: StorageStats }>('/api/backups'),
+  getMyStats: () => request<{ stats: StorageStats; retention_policy?: RetentionPolicy }>('/api/me/stats'),
+  runMyPrune: () =>
+    request<{ pruned_entries: number; removed_assets: number; retention_policy?: RetentionPolicy }>('/api/me/prune', {
+      method: 'POST',
+    }),
+
+  getWebDAVConfig: () => request<{ config: WebDAVConfig }>('/api/webdav/config'),
+  updateWebDAVConfig: (payload: {
+    enabled?: boolean
+    url?: string
+    username?: string
+    password?: string
+    clear_password?: boolean
+    path?: string
+    mode?: 'profile' | 'full'
+    keep_count?: number
+  }) => request<{ config: WebDAVConfig }>('/api/webdav/config', { method: 'PUT', body: JSON.stringify(payload) }),
+  testWebDAV: (payload?: {
+    url?: string
+    username?: string
+    password?: string
+    clear_password?: boolean
+    path?: string
+  }) => request<{ ok: boolean }>('/api/webdav/test', { method: 'POST', body: JSON.stringify(payload ?? {}) }),
+  runWebDAVBackup: (mode?: 'profile' | 'full') =>
+    request<{ filename: string; mode: 'profile' | 'full'; size_bytes: number; uploaded_at: string; rotated: number }>(
+      '/api/webdav/backup',
+      { method: 'POST', body: JSON.stringify(mode ? { mode } : {}) },
+    ),
+  listWebDAVBackups: () => request<{ files: WebDAVBackupFile[] }>('/api/webdav/backups'),
+  restoreWebDAVBackup: (filename: string) =>
+    request<WebDAVRestoreSummary>('/api/webdav/restore', { method: 'POST', body: JSON.stringify({ filename }) }),
+
+  syncBootstrap: () => request<SyncBootstrapResponse>('/api/sync/bootstrap'),
+  syncChanges: (sinceSeq: number, limit = 100, includeContent = false) =>
+    request<SyncChangesResponse>(
+      `/api/sync/changes?since_seq=${encodeURIComponent(String(sinceSeq))}&limit=${encodeURIComponent(String(limit))}&include_content=${includeContent ? 'true' : 'false'}`,
+    ),
+  listBackups: () =>
+    request<{ backups: BackupRecord[]; stats: StorageStats; retention_policy?: RetentionPolicy }>('/api/backups'),
   createBackup: () => request<BackupRecord>('/api/backups', { method: 'POST' }),
   deleteBackup: (filename: string) =>
     request<{ ok: boolean }>(`/api/backups/${encodeURIComponent(filename)}`, { method: 'DELETE' }),

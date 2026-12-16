@@ -13,7 +13,7 @@
     height: 100%;
   }
   body {
-    @apply bg-stone-50 text-stone-900 dark:bg-zinc-950 dark:text-zinc-100 antialiased selection:bg-teal-200 dark:selection:bg-teal-900;
+    @apply bg-stone-50 text-stone-900 dark:bg-zinc-950 dark:text-zinc-100 antialiased;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   }
   * {
@@ -23,7 +23,7 @@
   html.dark * {
     scrollbar-color: rgba(161, 161, 170, 0.28) transparent;
   }
-  html.sepia:not(.dark) * {
+  html.fw-theme-light:not(.dark):not(.eink) * {
     scrollbar-color: rgba(120, 101, 80, 0.32) transparent;
   }
   ::-webkit-scrollbar {
@@ -46,11 +46,17 @@
   html.dark ::-webkit-scrollbar-thumb:hover {
     background-color: rgba(161, 161, 170, 0.42);
   }
-  html.sepia:not(.dark) ::-webkit-scrollbar-thumb {
+  html.fw-theme-light:not(.dark):not(.eink) ::-webkit-scrollbar-thumb {
     background-color: rgba(120, 101, 80, 0.28);
   }
-  html.sepia:not(.dark) ::-webkit-scrollbar-thumb:hover {
+  html.fw-theme-light:not(.dark):not(.eink) ::-webkit-scrollbar-thumb:hover {
     background-color: rgba(120, 101, 80, 0.48);
+  }
+  html.eink * {
+    scrollbar-color: #404040 transparent;
+  }
+  html.eink ::-webkit-scrollbar-thumb {
+    background-color: #525252;
   }
 }
 
@@ -177,38 +183,214 @@
   font-weight: 600;
 }
 
-/* Warm paper Sepia theme */
-html.sepia:not(.dark) body {
-  background-color: #f4ecd8;
-  color: #3c3024;
+/* Custom light theme presets (driven by --fw-* CSS variables from themes/presets.ts) */
+html.fw-theme-light:not(.dark):not(.eink) body {
+  background-color: var(--fw-bg);
+  color: var(--fw-text);
 }
-html.sepia:not(.dark) .bg-white,
-html.sepia:not(.dark) .bg-white\/95 {
-  background-color: #fbf5e6 !important;
+html.fw-theme-light:not(.dark):not(.eink) .bg-white:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-light:not(.dark):not(.eink) .bg-white\/95:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  background-color: var(--fw-surface) !important;
 }
-html.sepia:not(.dark) .bg-stone-50,
-html.sepia:not(.dark) .bg-stone-50\/50 {
-  background-color: #f4ecd8 !important;
+html.fw-theme-light:not(.dark):not(.eink) .bg-stone-50:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-light:not(.dark):not(.eink) .bg-stone-50\/50:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-light:not(.dark):not(.eink) .bg-stone-50\/70:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  background-color: var(--fw-bg) !important;
 }
-html.sepia:not(.dark) .bg-stone-100,
-html.sepia:not(.dark) .bg-stone-100\/70 {
-  background-color: #ece2ca !important;
+html.fw-theme-light:not(.dark):not(.eink) .bg-stone-100:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-light:not(.dark):not(.eink) .bg-stone-100\/70:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-light:not(.dark):not(.eink) .bg-stone-100\/80:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-light:not(.dark):not(.eink) .bg-stone-200\/70:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-light:not(.dark):not(.eink) .bg-stone-200\/80:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  background-color: var(--fw-surface-subtle) !important;
 }
-html.sepia:not(.dark) .border-stone-200,
-html.sepia:not(.dark) .border-stone-200\/80,
-html.sepia:not(.dark) .border-stone-300 {
-  border-color: #dfd2b5 !important;
+html.fw-theme-light:not(.dark):not(.eink) .hover\:bg-stone-50:hover:not([data-theme-swatch]),
+html.fw-theme-light:not(.dark):not(.eink) .hover\:bg-stone-100:hover:not([data-theme-swatch]),
+html.fw-theme-light:not(.dark):not(.eink) .hover\:bg-stone-200\/60:hover:not([data-theme-swatch]),
+html.fw-theme-light:not(.dark):not(.eink) .hover\:bg-stone-200\/70:hover:not([data-theme-swatch]) {
+  background-color: var(--fw-accent-soft) !important;
 }
-html.sepia:not(.dark) .text-stone-900 {
-  color: #3c3024 !important;
+html.fw-theme-light:not(.dark):not(.eink) .border-stone-100:not([data-theme-swatch]),
+html.fw-theme-light:not(.dark):not(.eink) .border-stone-200:not([data-theme-swatch]),
+html.fw-theme-light:not(.dark):not(.eink) .border-stone-200\/80:not([data-theme-swatch]),
+html.fw-theme-light:not(.dark):not(.eink) .border-stone-300:not([data-theme-swatch]) {
+  border-color: var(--fw-border) !important;
 }
-html.sepia:not(.dark) .text-stone-700,
-html.sepia:not(.dark) .text-stone-600 {
-  color: #5c4b37 !important;
+html.fw-theme-light:not(.dark):not(.eink) .text-stone-900:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-light:not(.dark):not(.eink) .text-stone-800:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  color: var(--fw-text) !important;
 }
-html.sepia:not(.dark) .feedweir-prose pre {
-  background: #efe5cd;
-  border-color: #dccdb0;
+html.fw-theme-light:not(.dark):not(.eink) .text-stone-700:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-light:not(.dark):not(.eink) .text-stone-600:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-light:not(.dark):not(.eink) .text-stone-500:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  color: var(--fw-muted) !important;
+}
+html.fw-theme-light:not(.dark):not(.eink) .feedweir-prose a {
+  color: var(--fw-accent);
+}
+html.fw-theme-light:not(.dark):not(.eink) .feedweir-prose blockquote {
+  border-left-color: var(--fw-accent);
+  background: var(--fw-accent-soft);
+}
+html.fw-theme-light:not(.dark):not(.eink) .feedweir-prose pre {
+  background: var(--fw-code-bg);
+  border-color: var(--fw-border);
+}
+
+/* Custom dark theme presets */
+html.fw-theme-dark.dark:not(.eink) body {
+  background-color: var(--fw-bg);
+  color: var(--fw-text);
+}
+html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-950:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-950\/95:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-950\/60:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  background-color: var(--fw-bg) !important;
+}
+html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-900:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-900\/70:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-900\/80:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-900\/95:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  background-color: var(--fw-surface) !important;
+}
+html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-800:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-800\/70:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-800\/80:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-700:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  background-color: var(--fw-surface-subtle) !important;
+}
+html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-900:hover:not([data-theme-swatch]),
+html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-900\/60:hover:not([data-theme-swatch]),
+html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-800:hover:not([data-theme-swatch]),
+html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-800\/70:hover:not([data-theme-swatch]),
+html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-700:hover:not([data-theme-swatch]),
+html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-700\/70:hover:not([data-theme-swatch]) {
+  background-color: var(--fw-accent-soft) !important;
+}
+html.fw-theme-dark.dark:not(.eink) .dark\:border-zinc-800:not([data-theme-swatch]),
+html.fw-theme-dark.dark:not(.eink) .dark\:border-zinc-700:not([data-theme-swatch]) {
+  border-color: var(--fw-border) !important;
+}
+html.fw-theme-dark.dark:not(.eink) .dark\:text-zinc-50:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-dark.dark:not(.eink) .dark\:text-zinc-100:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-dark.dark:not(.eink) .dark\:text-zinc-200:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  color: var(--fw-text) !important;
+}
+html.fw-theme-dark.dark:not(.eink) .dark\:text-zinc-300:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.fw-theme-dark.dark:not(.eink) .dark\:text-zinc-400:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  color: var(--fw-muted) !important;
+}
+html.fw-theme-dark.dark:not(.eink) .feedweir-prose a {
+  color: var(--fw-accent);
+}
+html.fw-theme-dark.dark:not(.eink) .feedweir-prose blockquote {
+  border-left-color: var(--fw-accent);
+  background: var(--fw-accent-soft);
+}
+html.fw-theme-dark.dark:not(.eink) .feedweir-prose pre {
+  background: var(--fw-code-bg);
+  border-color: var(--fw-border);
+}
+
+/* E-Ink high-contrast monochrome mode */
+html.eink *,
+html.eink *::before,
+html.eink *::after {
+  transition: none !important;
+  animation: none !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+html.eink body {
+  background-color: #ffffff !important;
+  color: #000000 !important;
+}
+html.eink .bg-white:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .bg-white\/95:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .bg-stone-50:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .bg-stone-50\/50:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .bg-stone-50\/70:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .bg-stone-100:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .bg-stone-100\/70:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .bg-stone-100\/80:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .bg-stone-200\/70:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .bg-stone-200\/80:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  background-color: #ffffff !important;
+}
+html.eink .border-stone-200:not([data-theme-swatch]),
+html.eink .border-stone-200\/80:not([data-theme-swatch]),
+html.eink .border-stone-300:not([data-theme-swatch]),
+html.eink .border-stone-100:not([data-theme-swatch]) {
+  border-color: #404040 !important;
+}
+html.eink .text-stone-900:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .text-stone-800:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .text-stone-700:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .text-stone-600:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  color: #000000 !important;
+}
+html.eink .text-stone-500:not([data-theme-swatch]):not([data-theme-swatch] *),
+html.eink .text-stone-400:not([data-theme-swatch]):not([data-theme-swatch] *) {
+  color: #262626 !important;
+}
+html.eink .feedweir-prose a {
+  color: #000000 !important;
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+}
+html.eink .feedweir-prose blockquote {
+  border-left: 3px solid #000000 !important;
+  background: #ffffff !important;
+  border-radius: 0 !important;
+}
+html.eink .feedweir-prose pre {
+  background: #ffffff !important;
+  border: 1px solid #404040 !important;
+  color: #000000 !important;
+}
+html.eink .feedweir-prose code {
+  background: #f3f3f3 !important;
+  color: #000000 !important;
+}
+html.eink .feedweir-prose pre code {
+  background: transparent !important;
+  color: #000000 !important;
+}
+html.eink [class^="hljs-"],
+html.eink [class*=" hljs-"] {
+  color: #000000 !important;
+}
+html.eink .hljs-comment,
+html.eink .hljs-quote {
+  color: #404040 !important;
+}
+
+/* Reading progress bar contrast across default, custom presets, and E-Ink */
+.fw-progress-track {
+  background-color: #f5f5f4;
+}
+.dark .fw-progress-track {
+  background-color: #18181b;
+}
+.fw-progress-fill {
+  background-color: #a8a29e;
+}
+.dark .fw-progress-fill {
+  background-color: #52525b;
+}
+html.fw-theme-light:not(.dark):not(.eink) .fw-progress-track,
+html.fw-theme-dark.dark:not(.eink) .fw-progress-track {
+  background-color: var(--fw-surface-subtle);
+}
+html.fw-theme-light:not(.dark):not(.eink) .fw-progress-fill,
+html.fw-theme-dark.dark:not(.eink) .fw-progress-fill {
+  background-color: var(--fw-muted);
+}
+html.eink .fw-progress-track {
+  background-color: #e5e5e5 !important;
+}
+html.eink .fw-progress-fill {
+  background-color: #000000 !important;
 }
 
 /* highlight.js light & sepia tokens */
@@ -242,4 +424,70 @@ html.sepia:not(.dark) .feedweir-prose pre {
   border-color: #3f3f46;
   background-color: #18181b;
   color: #a1a1aa;
+}
+
+.feedweir-entry-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+
+/* Text highlight annotations across Light, Dark, Custom Presets & E-Ink */
+mark.fw-hl {
+  color: inherit;
+  border-radius: 0.25rem;
+  padding: 0.05em 0.15em;
+  cursor: pointer;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+mark.fw-hl-yellow {
+  background-color: rgba(250, 204, 21, 0.34);
+  border-bottom: 2px solid rgba(202, 138, 4, 0.7);
+}
+mark.fw-hl-green {
+  background-color: rgba(52, 211, 153, 0.28);
+  border-bottom: 2px solid rgba(5, 150, 105, 0.7);
+}
+mark.fw-hl-blue {
+  background-color: rgba(56, 189, 248, 0.26);
+  border-bottom: 2px solid rgba(2, 132, 199, 0.7);
+}
+mark.fw-hl-pink {
+  background-color: rgba(251, 113, 133, 0.26);
+  border-bottom: 2px solid rgba(225, 29, 72, 0.7);
+}
+.dark mark.fw-hl-yellow {
+  background-color: rgba(234, 179, 8, 0.28);
+  border-bottom-color: rgba(250, 204, 21, 0.8);
+}
+.dark mark.fw-hl-green {
+  background-color: rgba(16, 185, 129, 0.26);
+  border-bottom-color: rgba(52, 211, 153, 0.8);
+}
+.dark mark.fw-hl-blue {
+  background-color: rgba(14, 165, 233, 0.26);
+  border-bottom-color: rgba(56, 189, 248, 0.8);
+}
+.dark mark.fw-hl-pink {
+  background-color: rgba(244, 63, 94, 0.26);
+  border-bottom-color: rgba(251, 113, 133, 0.8);
+}
+html.eink mark.fw-hl {
+  background-color: #ececec !important;
+  color: #000000 !important;
+  border-bottom: 2px solid #000000 !important;
+  border-radius: 0 !important;
+}
+html.eink mark.fw-hl-green {
+  border-bottom-style: dashed !important;
+}
+html.eink mark.fw-hl-blue {
+  border-bottom-style: dotted !important;
+}
+html.eink mark.fw-hl-pink {
+  border-bottom-style: double !important;
+}
+mark.fw-hl-pulse {
+  outline: 2px solid #0d9488;
+  outline-offset: 2px;
 }

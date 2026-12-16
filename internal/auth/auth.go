@@ -430,7 +430,7 @@ func (s *Service) ChangePassword(ctx context.Context, userID int64, currentPassw
 func (s *Service) ListUsers(ctx context.Context) ([]UserSummary, error) {
 	rows, err := s.store.DB.QueryContext(ctx, `
 		SELECT u.id, u.username, u.role, u.disabled, u.created_at,
-		       (SELECT COUNT(*) FROM feeds f WHERE f.user_id = u.id) AS feed_count,
+		       (SELECT COUNT(*) FROM feeds f WHERE f.user_id = u.id AND f.unsubscribed_at IS NULL) AS feed_count,
 		       (SELECT COUNT(*) FROM entries e WHERE e.user_id = u.id) AS entry_count
 		FROM users u
 		ORDER BY u.id ASC

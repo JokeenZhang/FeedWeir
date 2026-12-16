@@ -4,41 +4,130 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 )
 
-// AssetRefRegexp matches local archived asset paths in entry HTML/thumbnails.
-var AssetRefRegexp = regexp.MustCompile(`/api/media/asset/([0-9a-f]{2}/[0-9a-f]{64}\.[a-z0-9]{1,8})`)
+const assetRelPattern = `(?:[0-9a-f]{2}|feed-[0-9]+(?:_[\p{L}\p{N}_-]{1,80})?)/[0-9a-f]{64}\.[a-z0-9]{1,8}`
 
-var validAssetRelRegexp = regexp.MustCompile(`^[0-9a-f]{2}/[0-9a-f]{64}\.[a-z0-9]{1,8}$`)
+// AssetRefRegexp matches local archived asset paths in entry HTML/thumbnails.
+var AssetRefRegexp = regexp.MustCompile(`/api/media/asset/(` + assetRelPattern + `)`)
+
+var (
+	validAssetRelRegexp     = regexp.MustCompile(`^` + assetRelPattern + `$`)
+	legacyHexAssetRelRegexp = regexp.MustCompile(`^[0-9a-f]{2}/([0-9a-f]{64}\.[a-z0-9]{1,8})$`)
+)
+
+// IsValidAssetRelPath reports whether rel matches a supported asset relative path layout.
+func IsValidAssetRelPath(rel string) bool {
+	return validAssetRelRegexp.MatchString(rel)
+}
+
+// BuildFeedAssetDir formats a readable, path-safe per-feed asset subdirectory name.
+func BuildFeedAssetDir(feedID int64, feedTitle string) string {
+	var b strings.Builder
+	lastUnderscore := false
+	runeCount := 0
+	for _, r := range strings.TrimSpace(feedTitle) {
+		if runeCount >= 40 {
+			break
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' {
+			b.WriteRune(r)
+			lastUnderscore = false
+			runeCount++
+		} else if !lastUnderscore && b.Len() > 0 {
+			b.WriteByte('_')
+			lastUnderscore = true
+			runeCount++
+		}
+	}
+	slug := strings.Trim(b.String(), "_-")
+	if feedID <= 0 && slug == "" {
+		slug = "unassigned"
+	}
+	if slug == "" {
+		return fmt.Sprintf("feed-%d", feedID)
+	}
+	return fmt.Sprintf("feed-%d_%s", feedID, slug)
+}
+
+// ResolveFeedAssetDir returns an existing feed-<id>* directory under assetsDir when present, or builds a new readable name.
+func ResolveFeedAssetDir(assetsDir string, feedID int64, feedTitle string) string {
+	if assetsDir != "" && feedID > 0 {
+		prefixExact := fmt.Sprintf("feed-%d", feedID)
+		prefixWithSlug := prefixExact + "_"
+		if entries, err := os.ReadDir(assetsDir); err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() {
+					continue
+				}
+				name := ent.Name()
+				if name == prefixExact || strings.HasPrefix(name, prefixWithSlug) {
+					if validDirSegment(name) {
+						return name
+					}
+				}
+			}
+		}
+	}
+	return BuildFeedAssetDir(feedID, feedTitle)
+}
+
+func validDirSegment(seg string) bool {
+	if seg == "" {
+		return false
+	}
+	return validAssetRelRegexp.MatchString(seg + "/" + strings.Repeat("0", 64) + ".png")
+}
 
 // ExtractAssetRelPaths extracts deduplicated relative asset paths referenced in texts.
 func ExtractAssetRelPaths(texts ...string) []string {
-	seen := make(map[string]struct{})
-	var out []string
+	var c AssetPathCollector
+	c.Add(texts...)
+	return c.Paths()
+}
+
+// AssetPathCollector incrementally deduplicates asset relative paths without retaining full HTML strings.
+type AssetPathCollector struct {
+	seen  map[string]struct{}
+	paths []string
+}
+
+// Add extracts asset paths from texts and records unseen relative paths.
+func (c *AssetPathCollector) Add(texts ...string) {
 	for _, txt := range texts {
 		if !strings.Contains(txt, "/api/media/asset/") {
 			continue
 		}
 		for _, m := range AssetRefRegexp.FindAllStringSubmatch(txt, -1) {
-			rel := m[1]
-			if _, ok := seen[rel]; !ok {
-				seen[rel] = struct{}{}
-				out = append(out, rel)
+			rel := strings.Clone(m[1])
+			if c.seen == nil {
+				c.seen = make(map[string]struct{})
+			}
+			if _, ok := c.seen[rel]; !ok {
+				c.seen[rel] = struct{}{}
+				c.paths = append(c.paths, rel)
 			}
 		}
 	}
-	return out
+}
+
+// Paths returns the collected deduplicated relative asset paths.
+func (c *AssetPathCollector) Paths() []string {
+	return c.paths
 }
 
 // CleanupUnreferencedAssets removes candidate relative asset files that are no longer referenced by any entry.
 func (s *Store) CleanupUnreferencedAssets(ctx context.Context, candidateRelPaths []string) int {
-	if len(candidateRelPaths) == 0 || s.AssetsDir == "" {
+	if s == nil || s.DB == nil || len(candidateRelPaths) == 0 || s.AssetsDir == "" {
 		return 0
 	}
 	absRoot, err := filepath.Abs(s.AssetsDir)
@@ -47,7 +136,7 @@ func (s *Store) CleanupUnreferencedAssets(ctx context.Context, candidateRelPaths
 	}
 
 	seen := make(map[string]struct{}, len(candidateRelPaths))
-	removed := 0
+	candidates := make([]string, 0, len(candidateRelPaths))
 	for _, rel := range candidateRelPaths {
 		relSlash := filepath.ToSlash(strings.TrimSpace(rel))
 		if !validAssetRelRegexp.MatchString(relSlash) {
@@ -57,36 +146,104 @@ func (s *Store) CleanupUnreferencedAssets(ctx context.Context, candidateRelPaths
 			continue
 		}
 		seen[relSlash] = struct{}{}
+		candidates = append(candidates, relSlash)
+	}
+	if len(candidates) == 0 {
+		return 0
+	}
 
+	var referenced map[string]struct{}
+	batchScan := len(candidates) >= 8
+	if batchScan {
+		referenced, err = s.loadReferencedAssetSet(ctx)
+		if err != nil {
+			return 0
+		}
+	}
+
+	removed := 0
+	for _, relSlash := range candidates {
 		assetURL := "/api/media/asset/" + relSlash
-		likePattern := "%" + escapeLike(assetURL) + "%"
-		var dummy int
-		err := s.DB.QueryRowContext(ctx, `
-			SELECT 1 FROM entries
-			WHERE content_html LIKE ? ESCAPE '\'
-			   OR fulltext_html LIKE ? ESCAPE '\'
-			   OR thumbnail_url = ?
-			LIMIT 1
-		`, likePattern, likePattern, assetURL).Scan(&dummy)
-		if !errors.Is(err, sql.ErrNoRows) {
-			continue
+		if batchScan {
+			if _, inUse := referenced[relSlash]; inUse {
+				continue
+			}
+		} else {
+			likePattern := "%" + escapeLike(assetURL) + "%"
+			var dummy int
+			err := s.DB.QueryRowContext(ctx, `
+				SELECT 1 FROM entries
+				WHERE content_html LIKE ? ESCAPE '\'
+				   OR fulltext_html LIKE ? ESCAPE '\'
+				   OR thumbnail_url = ?
+				LIMIT 1
+			`, likePattern, likePattern, assetURL).Scan(&dummy)
+			if !errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
 		}
 
-		target := filepath.Join(absRoot, filepath.FromSlash(relSlash))
-		checkRel, relErr := filepath.Rel(absRoot, target)
-		if relErr != nil || strings.HasPrefix(checkRel, "..") {
-			continue
-		}
-		if rmErr := os.Remove(target); rmErr == nil {
+		if target, ok := removeAssetFileIfInside(absRoot, relSlash); ok {
 			removed++
+			s.DeleteAssetURLCacheByPath(ctx, assetURL)
+			removeEmptyAssetSubdir(absRoot, filepath.Dir(target))
 		}
 	}
 	return removed
 }
 
+func removeAssetFileIfInside(absRoot, relSlash string) (string, bool) {
+	target := filepath.Join(absRoot, filepath.FromSlash(relSlash))
+	checkRel, relErr := filepath.Rel(absRoot, target)
+	if relErr != nil || checkRel == "." || strings.HasPrefix(checkRel, "..") {
+		return "", false
+	}
+	if rmErr := os.Remove(target); rmErr != nil {
+		return "", false
+	}
+	return target, true
+}
+
+func (s *Store) loadReferencedAssetSet(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT content_html, fulltext_html, thumbnail_url
+		FROM entries
+		WHERE content_html LIKE '%/api/media/asset/%'
+		   OR fulltext_html LIKE '%/api/media/asset/%'
+		   OR thumbnail_url LIKE '/api/media/asset/%'
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var collector AssetPathCollector
+	for rows.Next() {
+		var cHTML, fHTML, thumb string
+		if scanErr := rows.Scan(&cHTML, &fHTML, &thumb); scanErr != nil {
+			return nil, scanErr
+		}
+		collector.Add(cHTML, fHTML, thumb)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if collector.seen == nil {
+		return map[string]struct{}{}, nil
+	}
+	return collector.seen, nil
+}
+
+func removeEmptyAssetSubdir(absRoot, dirPath string) {
+	if dirPath == "" || dirPath == absRoot {
+		return
+	}
+	_ = os.Remove(dirPath)
+}
+
 // SweepOrphanAssets scans AssetsDir and deletes unreferenced asset files older than minAge.
 func (s *Store) SweepOrphanAssets(ctx context.Context, minAge time.Duration) (int, int64, error) {
-	if s.AssetsDir == "" {
+	if s == nil || s.DB == nil || s.AssetsDir == "" {
 		return 0, 0, nil
 	}
 	absRoot, err := filepath.Abs(s.AssetsDir)
@@ -97,29 +254,8 @@ func (s *Store) SweepOrphanAssets(ctx context.Context, minAge time.Duration) (in
 		return 0, 0, nil
 	}
 
-	rows, err := s.DB.QueryContext(ctx, `
-		SELECT content_html, fulltext_html, thumbnail_url
-		FROM entries
-		WHERE content_html LIKE '%/api/media/asset/%'
-		   OR fulltext_html LIKE '%/api/media/asset/%'
-		   OR thumbnail_url LIKE '/api/media/asset/%'
-	`)
+	referenced, err := s.loadReferencedAssetSet(ctx)
 	if err != nil {
-		return 0, 0, err
-	}
-	referenced := make(map[string]struct{})
-	for rows.Next() {
-		var cHTML, fHTML, thumb string
-		if scanErr := rows.Scan(&cHTML, &fHTML, &thumb); scanErr != nil {
-			rows.Close()
-			return 0, 0, scanErr
-		}
-		for _, rel := range ExtractAssetRelPaths(cHTML, fHTML, thumb) {
-			referenced[rel] = struct{}{}
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return 0, 0, err
 	}
 
@@ -154,8 +290,355 @@ func (s *Store) SweepOrphanAssets(ctx context.Context, minAge time.Duration) (in
 		if rmErr := os.Remove(path); rmErr == nil {
 			removedCount++
 			reclaimedBytes += info.Size()
+			s.DeleteAssetURLCacheByPath(ctx, "/api/media/asset/"+relSlash)
+			removeEmptyAssetSubdir(absRoot, filepath.Dir(path))
 		}
 		return nil
 	})
 	return removedCount, reclaimedBytes, walkErr
+}
+
+// MigrateLegacyAssetsToFeedDirs migrates legacy 2-hex asset buckets into readable feed-<id>_<title> directories once.
+func (s *Store) MigrateLegacyAssetsToFeedDirs(ctx context.Context) (int, error) {
+	if s == nil || s.DB == nil || s.AssetsDir == "" {
+		return 0, nil
+	}
+	if s.GetSetting(ctx, "assets_layout_version") == "feed_v1" {
+		return 0, nil
+	}
+	absRoot, err := filepath.Abs(s.AssetsDir)
+	if err != nil {
+		return 0, err
+	}
+
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT e.id, COALESCE(e.feed_id, 0), COALESCE(f.title, NULLIF(e.feed_title_snapshot, ''), 'unassigned'),
+		       e.content_html, e.fulltext_html, e.thumbnail_url
+		FROM entries e
+		LEFT JOIN feeds f ON f.id = e.feed_id
+		WHERE e.content_html LIKE '%/api/media/asset/%'
+		   OR e.fulltext_html LIKE '%/api/media/asset/%'
+		   OR e.thumbnail_url LIKE '/api/media/asset/%'
+	`)
+	if err != nil {
+		return 0, err
+	}
+	type candidate struct {
+		id        int64
+		feedID    int64
+		feedTitle string
+		content   string
+		fulltext  string
+		thumbnail string
+	}
+	var list []candidate
+	for rows.Next() {
+		var c candidate
+		if scanErr := rows.Scan(&c.id, &c.feedID, &c.feedTitle, &c.content, &c.fulltext, &c.thumbnail); scanErr != nil {
+			rows.Close()
+			return 0, scanErr
+		}
+		list = append(list, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	type feedDirKey struct {
+		id    int64
+		title string
+	}
+	feedDirCache := make(map[feedDirKey]string)
+	oldRelCollector := make(map[string]struct{})
+	type entryRewrite struct {
+		id        int64
+		content   string
+		fulltext  string
+		thumbnail string
+	}
+	var rewrites []entryRewrite
+	migratedFiles := 0
+	migrationHadError := false
+	var firstMigrationErr error
+	recordMigrationErr := func(err error) {
+		migrationHadError = true
+		if firstMigrationErr == nil {
+			firstMigrationErr = err
+		}
+	}
+
+	for _, c := range list {
+		rels := ExtractAssetRelPaths(c.content, c.fulltext, c.thumbnail)
+		var replPairs []string
+		for _, oldRel := range rels {
+			m := legacyHexAssetRelRegexp.FindStringSubmatch(oldRel)
+			if len(m) != 2 {
+				continue
+			}
+			filename := m[1]
+			dk := feedDirKey{id: c.feedID, title: c.feedTitle}
+			feedDir, ok := feedDirCache[dk]
+			if !ok {
+				feedDir = ResolveFeedAssetDir(absRoot, c.feedID, c.feedTitle)
+				feedDirCache[dk] = feedDir
+			}
+			srcPath := filepath.Join(absRoot, filepath.FromSlash(oldRel))
+			dstDir := filepath.Join(absRoot, feedDir)
+			dstPath := filepath.Join(dstDir, filename)
+
+			if _, dstErr := os.Stat(dstPath); dstErr != nil {
+				if !errors.Is(dstErr, os.ErrNotExist) {
+					recordMigrationErr(dstErr)
+					continue
+				}
+				if _, srcErr := os.Stat(srcPath); srcErr != nil {
+					if !errors.Is(srcErr, os.ErrNotExist) {
+						recordMigrationErr(srcErr)
+					}
+					continue
+				}
+				if mkErr := os.MkdirAll(dstDir, 0o755); mkErr != nil {
+					recordMigrationErr(mkErr)
+					continue
+				}
+				if copyErr := copyOrLinkFile(srcPath, dstPath); copyErr != nil {
+					recordMigrationErr(copyErr)
+					continue
+				}
+				migratedFiles++
+			}
+			newRel := feedDir + "/" + filename
+			replPairs = append(replPairs, "/api/media/asset/"+oldRel, "/api/media/asset/"+newRel)
+			oldRelCollector[oldRel] = struct{}{}
+		}
+		if len(replPairs) == 0 {
+			continue
+		}
+		replacer := strings.NewReplacer(replPairs...)
+		newContent := replacer.Replace(c.content)
+		newFulltext := replacer.Replace(c.fulltext)
+		newThumb := replacer.Replace(c.thumbnail)
+		if newContent != c.content || newFulltext != c.fulltext || newThumb != c.thumbnail {
+			rewrites = append(rewrites, entryRewrite{
+				id:        c.id,
+				content:   newContent,
+				fulltext:  newFulltext,
+				thumbnail: newThumb,
+			})
+		}
+	}
+
+	if len(rewrites) > 0 {
+		tx, err := s.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return migratedFiles, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		stmt, err := tx.PrepareContext(ctx, `UPDATE entries SET content_html = ?, fulltext_html = ?, thumbnail_url = ? WHERE id = ?`)
+		if err != nil {
+			return migratedFiles, err
+		}
+		touchedIDs := make([]int64, 0, len(rewrites))
+		for _, rw := range rewrites {
+			if _, err := stmt.ExecContext(ctx, rw.content, rw.fulltext, rw.thumbnail, rw.id); err != nil {
+				stmt.Close()
+				return migratedFiles, err
+			}
+			touchedIDs = append(touchedIDs, rw.id)
+		}
+		stmt.Close()
+		if _, err := TouchEntriesSyncSeqTx(ctx, tx, touchedIDs); err != nil {
+			return migratedFiles, err
+		}
+		if err := tx.Commit(); err != nil {
+			return migratedFiles, err
+		}
+	}
+
+	_, _ = s.DB.ExecContext(ctx, `DELETE FROM asset_url_cache WHERE asset_path NOT LIKE '/api/media/asset/feed-%'`)
+
+	// Gather all candidate legacy hex assets (both migrated and orphan files) and check references in one pass
+	legacyCandidates := make(map[string]struct{}, len(oldRelCollector))
+	for rel := range oldRelCollector {
+		if validAssetRelRegexp.MatchString(rel) {
+			legacyCandidates[rel] = struct{}{}
+		}
+	}
+	var hexSubDirs []string
+	topEntries, rErr := os.ReadDir(absRoot)
+	if rErr != nil {
+		if !errors.Is(rErr, os.ErrNotExist) {
+			recordMigrationErr(rErr)
+		}
+	} else {
+		for _, ent := range topEntries {
+			if !ent.IsDir() || !isHexPairDir(ent.Name()) {
+				continue
+			}
+			hexSub := filepath.Join(absRoot, ent.Name())
+			hexSubDirs = append(hexSubDirs, hexSub)
+			files, fErr := os.ReadDir(hexSub)
+			if fErr != nil {
+				recordMigrationErr(fErr)
+				continue
+			}
+			for _, f := range files {
+				if f.IsDir() {
+					continue
+				}
+				rel := ent.Name() + "/" + f.Name()
+				if legacyHexAssetRelRegexp.MatchString(rel) {
+					legacyCandidates[rel] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(legacyCandidates) > 0 {
+		referenced, refErr := s.loadReferencedAssetSet(ctx)
+		if refErr != nil {
+			recordMigrationErr(refErr)
+		} else {
+			for rel := range legacyCandidates {
+				if _, inUse := referenced[rel]; inUse {
+					continue
+				}
+				removeAssetFileIfInside(absRoot, rel)
+			}
+			for _, hexSub := range hexSubDirs {
+				_ = os.Remove(hexSub)
+			}
+		}
+	} else {
+		for _, hexSub := range hexSubDirs {
+			_ = os.Remove(hexSub)
+		}
+	}
+
+	if migrationHadError {
+		return migratedFiles, firstMigrationErr
+	}
+
+	_, err = s.DB.ExecContext(ctx, `
+		INSERT INTO settings(key, value, updated_at) VALUES ('assets_layout_version', 'feed_v1', CURRENT_TIMESTAMP)
+		ON CONFLICT(key) DO UPDATE SET value = 'feed_v1', updated_at = CURRENT_TIMESTAMP
+	`)
+	return migratedFiles, err
+}
+
+func isHexPairDir(name string) bool {
+	if len(name) != 2 {
+		return false
+	}
+	for i := 0; i < 2; i++ {
+		c := name[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func copyOrLinkFile(src, dst string) error {
+	if err := os.Link(src, dst); err == nil {
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".mig-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// AssetURLCacheEntry represents a cached remote image URL to local asset mapping.
+type AssetURLCacheEntry struct {
+	SourceURL    string
+	AssetPath    string
+	ETag         string
+	LastModified string
+	VerifiedAt   time.Time
+}
+
+// GetAssetURLCache returns the cached mapping for sourceURL, or nil if absent.
+func (s *Store) GetAssetURLCache(ctx context.Context, sourceURL string) (*AssetURLCacheEntry, error) {
+	if s == nil || s.DB == nil {
+		return nil, sql.ErrNoRows
+	}
+	var e AssetURLCacheEntry
+	err := s.DB.QueryRowContext(ctx, `
+		SELECT source_url, asset_path, etag, last_modified, verified_at
+		FROM asset_url_cache WHERE source_url = ?
+	`, sourceURL).Scan(&e.SourceURL, &e.AssetPath, &e.ETag, &e.LastModified, &e.VerifiedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
+// UpsertAssetURLCache inserts or refreshes the source_url -> asset_path cache entry.
+func (s *Store) UpsertAssetURLCache(ctx context.Context, entry AssetURLCacheEntry) error {
+	if s == nil || s.DB == nil {
+		return nil
+	}
+	verified := entry.VerifiedAt.UTC()
+	if verified.IsZero() {
+		verified = time.Now().UTC()
+	}
+	_, err := s.DB.ExecContext(ctx, `
+		INSERT INTO asset_url_cache(source_url, asset_path, etag, last_modified, verified_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(source_url) DO UPDATE SET
+			etag = CASE
+				WHEN excluded.asset_path != asset_url_cache.asset_path THEN excluded.etag
+				WHEN excluded.etag != '' THEN excluded.etag
+				ELSE asset_url_cache.etag
+			END,
+			last_modified = CASE
+				WHEN excluded.asset_path != asset_url_cache.asset_path THEN excluded.last_modified
+				WHEN excluded.last_modified != '' THEN excluded.last_modified
+				ELSE asset_url_cache.last_modified
+			END,
+			asset_path = excluded.asset_path,
+			verified_at = excluded.verified_at
+	`, entry.SourceURL, entry.AssetPath, entry.ETag, entry.LastModified, verified)
+	return err
+}
+
+// DeleteAssetURLCacheByURL removes a cache record for a specific remote image URL.
+func (s *Store) DeleteAssetURLCacheByURL(ctx context.Context, sourceURL string) {
+	if s == nil || s.DB == nil || sourceURL == "" {
+		return
+	}
+	_, _ = s.DB.ExecContext(ctx, `DELETE FROM asset_url_cache WHERE source_url = ?`, sourceURL)
+}
+
+// DeleteAssetURLCacheByPath removes all cache records referencing a deleted local asset path.
+func (s *Store) DeleteAssetURLCacheByPath(ctx context.Context, assetPath string) {
+	if s == nil || s.DB == nil || assetPath == "" {
+		return
+	}
+	_, _ = s.DB.ExecContext(ctx, `DELETE FROM asset_url_cache WHERE asset_path = ?`, assetPath)
 }
