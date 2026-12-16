@@ -71,6 +71,26 @@ func parseCORSOrigins(raw string) []string {
 	return out
 }
 
+func resolveProxyURLFromEnv() string {
+	for _, key := range []string{
+		"FEEDWEIR_PROXY_URL",
+		"HTTPS_PROXY",
+		"https_proxy",
+		"HTTP_PROXY",
+		"http_proxy",
+		"ALL_PROXY",
+		"all_proxy",
+	} {
+		if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+			if !strings.Contains(val, "://") {
+				return "http://" + val
+			}
+			return val
+		}
+	}
+	return ""
+}
+
 // Load reads environment variables and ensures required data directories exist.
 func Load() (*Config, error) {
 	addr := strings.TrimSpace(os.Getenv("FEEDWEIR_ADDR"))
@@ -106,7 +126,7 @@ func Load() (*Config, error) {
 		SQLiteCacheMB:     parseIntEnvClamped("FEEDWEIR_SQLITE_CACHE_MB", 32, 2, 2048),
 		SQLiteMmapMB:      parseIntEnvClamped("FEEDWEIR_SQLITE_MMAP_MB", 0, 0, 4096),
 		ThumbCacheMB:      parseIntEnvClamped("FEEDWEIR_THUMB_CACHE_MB", 8, 0, 64),
-		ProxyURL:          strings.TrimSpace(os.Getenv("FEEDWEIR_PROXY_URL")),
+		ProxyURL:          resolveProxyURLFromEnv(),
 		RendererURL:       strings.TrimSpace(os.Getenv("FEEDWEIR_RENDERER_URL")),
 		RendererToken:     strings.TrimSpace(os.Getenv("FEEDWEIR_RENDERER_TOKEN")),
 		CORSOrigins:       parseCORSOrigins(os.Getenv("FEEDWEIR_CORS_ORIGINS")),

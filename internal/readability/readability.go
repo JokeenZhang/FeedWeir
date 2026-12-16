@@ -282,7 +282,13 @@ func FetchAndExtract(ctx context.Context, rawURL string, proxyURL string, allowP
 
 // FetchAndExtractWithOptions fetches a web page with custom headers/same-host cookies and extracts main content.
 func FetchAndExtractWithOptions(ctx context.Context, rawURL string, opts FetchOptions) (*Result, error) {
-	parsedURL, err := httputil.ValidateURL(rawURL, opts.AllowPrivate)
+	var parsedURL *url.URL
+	var err error
+	if strings.TrimSpace(opts.ProxyURL) != "" {
+		parsedURL, err = httputil.ValidateURLForProxy(rawURL, opts.AllowPrivate)
+	} else {
+		parsedURL, err = httputil.ValidateURL(rawURL, opts.AllowPrivate)
+	}
 	if err != nil {
 		return nil, err
 	}

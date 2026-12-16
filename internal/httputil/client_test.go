@@ -1,10 +1,14 @@
 package httputil
 
 import (
+	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidateURLAndRedirectBlocksPrivateIPs(t *testing.T) {
@@ -66,5 +70,138 @@ func TestIsBlockedResolvedIPAllowsFakeIPOnly(t *testing.T) {
 		if !isBlockedResolvedIP(net.ParseIP(blocked)) {
 			t.Fatalf("expected %s to remain blocked even when DNS-resolved", blocked)
 		}
+	}
+}
+
+func TestValidateURLForProxy(t *testing.T) {
+	origLookup := lookupIPFunc
+	t.Cleanup(func() { lookupIPFunc = origLookup })
+
+	lookupIPFunc = func(host string) ([]net.IP, error) {
+		switch host {
+		case "blocked-dns.example.com":
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		case "resolves-loopback.example.com":
+			return []net.IP{net.ParseIP("127.0.0.1")}, nil
+		case "resolves-ula.example.com":
+			return []net.IP{net.ParseIP("fc00::1")}, nil
+		default:
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
+		}
+	}
+
+	for _, bad := range []string{
+		"http://localhost/feed.xml",
+		"http://sub.localhost/feed.xml",
+		"http://nas.local/feed.xml",
+		"http://host.docker.internal/feed.xml",
+		"http://test.home.arpa/feed.xml",
+		"http://rsshub/feed.xml",
+		"http://127.0.0.1/feed.xml",
+		"http://127.0.0.1./feed.xml",
+		"http://192.168.1.1/feed.xml",
+		"http://169.254.169.254/latest/meta-data",
+		"http://169.254.169.254./latest/meta-data",
+		"http://localhost./feed.xml",
+		"http://0177.0.0.1/feed.xml",
+		"http://127.1/feed.xml",
+		"http://0x7f.0.0.1/feed.xml",
+		"http://[::1]/feed.xml",
+		"http://[fe80::1%25en0]/feed.xml",
+		"http://198.18.1.177/feed.xml",
+		"https://resolves-loopback.example.com/feed.xml",
+		"https://resolves-ula.example.com/feed.xml",
+		"ftp://example.com/feed.xml",
+	} {
+		if _, err := ValidateURLForProxy(bad, false); err == nil {
+			t.Fatalf("expected ValidateURLForProxy to reject %s", bad)
+		}
+	}
+
+	if _, err := ValidateURLForProxy("https://blocked-dns.example.com/feed.xml", false); err != nil {
+		t.Fatalf("expected unresolvable public FQDN to be allowed for proxy, got %v", err)
+	}
+	if _, err := ValidateURLForProxy("https://93.184.216.34/feed.xml", false); err != nil {
+		t.Fatalf("expected public IP literal to be allowed for proxy, got %v", err)
+	}
+	for _, badDirect := range []string{"http://127.0.0.1./a", "http://localhost./a"} {
+		if _, err := ValidateURL(badDirect, false); !errors.Is(err, ErrBlockedHost) {
+			t.Fatalf("expected ValidateURL to reject %s with ErrBlockedHost, got %v", badDirect, err)
+		}
+	}
+}
+
+func TestProxyCheckRedirectAndSOCKS5FailClosed(t *testing.T) {
+	origLookup := lookupIPFunc
+	t.Cleanup(func() { lookupIPFunc = origLookup })
+	lookupIPFunc = func(host string) ([]net.IP, error) {
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+
+	proxyClient, err := NewClient(ClientOptions{
+		ProxyURL:       "http://127.0.0.1:7890",
+		AllowPrivateIP: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viaReq, _ := http.NewRequest(http.MethodGet, "https://example.com/start", nil)
+	for _, badTarget := range []string{"http://127.0.0.1./internal", "http://rsshub/internal"} {
+		req, _ := http.NewRequest(http.MethodGet, badTarget, nil)
+		if err := proxyClient.CheckRedirect(req, []*http.Request{viaReq}); !errors.Is(err, ErrBlockedHost) {
+			t.Fatalf("expected proxy CheckRedirect to block %s, got %v", badTarget, err)
+		}
+	}
+	okReq, _ := http.NewRequest(http.MethodGet, "https://blocked-dns.example.com/next", nil)
+	if err := proxyClient.CheckRedirect(okReq, []*http.Request{viaReq}); err != nil {
+		t.Fatalf("expected proxy CheckRedirect to allow unresolvable public FQDN, got %v", err)
+	}
+
+	socksTr, err := getOrCreateTransport(ClientOptions{
+		ProxyURL:       "socks5h://127.0.0.1:1080",
+		AllowPrivateIP: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badAddr := range []string{"127.0.0.1:80", "127.0.0.1.:80", "rsshub:1200"} {
+		if _, err := socksTr.DialContext(context.Background(), "tcp", badAddr); !errors.Is(err, ErrBlockedHost) {
+			t.Fatalf("expected socks5 DialContext to reject %s with ErrBlockedHost, got %v", badAddr, err)
+		}
+	}
+	if _, err := socksTr.DialContext(context.Background(), "tcp", "invalid-no-port"); err == nil {
+		t.Fatalf("expected socks5 DialContext to fail closed on malformed addr")
+	}
+}
+
+func TestSafeDialContextPreservesErrorAndBlocksLoopback(t *testing.T) {
+	origLookupAddr := lookupIPAddrFunc
+	t.Cleanup(func() { lookupIPAddrFunc = origLookupAddr })
+
+	lookupIPAddrFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		switch host {
+		case "loopback.example.com":
+			return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+		case "unreachable.example.com":
+			return []net.IPAddr{{IP: net.ParseIP("198.18.1.177")}}, nil
+		default:
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+	}
+
+	dial := safeDialContext(&net.Dialer{Timeout: 50 * time.Millisecond})
+
+	if _, err := dial(context.Background(), "tcp", "loopback.example.com:80"); !errors.Is(err, ErrBlockedHost) {
+		t.Fatalf("expected ErrBlockedHost for resolved loopback, got %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := dial(canceledCtx, "tcp", "unreachable.example.com:443")
+	if err == nil {
+		t.Fatalf("expected dial error on canceled context")
+	}
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "failed to connect to unreachable.example.com:443") {
+		t.Fatalf("expected wrapped underlying dial error, got %v", err)
 	}
 }

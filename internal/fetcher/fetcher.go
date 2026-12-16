@@ -99,6 +99,9 @@ func (s *Service) effectiveRenderer(ctx context.Context) (string, string) {
 
 // ShouldRetryWithProxy reports whether a direct fetch failure should be retried once via the global proxy.
 func ShouldRetryWithProxy(err error, statusCode int) bool {
+	if errors.Is(err, httputil.ErrBlockedHost) {
+		return false
+	}
 	if statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests || (statusCode >= 500 && statusCode <= 599) {
 		return true
 	}
@@ -124,6 +127,10 @@ func ShouldRetryWithProxy(err error, statusCode int) bool {
 		strings.Contains(msg, "connection reset") ||
 		strings.Contains(msg, "connection refused") ||
 		strings.Contains(msg, "no such host") ||
+		strings.Contains(msg, "network is unreachable") ||
+		strings.Contains(msg, "no route to host") ||
+		strings.Contains(msg, "i/o timeout") ||
+		strings.Contains(msg, "handshake timeout") ||
 		strings.Contains(msg, "broken pipe") ||
 		strings.Contains(msg, "tls:") ||
 		strings.Contains(msg, "x509:")
@@ -289,14 +296,20 @@ func (s *Service) globalProxy(ctx context.Context) string {
 
 // DiscoverFeed checks if rawURL is a feed or extracts <link rel="alternate"> feeds from an HTML page.
 func (s *Service) DiscoverFeed(ctx context.Context, rawURL string, useProxy bool) ([]DiscoveredFeed, error) {
-	parsed, err := httputil.ValidateURL(rawURL, s.allowPrivate)
-	if err != nil {
-		return nil, err
-	}
 	globalProxy := s.globalProxy(ctx)
 	proxyURL := ""
 	if useProxy {
 		proxyURL = globalProxy
+	}
+	var parsed *url.URL
+	var err error
+	if proxyURL != "" || globalProxy != "" {
+		parsed, err = httputil.ValidateURLForProxy(rawURL, s.allowPrivate)
+	} else {
+		parsed, err = httputil.ValidateURL(rawURL, s.allowPrivate)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	doDiscoverReq := func(pURL string) (*http.Response, error) {
@@ -437,16 +450,20 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 	feed.AutoFulltext = autoFT != 0
 	feed.UseProxy = useProxy != 0
 
-	parsed, err := httputil.ValidateURL(feed.FeedURL, s.allowPrivate)
-	if err != nil {
-		s.recordFeedError(ctx, feed.ID, feed.RefreshIntervalMin, feed.ErrorCount, err, "")
-		return 0, err
-	}
-
 	globalProxy := s.globalProxy(ctx)
 	proxyURL := ""
 	if feed.UseProxy {
 		proxyURL = globalProxy
+	}
+	var parsed *url.URL
+	if proxyURL != "" || globalProxy != "" {
+		parsed, err = httputil.ValidateURLForProxy(feed.FeedURL, s.allowPrivate)
+	} else {
+		parsed, err = httputil.ValidateURL(feed.FeedURL, s.allowPrivate)
+	}
+	if err != nil {
+		s.recordFeedError(ctx, feed.ID, feed.RefreshIntervalMin, feed.ErrorCount, err, "")
+		return 0, err
 	}
 	allowedCookieHosts := BuildAllowedCookieHosts(feed.FeedURL, feed.SiteURL)
 	ua := strings.TrimSpace(feed.UserAgent)

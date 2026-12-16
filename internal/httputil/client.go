@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,8 +23,10 @@ type transportKey struct {
 }
 
 var (
-	transportMu    sync.Mutex
-	transportCache = make(map[transportKey]*http.Transport)
+	transportMu      sync.Mutex
+	transportCache   = make(map[transportKey]*http.Transport)
+	lookupIPFunc     = net.LookupIP
+	lookupIPAddrFunc = net.DefaultResolver.LookupIPAddr
 )
 
 // ClientOptions controls safe outbound HTTP client behavior.
@@ -91,10 +94,11 @@ func getOrCreateTransport(opts ClientOptions) (*http.Transport, error) {
 			dialWithProxy := func(ctx context.Context, network, addr string) (net.Conn, error) {
 				if !opts.AllowPrivateIP {
 					host, _, splitErr := net.SplitHostPort(addr)
-					if splitErr == nil {
-						if vErr := ValidateHost(host, false); vErr != nil {
-							return nil, vErr
-						}
+					if splitErr != nil {
+						return nil, splitErr
+					}
+					if vErr := validateHostForProxy(host); vErr != nil {
+						return nil, vErr
 					}
 				}
 				if ctxDialer, ok := socksDialer.(proxy.ContextDialer); ok {
@@ -134,6 +138,9 @@ func NewClient(opts ClientOptions) (*http.Client, error) {
 				return fmt.Errorf("unsupported redirect scheme %q", scheme)
 			}
 			if !opts.AllowPrivateIP {
+				if strings.TrimSpace(opts.ProxyURL) != "" {
+					return validateHostForProxy(req.URL.Hostname())
+				}
 				return ValidateHost(req.URL.Hostname(), false)
 			}
 			return nil
@@ -144,6 +151,16 @@ func NewClient(opts ClientOptions) (*http.Client, error) {
 
 // ValidateURL checks scheme and resolves host to block private/loopback IPs when allowPrivate is false.
 func ValidateURL(rawURL string, allowPrivate bool) (*url.URL, error) {
+	return parseAndValidateURL(rawURL, allowPrivate, false)
+}
+
+// ValidateURLForProxy checks scheme and blocks private/loopback/internal hosts when allowPrivate is false,
+// allowing public FQDNs whose local DNS resolution fails to be resolved remotely by a configured proxy.
+func ValidateURLForProxy(rawURL string, allowPrivate bool) (*url.URL, error) {
+	return parseAndValidateURL(rawURL, allowPrivate, true)
+}
+
+func parseAndValidateURL(rawURL string, allowPrivate, forProxy bool) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, err
@@ -156,11 +173,86 @@ func ValidateURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 		return nil, errors.New("missing host")
 	}
 	if !allowPrivate {
-		if err := ValidateHost(u.Hostname(), false); err != nil {
-			return nil, err
+		var hErr error
+		if forProxy {
+			hErr = validateHostForProxy(u.Hostname())
+		} else {
+			hErr = ValidateHost(u.Hostname(), false)
+		}
+		if hErr != nil {
+			return nil, hErr
 		}
 	}
 	return u, nil
+}
+
+func normalizeHost(host string) string {
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
+func isAllNumericLabels(h string) bool {
+	parts := strings.Split(h, ".")
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		if _, err := strconv.ParseUint(part, 0, 64); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func validateHostStatic(host string) error {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return errors.New("empty host")
+	}
+	if strings.Contains(trimmed, "%") {
+		return ErrBlockedHost
+	}
+	h := normalizeHost(trimmed)
+	if h == "" || h == "localhost" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".home.arpa") {
+		return ErrBlockedHost
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if isPrivateOrSpecialIP(ip) {
+			return ErrBlockedHost
+		}
+		return nil
+	}
+	if !strings.Contains(h, ".") || isAllNumericLabels(h) {
+		return ErrBlockedHost
+	}
+	return nil
+}
+
+func validateHostForProxy(host string) error {
+	if err := validateHostStatic(host); err != nil {
+		return err
+	}
+	h := normalizeHost(host)
+	if net.ParseIP(h) != nil {
+		return nil
+	}
+	ips, err := lookupIPFunc(h)
+	if err != nil {
+		// Local DNS may fail or be poisoned in container environments; defer resolution to the proxy.
+		return nil
+	}
+	for _, ip := range ips {
+		if isBlockedResolvedIP(ip) {
+			return ErrBlockedHost
+		}
+	}
+	return nil
 }
 
 // ValidateHost resolves a hostname/IP and rejects private/loopback/link-local addresses.
@@ -168,20 +260,14 @@ func ValidateHost(host string, allowPrivate bool) error {
 	if allowPrivate {
 		return nil
 	}
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return errors.New("empty host")
+	if err := validateHostStatic(host); err != nil {
+		return err
 	}
-	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
-		return ErrBlockedHost
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if isPrivateOrSpecialIP(ip) {
-			return ErrBlockedHost
-		}
+	h := normalizeHost(host)
+	if net.ParseIP(h) != nil {
 		return nil
 	}
-	ips, err := net.LookupIP(host)
+	ips, err := lookupIPFunc(h)
 	if err != nil {
 		return err
 	}
@@ -208,7 +294,7 @@ func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr
 			}
 			return dialer.DialContext(ctx, network, addr)
 		}
-		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		ips, err := lookupIPAddrFunc(ctx, host)
 		if err != nil {
 			return nil, err
 		}
@@ -217,11 +303,16 @@ func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr
 				return nil, ErrBlockedHost
 			}
 		}
+		var lastErr error
 		for _, ipAddr := range ips {
 			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
 			if err == nil {
 				return conn, nil
 			}
+			lastErr = err
+		}
+		if lastErr != nil {
+			return nil, fmt.Errorf("failed to connect to %s: %w", addr, lastErr)
 		}
 		return nil, fmt.Errorf("failed to connect to %s", addr)
 	}

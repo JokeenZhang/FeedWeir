@@ -2,6 +2,7 @@ package fetcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/feedweir/feedweir/internal/db"
+	"github.com/feedweir/feedweir/internal/httputil"
 	"github.com/feedweir/feedweir/internal/media"
 )
 
@@ -278,4 +280,69 @@ func TestBoundedMediaArchivePoolDedupeAndCap(t *testing.T) {
 	svcLive.Wait()
 	// Exercise refreshDueFeeds -> releaseIdleMemory path.
 	svcLive.refreshDueFeeds(ctx)
+}
+
+func TestShouldRetryWithProxyAndStrictSSRFProxyFallback(t *testing.T) {
+	// 1. Wrapped safeDialContext errors should trigger proxy fallback, while ErrBlockedHost must not.
+	for _, err := range []error{
+		fmt.Errorf("failed to connect to example.com:443: %w", errors.New("dial tcp 1.2.3.4:443: i/o timeout")),
+		fmt.Errorf("failed to connect to example.com:443: %w", errors.New("connect: connection refused")),
+		fmt.Errorf("failed to connect to example.com:443: %w", errors.New("connect: network is unreachable")),
+		fmt.Errorf("failed to connect to example.com:443: %w", errors.New("connect: no route to host")),
+		errors.New("net/http: TLS handshake timeout"),
+	} {
+		if !ShouldRetryWithProxy(err, 0) {
+			t.Fatalf("expected ShouldRetryWithProxy=true for %v", err)
+		}
+	}
+	if ShouldRetryWithProxy(fmt.Errorf("wrap: %w", httputil.ErrBlockedHost), 0) {
+		t.Fatalf("expected ShouldRetryWithProxy=false for ErrBlockedHost")
+	}
+	if ShouldRetryWithProxy(fmt.Errorf("wrap: %w", httputil.ErrBlockedHost), http.StatusForbidden) {
+		t.Fatalf("expected ShouldRetryWithProxy=false when ErrBlockedHost is present even with 403")
+	}
+
+	// 2. End-to-end FetchFeed with allowPrivate=false + proxy_url:
+	//    unresolvable public FQDN falls back to proxy and ingests items, while loopback remains blocked.
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'h', 'admin')`)
+
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>RemoteResolved</title><link>https://blocked-local-dns.invalid</link><item><guid>rr1</guid><title>Via Proxy</title><link>https://blocked-local-dns.invalid/post1</link></item></channel></rss>`)
+	}))
+	defer proxySrv.Close()
+
+	_ = store.UpdateSettingsForUser(ctx, 1, true, map[string]string{"proxy_url": proxySrv.URL})
+	svc := NewService(store, "", false)
+
+	rValid, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(title, feed_url, use_proxy) VALUES ('RemoteDNS', 'http://blocked-local-dns.invalid/feed.xml', 0)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validID, _ := rValid.LastInsertId()
+	n, err := svc.FetchFeed(ctx, validID)
+	if err != nil || n != 1 || proxyHits.Load() != 1 {
+		t.Fatalf("expected unresolvable FQDN to fallback to proxy under allowPrivate=false, n=%d hits=%d err=%v", n, proxyHits.Load(), err)
+	}
+
+	rLoopback, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(title, feed_url, use_proxy) VALUES ('Loopback', 'http://127.0.0.1:8080/feed.xml', 1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loopbackID, _ := rLoopback.LastInsertId()
+	if _, err := svc.FetchFeed(ctx, loopbackID); !errors.Is(err, httputil.ErrBlockedHost) {
+		t.Fatalf("expected ErrBlockedHost for 127.0.0.1 even with use_proxy=1, got %v", err)
+	}
+	if proxyHits.Load() != 1 {
+		t.Fatalf("expected loopback feed never to reach proxy, got proxyHits=%d", proxyHits.Load())
+	}
 }

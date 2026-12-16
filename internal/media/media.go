@@ -424,7 +424,13 @@ func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL st
 	}
 
 	// Never allow private/loopback IP access from the image proxy endpoint.
-	parsed, err := httputil.ValidateURL(rawURL, false)
+	var parsed *url.URL
+	var err error
+	if strings.TrimSpace(proxyURL) != "" {
+		parsed, err = httputil.ValidateURLForProxy(rawURL, false)
+	} else {
+		parsed, err = httputil.ValidateURL(rawURL, false)
+	}
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, httputil.ErrBlockedHost) {
@@ -600,6 +606,9 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 		return 0, fmt.Errorf("entry not found")
 	}
 
+	primaryProxy = strings.TrimSpace(primaryProxy)
+	fallbackProxy = strings.TrimSpace(fallbackProxy)
+
 	client, err := httputil.NewClient(httputil.ClientOptions{
 		ProxyURL:       primaryProxy,
 		Timeout:        20 * time.Second,
@@ -618,6 +627,7 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 		})
 	}
 
+	hasProxy := primaryProxy != "" || fallbackProxy != ""
 	feedDir := db.ResolveFeedAssetDir(s.store.AssetsDir, entry.FeedID, entry.FeedTitle)
 	downloaded := 0
 	urlCache := make(map[string]string)
@@ -632,7 +642,7 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 		if cached, ok := urlCache[trimmed]; ok {
 			return cached, cached != ""
 		}
-		localPath, ok := s.downloadAssetWithFallback(ctx, client, fallbackClient, trimmed, entry.URL, feedDir, allowPrivate)
+		localPath, ok := s.downloadAssetWithFallback(ctx, client, fallbackClient, trimmed, entry.URL, feedDir, allowPrivate, hasProxy)
 		if ok {
 			urlCache[trimmed] = localPath
 			downloaded++
@@ -1049,8 +1059,14 @@ func (s *Service) resolveCachedAssetDiskPath(assetPath string) (string, bool) {
 	return target, true
 }
 
-func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbackClient *http.Client, rawURL, referer, feedDir string, allowPrivate bool) (string, bool) {
-	parsed, err := httputil.ValidateURL(rawURL, allowPrivate)
+func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbackClient *http.Client, rawURL, referer, feedDir string, allowPrivate, hasProxy bool) (string, bool) {
+	var parsed *url.URL
+	var err error
+	if hasProxy {
+		parsed, err = httputil.ValidateURLForProxy(rawURL, allowPrivate)
+	} else {
+		parsed, err = httputil.ValidateURL(rawURL, allowPrivate)
+	}
 	if err != nil {
 		return "", false
 	}
@@ -1085,7 +1101,7 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 	const accept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
 
 	resp, err := doImageRequestWithRetry(ctx, client, parsed, referer, ua, accept, condETag, condLastMod)
-	if (err != nil || (resp != nil && resp.StatusCode >= 500)) && fallbackClient != nil {
+	if ((err != nil && !errors.Is(err, httputil.ErrBlockedHost)) || (resp != nil && resp.StatusCode >= 500)) && fallbackClient != nil {
 		if resp != nil {
 			resp.Body.Close()
 		}
