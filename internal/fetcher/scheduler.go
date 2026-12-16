@@ -2,11 +2,13 @@ package fetcher
 
 import (
 	"context"
-	"log"
 	"runtime/debug"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/feedweir/feedweir/internal/applog"
 )
 
 // StartScheduler launches background loops for periodic feed fetching and daily maintenance (pruning, asset GC, hot backups).
@@ -67,6 +69,7 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 		WHERE u.disabled = 0 AND f.unsubscribed_at IS NULL
 	`)
 	if err != nil {
+		applog.L("scheduler").Error("query due feeds failed", "error", applog.RedactError(err))
 		return
 	}
 	type candidate struct {
@@ -98,6 +101,7 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 	rows.Close()
 
 	if len(due) == 0 {
+		applog.L("scheduler").Debug("no due feeds")
 		return
 	}
 
@@ -105,7 +109,15 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 	for i, c := range due {
 		ids[i] = c.id
 	}
-	s.RefreshFeedsConcurrent(ctx, ids, 6)
+	start := time.Now()
+	succeeded, failed, newEntries := s.refreshFeedsConcurrentWithStats(ctx, ids, 6)
+	applog.L("scheduler").Info("scheduled feed refresh completed",
+		"due", len(ids),
+		"succeeded", succeeded,
+		"failed", failed,
+		"new_entries", newEntries,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	s.releaseIdleMemory(ctx)
 }
 
@@ -116,15 +128,19 @@ func (s *Service) releaseIdleMemory(ctx context.Context) {
 	shrinkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := s.store.ShrinkMemory(shrinkCtx); err != nil && ctx.Err() == nil {
-		log.Printf("sqlite shrink_memory error: %v", err)
+		applog.L("maintenance").Warn("sqlite shrink_memory failed", "error", applog.RedactError(err))
 	}
 	debug.FreeOSMemory()
 }
 
 // RefreshFeedsConcurrent fetches the given feed IDs concurrently with a bounded worker pool.
 func (s *Service) RefreshFeedsConcurrent(ctx context.Context, feedIDs []int64, workers int) {
+	_, _, _ = s.refreshFeedsConcurrentWithStats(ctx, feedIDs, workers)
+}
+
+func (s *Service) refreshFeedsConcurrentWithStats(ctx context.Context, feedIDs []int64, workers int) (succeeded, failed, newEntries int) {
 	if len(feedIDs) == 0 {
-		return
+		return 0, 0, 0
 	}
 	if workers <= 0 {
 		workers = 4
@@ -135,6 +151,7 @@ func (s *Service) RefreshFeedsConcurrent(ctx context.Context, feedIDs []int64, w
 	}
 	close(ch)
 
+	var okCount, errCount, insertedTotal atomic.Int64
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
@@ -144,11 +161,18 @@ func (s *Service) RefreshFeedsConcurrent(ctx context.Context, feedIDs []int64, w
 				if ctx.Err() != nil {
 					return
 				}
-				_, _ = s.FetchFeed(ctx, id)
+				n, err := s.FetchFeed(ctx, id)
+				if err != nil {
+					errCount.Add(1)
+				} else {
+					okCount.Add(1)
+					insertedTotal.Add(int64(n))
+				}
 			}
 		}()
 	}
 	wg.Wait()
+	return int(okCount.Load()), int(errCount.Load()), int(insertedTotal.Load())
 }
 
 func (s *Service) runMaintenanceLoop(ctx context.Context) {
@@ -172,14 +196,27 @@ func (s *Service) runMaintenanceLoop(ctx context.Context) {
 			didWork := false
 			if lastPruneDay != today {
 				didWork = true
-				if _, _, err := s.store.PruneOldEntriesForAllUsers(ctx); err != nil {
-					log.Printf("prune old entries error: %v", err)
+				pruneStart := time.Now()
+				prunedEntries, removedAssets, pruneErr := s.store.PruneOldEntriesForAllUsers(ctx)
+				if pruneErr != nil {
+					applog.L("maintenance").Error("prune old entries failed", "error", applog.RedactError(pruneErr))
 				}
-				if _, _, err := s.store.SweepOrphanAssets(ctx, 15*time.Minute); err != nil {
-					log.Printf("sweep orphan assets error: %v", err)
+				sweptAssets, _, sweepErr := s.store.SweepOrphanAssets(ctx, 15*time.Minute)
+				if sweepErr != nil {
+					applog.L("maintenance").Error("sweep orphan assets failed", "error", applog.RedactError(sweepErr))
 				}
-				if _, err := s.store.CleanupOldProcessedMutations(ctx, 30*24*time.Hour); err != nil {
-					log.Printf("cleanup processed mutations error: %v", err)
+				cleanedMutations, mutErr := s.store.CleanupOldProcessedMutations(ctx, 30*24*time.Hour)
+				if mutErr != nil {
+					applog.L("maintenance").Error("cleanup processed mutations failed", "error", applog.RedactError(mutErr))
+				}
+				if pruneErr == nil && sweepErr == nil && mutErr == nil {
+					applog.L("maintenance").Info("daily maintenance prune completed",
+						"pruned_entries", prunedEntries,
+						"removed_assets", removedAssets,
+						"swept_orphan_assets", sweptAssets,
+						"cleaned_mutations", cleanedMutations,
+						"duration_ms", time.Since(pruneStart).Milliseconds(),
+					)
 				}
 				lastPruneDay = today
 			}
@@ -191,10 +228,16 @@ func (s *Service) runMaintenanceLoop(ctx context.Context) {
 			}
 			if enabled && lastBackupDay != today {
 				didWork = true
-				if _, err := s.store.CreateBackup(ctx, "auto", keepCount); err != nil {
-					log.Printf("auto backup error: %v", err)
+				backupStart := time.Now()
+				if rec, err := s.store.CreateBackup(ctx, "auto", keepCount); err != nil {
+					applog.L("maintenance").Error("auto backup failed", "error", applog.RedactError(err))
 				} else {
 					lastBackupDay = today
+					applog.L("maintenance").Info("auto backup completed",
+						"backup_file", rec.Filename,
+						"size_bytes", rec.SizeBytes,
+						"duration_ms", time.Since(backupStart).Milliseconds(),
+					)
 				}
 			}
 

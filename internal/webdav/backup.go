@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/exporter"
 	"github.com/feedweir/feedweir/internal/opml"
@@ -517,7 +517,7 @@ func RunScheduledBackups(ctx context.Context, store *db.Store, defaultProxy stri
 		ORDER BY u.id ASC
 	`)
 	if err != nil {
-		log.Printf("webdav scheduled query error: %v", err)
+		applog.L("webdav").Error("scheduled webdav backup query failed", "error", applog.RedactError(err))
 		return
 	}
 	type targetUser struct {
@@ -537,8 +537,10 @@ func RunScheduledBackups(ctx context.Context, store *db.Store, defaultProxy stri
 		if ctx.Err() != nil {
 			return
 		}
-		if _, bErr := RunBackupForUser(ctx, store, u.id, u.username, "", defaultProxy, allowPrivate); bErr != nil {
-			log.Printf("webdav auto backup failed for user %d (%s): %v", u.id, u.username, bErr)
+		if res, bErr := RunBackupForUser(ctx, store, u.id, u.username, "", defaultProxy, allowPrivate); bErr != nil {
+			applog.L("webdav").Error("webdav auto backup failed", "user_id", u.id, "error", applog.RedactError(bErr))
+		} else if res != nil {
+			applog.L("webdav").Info("webdav auto backup completed", "user_id", u.id, "mode", res.Mode, "size_bytes", res.SizeBytes, "rotated", res.Rotated)
 		}
 	}
 }

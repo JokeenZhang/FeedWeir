@@ -40,6 +40,9 @@ services:
       - FEEDWEIR_CORS_ORIGINS=${FEEDWEIR_CORS_ORIGINS:-}
       # 如需订阅同台 NAS 上部署的内网 RSSHub，可设为 true
       - FEEDWEIR_ALLOW_PRIVATE_FEEDS=${FEEDWEIR_ALLOW_PRIVATE_FEEDS:-false}
+      # 日志级别（debug / info / warn / error）与格式（text / json）；日志已自动脱敏
+      - FEEDWEIR_LOG_LEVEL=${FEEDWEIR_LOG_LEVEL:-info}
+      - FEEDWEIR_LOG_FORMAT=${FEEDWEIR_LOG_FORMAT:-text}
     logging:
       driver: json-file
       options:

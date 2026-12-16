@@ -3,7 +3,6 @@ package api
 import (
 	"errors"
 	"fmt"
-	"log"
 	"mime"
 	"net/http"
 	"os"
@@ -11,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/auth"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/exporter"
@@ -219,7 +219,7 @@ func (s *Server) handleExportArchive(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	}
 	if err := prep.WriteZIP(w); err != nil {
-		log.Printf("write export archive zip error: %v", err)
+		applog.L("api").Error("export archive zip write failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(err))
 	}
 }
 

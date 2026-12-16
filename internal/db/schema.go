@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/feedweir/feedweir/internal/applog"
 )
 
 var (
@@ -341,6 +343,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 
 	if usersTableCount == 0 {
+		applog.L("db").Info("initializing database schema", "to_version", 2)
 		if _, err := s.DB.ExecContext(ctx, schemaV2SQL); err != nil {
 			return err
 		}
@@ -363,6 +366,7 @@ func (s *Store) migrate(ctx context.Context) error {
 }
 
 func (s *Store) migrateV1ToV2(ctx context.Context) error {
+	applog.L("db").Info("migrating database schema", "from_version", 1, "to_version", 2)
 	// Ensure feed_title_snapshot exists on legacy entries if migrating from early v1
 	if err := s.ensureEntryColumns(ctx); err != nil {
 		return err

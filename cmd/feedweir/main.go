@@ -2,13 +2,14 @@ package main
 
 import (
 	"context"
-	"log"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"github.com/feedweir/feedweir/internal/api"
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/auth"
 	"github.com/feedweir/feedweir/internal/config"
 	"github.com/feedweir/feedweir/internal/db"
@@ -21,8 +22,13 @@ import (
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("load config: %v", err)
+		applog.Init("info", "text", os.Stderr)
+		applog.L("app").Error("load config failed", "error", applog.RedactError(err))
+		os.Exit(1)
 	}
+
+	applog.Init(cfg.LogLevel, cfg.LogFormat, os.Stderr)
+	appLog := applog.L("app")
 
 	store, err := db.OpenWithOptions(db.Options{
 		DataDir:     cfg.DataDir,
@@ -33,7 +39,8 @@ func main() {
 		MmapSizeMB:  cfg.SQLiteMmapMB,
 	})
 	if err != nil {
-		log.Fatalf("open database: %v", err)
+		appLog.Error("open database failed", "error", applog.RedactError(err))
+		os.Exit(1)
 	}
 	defer store.Close()
 
@@ -57,20 +64,48 @@ func main() {
 		Addr:              cfg.Addr,
 		Handler:           apiSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          applog.StdErrorLogger("http"),
+	}
+
+	startupAttrs := []any{
+		"addr", cfg.Addr,
+		"data_dir", cfg.DataDir,
+		"assets_dir", cfg.AssetsDir,
+		"backups_dir", cfg.BackupsDir,
+		"exports_dir", cfg.ExportsDir,
+		"sqlite_cache_mb", cfg.SQLiteCacheMB,
+		"sqlite_mmap_mb", cfg.SQLiteMmapMB,
+		"thumb_cache_mb", cfg.ThumbCacheMB,
+		"secure_cookie", cfg.SecureCookie,
+		"allow_private_feeds", cfg.AllowPrivateFeeds,
+		"cors_origins_count", len(cfg.CORSOrigins),
+		"proxy_configured", cfg.ProxyURL != "",
+		"renderer_configured", cfg.RendererURL != "",
+		"log_level", cfg.LogLevel,
+		"log_format", cfg.LogFormat,
+	}
+	if cfg.ProxyURL != "" {
+		startupAttrs = append(startupAttrs, "proxy_host", applog.RedactURL(cfg.ProxyURL))
+	}
+	if cfg.RendererURL != "" {
+		startupAttrs = append(startupAttrs, "renderer_host", applog.RedactURL(cfg.RendererURL))
 	}
 
 	go func() {
-		log.Printf("讯堰 (FeedWeir) listening on %s (data: %s, assets: %s, backups: %s)", cfg.Addr, cfg.DataDir, cfg.AssetsDir, cfg.BackupsDir)
+		appLog.Info("FeedWeir listening", startupAttrs...)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("http server error: %v", err)
+			appLog.Error("http server stopped unexpectedly", "error", applog.RedactError(err))
+			os.Exit(1)
 		}
 	}()
 
 	<-ctx.Done()
-	log.Println("shutting down FeedWeir...")
+	shutdownStart := time.Now()
+	appLog.Info("shutting down FeedWeir...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
 	apiSrv.Wait()
 	fetcherSvc.Wait()
+	appLog.Info("FeedWeir shutdown complete", "duration_ms", time.Since(shutdownStart).Milliseconds())
 }

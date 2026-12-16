@@ -4,12 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	_ "modernc.org/sqlite"
 )
 
@@ -106,9 +106,9 @@ func OpenWithOptions(opts Options) (*Store, error) {
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
 	if migrated, migErr := store.MigrateLegacyAssetsToFeedDirs(context.Background()); migErr != nil {
-		log.Printf("[db] warning: legacy asset migration incomplete (%d migrated): %v", migrated, migErr)
+		applog.L("db").Warn("legacy asset migration incomplete", "migrated", migrated, "error", applog.RedactError(migErr))
 	} else if migrated > 0 {
-		log.Printf("[db] migrated %d legacy assets into per-feed directories", migrated)
+		applog.L("db").Info("migrated legacy assets into per-feed directories", "migrated", migrated)
 	}
 	return store, nil
 }

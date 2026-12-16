@@ -84,6 +84,8 @@
 | `FEEDWEIR_CORS_ORIGINS` | 空 | 允许跨域访问的 Origin 白名单，逗号分隔（如 `tauri://localhost`，自动忽略 `*` 与 `null`） |
 | `FEEDWEIR_SECURE_COOKIE` | `false` | 经 HTTPS 反向代理访问时设为 `true` |
 | `FEEDWEIR_ALLOW_PRIVATE_FEEDS` | `false` | 允许抓取内网 / 回环地址订阅源（如部署在同一台 NAS 上的 RSSHub）时设为 `true` |
+| `FEEDWEIR_LOG_LEVEL` | `info` | 日志级别（`debug` / `info` / `warn` / `error`）；默认 `info` 低噪运行，仅排障复现时可临时调为 `debug` |
+| `FEEDWEIR_LOG_FORMAT` | `text` | 日志格式（`text` / `json`） |
 
 ### 服务端目录与 Docker Compose 编排
 
@@ -101,6 +103,24 @@
 | `FEEDWEIR_HOST_EXPORTS_DIR` | `./data/exports` | 宿主机映射至容器 `/exports` 的路径 |
 | `TZ` | `Asia/Shanghai` | 容器时区（在 `docker-compose.yml` 中设置） |
 | `PUID` / `PGID` | `1000` / `1000` | 容器文件属主 UID/GID（取消 `docker-compose.yml` 中 `user:` 行注释后生效） |
+
+---
+
+## 日志查看与问题反馈导出
+
+容器默认以 `FEEDWEIR_LOG_LEVEL=info` 输出结构化运行日志到标准错误流（由 Docker `json-file` 轮转管理，最大 `10m × 3` 份），并自动过滤健康检查与静态资源噪音、对密码 / Cookie / Token / 用户名 / URL 路径与查询参数及客户端 IP 末段进行脱敏。
+
+向开发者反馈问题时，可直接导出最近日志上传：
+
+```bash
+# 导出最近 500 行容器日志
+docker logs --tail 500 feedweir > feedweir.log
+
+# 或通过 Docker Compose 导出最近 24 小时日志
+docker compose logs --since 24h feedweir > feedweir.log
+```
+
+若需要定位偶发网络或静态资源加载问题，可在 `.env` 中临时设置 `FEEDWEIR_LOG_LEVEL=debug` 并重启容器复现后导出日志，排障完成后再改回 `info`。
 
 ---
 

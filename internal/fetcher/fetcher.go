@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/httputil"
 	"github.com/feedweir/feedweir/internal/media"
@@ -223,6 +224,7 @@ func (s *Service) enqueueMediaArchive(entryID int64, feedProxy, globalProxy stri
 	}
 	if len(s.mediaQueue) >= mediaArchiveQueueCap {
 		s.mediaMu.Unlock()
+		applog.L("media").Warn("media archive queue full, dropping job", "entry_id", entryID, "queue_cap", mediaArchiveQueueCap)
 		return
 	}
 	s.mediaPending[entryID] = struct{}{}
@@ -268,7 +270,9 @@ func (s *Service) runMediaWorker() {
 		s.mediaMu.Unlock()
 
 		jobCtx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
-		_, _ = s.media.ArchiveEntryMediaWithFallback(jobCtx, job.entryID, job.feedProxy, job.globalProxy, s.allowPrivate)
+		if _, err := s.media.ArchiveEntryMediaWithFallback(jobCtx, job.entryID, job.feedProxy, job.globalProxy, s.allowPrivate); err != nil && parentCtx.Err() == nil {
+			applog.L("media").Warn("background media archive failed", "entry_id", job.entryID, "error", applog.RedactError(err))
+		}
 		cancel()
 
 		s.mediaMu.Lock()
@@ -462,7 +466,7 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 		parsed, err = httputil.ValidateURL(feed.FeedURL, s.allowPrivate)
 	}
 	if err != nil {
-		s.recordFeedError(ctx, feed.ID, feed.RefreshIntervalMin, feed.ErrorCount, err, "")
+		s.recordFeedError(ctx, feed.ID, feed.FeedURL, feed.RefreshIntervalMin, feed.ErrorCount, err, "", proxyURL != "")
 		return 0, err
 	}
 	allowedCookieHosts := BuildAllowedCookieHosts(feed.FeedURL, feed.SiteURL)
@@ -517,6 +521,13 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 			status = resp.StatusCode
 		}
 		if ShouldRetryWithProxy(err, status) {
+			applog.L("fetcher").Info("direct feed fetch failed, retrying via proxy",
+				"feed_id", feed.ID,
+				"host", applog.RedactURL(feed.FeedURL),
+				"proxy_host", applog.RedactURL(globalProxy),
+				"direct_status", status,
+				"direct_error", applog.RedactError(err),
+			)
 			if resp != nil {
 				resp.Body.Close()
 			}
@@ -525,7 +536,7 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 		}
 	}
 	if err != nil {
-		s.recordFeedError(ctx, feed.ID, feed.RefreshIntervalMin, feed.ErrorCount, err, "")
+		s.recordFeedError(ctx, feed.ID, feed.FeedURL, feed.RefreshIntervalMin, feed.ErrorCount, err, "", usedProxyURL != "")
 		return 0, err
 	}
 	defer resp.Body.Close()
@@ -546,20 +557,20 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
 		fetchErr := fmt.Errorf("HTTP %d", resp.StatusCode)
-		s.recordFeedError(ctx, feed.ID, intervalMin, feed.ErrorCount, fetchErr, resp.Header.Get("Retry-After"))
+		s.recordFeedError(ctx, feed.ID, feed.FeedURL, intervalMin, feed.ErrorCount, fetchErr, resp.Header.Get("Retry-After"), usedProxyURL != "")
 		return 0, fetchErr
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFeedBytes))
 	if err != nil {
-		s.recordFeedError(ctx, feed.ID, intervalMin, feed.ErrorCount, err, "")
+		s.recordFeedError(ctx, feed.ID, feed.FeedURL, intervalMin, feed.ErrorCount, err, "", usedProxyURL != "")
 		return 0, err
 	}
 
 	fp := gofeed.NewParser()
 	parsedFeed, err := fp.Parse(bytes.NewReader(body))
 	if err != nil {
-		s.recordFeedError(ctx, feed.ID, intervalMin, feed.ErrorCount, err, "")
+		s.recordFeedError(ctx, feed.ID, feed.FeedURL, intervalMin, feed.ErrorCount, err, "", usedProxyURL != "")
 		return 0, err
 	}
 
@@ -698,11 +709,33 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 		}
 		ft, ftErr := readability.FetchAndExtractWithOptions(ctx, job.url, ftOpts)
 		if ftErr != nil && ftOpts.ProxyURL == "" && globalProxy != "" && ShouldRetryWithProxy(ftErr, 0) {
+			applog.L("fetcher").Info("auto fulltext direct fetch failed, retrying via proxy",
+				"feed_id", feed.ID,
+				"entry_id", job.id,
+				"host", applog.RedactURL(job.url),
+				"proxy_host", applog.RedactURL(globalProxy),
+				"error", applog.RedactError(ftErr),
+			)
 			ftOpts.ProxyURL = globalProxy
 			ft, ftErr = readability.FetchAndExtractWithOptions(ctx, job.url, ftOpts)
 		}
 		if ftErr != nil && rendererURL != "" {
+			applog.L("fetcher").Info("auto fulltext http fetch failed, falling back to renderer",
+				"feed_id", feed.ID,
+				"entry_id", job.id,
+				"host", applog.RedactURL(job.url),
+				"renderer_host", applog.RedactURL(rendererURL),
+				"error", applog.RedactError(ftErr),
+			)
 			ft, ftErr = readability.FetchViaRenderer(ctx, rendererURL, rendererToken, job.url, ftOpts)
+		}
+		if ftErr != nil {
+			applog.L("fetcher").Warn("auto fulltext extraction failed",
+				"feed_id", feed.ID,
+				"entry_id", job.id,
+				"host", applog.RedactURL(job.url),
+				"error", applog.RedactError(ftErr),
+			)
 		}
 		if ftErr == nil && ft != nil {
 			ftTx, txErr := s.store.DB.BeginTx(ctx, nil)
@@ -735,7 +768,7 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 	return insertedCount, nil
 }
 
-func (s *Service) recordFeedError(ctx context.Context, feedID int64, intervalMin, errorCount int, err error, retryAfter string) {
+func (s *Service) recordFeedError(ctx context.Context, feedID int64, feedURL string, intervalMin, errorCount int, err error, retryAfter string, usedProxy bool) {
 	backoff := computeBackoffDuration(intervalMin, errorCount, retryAfter)
 	nextFetch := time.Now().UTC().Add(backoff)
 	_, _ = s.store.DB.ExecContext(ctx, `
@@ -743,6 +776,14 @@ func (s *Service) recordFeedError(ctx context.Context, feedID int64, intervalMin
 		SET last_fetched_at = CURRENT_TIMESTAMP, next_fetch_at = ?, last_error = ?, error_count = error_count + 1, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ?
 	`, nextFetch, err.Error(), feedID)
+	applog.L("fetcher").Warn("feed fetch failed",
+		"feed_id", feedID,
+		"host", applog.RedactURL(feedURL),
+		"error", applog.RedactError(err),
+		"error_count", errorCount+1,
+		"backoff_min", int(backoff.Minutes()),
+		"used_proxy", usedProxy,
+	)
 }
 
 func extractAuthor(item *gofeed.Item) string {

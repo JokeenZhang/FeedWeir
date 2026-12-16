@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/feedweir/feedweir/internal/applog"
 )
 
 // Config holds runtime configuration loaded from environment variables.
@@ -23,6 +25,8 @@ type Config struct {
 	CORSOrigins       []string
 	SecureCookie      bool
 	AllowPrivateFeeds bool
+	LogLevel          string
+	LogFormat         string
 }
 
 func resolveDirEnv(envKey, fallback string) (string, error) {
@@ -117,6 +121,14 @@ func Load() (*Config, error) {
 	secureCookie := strings.EqualFold(strings.TrimSpace(os.Getenv("FEEDWEIR_SECURE_COOKIE")), "true")
 	allowPrivate := strings.EqualFold(strings.TrimSpace(os.Getenv("FEEDWEIR_ALLOW_PRIVATE_FEEDS")), "true")
 
+	logLevel := strings.ToLower(strings.TrimSpace(os.Getenv("FEEDWEIR_LOG_LEVEL")))
+	if _, ok := applog.ParseLevel(logLevel); !ok || logLevel == "" {
+		logLevel = "info"
+	} else if logLevel == "warning" {
+		logLevel = "warn"
+	}
+	logFormat := applog.NormalizeFormat(os.Getenv("FEEDWEIR_LOG_FORMAT"))
+
 	cfg := &Config{
 		Addr:              addr,
 		DataDir:           absDataDir,
@@ -132,6 +144,8 @@ func Load() (*Config, error) {
 		CORSOrigins:       parseCORSOrigins(os.Getenv("FEEDWEIR_CORS_ORIGINS")),
 		SecureCookie:      secureCookie,
 		AllowPrivateFeeds: allowPrivate,
+		LogLevel:          logLevel,
+		LogFormat:         logFormat,
 	}
 
 	for _, dir := range []string{cfg.DataDir, cfg.AssetsDir, cfg.BackupsDir, cfg.ExportsDir} {

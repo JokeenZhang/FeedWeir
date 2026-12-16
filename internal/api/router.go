@@ -6,15 +6,19 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/auth"
 	"github.com/feedweir/feedweir/internal/config"
 	"github.com/feedweir/feedweir/internal/db"
@@ -159,7 +163,154 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("/", s.ui)
 	}
 
-	return withSecurityHeaders(s.withCORS(s.withSameOriginCheck(withGzip(mux))))
+	return withAccessLog(withRecover(withSecurityHeaders(s.withCORS(s.withSameOriginCheck(withGzip(mux))))))
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	bytes       int64
+	wroteHeader bool
+	errDetail   string
+}
+
+func (r *statusRecorder) WriteHeader(statusCode int) {
+	if r.wroteHeader {
+		return
+	}
+	r.wroteHeader = true
+	r.status = statusCode
+	r.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
+	n, err := r.ResponseWriter.Write(p)
+	r.bytes += int64(n)
+	return n, err
+}
+
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func findStatusRecorder(w http.ResponseWriter) *statusRecorder {
+	for w != nil {
+		if sr, ok := w.(*statusRecorder); ok {
+			return sr
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return nil
+		}
+		w = u.Unwrap()
+	}
+	return nil
+}
+
+func setRecordedError(w http.ResponseWriter, msg string) {
+	if msg == "" {
+		return
+	}
+	if sr := findStatusRecorder(w); sr != nil && sr.errDetail == "" {
+		sr.errDetail = applog.RedactString(msg)
+	}
+}
+
+func accessLogLevel(method, path string, status int, durMs int64) slog.Level {
+	switch {
+	case status >= 500:
+		return slog.LevelError
+	case status >= 400:
+		return slog.LevelWarn
+	case durMs >= 1000:
+		return slog.LevelInfo
+	case path == "/api/health" || !strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/api/media/asset/"):
+		return slog.LevelDebug
+	case method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions:
+		return slog.LevelInfo
+	default:
+		return slog.LevelDebug
+	}
+}
+
+func withAccessLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, meta := applog.WithRequestMeta(r.Context())
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		start := time.Now()
+		next.ServeHTTP(rec, r.WithContext(ctx))
+
+		durMs := time.Since(start).Milliseconds()
+		path := r.URL.Path
+		level := accessLogLevel(r.Method, path, rec.status, durMs)
+		logger := applog.L("http")
+		if !logger.Enabled(ctx, level) {
+			return
+		}
+
+		reqID, userID, authMethod := meta.Snapshot()
+		attrs := make([]any, 0, 16)
+		attrs = append(attrs,
+			"req_id", reqID,
+			"method", r.Method,
+			"path", path,
+			"status", rec.status,
+			"bytes", rec.bytes,
+			"duration_ms", durMs,
+			"client_ip", applog.RedactIP(r.RemoteAddr),
+		)
+		if userID > 0 {
+			attrs = append(attrs, "user_id", userID, "auth_method", authMethod)
+		}
+		if durMs >= 1000 {
+			attrs = append(attrs, "slow", true)
+		}
+		if rec.errDetail != "" {
+			if rec.status >= 500 {
+				attrs = append(attrs, "error", rec.errDetail)
+			} else if rec.status >= 400 {
+				attrs = append(attrs, "reason", rec.errDetail)
+			}
+		}
+		logger.Log(ctx, level, "http request", attrs...)
+	})
+}
+
+func withRecover(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				if rec == http.ErrAbortHandler {
+					panic(rec)
+				}
+				stack := debug.Stack()
+				if len(stack) > 2048 {
+					stack = stack[:2048]
+				}
+				applog.L("http").Error("http handler panic recovered",
+					"req_id", applog.RequestID(r.Context()),
+					"method", r.Method,
+					"path", r.URL.Path,
+					"panic", applog.RedactString(fmt.Sprint(rec)),
+					"stack", applog.RedactStack(string(stack)),
+				)
+				sr := findStatusRecorder(w)
+				if sr == nil || !sr.wroteHeader {
+					writeErr(w, http.StatusInternalServerError, "internal server error")
+				}
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Wait waits for any detached background goroutines launched by API requests to drain.
@@ -286,6 +437,10 @@ func (g *gzipResponseWriter) Close() {
 	}
 }
 
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
 func shouldSkipGzipPath(path string) bool {
 	return strings.HasPrefix(path, "/api/media/") ||
 		strings.HasPrefix(path, "/api/export/") ||
@@ -335,17 +490,20 @@ func (s *Server) withSameOriginCheck(next http.Handler) http.Handler {
 				return
 			}
 			if secSite := strings.ToLower(r.Header.Get("Sec-Fetch-Site")); secSite == "cross-site" {
+				setRecordedError(w, "cross-site request blocked")
 				writeErr(w, http.StatusForbidden, "cross-site request blocked")
 				return
 			}
 			if origin, hasOrigin := r.Header["Origin"]; hasOrigin && len(origin) > 0 {
 				raw := strings.TrimSpace(origin[0])
 				if raw == "" || strings.EqualFold(raw, "null") {
+					setRecordedError(w, "null origin blocked")
 					writeErr(w, http.StatusForbidden, "null origin blocked")
 					return
 				}
 				u, err := url.Parse(raw)
 				if err != nil || !strings.EqualFold(u.Host, r.Host) {
+					setRecordedError(w, "origin mismatch")
 					writeErr(w, http.StatusForbidden, "origin mismatch")
 					return
 				}
@@ -358,7 +516,8 @@ func (s *Server) withSameOriginCheck(next http.Handler) http.Handler {
 func (s *Server) requireMediaAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
-			if _, _, _, ok := s.auth.AuthenticateRequest(r); ok {
+			if u, method, _, ok := s.auth.AuthenticateRequest(r); ok && u != nil {
+				applog.SetRequestUser(r.Context(), u.ID, method)
 				next(w, r)
 				return
 			}
@@ -368,6 +527,7 @@ func (s *Server) requireMediaAuth(next http.HandlerFunc) http.HandlerFunc {
 		if r.URL.Query().Get("sig") != "" {
 			if uid, ok := s.media.VerifyMediaRequest(r.Context(), r); ok {
 				if active, err := s.auth.IsUserActive(r.Context(), uid); err == nil && active {
+					applog.SetRequestUser(r.Context(), uid, "signed")
 					next(w, r)
 					return
 				}
@@ -375,7 +535,8 @@ func (s *Server) requireMediaAuth(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
-		if _, _, _, ok := s.auth.AuthenticateRequest(r); ok {
+		if u, method, _, ok := s.auth.AuthenticateRequest(r); ok && u != nil {
+			applog.SetRequestUser(r.Context(), u.ID, method)
 			next(w, r)
 			return
 		}
@@ -440,6 +601,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	if !s.allowAuthAttempt(r) {
+		applog.L("auth").Warn("setup rate limited", "req_id", applog.RequestID(r.Context()), "client_ip", applog.RedactIP(r.RemoteAddr))
 		writeErr(w, http.StatusTooManyRequests, "尝试过于频繁，请 1 分钟后再试")
 		return
 	}
@@ -469,11 +631,14 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auth.SetSessionCookie(w, token)
+	applog.SetRequestUser(r.Context(), user.ID, auth.AuthMethodCookie)
+	applog.L("auth").Info("initial admin initialized", "req_id", applog.RequestID(r.Context()), "user_id", user.ID)
 	writeJSON(w, http.StatusCreated, map[string]any{"user": user})
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.allowAuthAttempt(r) {
+		applog.L("auth").Warn("login rate limited", "req_id", applog.RequestID(r.Context()), "client_ip", applog.RedactIP(r.RemoteAddr))
 		writeErr(w, http.StatusTooManyRequests, "登录尝试过于频繁，请 1 分钟后再试")
 		return
 	}
@@ -503,12 +668,20 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	user, token, expiresAt, err := s.auth.LoginWithClient(r.Context(), body.Username, body.Password, clientType, body.ClientName)
 	if err != nil {
 		if errors.Is(err, auth.ErrUserDisabled) {
+			applog.L("auth").Warn("login blocked: user disabled", "req_id", applog.RequestID(r.Context()), "client_type", clientType, "client_ip", applog.RedactIP(r.RemoteAddr))
 			writeErr(w, http.StatusForbidden, "该账号已被管理员禁用")
 			return
 		}
+		applog.L("auth").Warn("login failed: invalid credentials", "req_id", applog.RequestID(r.Context()), "client_type", clientType, "client_ip", applog.RedactIP(r.RemoteAddr))
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
+	authMethod := auth.AuthMethodBearer
+	if clientType == auth.ClientTypeWeb {
+		authMethod = auth.AuthMethodCookie
+	}
+	applog.SetRequestUser(r.Context(), user.ID, authMethod)
+	applog.L("auth").Info("login succeeded", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "client_type", clientType)
 	if clientType == auth.ClientTypeWeb {
 		s.auth.SetSessionCookie(w, token)
 		writeJSON(w, http.StatusOK, map[string]any{"user": user})
@@ -737,6 +910,9 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
+	if status >= 500 {
+		setRecordedError(w, msg)
+	}
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 

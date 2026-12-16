@@ -24,6 +24,8 @@ func clearEnvForConfigTest(t *testing.T) {
 		"FEEDWEIR_CORS_ORIGINS",
 		"FEEDWEIR_SECURE_COOKIE",
 		"FEEDWEIR_ALLOW_PRIVATE_FEEDS",
+		"FEEDWEIR_LOG_LEVEL",
+		"FEEDWEIR_LOG_FORMAT",
 	} {
 		t.Setenv(key, "")
 	}
@@ -95,6 +97,40 @@ func TestLoadProxyEnvPrecedenceAndNormalization(t *testing.T) {
 			}
 			if cfg.ProxyURL != tc.want {
 				t.Fatalf("ProxyURL = %q, want %q", cfg.ProxyURL, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadLogConfigDefaultsAndValidation(t *testing.T) {
+	cases := []struct {
+		name       string
+		level      string
+		format     string
+		wantLevel  string
+		wantFormat string
+	}{
+		{name: "defaults", wantLevel: "info", wantFormat: "text"},
+		{name: "debug json uppercase", level: "DEBUG", format: "JSON", wantLevel: "debug", wantFormat: "json"},
+		{name: "warning normalized", level: "warning", format: "text", wantLevel: "warn", wantFormat: "text"},
+		{name: "invalid fallback", level: "verbose", format: "xml", wantLevel: "info", wantFormat: "text"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnvForConfigTest(t)
+			if tc.level != "" {
+				t.Setenv("FEEDWEIR_LOG_LEVEL", tc.level)
+			}
+			if tc.format != "" {
+				t.Setenv("FEEDWEIR_LOG_FORMAT", tc.format)
+			}
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.LogLevel != tc.wantLevel || cfg.LogFormat != tc.wantFormat {
+				t.Fatalf("got (%q, %q), want (%q, %q)", cfg.LogLevel, cfg.LogFormat, tc.wantLevel, tc.wantFormat)
 			}
 		})
 	}

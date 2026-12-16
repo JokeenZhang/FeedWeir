@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -641,6 +642,7 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
+		applog.SetRequestUser(r.Context(), user.ID, method)
 		ctx := context.WithValue(r.Context(), userContextKey, user)
 		ctx = context.WithValue(ctx, authMethodContextKey, method)
 		ctx = context.WithValue(ctx, tokenHashContextKey, tokHash)

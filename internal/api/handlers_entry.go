@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/fetcher"
 	"github.com/feedweir/feedweir/internal/httputil"
@@ -338,18 +339,48 @@ func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
 	res, err := readability.FetchAndExtractWithOptions(r.Context(), entry.URL, opts)
 	if err != nil && opts.ProxyURL == "" {
 		if globalProxy := s.effectiveProxy(r.Context()); globalProxy != "" && fetcher.ShouldRetryWithProxy(err, 0) {
+			applog.L("api").Info("fulltext direct fetch failed, retrying via proxy",
+				"req_id", applog.RequestID(r.Context()),
+				"entry_id", entry.ID,
+				"feed_id", entry.FeedID,
+				"host", applog.RedactURL(entry.URL),
+				"proxy_host", applog.RedactURL(globalProxy),
+				"error", applog.RedactError(err),
+			)
 			opts.ProxyURL = globalProxy
 			res, err = readability.FetchAndExtractWithOptions(r.Context(), entry.URL, opts)
 		}
 	}
+	var rendererErr error
 	if err != nil {
 		if rendererURL, rendererToken := s.effectiveRenderer(r.Context()); rendererURL != "" {
+			applog.L("api").Info("fulltext http fetch failed, falling back to renderer",
+				"req_id", applog.RequestID(r.Context()),
+				"entry_id", entry.ID,
+				"feed_id", entry.FeedID,
+				"host", applog.RedactURL(entry.URL),
+				"renderer_host", applog.RedactURL(rendererURL),
+				"error", applog.RedactError(err),
+			)
 			if rRes, rErr := readability.FetchViaRenderer(r.Context(), rendererURL, rendererToken, entry.URL, opts); rErr == nil {
 				res, err = rRes, nil
+			} else {
+				rendererErr = rErr
 			}
 		}
 	}
 	if err != nil {
+		warnAttrs := []any{
+			"req_id", applog.RequestID(r.Context()),
+			"entry_id", entry.ID,
+			"feed_id", entry.FeedID,
+			"host", applog.RedactURL(entry.URL),
+			"error", applog.RedactError(err),
+		}
+		if rendererErr != nil {
+			warnAttrs = append(warnAttrs, "renderer_error", applog.RedactError(rendererErr))
+		}
+		applog.L("api").Warn("fulltext extraction failed", warnAttrs...)
 		writeErr(w, http.StatusBadGateway, formatFulltextError(err, entry.ContentHTML))
 		return
 	}
