@@ -6,20 +6,28 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::http::{header, Request as HttpRequest, Response as HttpResponse, StatusCode};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::{broadcast, Mutex as AsyncMutex, Semaphore};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
 const TRAY_ID: &str = "feedweir-tray";
+const MEDIA_CONCURRENCY_LIMIT: usize = 8;
+const MEDIA_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const MEDIA_CACHE_LOW_WATER_BYTES: u64 = 200 * 1024 * 1024;
+const MEDIA_CACHE_MAX_ENTRY_BYTES: usize = 15 * 1024 * 1024;
+const MEDIA_CACHE_PRUNE_INTERVAL: u64 = 32;
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static CACHE_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
+static CACHE_PRUNE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -81,11 +89,22 @@ struct ActiveConnection {
     token: String,
 }
 
+#[derive(Debug, Clone)]
+struct CachedMediaPayload {
+    status: StatusCode,
+    content_type: String,
+    content_range: Option<String>,
+    accept_ranges: Option<String>,
+    bytes: Arc<Vec<u8>>,
+}
+
 #[derive(Clone)]
 struct AppState {
     connection: Arc<RwLock<ActiveConnection>>,
     client: reqwest::Client,
     cache_dir: PathBuf,
+    media_sem: Arc<Semaphore>,
+    media_inflight: Arc<AsyncMutex<HashMap<String, broadcast::Sender<Result<CachedMediaPayload, String>>>>>,
 }
 
 pub fn normalize_server_url(raw: &str) -> Option<String> {
@@ -133,6 +152,70 @@ pub fn is_valid_api_relative_path(raw: &str) -> bool {
     true
 }
 
+fn percent_decode_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)? as u8;
+            let lo = (bytes[i + 2] as char).to_digit(16)? as u8;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn is_valid_feed_dir_segment(raw_prefix: &str) -> bool {
+    let Some(decoded) = percent_decode_segment(raw_prefix) else {
+        return false;
+    };
+    if decoded.is_empty() {
+        return false;
+    }
+    if decoded.contains('/') || decoded.contains('\\') || decoded.contains("..") || decoded.contains('\0') {
+        return false;
+    }
+    // Legacy 2-hex bucket
+    if decoded.len() == 2 && decoded.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return true;
+    }
+    // v1.0.1 per-feed bucket: feed-<digits> or feed-<digits>_<slug>
+    let Some(rest) = decoded.strip_prefix("feed-") else {
+        return false;
+    };
+    let (id_part, slug_opt) = match rest.split_once('_') {
+        Some((id, slug)) => (id, Some(slug)),
+        None => (rest, None),
+    };
+    if id_part.is_empty() || !id_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(slug) = slug_opt {
+        let mut count = 0usize;
+        for ch in slug.chars() {
+            count += 1;
+            if count > 80 {
+                return false;
+            }
+            if !(ch.is_alphanumeric() || ch == '_' || ch == '-') {
+                return false;
+            }
+        }
+        if count == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn is_valid_media_request_path(path: &str, query: Option<&str>) -> bool {
     if path == "/api/media/proxy" {
         return query
@@ -153,7 +236,7 @@ pub fn is_valid_media_request_path(path: &str, query: Option<&str>) -> bool {
         if parts.next().is_some() {
             return false;
         }
-        if prefix.len() != 2 || !prefix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        if !is_valid_feed_dir_segment(prefix) {
             return false;
         }
         let Some((hash, ext)) = filename.split_once('.') else {
@@ -372,12 +455,35 @@ async fn desktop_probe_server(
     probe_server_endpoints(&state.client, &local_url, &remote_url).await
 }
 
-async fn forward_api_request(
+struct RawApiResponse {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+fn encode_desktop_http_frame(status: u16, content_type: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    let header_json = serde_json::to_vec(&serde_json::json!({
+        "status": status,
+        "contentType": content_type,
+    }))
+    .map_err(|e| format!("序列化响应头失败: {e}"))?;
+    let header_len: u32 = header_json
+        .len()
+        .try_into()
+        .map_err(|_| "响应头长度溢出".to_string())?;
+    let mut out = Vec::with_capacity(4 + header_json.len() + body.len());
+    out.extend_from_slice(&header_len.to_be_bytes());
+    out.extend_from_slice(&header_json);
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+async fn forward_api_request_bytes(
     client: &reqwest::Client,
     base_url: &str,
     token: &str,
     request: DesktopHttpRequest,
-) -> Result<DesktopHttpResponse, String> {
+) -> Result<RawApiResponse, String> {
     if !is_valid_api_relative_path(&request.path) {
         return Err("非法 API 路径".to_string());
     }
@@ -419,12 +525,27 @@ async fn forward_api_request(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let body = resp.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
+    let body = resp.bytes().await.map_err(|e| format!("读取响应失败: {e}"))?.to_vec();
 
-    Ok(DesktopHttpResponse {
+    Ok(RawApiResponse {
         status,
-        body,
         content_type,
+        body,
+    })
+}
+
+#[cfg(test)]
+async fn forward_api_request(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    request: DesktopHttpRequest,
+) -> Result<DesktopHttpResponse, String> {
+    let raw = forward_api_request_bytes(client, base_url, token, request).await?;
+    Ok(DesktopHttpResponse {
+        status: raw.status,
+        body: String::from_utf8_lossy(&raw.body).into_owned(),
+        content_type: raw.content_type,
     })
 }
 
@@ -432,9 +553,11 @@ async fn forward_api_request(
 async fn desktop_http_request(
     state: State<'_, AppState>,
     request: DesktopHttpRequest,
-) -> Result<DesktopHttpResponse, String> {
+) -> Result<tauri::ipc::Response, String> {
     let (base_url, token) = read_connection_snapshot(&state)?;
-    forward_api_request(&state.client, &base_url, &token, request).await
+    let raw = forward_api_request_bytes(&state.client, &base_url, &token, request).await?;
+    let frame = encode_desktop_http_frame(raw.status, &raw.content_type, &raw.body)?;
+    Ok(tauri::ipc::Response::new(frame))
 }
 
 #[tauri::command]
@@ -582,6 +705,238 @@ fn build_error_response(status: StatusCode, msg: &str) -> HttpResponse<Vec<u8>> 
         .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
+fn prune_media_cache_dir(cache_dir: &Path, max_bytes: u64, low_water_bytes: u64) -> u64 {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    struct CacheItem {
+        bin_path: PathBuf,
+        ct_path: PathBuf,
+        size: u64,
+        mtime: SystemTime,
+    }
+    let mut items = Vec::new();
+    let mut total_bytes = 0u64;
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("bin") {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let size = meta.len();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let ct_path = path.with_extension("ct");
+        total_bytes = total_bytes.saturating_add(size);
+        items.push(CacheItem {
+            bin_path: path,
+            ct_path,
+            size,
+            mtime,
+        });
+    }
+    if total_bytes <= max_bytes {
+        return total_bytes;
+    }
+    items.sort_by_key(|it| it.mtime);
+    for it in items {
+        if total_bytes <= low_water_bytes {
+            break;
+        }
+        if std::fs::remove_file(&it.bin_path).is_ok() {
+            let _ = std::fs::remove_file(&it.ct_path);
+            total_bytes = total_bytes.saturating_sub(it.size);
+        }
+    }
+    total_bytes
+}
+
+fn schedule_media_cache_prune(cache_dir: PathBuf) {
+    if CACHE_PRUNE_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = prune_media_cache_dir(&cache_dir, MEDIA_CACHE_MAX_BYTES, MEDIA_CACHE_LOW_WATER_BYTES);
+        CACHE_PRUNE_RUNNING.store(false, Ordering::Release);
+    });
+}
+
+fn media_cache_control(is_immutable_asset: bool) -> &'static str {
+    if is_immutable_asset {
+        "public, max-age=31536000, immutable"
+    } else {
+        "private, max-age=604800"
+    }
+}
+
+fn build_media_http_response(payload: &CachedMediaPayload, is_immutable_asset: bool) -> HttpResponse<Vec<u8>> {
+    let mut builder = HttpResponse::builder()
+        .status(payload.status)
+        .header(header::CONTENT_TYPE, payload.content_type.as_str());
+    if payload.status == StatusCode::OK && payload.content_range.is_none() {
+        builder = builder.header(header::CACHE_CONTROL, media_cache_control(is_immutable_asset));
+    }
+    if let Some(ref cr) = payload.content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr.as_str());
+    }
+    if let Some(ref ar) = payload.accept_ranges {
+        builder = builder.header("Accept-Ranges", ar.as_str());
+    }
+    builder
+        .body(payload.bytes.as_ref().clone())
+        .unwrap_or_else(|_| build_error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
+}
+
+async fn fetch_media_with_singleflight(
+    state: &AppState,
+    base_url: &str,
+    token: &str,
+    rel_with_query: &str,
+    range_hdr: Option<&str>,
+    cache_key: &str,
+) -> Result<CachedMediaPayload, String> {
+    if range_hdr.is_none() {
+        let (bin_path, ct_path) = cache_paths(&state.cache_dir, cache_key);
+        if let (Ok(data), Ok(ct)) = (
+            tokio::fs::read(&bin_path).await,
+            tokio::fs::read_to_string(&ct_path).await,
+        ) {
+            let touch_path = bin_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&touch_path) {
+                    let _ = f.set_modified(SystemTime::now());
+                }
+            });
+            let mime = ct.trim();
+            return Ok(CachedMediaPayload {
+                status: StatusCode::OK,
+                content_type: if mime.is_empty() {
+                    "application/octet-stream".to_string()
+                } else {
+                    mime.to_string()
+                },
+                content_range: None,
+                accept_ranges: None,
+                bytes: Arc::new(data),
+            });
+        }
+    }
+
+    // Single-flight deduplication for concurrent non-Range requests to the same URL
+    let mut inflight_tx: Option<broadcast::Sender<Result<CachedMediaPayload, String>>> = None;
+    if range_hdr.is_none() {
+        let mut map = state.media_inflight.lock().await;
+        if let Some(existing_tx) = map.get(cache_key) {
+            let mut rx = existing_tx.subscribe();
+            drop(map);
+            match rx.recv().await {
+                Ok(res) => return res,
+                Err(_) => {
+                    // Leader dropped unexpectedly; fall through and fetch directly
+                }
+            }
+        } else {
+            let (tx, _rx) = broadcast::channel(1);
+            map.insert(cache_key.to_string(), tx.clone());
+            inflight_tx = Some(tx);
+        }
+    }
+
+    let fetch_res: Result<CachedMediaPayload, String> = async {
+        let _permit = state
+            .media_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "media semaphore closed".to_string())?;
+
+        let target = format!("{}{}", base_url, rel_with_query);
+        let mut req = state.client.get(&target).timeout(Duration::from_secs(30));
+        if !token.is_empty() {
+            req = req.header(AUTHORIZATION, format!("Bearer {}", token));
+        }
+        if let Some(rng) = range_hdr {
+            req = req.header(RANGE, rng);
+        }
+
+        let resp = req.send().await.map_err(|e| format!("upstream error: {e}"))?;
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let content_range = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let accept_ranges = resp
+            .headers()
+            .get(ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("read media body failed: {e}"))?
+            .to_vec();
+
+        if status == StatusCode::OK
+            && range_hdr.is_none()
+            && !bytes.is_empty()
+            && bytes.len() <= MEDIA_CACHE_MAX_ENTRY_BYTES
+        {
+            let (bin_path, ct_path) = cache_paths(&state.cache_dir, cache_key);
+            let _ = tokio::fs::create_dir_all(&state.cache_dir).await;
+            let pid = std::process::id();
+            let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let bin_tmp = PathBuf::from(format!("{}.{}.{}.tmp", bin_path.display(), pid, seq));
+            let ct_tmp = PathBuf::from(format!("{}.{}.{}.tmp", ct_path.display(), pid, seq));
+            if tokio::fs::write(&bin_tmp, &bytes).await.is_ok()
+                && tokio::fs::write(&ct_tmp, &content_type).await.is_ok()
+            {
+                let _ = tokio::fs::rename(&bin_tmp, &bin_path).await;
+                let _ = tokio::fs::rename(&ct_tmp, &ct_path).await;
+                if CACHE_WRITE_COUNT.fetch_add(1, Ordering::Relaxed) % MEDIA_CACHE_PRUNE_INTERVAL == 0 {
+                    schedule_media_cache_prune(state.cache_dir.clone());
+                }
+            } else {
+                let _ = tokio::fs::remove_file(&bin_tmp).await;
+                let _ = tokio::fs::remove_file(&ct_tmp).await;
+            }
+        }
+
+        Ok(CachedMediaPayload {
+            status,
+            content_type,
+            content_range,
+            accept_ranges,
+            bytes: Arc::new(bytes),
+        })
+    }
+    .await;
+
+    if let Some(tx) = inflight_tx {
+        {
+            let mut map = state.media_inflight.lock().await;
+            map.remove(cache_key);
+        }
+        let _ = tx.send(fetch_res.clone());
+    }
+
+    fetch_res
+}
+
 fn handle_media_protocol(
     app: &AppHandle,
     request: HttpRequest<Vec<u8>>,
@@ -614,109 +969,22 @@ fn handle_media_protocol(
         _ => uri_path.clone(),
     };
     let is_immutable_asset = uri_path.starts_with("/api/media/asset/");
+    let cache_key = format!("{}|{}", base_url, rel_with_query);
 
     tauri::async_runtime::spawn(async move {
-        if is_immutable_asset && range_hdr.is_none() {
-            let (bin_path, ct_path) = cache_paths(&state.cache_dir, &uri_path);
-            if let (Ok(data), Ok(ct)) = (
-                tokio::fs::read(&bin_path).await,
-                tokio::fs::read_to_string(&ct_path).await,
-            ) {
-                let mime = ct.trim();
-                let resp = HttpResponse::builder()
-                    .status(StatusCode::OK)
-                    .header(
-                        header::CONTENT_TYPE,
-                        if mime.is_empty() { "application/octet-stream" } else { mime },
-                    )
-                    .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-                    .body(data)
-                    .unwrap_or_else(|_| build_error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error"));
-                responder.respond(resp);
-                return;
-            }
+        match fetch_media_with_singleflight(
+            &state,
+            &base_url,
+            &token,
+            &rel_with_query,
+            range_hdr.as_deref(),
+            &cache_key,
+        )
+        .await
+        {
+            Ok(payload) => responder.respond(build_media_http_response(&payload, is_immutable_asset)),
+            Err(err) => responder.respond(build_error_response(StatusCode::BAD_GATEWAY, &err)),
         }
-
-        let target = format!("{}{}", base_url, rel_with_query);
-        let mut req = state.client.get(&target).timeout(Duration::from_secs(30));
-        if !token.is_empty() {
-            req = req.header(AUTHORIZATION, format!("Bearer {}", token));
-        }
-        if let Some(ref rng) = range_hdr {
-            req = req.header(RANGE, rng);
-        }
-
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(err) => {
-                responder.respond(build_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("upstream error: {err}"),
-                ));
-                return;
-            }
-        };
-
-        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let content_type = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_string();
-        let content_range = resp
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let accept_ranges = resp
-            .headers()
-            .get(ACCEPT_RANGES)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-
-        let bytes = match resp.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(err) => {
-                responder.respond(build_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("read media body failed: {err}"),
-                ));
-                return;
-            }
-        };
-
-        if is_immutable_asset && status == StatusCode::OK && range_hdr.is_none() && !bytes.is_empty() {
-            let (bin_path, ct_path) = cache_paths(&state.cache_dir, &uri_path);
-            let _ = tokio::fs::create_dir_all(&state.cache_dir).await;
-            let pid = std::process::id();
-            let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let bin_tmp = PathBuf::from(format!("{}.{}.{}.tmp", bin_path.display(), pid, seq));
-            let ct_tmp = PathBuf::from(format!("{}.{}.{}.tmp", ct_path.display(), pid, seq));
-            if tokio::fs::write(&bin_tmp, &bytes).await.is_ok()
-                && tokio::fs::write(&ct_tmp, &content_type).await.is_ok()
-            {
-                let _ = tokio::fs::rename(&bin_tmp, &bin_path).await;
-                let _ = tokio::fs::rename(&ct_tmp, &ct_path).await;
-            } else {
-                let _ = tokio::fs::remove_file(&bin_tmp).await;
-                let _ = tokio::fs::remove_file(&ct_tmp).await;
-            }
-        }
-
-        let mut builder = HttpResponse::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, content_type.as_str());
-        if let Some(ref cr) = content_range {
-            builder = builder.header(header::CONTENT_RANGE, cr.as_str());
-        }
-        if let Some(ref ar) = accept_ranges {
-            builder = builder.header("Accept-Ranges", ar.as_str());
-        }
-        let out = builder
-            .body(bytes)
-            .unwrap_or_else(|_| build_error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error"));
-        responder.respond(out);
     });
 }
 
@@ -748,11 +1016,14 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("feedweir-desktop"))
                 .join("media_cache");
             let _ = std::fs::create_dir_all(&cache_dir);
+            schedule_media_cache_prune(cache_dir.clone());
 
             app.manage(AppState {
                 connection: Arc::new(RwLock::new(ActiveConnection::default())),
                 client: client.clone(),
                 cache_dir,
+                media_sem: Arc::new(Semaphore::new(MEDIA_CONCURRENCY_LIMIT)),
+                media_inflight: Arc::new(AsyncMutex::new(HashMap::new())),
             });
 
             let handle = app.handle();
@@ -856,11 +1127,121 @@ mod tests {
             &format!("/api/media/asset/aa/{}.png", valid_hash),
             None
         ));
+        assert!(is_valid_media_request_path(
+            &format!("/api/media/asset/feed-11_美团_技术团队/{}.png", valid_hash),
+            Some("thumb=1")
+        ));
+        assert!(is_valid_media_request_path(
+            &format!("/api/media/asset/feed-11_%E7%BE%8E%E5%9B%A2/{}.jpg", valid_hash),
+            Some("thumb=1")
+        ));
+        assert!(is_valid_media_request_path(
+            &format!("/api/media/asset/feed-42/{}.webp", valid_hash),
+            None
+        ));
+        assert!(!is_valid_media_request_path(
+            &format!("/api/media/asset/feed-11_a+b/{}.png", valid_hash),
+            None
+        ));
+        assert!(!is_valid_media_request_path(
+            &format!("/api/media/asset/feed-11_a%2Fb/{}.png", valid_hash),
+            None
+        ));
         assert!(!is_valid_media_request_path(
             &format!("/api/media/asset/../{}.png", valid_hash),
             None
         ));
         assert!(!is_valid_media_request_path("/api/feeds", None));
+    }
+
+    #[test]
+    fn test_prune_media_cache_dir_lru_eviction() {
+        let dir = std::env::temp_dir().join(format!("feedweir-cache-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..4u8 {
+            let bin = dir.join(format!("item_{i}.bin"));
+            let ct = dir.join(format!("item_{i}.ct"));
+            std::fs::write(&bin, vec![i; 100]).unwrap();
+            std::fs::write(&ct, b"image/png").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let remaining = prune_media_cache_dir(&dir, 250, 200);
+        assert!(remaining <= 200, "remaining bytes {remaining} should be <= 200");
+        assert!(!dir.join("item_0.bin").exists());
+        assert!(!dir.join("item_0.ct").exists());
+        assert!(!dir.join("item_1.bin").exists());
+        assert!(dir.join("item_2.bin").exists());
+        assert!(dir.join("item_3.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_encode_desktop_http_frame_roundtrip() {
+        let payload = r#"{"hello":"世界"}"#.as_bytes();
+        let frame = encode_desktop_http_frame(200, "application/json; charset=utf-8", payload).unwrap();
+        let header_len = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
+        let hdr: serde_json::Value = serde_json::from_slice(&frame[4..4 + header_len]).unwrap();
+        assert_eq!(hdr["status"], 200);
+        assert_eq!(hdr["contentType"], "application/json; charset=utf-8");
+        assert_eq!(&frame[4 + header_len..], payload);
+    }
+
+    #[tokio::test]
+    async fn test_media_single_flight_and_semaphore() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncReadExt;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let h = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let body = b"PNGDATA";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        let cache_dir = std::env::temp_dir().join(format!("feedweir-sf-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let state = AppState {
+            connection: Arc::new(RwLock::new(ActiveConnection::default())),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            cache_dir: cache_dir.clone(),
+            media_sem: Arc::new(Semaphore::new(2)),
+            media_inflight: Arc::new(AsyncMutex::new(HashMap::new())),
+        };
+        let base = format!("http://{addr}");
+        let rel = "/api/media/proxy?url=https://a.test/1.png";
+        let key = format!("{base}|{rel}");
+        let (r1, r2, r3) = tokio::join!(
+            fetch_media_with_singleflight(&state, &base, "", rel, None, &key),
+            fetch_media_with_singleflight(&state, &base, "", rel, None, &key),
+            fetch_media_with_singleflight(&state, &base, "", rel, None, &key)
+        );
+        assert_eq!(r1.unwrap().bytes.as_slice(), b"PNGDATA");
+        assert_eq!(r2.unwrap().bytes.as_slice(), b"PNGDATA");
+        assert_eq!(r3.unwrap().bytes.as_slice(), b"PNGDATA");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "expected 3 concurrent identical requests to deduplicate into 1 upstream hit");
+        assert!(state.media_inflight.lock().await.is_empty());
+
+        // Fourth request should hit disk cache with 0 additional upstream requests
+        let r4 = fetch_media_with_singleflight(&state, &base, "", rel, None, &key).await.unwrap();
+        assert_eq!(r4.bytes.as_slice(), b"PNGDATA");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     #[test]

@@ -1,18 +1,20 @@
 import { Loader2, RefreshCw, Server } from 'lucide-react'
-import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, setTokenUpdatedHandler, setUnauthorizedHandler } from './api/client'
-import { AddFeedModal } from './components/AddFeedModal'
-import { AnnotationsList } from './components/AnnotationsList'
 import { ArticleReader } from './components/ArticleReader'
 import { GlobalPodcastBar } from './components/AudioPlayer'
 import { EntryList } from './components/EntryList'
-import { FeedbackModal } from './components/FeedbackModal'
-import { FeedEditModal } from './components/FeedEditModal'
-import { ShortcutsModal } from './components/ShortcutsModal'
 import { Sidebar } from './components/Sidebar'
-import { UnsubscribeModal } from './components/UnsubscribeModal'
 import { AuthPage } from './pages/AuthPage'
-import { SettingsPage, type SettingsSection } from './pages/SettingsPage'
+import type { SettingsSection } from './pages/SettingsPage'
+
+const AddFeedModal = lazy(() => import('./components/AddFeedModal').then((m) => ({ default: m.AddFeedModal })))
+const AnnotationsList = lazy(() => import('./components/AnnotationsList').then((m) => ({ default: m.AnnotationsList })))
+const FeedbackModal = lazy(() => import('./components/FeedbackModal').then((m) => ({ default: m.FeedbackModal })))
+const FeedEditModal = lazy(() => import('./components/FeedEditModal').then((m) => ({ default: m.FeedEditModal })))
+const ShortcutsModal = lazy(() => import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })))
+const UnsubscribeModal = lazy(() => import('./components/UnsubscribeModal').then((m) => ({ default: m.UnsubscribeModal })))
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })))
 import {
   type DesktopConfig,
   type ServerProfile,
@@ -53,10 +55,40 @@ import {
 
 type Pane = 'sidebar' | 'list' | 'article'
 
-const ENTRY_DETAIL_CACHE_LIMIT = 15
+const ENTRY_DETAIL_CACHE_LIMIT = 10
+const ENTRY_DETAIL_CACHE_MAX_CHARS = 2_000_000
+const AUX_SET_CACHE_LIMIT = 200
+const SCROLL_MARK_FLUSH_MS = 400
 const PANE_WIDTHS_STORAGE_KEY = 'feedweir.pane_widths'
 const DEFAULT_SIDEBAR_WIDTH = 256
 const DEFAULT_LIST_WIDTH = 384
+
+function shallowEqualSettings(a: SettingsMap, b: SettingsMap): boolean {
+  if (a === b) return true
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (const k of keysA) {
+    if (a[k] !== b[k]) return false
+  }
+  return true
+}
+
+function entryContentSize(e: Entry): number {
+  return (e.content_html?.length ?? 0) + (e.fulltext_html?.length ?? 0)
+}
+
+function addBoundedSetItem(set: Set<number>, id: number, limit = AUX_SET_CACHE_LIMIT): void {
+  if (set.has(id)) {
+    set.delete(id)
+  }
+  set.add(id)
+  while (set.size > limit) {
+    const oldest = set.values().next().value
+    if (oldest === undefined) break
+    set.delete(oldest)
+  }
+}
 
 function loadSavedPaneWidths(): { sidebarWidth: number; listWidth: number } {
   try {
@@ -145,7 +177,9 @@ export default function App() {
   const paneWidthsRef = useRef({ sidebarWidth, listWidth })
   paneWidthsRef.current = { sidebarWidth, listWidth }
   const [resizingPane, setResizingPane] = useState<'sidebar' | 'list' | null>(null)
+  const shellRef = useRef<HTMLDivElement | null>(null)
   const resizeDragRef = useRef<{ pane: 'sidebar' | 'list'; startX: number; startWidth: number } | null>(null)
+  const resizeRafRef = useRef<number | null>(null)
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const sidebarCollapsedRef = useRef(sidebarCollapsed)
@@ -162,7 +196,8 @@ export default function App() {
   const [archivingMedia, setArchivingMedia] = useState(false)
   const [activePodcast, setActivePodcast] = useState<PodcastTrack | null>(null)
   const [podcastPlayTrigger, setPodcastPlayTrigger] = useState(0)
-  const [toast, setToast] = useState<string>('')
+  const [toast, setToast] = useState<{ kind: 'error' | 'info'; message: string } | null>(null)
+  const toastTimerRef = useRef<number | null>(null)
 
   const desktopMode = isDesktopApp()
   const [desktopConfig, setDesktopConfig] = useState<DesktopConfig>({ activeProfileId: '', profiles: [] })
@@ -222,7 +257,37 @@ export default function App() {
   const prefetchedIdsRef = useRef<Set<number>>(new Set())
   const fulltextPromiseMapRef = useRef<Map<number, Promise<Entry>>>(new Map())
   const entryDetailCacheRef = useRef<Map<number, Entry>>(new Map())
+  const entryDetailCacheCharsRef = useRef(0)
   const entryDetailPromiseMapRef = useRef<Map<number, Promise<Entry>>>(new Map())
+  const scrollMarkQueueRef = useRef<Set<number>>(new Set())
+  const scrollMarkTimerRef = useRef<number | null>(null)
+  const scrollMarkPendingResolversRef = useRef<Array<{ id: number; resolve: (ok: boolean) => void }>>([])
+  const lastNativeThemeRef = useRef<string>('')
+  const syncEpochRef = useRef(0)
+
+  const clearScrollMarkQueue = useCallback(() => {
+    if (scrollMarkTimerRef.current !== null) {
+      window.clearTimeout(scrollMarkTimerRef.current)
+      scrollMarkTimerRef.current = null
+    }
+    scrollMarkQueueRef.current.clear()
+    for (const item of scrollMarkPendingResolversRef.current) {
+      item.resolve(true)
+    }
+    scrollMarkPendingResolversRef.current = []
+  }, [])
+
+  const clearEntryDetailCache = useCallback(() => {
+    entryDetailCacheRef.current.clear()
+    entryDetailCacheCharsRef.current = 0
+  }, [])
+
+  const deleteEntryDetailCacheItem = useCallback((id: number) => {
+    const old = entryDetailCacheRef.current.get(id)
+    if (!old) return
+    entryDetailCacheCharsRef.current = Math.max(0, entryDetailCacheCharsRef.current - entryContentSize(old))
+    entryDetailCacheRef.current.delete(id)
+  }, [])
 
   const clearBackgroundRefreshTimers = useCallback(() => {
     for (const id of bgRefreshTimersRef.current) {
@@ -231,11 +296,39 @@ export default function App() {
     bgRefreshTimersRef.current = []
   }, [])
 
-  const notifyError = useCallback((err: unknown) => {
-    const msg = err instanceof Error ? err.message : String(err)
-    setToast(msg)
-    setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 5500)
+  const clearToastTimer = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current)
+      toastTimerRef.current = null
+    }
   }, [])
+
+  const showToast = useCallback(
+    (kind: 'error' | 'info', message: string, durationMs: number) => {
+      clearToastTimer()
+      setToast({ kind, message })
+      toastTimerRef.current = window.setTimeout(() => {
+        toastTimerRef.current = null
+        setToast((cur) => (cur && cur.kind === kind && cur.message === message ? null : cur))
+      }, durationMs)
+    },
+    [clearToastTimer],
+  )
+
+  const notifyError = useCallback(
+    (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err)
+      showToast('error', msg, 5500)
+    },
+    [showToast],
+  )
+
+  const notifyInfo = useCallback(
+    (msg: string) => {
+      showToast('info', msg, 3500)
+    },
+    [showToast],
+  )
 
   const resetSessionState = useCallback(
     (clearURL = false) => {
@@ -254,6 +347,9 @@ export default function App() {
       urlHydratedRef.current = false
       skipHistoryPushRef.current = false
       clearBackgroundRefreshTimers()
+      clearScrollMarkQueue()
+      clearToastTimer()
+      setToast(null)
       setMetadataReady(false)
       setPageMode('reader')
       setSettingsInitialSection('safety')
@@ -286,7 +382,7 @@ export default function App() {
       autoFetchFailedIdsRef.current.clear()
       prefetchedIdsRef.current.clear()
       fulltextPromiseMapRef.current.clear()
-      entryDetailCacheRef.current.clear()
+      clearEntryDetailCache()
       entryDetailPromiseMapRef.current.clear()
       setActivePodcast(null)
       setPodcastPlayTrigger(0)
@@ -305,10 +401,16 @@ export default function App() {
       }
       updateUnreadBadge(0)
     },
-    [clearBackgroundRefreshTimers],
+    [clearBackgroundRefreshTimers, clearEntryDetailCache, clearScrollMarkQueue, clearToastTimer],
   )
 
-  useEffect(() => clearBackgroundRefreshTimers, [clearBackgroundRefreshTimers])
+  useEffect(() => {
+    return () => {
+      clearBackgroundRefreshTimers()
+      clearScrollMarkQueue()
+      clearToastTimer()
+    }
+  }, [clearBackgroundRefreshTimers, clearScrollMarkQueue, clearToastTimer])
 
   useEffect(() => {
     if (user) {
@@ -370,7 +472,25 @@ export default function App() {
     return () => clearTimeout(t)
   }, [annotationsQuery])
 
-  // Three-pane desktop divider drag resize
+  const resetPaneWidth = useCallback((pane: 'sidebar' | 'list') => {
+    const next =
+      pane === 'sidebar'
+        ? { ...paneWidthsRef.current, sidebarWidth: DEFAULT_SIDEBAR_WIDTH }
+        : { ...paneWidthsRef.current, listWidth: DEFAULT_LIST_WIDTH }
+    paneWidthsRef.current = next
+    shellRef.current?.style.setProperty(
+      pane === 'sidebar' ? '--fw-sidebar-w' : '--fw-list-w',
+      `${pane === 'sidebar' ? DEFAULT_SIDEBAR_WIDTH : DEFAULT_LIST_WIDTH}px`,
+    )
+    setPaneWidths(next)
+    try {
+      window.localStorage.setItem(PANE_WIDTHS_STORAGE_KEY, JSON.stringify(next))
+    } catch {
+      // ignore storage failures
+    }
+  }, [])
+
+  // Three-pane desktop divider drag resize (rAF CSS-var update, commit state only on drop)
   useEffect(() => {
     if (!resizingPane) return
     document.body.style.userSelect = 'none'
@@ -382,21 +502,32 @@ export default function App() {
       if (drag.pane === 'sidebar') {
         const availMax = Math.max(180, window.innerWidth - paneWidthsRef.current.listWidth - 280)
         const nextWidth = Math.max(180, Math.min(420, availMax, Math.round(drag.startWidth + delta)))
-        const next = { ...paneWidthsRef.current, sidebarWidth: nextWidth }
-        paneWidthsRef.current = next
-        setPaneWidths(next)
+        paneWidthsRef.current = { ...paneWidthsRef.current, sidebarWidth: nextWidth }
       } else {
         const sidebarUsed = sidebarCollapsedRef.current ? 0 : paneWidthsRef.current.sidebarWidth
         const availMax = Math.max(280, window.innerWidth - sidebarUsed - 280)
         const nextWidth = Math.max(280, Math.min(620, availMax, Math.round(drag.startWidth + delta)))
-        const next = { ...paneWidthsRef.current, listWidth: nextWidth }
-        paneWidthsRef.current = next
-        setPaneWidths(next)
+        paneWidthsRef.current = { ...paneWidthsRef.current, listWidth: nextWidth }
+      }
+      if (resizeRafRef.current === null) {
+        resizeRafRef.current = window.requestAnimationFrame(() => {
+          resizeRafRef.current = null
+          const el = shellRef.current
+          if (el) {
+            el.style.setProperty('--fw-sidebar-w', `${paneWidthsRef.current.sidebarWidth}px`)
+            el.style.setProperty('--fw-list-w', `${paneWidthsRef.current.listWidth}px`)
+          }
+        })
       }
     }
     const stopDrag = () => {
+      if (resizeRafRef.current !== null) {
+        window.cancelAnimationFrame(resizeRafRef.current)
+        resizeRafRef.current = null
+      }
       resizeDragRef.current = null
       setResizingPane(null)
+      setPaneWidths({ ...paneWidthsRef.current })
       document.body.style.userSelect = ''
       document.body.style.cursor = ''
       try {
@@ -409,6 +540,10 @@ export default function App() {
     window.addEventListener('mouseup', stopDrag)
     window.addEventListener('blur', stopDrag)
     return () => {
+      if (resizeRafRef.current !== null) {
+        window.cancelAnimationFrame(resizeRafRef.current)
+        resizeRafRef.current = null
+      }
       window.removeEventListener('mousemove', onMouseMove)
       window.removeEventListener('mouseup', stopDrag)
       window.removeEventListener('blur', stopDrag)
@@ -438,7 +573,10 @@ export default function App() {
 
   useEffect(() => {
     applyThemeToDocument(themeState)
-    syncNativeTheme(themeState.nativeTheme)
+    if (lastNativeThemeRef.current !== themeState.nativeTheme) {
+      lastNativeThemeRef.current = themeState.nativeTheme
+      syncNativeTheme(themeState.nativeTheme)
+    }
   }, [themeState])
 
   const authenticateProbedProfile = useCallback(
@@ -553,7 +691,7 @@ export default function App() {
     try {
       const res = await api.updateSettings(patch)
       if (sessionEpochRef.current === epoch && mutSeq === settingsMutationSeqRef.current) {
-        setSettings(res.settings)
+        setSettings((prev) => (shallowEqualSettings(prev, res.settings) ? prev : res.settings))
       }
       return res.settings
     } finally {
@@ -572,6 +710,7 @@ export default function App() {
       if (bootRes.sync_seq > syncSeqRef.current) {
         syncSeqRef.current = bootRes.sync_seq
       }
+      syncEpochRef.current += 1
       syncInitializedRef.current = true
       setFolders(bootRes.folders)
       setFeeds(bootRes.feeds)
@@ -586,7 +725,7 @@ export default function App() {
         settingsInFlightRef.current === 0 &&
         settingsMutationSeqRef.current === mutSeqAtStart
       ) {
-        setSettings(bootRes.settings)
+        setSettings((prev) => (shallowEqualSettings(prev, bootRes.settings) ? prev : bootRes.settings))
       }
     } catch (err) {
       if (sessionEpochRef.current === epoch) {
@@ -708,6 +847,7 @@ export default function App() {
 
         const hasDeltas = res.entries.length > 0 || res.deleted_entry_ids.length > 0 || res.latest_seq > startSeq
         if (hasDeltas) {
+          syncEpochRef.current += 1
           setFolders(res.folders)
           setFeeds(res.feeds)
           setTags(res.tags)
@@ -728,12 +868,12 @@ export default function App() {
           }
           const deletedSet = new Set<number>(res.deleted_entry_ids)
 
-          deletedSet.forEach((id) => entryDetailCacheRef.current.delete(id))
+          deletedSet.forEach((id) => deleteEntryDetailCacheItem(id))
           deltaMap.forEach((delta, id) => {
             const cached = entryDetailCacheRef.current.get(id)
             if (cached) {
               if ((delta.has_fulltext && !cached.fulltext_html) || (delta.is_media_archived && !cached.is_media_archived)) {
-                entryDetailCacheRef.current.delete(id)
+                deleteEntryDetailCacheItem(id)
               } else {
                 entryDetailCacheRef.current.set(id, mergeEntryStateWithDetail(cached, delta))
               }
@@ -826,27 +966,32 @@ export default function App() {
 
   const scheduleBackgroundReload = useCallback(() => {
     clearBackgroundRefreshTimers()
-    const delays = [2500, 6000, 12000, 22000]
-    bgRefreshTimersRef.current = delays.map((ms) =>
+    const delays = [2500, 6000, 12000, 22000, 38000, 60000]
+    bgRefreshTimersRef.current = delays.map((ms, idx) =>
       window.setTimeout(() => {
-        void loadMetadata()
-        void loadEntries(0, false)
+        void pollSyncChanges()
+        if (idx === 1 || idx === 3 || idx === delays.length - 1) {
+          void loadMetadata()
+        }
       }, ms),
     )
-  }, [clearBackgroundRefreshTimers, loadMetadata, loadEntries])
+  }, [clearBackgroundRefreshTimers, pollSyncChanges, loadMetadata])
 
   const putEntryDetailCache = useCallback((entry: Entry) => {
     const cache = entryDetailCacheRef.current
-    if (cache.has(entry.id)) {
-      cache.delete(entry.id)
-    }
+    deleteEntryDetailCacheItem(entry.id)
+    const nextSize = entryContentSize(entry)
     cache.set(entry.id, entry)
-    while (cache.size > ENTRY_DETAIL_CACHE_LIMIT) {
+    entryDetailCacheCharsRef.current += nextSize
+    while (
+      cache.size > 1 &&
+      (cache.size > ENTRY_DETAIL_CACHE_LIMIT || entryDetailCacheCharsRef.current > ENTRY_DETAIL_CACHE_MAX_CHARS)
+    ) {
       const oldestKey = cache.keys().next().value
       if (oldestKey === undefined) break
-      cache.delete(oldestKey)
+      deleteEntryDetailCacheItem(oldestKey)
     }
-  }, [])
+  }, [deleteEntryDetailCacheItem])
 
   const fetchEntryDetailDeduped = useCallback(
     (entryId: number): Promise<Entry> => {
@@ -923,7 +1068,7 @@ export default function App() {
       } catch (err) {
         if (sessionEpochRef.current !== epoch) return
         if (isAuto) {
-          autoFetchFailedIdsRef.current.add(entry.id)
+          addBoundedSetItem(autoFetchFailedIdsRef.current, entry.id)
           if (selectedEntryIdRef.current === entry.id && reqSeq === fulltextReqSeqRef.current) {
             setReadMode((cur) => (cur === 'fulltext' ? 'feed' : cur))
           }
@@ -1217,8 +1362,14 @@ export default function App() {
   const handleToggleRead = useCallback(
     async (entry: Entry) => {
       const epoch = sessionEpochRef.current
+      const syncAtStart = syncEpochRef.current
+      const prevRead = entry.is_read
+      const nextRead = !prevRead
+      if (!nextRead) {
+        scrollMarkQueueRef.current.delete(entry.id)
+      }
       try {
-        const updated = await api.updateEntry(entry.id, { is_read: !entry.is_read })
+        const updated = await api.updateEntry(entry.id, { is_read: nextRead })
         if (sessionEpochRef.current !== epoch) return
         if (entryDetailCacheRef.current.has(updated.id) || selectedEntryIdRef.current === updated.id) {
           putEntryDetailCache(updated)
@@ -1233,19 +1384,27 @@ export default function App() {
           }
           setSelectedEntry((prev) => (prev?.id === entry.id ? updated : prev))
         }
-        void loadMetadata()
+        if (syncEpochRef.current === syncAtStart && updated.is_read !== prevRead) {
+          const delta = updated.is_read ? -1 : 1
+          setTotalUnread((c) => Math.max(0, c + delta))
+          setFeeds((prev) =>
+            prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count + delta) } : f)),
+          )
+        }
       } catch (err) {
         if (sessionEpochRef.current === epoch) notifyError(err)
       }
     },
-    [loadMetadata, notifyError, putEntryDetailCache],
+    [notifyError, putEntryDetailCache],
   )
 
   const handleToggleReadLater = useCallback(
     async (entry: Entry) => {
       const epoch = sessionEpochRef.current
+      const syncAtStart = syncEpochRef.current
+      const prevReadLater = entry.is_read_later
       try {
-        const updated = await api.updateEntry(entry.id, { is_read_later: !entry.is_read_later })
+        const updated = await api.updateEntry(entry.id, { is_read_later: !prevReadLater })
         if (sessionEpochRef.current !== epoch) return
         if (entryDetailCacheRef.current.has(updated.id) || selectedEntryIdRef.current === updated.id) {
           putEntryDetailCache(updated)
@@ -1260,12 +1419,15 @@ export default function App() {
           }
           setSelectedEntry((prev) => (prev?.id === entry.id ? updated : prev))
         }
-        void loadMetadata()
+        if (syncEpochRef.current === syncAtStart && updated.is_read_later !== prevReadLater) {
+          const delta = updated.is_read_later ? 1 : -1
+          setReadLaterCount((c) => Math.max(0, c + delta))
+        }
       } catch (err) {
         if (sessionEpochRef.current === epoch) notifyError(err)
       }
     },
-    [loadMetadata, notifyError, putEntryDetailCache],
+    [notifyError, putEntryDetailCache],
   )
 
   const handleArchiveMedia = useCallback(
@@ -1299,9 +1461,11 @@ export default function App() {
 
   const handleToggleTag = useCallback(
     async (tagId: number, attached: boolean) => {
-      if (!selectedEntry) return
-      const targetEntryId = selectedEntry.id
+      const target = selectedEntryRef.current
+      if (!target) return
+      const targetEntryId = target.id
       const epoch = sessionEpochRef.current
+      const syncAtStart = syncEpochRef.current
       try {
         const updated = attached
           ? await api.detachTag(targetEntryId, tagId)
@@ -1318,14 +1482,19 @@ export default function App() {
         const stripped = stripEntryContent(updated)
         entriesRef.current = entriesRef.current.map((e) => (e.id === updated.id ? stripped : e))
         setEntries((prev) => prev.map((e) => (e.id === updated.id ? stripped : e)))
-        void loadMetadata()
+        if (syncEpochRef.current === syncAtStart) {
+          const tagDelta = attached ? -1 : 1
+          setTags((prev) =>
+            prev.map((t) => (t.id === tagId ? { ...t, count: Math.max(0, t.count + tagDelta) } : t)),
+          )
+        }
       } catch (err) {
         if (sessionEpochRef.current === epoch) {
           notifyError(err)
         }
       }
     },
-    [selectedEntry, loadMetadata, notifyError, putEntryDetailCache],
+    [notifyError, putEntryDetailCache],
   )
 
   const handleUpdateViewConfig = useCallback(
@@ -1386,7 +1555,7 @@ export default function App() {
   const handleMarkAllRead = useCallback(async () => {
     try {
       await api.markRead({ scope: scope.scope, target_id: scope.targetId })
-      entryDetailCacheRef.current.clear()
+      clearEntryDetailCache()
       const curSelected = selectedEntryRef.current
       if (curSelected && !curSelected.is_read) {
         const epoch = sessionEpochRef.current
@@ -1402,21 +1571,47 @@ export default function App() {
     } catch (err) {
       notifyError(err)
     }
-  }, [scope, loadEntries, loadMetadata, notifyError, fetchEntryDetailDeduped])
+  }, [scope, loadEntries, loadMetadata, notifyError, fetchEntryDetailDeduped, clearEntryDetailCache])
 
-  const handleRefresh = useCallback(async () => {
+  const handleRefreshAll = useCallback(async () => {
+    const epoch = sessionEpochRef.current
     try {
-      if (scope.scope === 'feed' && scope.targetId > 0) {
-        await api.refreshFeed(scope.targetId)
-        await Promise.all([loadEntries(0, false), loadMetadata()])
+      const res = await api.refreshAllFeeds()
+      if (sessionEpochRef.current !== epoch) return
+      if (res.already_running) {
+        notifyInfo('后台全量刷新正在进行中，稍后自动更新')
+      } else if (res.queued > 0) {
+        notifyInfo(`已开始后台刷新 ${res.queued} 个订阅源`)
       } else {
-        await api.refreshAllFeeds()
+        notifyInfo('暂无可刷新的订阅源')
+      }
+      if (res.already_running || res.queued > 0) {
         scheduleBackgroundReload()
       }
     } catch (err) {
-      notifyError(err)
+      if (sessionEpochRef.current === epoch) {
+        notifyError(err)
+      }
     }
-  }, [scope, loadEntries, loadMetadata, scheduleBackgroundReload, notifyError])
+  }, [scheduleBackgroundReload, notifyInfo, notifyError])
+
+  const handleRefresh = useCallback(async () => {
+    const epoch = sessionEpochRef.current
+    try {
+      if (scope.scope === 'feed' && scope.targetId > 0) {
+        const res = await api.refreshFeed(scope.targetId)
+        if (sessionEpochRef.current !== epoch) return
+        notifyInfo(res.inserted > 0 ? `已更新 ${res.inserted} 篇新文章` : '当前已是最新')
+        await Promise.all([loadEntries(0, false), loadMetadata()])
+      } else {
+        await handleRefreshAll()
+      }
+    } catch (err) {
+      if (sessionEpochRef.current === epoch) {
+        notifyError(err)
+      }
+    }
+  }, [scope, handleRefreshAll, loadEntries, loadMetadata, notifyInfo, notifyError])
 
   const selectedIndex = useMemo(
     () => (selectedEntry ? entries.findIndex((e) => e.id === selectedEntry.id) : -1),
@@ -1622,7 +1817,7 @@ export default function App() {
     const timer = window.setTimeout(() => {
       if (!userRef.current || sessionEpochRef.current !== epoch) return
       if (needsFulltextPrefetch) {
-        prefetchedIdsRef.current.add(next.id)
+        addBoundedSetItem(prefetchedIdsRef.current, next.id)
         void fetchFulltextDeduped(next.id)
           .then((updated) => {
             if (!userRef.current || sessionEpochRef.current !== epoch) return
@@ -1745,12 +1940,11 @@ export default function App() {
     const startPage = serializeStartPage(scope)
     try {
       await handleCommitSettings({ start_page: startPage })
-      setToast(`已将「${scope.label}」设为起始页`)
-      setTimeout(() => setToast(''), 2500)
+      notifyInfo(`已将「${scope.label}」设为起始页`)
     } catch (err) {
       notifyError(err)
     }
-  }, [scope, handleCommitSettings, notifyError])
+  }, [scope, handleCommitSettings, notifyInfo, notifyError])
 
   const handleCreateFolder = useCallback(async () => {
     const name = window.prompt('请输入新建文件夹名称：')
@@ -1890,7 +2084,7 @@ export default function App() {
         await api.batchAttachTag(entryIds, tagId)
         const idSet = new Set(entryIds)
         for (const id of entryIds) {
-          entryDetailCacheRef.current.delete(id)
+          deleteEntryDetailCacheItem(id)
         }
         const curSelected = selectedEntryRef.current
         if (curSelected && idSet.has(curSelected.id)) {
@@ -1908,7 +2102,7 @@ export default function App() {
         notifyError(err)
       }
     },
-    [loadEntries, loadMetadata, notifyError, fetchEntryDetailDeduped],
+    [loadEntries, loadMetadata, notifyError, fetchEntryDetailDeduped, deleteEntryDetailCacheItem],
   )
 
   const handleLoadMore = useCallback(() => {
@@ -2042,24 +2236,84 @@ export default function App() {
   const handlePrevEntry = useCallback(() => stepEntry(-1), [stepEntry])
   const handleNextEntry = useCallback(() => stepEntry(1), [stepEntry])
   const handleReaderToggleRead = useCallback(() => {
-    if (selectedEntry) void handleToggleRead(selectedEntry)
-  }, [selectedEntry, handleToggleRead])
+    const cur = selectedEntryRef.current
+    if (cur) void handleToggleRead(cur)
+  }, [handleToggleRead])
   const handleReaderToggleReadLater = useCallback(() => {
-    if (selectedEntry) void handleToggleReadLater(selectedEntry)
-  }, [selectedEntry, handleToggleReadLater])
+    const cur = selectedEntryRef.current
+    if (cur) void handleToggleReadLater(cur)
+  }, [handleToggleReadLater])
   const handleReaderFetchFulltext = useCallback(() => {
-    if (selectedEntry) void handleFetchFulltext(selectedEntry)
-  }, [selectedEntry, handleFetchFulltext])
+    const cur = selectedEntryRef.current
+    if (cur) void handleFetchFulltext(cur)
+  }, [handleFetchFulltext])
   const handleReaderArchiveMedia = useCallback(() => {
-    if (selectedEntry) void handleArchiveMedia(selectedEntry)
-  }, [selectedEntry, handleArchiveMedia])
+    const cur = selectedEntryRef.current
+    if (cur) void handleArchiveMedia(cur)
+  }, [handleArchiveMedia])
   const handlePlayPodcast = useCallback((track: PodcastTrack) => {
     setActivePodcast(track)
     setPodcastPlayTrigger((n) => n + 1)
   }, [])
+  const flushScrollMarkQueue = useCallback(async () => {
+    scrollMarkTimerRef.current = null
+    const resolvers = scrollMarkPendingResolversRef.current
+    scrollMarkPendingResolversRef.current = []
+    if (scrollMarkQueueRef.current.size === 0) {
+      for (const item of resolvers) item.resolve(true)
+      return
+    }
+    const ids = Array.from(scrollMarkQueueRef.current)
+    scrollMarkQueueRef.current.clear()
+    const epoch = sessionEpochRef.current
+    try {
+      await api.markRead({ entry_ids: ids })
+      for (const item of resolvers) {
+        item.resolve(true)
+      }
+    } catch (err) {
+      if (sessionEpochRef.current !== epoch) {
+        for (const item of resolvers) item.resolve(true)
+        return
+      }
+      const idSet = new Set(ids)
+      const feedRestored = new Map<number, number>()
+      let totalRestored = 0
+      for (const entryId of ids) {
+        const rollCached = entryDetailCacheRef.current.get(entryId)
+        if (rollCached) {
+          entryDetailCacheRef.current.set(entryId, { ...rollCached, is_read: false })
+        }
+        const row = entriesRef.current.find((e) => e.id === entryId)
+        if (row && row.is_read) {
+          totalRestored += 1
+          feedRestored.set(row.feed_id, (feedRestored.get(row.feed_id) ?? 0) + 1)
+        }
+      }
+      entriesRef.current = entriesRef.current.map((e) => (idSet.has(e.id) ? { ...e, is_read: false } : e))
+      setEntries((prev) => prev.map((e) => (idSet.has(e.id) ? { ...e, is_read: false } : e)))
+      setSelectedEntry((prev) => (prev && idSet.has(prev.id) ? { ...prev, is_read: false } : prev))
+      if (totalRestored > 0) {
+        setTotalUnread((c) => c + totalRestored)
+        setFeeds((prev) =>
+          prev.map((f) => {
+            const add = feedRestored.get(f.id)
+            return add ? { ...f, unread_count: f.unread_count + add } : f
+          }),
+        )
+      }
+      for (const item of resolvers) {
+        item.resolve(false)
+      }
+      notifyError(err)
+      void loadMetadata()
+    }
+  }, [loadMetadata, notifyError])
+
   const handleScrollMarkRead = useCallback(
-    async (entryId: number): Promise<boolean> => {
-      const epoch = sessionEpochRef.current
+    (entryId: number): Promise<boolean> => {
+      const target = entriesRef.current.find((e) => e.id === entryId)
+      if (!target || target.is_read) return Promise.resolve(true)
       const cached = entryDetailCacheRef.current.get(entryId)
       if (cached) {
         entryDetailCacheRef.current.set(entryId, { ...cached, is_read: true })
@@ -2067,26 +2321,22 @@ export default function App() {
       entriesRef.current = entriesRef.current.map((e) => (e.id === entryId ? { ...e, is_read: true } : e))
       setEntries((prev) => prev.map((e) => (e.id === entryId ? { ...e, is_read: true } : e)))
       setSelectedEntry((prev) => (prev && prev.id === entryId ? { ...prev, is_read: true } : prev))
-      try {
-        await api.updateEntry(entryId, { is_read: true })
-        if (sessionEpochRef.current === epoch) {
-          void loadMetadata()
-        }
-        return true
-      } catch (err) {
-        if (sessionEpochRef.current !== epoch) return true
-        const rollCached = entryDetailCacheRef.current.get(entryId)
-        if (rollCached) {
-          entryDetailCacheRef.current.set(entryId, { ...rollCached, is_read: false })
-        }
-        entriesRef.current = entriesRef.current.map((e) => (e.id === entryId ? { ...e, is_read: false } : e))
-        setEntries((prev) => prev.map((e) => (e.id === entryId ? { ...e, is_read: false } : e)))
-        setSelectedEntry((prev) => (prev && prev.id === entryId ? { ...prev, is_read: false } : prev))
-        notifyError(err)
-        return false
+      setTotalUnread((c) => Math.max(0, c - 1))
+      setFeeds((prev) =>
+        prev.map((f) => (f.id === target.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count - 1) } : f)),
+      )
+      scrollMarkQueueRef.current.add(entryId)
+      if (scrollMarkTimerRef.current !== null) {
+        window.clearTimeout(scrollMarkTimerRef.current)
       }
+      scrollMarkTimerRef.current = window.setTimeout(() => {
+        void flushScrollMarkQueue()
+      }, SCROLL_MARK_FLUSH_MS)
+      return new Promise<boolean>((resolve) => {
+        scrollMarkPendingResolversRef.current.push({ id: entryId, resolve })
+      })
     },
-    [loadMetadata, notifyError],
+    [flushScrollMarkQueue],
   )
   const handleSwitchServer = useCallback(() => {
     desktopConnectSeqRef.current += 1
@@ -2195,20 +2445,31 @@ export default function App() {
       {toast && (
         <button
           type="button"
-          onClick={() => setToast('')}
+          onClick={() => {
+            clearToastTimer()
+            setToast(null)
+          }}
           title="点击关闭提示"
-          className="fixed bottom-4 right-4 z-50 max-w-md rounded-xl bg-red-600 px-4 py-2 text-left text-xs font-medium text-white shadow-lg"
+          className={`fixed bottom-4 right-4 z-50 max-w-md rounded-xl px-4 py-2 text-left text-xs font-medium text-white shadow-lg ${
+            toast.kind === 'error' ? 'bg-red-600' : 'bg-teal-700 dark:bg-teal-600'
+          }`}
         >
-          {toast}
+          {toast.message}
         </button>
       )}
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div
+        ref={shellRef}
+        style={{
+          ['--fw-sidebar-w' as string]: `${sidebarWidth}px`,
+          ['--fw-list-w' as string]: `${listWidth}px`,
+        }}
+        className="flex min-h-0 flex-1 overflow-hidden"
+      >
         {!fullscreen && (!isMobile || activePane === 'sidebar') && (
           <Sidebar
             user={user}
             collapsed={sidebarCollapsed && !isMobile}
-            width={sidebarWidth}
             onToggleCollapse={handleToggleSidebarCollapse}
             scope={scope}
             onSelectScope={handleSelectScope}
@@ -2234,7 +2495,7 @@ export default function App() {
             onEditFeed={setEditingFeed}
             onUnsubscribeFeed={setUnsubscribingFeed}
             onTogglePinFeed={handleTogglePinFeed}
-            onRefreshAll={handleRefresh}
+            onRefreshAll={handleRefreshAll}
             desktopMode={desktopMode}
             onSwitchServer={handleSwitchServer}
             onNotifyError={notifyError}
@@ -2258,16 +2519,7 @@ export default function App() {
               }
               setResizingPane('sidebar')
             }}
-            onDoubleClick={() => {
-              const next = { ...paneWidthsRef.current, sidebarWidth: DEFAULT_SIDEBAR_WIDTH }
-              paneWidthsRef.current = next
-              setPaneWidths(next)
-              try {
-                window.localStorage.setItem(PANE_WIDTHS_STORAGE_KEY, JSON.stringify(next))
-              } catch {
-                // ignore storage failures
-              }
-            }}
+            onDoubleClick={() => resetPaneWidth('sidebar')}
             className={`hidden md:block w-1.5 -mx-0.5 z-10 shrink-0 cursor-col-resize select-none transition-colors hover:bg-teal-500/35 ${
               resizingPane === 'sidebar' ? 'bg-teal-500/50' : 'bg-transparent'
             }`}
@@ -2276,23 +2528,24 @@ export default function App() {
 
         {!fullscreen && (!isMobile || activePane === 'list') && (
           scope.scope === 'annotations' ? (
-            <AnnotationsList
-              annotations={userAnnotations}
-              total={userAnnotationsTotal}
-              loading={loadingUserAnnotations}
-              searchQuery={annotationsQuery}
-              sidebarCollapsed={sidebarCollapsed}
-              width={listWidth}
-              selectedEntryId={selectedEntry?.id ?? null}
-              onSearchChange={setAnnotationsQuery}
-              onExpandSidebar={handleExpandSidebar}
-              onMobileBack={handleMobileBackToSidebar}
-              onSelectAnnotation={(item) => {
-                void handleSelectAnnotation(item)
-              }}
-              onDeleteAnnotation={handleDeleteUserAnnotation}
-              onLoadMore={handleLoadMoreAnnotations}
-            />
+            <Suspense fallback={null}>
+              <AnnotationsList
+                annotations={userAnnotations}
+                total={userAnnotationsTotal}
+                loading={loadingUserAnnotations}
+                searchQuery={annotationsQuery}
+                sidebarCollapsed={sidebarCollapsed}
+                selectedEntryId={selectedEntry?.id ?? null}
+                onSearchChange={setAnnotationsQuery}
+                onExpandSidebar={handleExpandSidebar}
+                onMobileBack={handleMobileBackToSidebar}
+                onSelectAnnotation={(item) => {
+                  void handleSelectAnnotation(item)
+                }}
+                onDeleteAnnotation={handleDeleteUserAnnotation}
+                onLoadMore={handleLoadMoreAnnotations}
+              />
+            </Suspense>
           ) : (
             <EntryList
               scope={scope}
@@ -2307,7 +2560,6 @@ export default function App() {
               isCustomFeed={isCustomFeed}
               deviceKey={deviceKey}
               sidebarCollapsed={sidebarCollapsed}
-              width={listWidth}
               onExpandSidebar={handleExpandSidebar}
               onMobileBack={handleMobileBackToSidebar}
               onSelectEntry={selectAndOpenEntry}
@@ -2344,16 +2596,7 @@ export default function App() {
               }
               setResizingPane('list')
             }}
-            onDoubleClick={() => {
-              const next = { ...paneWidthsRef.current, listWidth: DEFAULT_LIST_WIDTH }
-              paneWidthsRef.current = next
-              setPaneWidths(next)
-              try {
-                window.localStorage.setItem(PANE_WIDTHS_STORAGE_KEY, JSON.stringify(next))
-              } catch {
-                // ignore storage failures
-              }
-            }}
+            onDoubleClick={() => resetPaneWidth('list')}
             className={`hidden md:block w-1.5 -mx-0.5 z-10 shrink-0 cursor-col-resize select-none transition-colors hover:bg-teal-500/35 ${
               resizingPane === 'list' ? 'bg-teal-500/50' : 'bg-transparent'
             }`}
@@ -2374,6 +2617,7 @@ export default function App() {
             loadingContent={loadingEntryDetail}
             archivingMedia={archivingMedia}
             isResizing={resizingPane !== null}
+            hasAnyAnnotations={!metadataReady || annotationsCount > 0}
             focusAnnotation={focusAnnotation}
             annotationSyncVersion={annotationSyncVersion}
             activePodcastEntryId={activePodcast?.entryId ?? null}
@@ -2398,44 +2642,46 @@ export default function App() {
       </div>
 
       {pageMode === 'settings' && (
-        <SettingsPage
-          user={user}
-          settings={settings}
-          prefersDark={prefersDark}
-          initialSection={settingsInitialSection}
-          disableEsc={feedbackOpen}
-          onBack={handleCloseSettings}
-          onCommitSettings={handleCommitSettings}
-          onFeedsChanged={() => {
-            entryDetailCacheRef.current.clear()
-            const cur = selectedEntryRef.current
-            if (cur) {
-              const eid = cur.id
-              const epoch = sessionEpochRef.current
-              void fetchEntryDetailDeduped(eid)
-                .then((fresh) => {
-                  if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
-                    setSelectedEntry(fresh)
-                  }
-                })
-                .catch(() => {
-                  if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
-                    entryDetailReqSeqRef.current += 1
-                    setLoadingEntryDetail(false)
-                    setSelectedEntry(null)
-                  }
-                })
-            }
-            void loadMetadata()
-            void loadEntries(0, false)
-            if (scopeRef.current.scope === 'annotations') {
-              void loadUserAnnotations(0, false)
-            }
-            setAnnotationSyncVersion((v) => v + 1)
-          }}
-          onLogout={handleLogout}
-          onOpenFeedback={handleOpenFeedback}
-        />
+        <Suspense fallback={null}>
+          <SettingsPage
+            user={user}
+            settings={settings}
+            prefersDark={prefersDark}
+            initialSection={settingsInitialSection}
+            disableEsc={feedbackOpen}
+            onBack={handleCloseSettings}
+            onCommitSettings={handleCommitSettings}
+            onFeedsChanged={() => {
+              clearEntryDetailCache()
+              const cur = selectedEntryRef.current
+              if (cur) {
+                const eid = cur.id
+                const epoch = sessionEpochRef.current
+                void fetchEntryDetailDeduped(eid)
+                  .then((fresh) => {
+                    if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
+                      setSelectedEntry(fresh)
+                    }
+                  })
+                  .catch(() => {
+                    if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
+                      entryDetailReqSeqRef.current += 1
+                      setLoadingEntryDetail(false)
+                      setSelectedEntry(null)
+                    }
+                  })
+              }
+              void loadMetadata()
+              void loadEntries(0, false)
+              if (scopeRef.current.scope === 'annotations') {
+                void loadUserAnnotations(0, false)
+              }
+              setAnnotationSyncVersion((v) => v + 1)
+            }}
+            onLogout={handleLogout}
+            onOpenFeedback={handleOpenFeedback}
+          />
+        </Suspense>
       )}
 
       {activePodcast && (
@@ -2460,93 +2706,113 @@ export default function App() {
         />
       )}
 
-      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
-      <FeedbackModal open={feedbackOpen} onClose={() => setFeedbackOpen(false)} theme={themeState.summaryLabel} />
-      <AddFeedModal
-        open={addFeedOpen}
-        initialTab={addFeedInitialTab}
-        folders={folders}
-        onClose={() => setAddFeedOpen(false)}
-        onAdded={(opts) => {
-          void loadMetadata()
-          void loadEntries(0, false)
-          if (opts?.isOpml) {
-            scheduleBackgroundReload()
-          }
-        }}
-      />
-      <FeedEditModal
-        feed={editingFeed}
-        folders={folders}
-        globalDefaultReadMode={normalizeReadMode(settings.default_read_mode)}
-        onClose={() => setEditingFeed(null)}
-        onRequestUnsubscribe={setUnsubscribingFeed}
-        onUpdated={() => {
-          entryDetailCacheRef.current.clear()
-          if (editingFeed && selectedEntryRef.current?.feed_id === editingFeed.id) {
-            const eid = selectedEntryRef.current.id
-            const epoch = sessionEpochRef.current
-            void fetchEntryDetailDeduped(eid)
-              .then((fresh) => {
-                if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
-                  setSelectedEntry(fresh)
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+        </Suspense>
+      )}
+      {feedbackOpen && (
+        <Suspense fallback={null}>
+          <FeedbackModal open={feedbackOpen} onClose={() => setFeedbackOpen(false)} theme={themeState.summaryLabel} />
+        </Suspense>
+      )}
+      {addFeedOpen && (
+        <Suspense fallback={null}>
+          <AddFeedModal
+            open={addFeedOpen}
+            initialTab={addFeedInitialTab}
+            folders={folders}
+            onClose={() => setAddFeedOpen(false)}
+            onAdded={(opts) => {
+              void loadMetadata()
+              void loadEntries(0, false)
+              if (opts?.isOpml) {
+                scheduleBackgroundReload()
+              }
+            }}
+          />
+        </Suspense>
+      )}
+      {editingFeed && (
+        <Suspense fallback={null}>
+          <FeedEditModal
+            feed={editingFeed}
+            folders={folders}
+            globalDefaultReadMode={normalizeReadMode(settings.default_read_mode)}
+            onClose={() => setEditingFeed(null)}
+            onRequestUnsubscribe={setUnsubscribingFeed}
+            onUpdated={() => {
+              clearEntryDetailCache()
+              if (editingFeed && selectedEntryRef.current?.feed_id === editingFeed.id) {
+                const eid = selectedEntryRef.current.id
+                const epoch = sessionEpochRef.current
+                void fetchEntryDetailDeduped(eid)
+                  .then((fresh) => {
+                    if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
+                      setSelectedEntry(fresh)
+                    }
+                  })
+                  .catch(() => {})
+              }
+              void loadMetadata()
+              void loadEntries(0, false)
+              if (scopeRef.current.scope === 'annotations') {
+                void loadUserAnnotations(0, false)
+              }
+            }}
+          />
+        </Suspense>
+      )}
+      {unsubscribingFeed && (
+        <Suspense fallback={null}>
+          <UnsubscribeModal
+            feed={unsubscribingFeed}
+            onClose={() => setUnsubscribingFeed(null)}
+            onCompleted={(removedFeed, cleanup) => {
+              clearEntryDetailCache()
+              if (scope.scope === 'feed' && scope.targetId === removedFeed.id) {
+                if (selectedEntryRef.current?.feed_id === removedFeed.id) {
+                  entryDetailReqSeqRef.current += 1
+                  setLoadingEntryDetail(false)
+                  setSelectedEntry(null)
                 }
-              })
-              .catch(() => {})
-          }
-          void loadMetadata()
-          void loadEntries(0, false)
-          if (scopeRef.current.scope === 'annotations') {
-            void loadUserAnnotations(0, false)
-          }
-        }}
-      />
-      <UnsubscribeModal
-        feed={unsubscribingFeed}
-        onClose={() => setUnsubscribingFeed(null)}
-        onCompleted={(removedFeed, cleanup) => {
-          entryDetailCacheRef.current.clear()
-          if (scope.scope === 'feed' && scope.targetId === removedFeed.id) {
-            if (selectedEntryRef.current?.feed_id === removedFeed.id) {
-              entryDetailReqSeqRef.current += 1
-              setLoadingEntryDetail(false)
-              setSelectedEntry(null)
-            }
-            setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
-          } else if (cleanup !== 'none' && selectedEntryRef.current?.feed_id === removedFeed.id) {
-            const cur = selectedEntryRef.current
-            if (cleanup === 'all') {
-              entryDetailReqSeqRef.current += 1
-              setLoadingEntryDetail(false)
-              setSelectedEntry(null)
-            } else {
-              const eid = cur.id
-              const epoch = sessionEpochRef.current
-              void fetchEntryDetailDeduped(eid)
-                .then((fresh) => {
-                  if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
-                    setSelectedEntry(fresh)
-                  }
-                })
-                .catch(() => {
-                  if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
-                    entryDetailReqSeqRef.current += 1
-                    setLoadingEntryDetail(false)
-                    setSelectedEntry(null)
-                  }
-                })
-            }
-          }
-          void loadMetadata()
-          void loadEntries(0, false)
-          if (cleanup !== 'none') {
-            setAnnotationSyncVersion((v) => v + 1)
-            if (scopeRef.current.scope === 'annotations') {
-              void loadUserAnnotations(0, false)
-            }
-          }
-        }}
-      />
+                setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
+              } else if (cleanup !== 'none' && selectedEntryRef.current?.feed_id === removedFeed.id) {
+                const cur = selectedEntryRef.current
+                if (cleanup === 'all') {
+                  entryDetailReqSeqRef.current += 1
+                  setLoadingEntryDetail(false)
+                  setSelectedEntry(null)
+                } else {
+                  const eid = cur.id
+                  const epoch = sessionEpochRef.current
+                  void fetchEntryDetailDeduped(eid)
+                    .then((fresh) => {
+                      if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
+                        setSelectedEntry(fresh)
+                      }
+                    })
+                    .catch(() => {
+                      if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
+                        entryDetailReqSeqRef.current += 1
+                        setLoadingEntryDetail(false)
+                        setSelectedEntry(null)
+                      }
+                    })
+                }
+              }
+              void loadMetadata()
+              void loadEntries(0, false)
+              if (cleanup !== 'none') {
+                setAnnotationSyncVersion((v) => v + 1)
+                if (scopeRef.current.scope === 'annotations') {
+                  void loadUserAnnotations(0, false)
+                }
+              }
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

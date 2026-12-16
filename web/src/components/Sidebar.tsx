@@ -26,7 +26,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react'
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { downloadAuthenticatedFile, isDesktopApp, isMacDesktopApp } from '../platform/bridge'
 import type { Feed, Folder, ScopeState, Tag, User } from '../types'
 import { proxyImageURL } from '../utils/viewConfig'
@@ -132,6 +132,38 @@ export const Sidebar = memo(function Sidebar({
     return () => window.cancelAnimationFrame(raf)
   }, [scope.scope, scope.targetId, feeds.length])
 
+  const handleSelectFeed = useCallback(
+    (feed: Feed) => {
+      onSelectScope({ scope: 'feed', targetId: feed.id, label: feed.title })
+    },
+    [onSelectScope],
+  )
+
+  const { folderFeedsMap, folderUnreadMap, unfolderedFeeds } = useMemo(() => {
+    const visible = onlyUnreadFeeds ? feeds.filter((f) => f.unread_count > 0) : feeds
+    const byFolder = new Map<number, Feed[]>()
+    const unreadByFolder = new Map<number, number>()
+    const unfoldered: Feed[] = []
+    for (const f of feeds) {
+      if (f.folder_id) {
+        unreadByFolder.set(f.folder_id, (unreadByFolder.get(f.folder_id) ?? 0) + f.unread_count)
+      }
+    }
+    for (const f of visible) {
+      if (f.folder_id) {
+        let list = byFolder.get(f.folder_id)
+        if (!list) {
+          list = []
+          byFolder.set(f.folder_id, list)
+        }
+        list.push(f)
+      } else {
+        unfoldered.push(f)
+      }
+    }
+    return { folderFeedsMap: byFolder, folderUnreadMap: unreadByFolder, unfolderedFeeds: unfoldered }
+  }, [feeds, onlyUnreadFeeds])
+
   if (collapsed) {
     return null
   }
@@ -139,9 +171,6 @@ export const Sidebar = memo(function Sidebar({
   const toggleFolder = (id: number) => {
     setExpandedFolders((prev) => ({ ...prev, [id]: !(prev[id] ?? true) }))
   }
-
-  const visibleFeeds = onlyUnreadFeeds ? feeds.filter((f) => f.unread_count > 0) : feeds
-  const unfolderedFeeds = visibleFeeds.filter((f) => !f.folder_id)
 
   const isSelected = (s: ScopeState['scope'], id = 0) => scope.scope === s && scope.targetId === id
   const macDesktop = isMacDesktopApp()
@@ -380,10 +409,8 @@ export const Sidebar = memo(function Sidebar({
 
           {/* Folders */}
           {folders.map((folder) => {
-            const children = visibleFeeds.filter((f) => f.folder_id === folder.id)
-            const folderUnread = feeds
-              .filter((f) => f.folder_id === folder.id)
-              .reduce((acc, f) => acc + f.unread_count, 0)
+            const children = folderFeedsMap.get(folder.id) ?? []
+            const folderUnread = folderUnreadMap.get(folder.id) ?? 0
             if (onlyUnreadFeeds && folderUnread === 0) return null
             const expanded = expandedFolders[folder.id] ?? true
             return (
@@ -444,10 +471,10 @@ export const Sidebar = memo(function Sidebar({
                         feed={feed}
                         selected={isSelected('feed', feed.id)}
                         showIcon={showFeedIcons}
-                        onSelect={() => onSelectScope({ scope: 'feed', targetId: feed.id, label: feed.title })}
-                        onEdit={() => onEditFeed(feed)}
-                        onUnsubscribe={() => onUnsubscribeFeed(feed)}
-                        onTogglePin={() => onTogglePinFeed(feed)}
+                        onSelect={handleSelectFeed}
+                        onEdit={onEditFeed}
+                        onUnsubscribe={onUnsubscribeFeed}
+                        onTogglePin={onTogglePinFeed}
                       />
                     ))}
                   </div>
@@ -464,10 +491,10 @@ export const Sidebar = memo(function Sidebar({
                 feed={feed}
                 selected={isSelected('feed', feed.id)}
                 showIcon={showFeedIcons}
-                onSelect={() => onSelectScope({ scope: 'feed', targetId: feed.id, label: feed.title })}
-                onEdit={() => onEditFeed(feed)}
-                onUnsubscribe={() => onUnsubscribeFeed(feed)}
-                onTogglePin={() => onTogglePinFeed(feed)}
+                onSelect={handleSelectFeed}
+                onEdit={onEditFeed}
+                onUnsubscribe={onUnsubscribeFeed}
+                onTogglePin={onTogglePinFeed}
               />
             ))}
           </div>
@@ -598,10 +625,10 @@ const FeedRow = memo(function FeedRow({
   feed: Feed
   selected: boolean
   showIcon: boolean
-  onSelect: () => void
-  onEdit: () => void
-  onUnsubscribe: () => void
-  onTogglePin: () => void
+  onSelect: (feed: Feed) => void
+  onEdit: (feed: Feed) => void
+  onUnsubscribe: (feed: Feed) => void
+  onTogglePin: (feed: Feed) => void
 }) {
   return (
     <div
@@ -612,12 +639,14 @@ const FeedRow = memo(function FeedRow({
           : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
       }`}
     >
-      <button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+      <button type="button" onClick={() => onSelect(feed)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
         {showIcon &&
           (feed.icon_url ? (
             <img
               src={proxyImageURL(feed.icon_url, feed.site_url)}
               alt=""
+              loading="lazy"
+              decoding="async"
               className="h-4 w-4 shrink-0 rounded-sm object-cover"
               onError={(e) => {
                 e.currentTarget.style.display = 'none'
@@ -644,7 +673,7 @@ const FeedRow = memo(function FeedRow({
           type="button"
           onClick={(e) => {
             e.stopPropagation()
-            onTogglePin()
+            onTogglePin(feed)
           }}
           title={feed.is_pinned ? '取消置顶' : '置顶订阅源'}
           className={`inline-flex rounded p-0.5 transition hover:text-teal-600 focus:opacity-100 group-hover:opacity-100 ${
@@ -657,7 +686,7 @@ const FeedRow = memo(function FeedRow({
           type="button"
           onClick={(e) => {
             e.stopPropagation()
-            onEdit()
+            onEdit(feed)
           }}
           title="编辑订阅源"
           className="inline-flex rounded p-0.5 text-stone-400 opacity-0 transition hover:text-stone-700 focus:opacity-100 group-hover:opacity-100 dark:hover:text-zinc-200"
@@ -668,7 +697,7 @@ const FeedRow = memo(function FeedRow({
           type="button"
           onClick={(e) => {
             e.stopPropagation()
-            onUnsubscribe()
+            onUnsubscribe(feed)
           }}
           title="退订此订阅源"
           className="inline-flex rounded p-0.5 text-stone-400 opacity-0 transition hover:text-red-500 focus:opacity-100 group-hover:opacity-100"

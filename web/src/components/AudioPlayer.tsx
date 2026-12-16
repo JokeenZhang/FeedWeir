@@ -25,7 +25,10 @@ export function GlobalPodcastBar({ track, playTrigger, onOpenEntry, onClose }: G
   const [duration, setDuration] = useState(0)
   const [speedIdx, setSpeedIdx] = useState(1)
 
+  const lastSecRef = useRef(-1)
+
   useEffect(() => {
+    lastSecRef.current = 0
     setCurrent(0)
     setDuration(0)
     const el = audioRef.current
@@ -61,7 +64,7 @@ export function GlobalPodcastBar({ track, playTrigger, onOpenEntry, onClose }: G
   }
 
   return (
-    <div className="z-40 shrink-0 border-t border-teal-200/80 bg-white/95 px-4 py-2 backdrop-blur dark:border-zinc-800 dark:bg-zinc-900/95">
+    <div className="z-40 shrink-0 border-t border-teal-200/80 bg-white px-4 py-2 dark:border-zinc-800 dark:bg-zinc-900">
       <audio
         ref={audioRef}
         src={track.src}
@@ -69,7 +72,14 @@ export function GlobalPodcastBar({ track, playTrigger, onOpenEntry, onClose }: G
         onPlay={() => setPlaying(true)}
         onPause={() => setPlaying(false)}
         onEnded={() => setPlaying(false)}
-        onTimeUpdate={(e) => setCurrent(e.currentTarget.currentTime)}
+        onTimeUpdate={(e) => {
+          const next = e.currentTarget.currentTime
+          const sec = Math.floor(next)
+          if (sec !== lastSecRef.current) {
+            lastSecRef.current = sec
+            setCurrent(next)
+          }
+        }}
         onLoadedMetadata={(e) => {
           setDuration(e.currentTarget.duration)
           e.currentTarget.playbackRate = SPEEDS[speedIdx]

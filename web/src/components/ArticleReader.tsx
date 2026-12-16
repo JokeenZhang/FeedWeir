@@ -54,6 +54,7 @@ interface Props {
   loadingContent?: boolean
   archivingMedia: boolean
   isResizing?: boolean
+  hasAnyAnnotations?: boolean
   focusAnnotation?: { id: number; viewMode: 'feed' | 'fulltext'; seq: number } | null
   annotationSyncVersion?: number
   activePodcastEntryId?: number | null
@@ -88,6 +89,7 @@ export const ArticleReader = memo(function ArticleReader({
   loadingContent,
   archivingMedia,
   isResizing,
+  hasAnyAnnotations = true,
   focusAnnotation,
   annotationSyncVersion = 0,
   activePodcastEntryId,
@@ -110,9 +112,11 @@ export const ArticleReader = memo(function ArticleReader({
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const proseRef = useRef<HTMLDivElement | null>(null)
+  const progressFillRef = useRef<HTMLDivElement | null>(null)
   const lastScrollTop = useRef(0)
+  const scrollRafRef = useRef<number | null>(null)
+  const toolbarHiddenRef = useRef(false)
   const [toolbarHidden, setToolbarHidden] = useState(false)
-  const [scrollProgress, setScrollProgress] = useState(0)
   const [tagMenuOpen, setTagMenuOpen] = useState(false)
   const [styleMenuOpen, setStyleMenuOpen] = useState(false)
   const [speaking, setSpeaking] = useState(false)
@@ -134,6 +138,8 @@ export const ArticleReader = memo(function ArticleReader({
   const [annotations, setAnnotations] = useState<EntryAnnotation[]>([])
   const [annotationsDrawerOpen, setAnnotationsDrawerOpen] = useState(false)
   const [selectionAnchor, setSelectionAnchor] = useState<SelectionAnchor | null>(null)
+  const selectionAnchorRef = useRef<SelectionAnchor | null>(null)
+  selectionAnchorRef.current = selectionAnchor
   const [noteModal, setNoteModal] = useState<{
     mode: 'create' | 'edit'
     annotationId?: number
@@ -168,8 +174,11 @@ export const ArticleReader = memo(function ArticleReader({
   const customCSS = settings.custom_css || ''
 
   useEffect(() => {
+    toolbarHiddenRef.current = false
     setToolbarHidden(false)
-    setScrollProgress(0)
+    if (progressFillRef.current) {
+      progressFillRef.current.style.transform = 'scaleX(0)'
+    }
     setTagMenuOpen(false)
     setStyleMenuOpen(false)
     setLightboxURL(null)
@@ -188,6 +197,11 @@ export const ArticleReader = memo(function ArticleReader({
       window.clearTimeout(pulseTimerRef.current)
       pulseTimerRef.current = null
     }
+    if (scrollRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollRafRef.current)
+      scrollRafRef.current = null
+    }
+    lastScrollTop.current = 0
     if (scrollRef.current) {
       scrollRef.current.scrollTop = 0
     }
@@ -207,6 +221,20 @@ export const ArticleReader = memo(function ArticleReader({
     }, 1400)
   }, [])
 
+  const hasAnyAnnotationsRef = useRef(hasAnyAnnotations)
+  hasAnyAnnotationsRef.current = hasAnyAnnotations
+  const focusAnnotationRef = useRef(focusAnnotation)
+  focusAnnotationRef.current = focusAnnotation
+
+  // Reset scroll-hide state when switching out of embed mode back to scrollable prose
+  useEffect(() => {
+    if (readMode !== 'embed') {
+      lastScrollTop.current = 0
+      toolbarHiddenRef.current = false
+      setToolbarHidden(false)
+    }
+  }, [readMode])
+
   // Load highlights & notes when entry switches or external annotation sync occurs
   useEffect(() => {
     const targetId = entry?.id
@@ -214,6 +242,11 @@ export const ArticleReader = memo(function ArticleReader({
     if (!targetId) {
       annotationsLoadedEntryIdRef.current = null
       setAnnotations([])
+      return
+    }
+    if (!hasAnyAnnotationsRef.current && !focusAnnotationRef.current && annotationSyncVersion === 0) {
+      annotationsLoadedEntryIdRef.current = targetId
+      setAnnotations((prev) => (prev.length === 0 ? prev : []))
       return
     }
     void api
@@ -273,6 +306,9 @@ export const ArticleReader = memo(function ArticleReader({
       if (pulseTimerRef.current !== null) {
         window.clearTimeout(pulseTimerRef.current)
       }
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current)
+      }
     }
   }, [])
 
@@ -307,19 +343,9 @@ export const ArticleReader = memo(function ArticleReader({
   useEffect(() => {
     const container = proseRef.current
     if (!container) return
+    let cancelHighlight: (() => void) | null = null
     const rafId = window.requestAnimationFrame(() => {
-      highlightCodeBlocks(container)
-      applyAnnotationsToDOM(container, visibleAnnotations)
-      if (pendingJumpAnnotationIdRef.current) {
-        const targetId = pendingJumpAnnotationIdRef.current
-        const el = container.querySelector<HTMLElement>(`mark[data-annotation-id="${targetId}"]`)
-        if (el) {
-          pendingJumpAnnotationIdRef.current = null
-          scrollAndPulseMark(el)
-        } else if (entry && annotationsLoadedEntryIdRef.current === entry.id && renderedHTML) {
-          pendingJumpAnnotationIdRef.current = null
-        }
-      }
+      cancelHighlight = highlightCodeBlocks(container)
     })
 
     const onImgError = (e: Event) => {
@@ -338,37 +364,69 @@ export const ArticleReader = memo(function ArticleReader({
     container.addEventListener('error', onImgError, true)
     return () => {
       window.cancelAnimationFrame(rafId)
+      cancelHighlight?.()
       container.removeEventListener('error', onImgError, true)
     }
-  }, [renderedHTML, readMode, visibleAnnotations])
+  }, [renderedHTML, readMode])
 
   useEffect(() => {
-    if (!showReadingProgress || !scrollRef.current) return
+    const container = proseRef.current
+    if (!container) return
+    const rafId = window.requestAnimationFrame(() => {
+      applyAnnotationsToDOM(container, visibleAnnotations)
+      if (pendingJumpAnnotationIdRef.current) {
+        const targetId = pendingJumpAnnotationIdRef.current
+        const el = container.querySelector<HTMLElement>(`mark[data-annotation-id="${targetId}"]`)
+        if (el) {
+          pendingJumpAnnotationIdRef.current = null
+          scrollAndPulseMark(el)
+        } else if (entry && annotationsLoadedEntryIdRef.current === entry.id && renderedHTML) {
+          pendingJumpAnnotationIdRef.current = null
+        }
+      }
+    })
+    return () => window.cancelAnimationFrame(rafId)
+  }, [renderedHTML, readMode, visibleAnnotations, entry?.id, scrollAndPulseMark])
+
+  useEffect(() => {
+    if (!showReadingProgress || !scrollRef.current || !progressFillRef.current) return
     const el = scrollRef.current
     const maxScroll = el.scrollHeight - el.clientHeight
-    setScrollProgress(maxScroll > 0 ? Math.min(100, Math.round((el.scrollTop / maxScroll) * 100)) : 0)
+    const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 0
+    progressFillRef.current.style.transform = `scaleX(${ratio})`
   }, [showReadingProgress, entry?.id, readMode])
 
-  const handleScroll = () => {
-    if (!scrollRef.current) return
-    const el = scrollRef.current
-    if (showReadingProgress) {
-      const maxScroll = el.scrollHeight - el.clientHeight
-      setScrollProgress(maxScroll > 0 ? Math.min(100, Math.round((el.scrollTop / maxScroll) * 100)) : 0)
-    }
+  const handleScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null
+      const el = scrollRef.current
+      if (!el) return
+      if (showReadingProgress && progressFillRef.current) {
+        const maxScroll = el.scrollHeight - el.clientHeight
+        const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 0
+        progressFillRef.current.style.transform = `scaleX(${ratio})`
+      }
 
-    if (!hideToolbarOnScroll) return
-    const st = el.scrollTop
-    if (selectionAnchor) {
-      setSelectionAnchor(null)
-    }
-    if (st > 80 && st > lastScrollTop.current + 12) {
-      setToolbarHidden(true)
-    } else if (st < lastScrollTop.current - 12 || st <= 40) {
-      setToolbarHidden(false)
-    }
-    lastScrollTop.current = st
-  }
+      if (!hideToolbarOnScroll) return
+      const st = el.scrollTop
+      if (selectionAnchorRef.current) {
+        setSelectionAnchor(null)
+      }
+      if (st > 80 && st > lastScrollTop.current + 12) {
+        if (!toolbarHiddenRef.current) {
+          toolbarHiddenRef.current = true
+          setToolbarHidden(true)
+        }
+      } else if (st < lastScrollTop.current - 12 || st <= 40) {
+        if (toolbarHiddenRef.current) {
+          toolbarHiddenRef.current = false
+          setToolbarHidden(false)
+        }
+      }
+      lastScrollTop.current = st
+    })
+  }, [showReadingProgress, hideToolbarOnScroll])
 
   const handleProseMouseUp = useCallback(() => {
     const container = proseRef.current
@@ -558,6 +616,53 @@ export const ArticleReader = memo(function ArticleReader({
     window.speechSynthesis.speak(utter)
   }
 
+  const annotationsRef = useRef<EntryAnnotation[]>(annotations)
+  annotationsRef.current = annotations
+
+  const handleProseClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement
+    const mark = target.closest<HTMLElement>('mark[data-annotation-id]')
+    if (mark) {
+      const annId = Number(mark.dataset.annotationId)
+      const found = annotationsRef.current.find((a) => a.id === annId)
+      if (found) {
+        e.stopPropagation()
+        setSelectionAnchor(null)
+        setAnnotationErr('')
+        setNoteModal({
+          mode: 'edit',
+          annotationId: found.id,
+          viewMode: found.view_mode,
+          quote_text: found.quote_text,
+          prefix_context: found.prefix_context,
+          suffix_context: found.suffix_context,
+          color: found.color,
+          note: found.note,
+        })
+        return
+      }
+    }
+    const anchor = target.closest('a')
+    if (anchor && isDesktopApp()) {
+      const href = safeExternalURL(anchor.getAttribute('href') || undefined)
+      if (href) {
+        e.preventDefault()
+        e.stopPropagation()
+        openExternalURL(href)
+        return
+      }
+    }
+    if (target.tagName === 'IMG' && !anchor) {
+      e.stopPropagation()
+      const img = target as HTMLImageElement
+      const rawOrig = img.dataset.origSrc || img.currentSrc || img.src
+      setLightboxZoomed(false)
+      setLightboxError(false)
+      setLightboxURL(img.currentSrc || img.src)
+      setLightboxOrigURL(isInternalMediaProtocolURL(rawOrig) ? null : rawOrig)
+    }
+  }, [])
+
   if (!entry) {
     return (
       <main className="hidden min-w-0 flex-1 flex-col items-center justify-center bg-stone-50/50 text-stone-400 md:flex dark:bg-zinc-950">
@@ -577,16 +682,17 @@ export const ArticleReader = memo(function ArticleReader({
     Boolean(safeEnclosureURL) &&
     (entry.enclosure_type.startsWith('audio/') || /\.(mp3|m4a|aac|ogg|opus|wav)(\?|$)/i.test(safeEnclosureURL))
   const macDesktop = isMacDesktopApp()
+  const effectiveToolbarHidden = toolbarHidden && readMode !== 'embed'
 
   return (
-    <main className="relative flex h-full min-w-0 flex-1 flex-col bg-white dark:bg-zinc-950">
+    <main className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-white dark:bg-zinc-950">
       {customCSS && <style>{customCSS}</style>}
 
-      {/* Toolbar */}
+      {/* Toolbar (transform-only hide avoids layout reflow while scrolling) */}
       <header
         data-tauri-drag-region={macDesktop ? '' : undefined}
-        className={`z-20 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-stone-200 bg-white/95 px-3 backdrop-blur transition-all dark:border-zinc-800 dark:bg-zinc-950/95 ${
-          toolbarHidden ? '-mt-12 opacity-0 pointer-events-none' : 'mt-0 opacity-100'
+        className={`absolute left-0 right-0 top-0 z-20 flex h-12 items-center justify-between gap-2 border-b border-stone-200 bg-white px-3 transition-transform duration-200 will-change-transform dark:border-zinc-800 dark:bg-zinc-950 ${
+          effectiveToolbarHidden ? '-translate-y-full pointer-events-none' : 'translate-y-0'
         } ${macDesktop && fullscreen ? 'md:pl-[76px]' : ''}`}
       >
         <div className="flex items-center gap-1">
@@ -977,8 +1083,16 @@ export const ArticleReader = memo(function ArticleReader({
       </header>
 
       {showReadingProgress && readMode !== 'embed' && (
-        <div className="fw-progress-track h-0.5 w-full shrink-0">
-          <div className="fw-progress-fill h-full transition-[width] duration-150" style={{ width: `${scrollProgress}%` }} />
+        <div
+          className={`fw-progress-track pointer-events-none absolute left-0 right-0 top-0 z-[21] h-0.5 overflow-hidden transition-transform duration-200 will-change-transform ${
+            effectiveToolbarHidden ? 'translate-y-0' : 'translate-y-12'
+          }`}
+        >
+          <div
+            ref={progressFillRef}
+            className="fw-progress-fill h-full w-full origin-left will-change-transform"
+            style={{ transform: 'scaleX(0)' }}
+          />
         </div>
       )}
 
@@ -987,7 +1101,7 @@ export const ArticleReader = memo(function ArticleReader({
           type="button"
           onClick={() => setAnnotationErr('')}
           title="点击关闭错误提示"
-          className="mx-4 mt-2 flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-1.5 text-left text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
+          className="relative z-10 mx-4 mt-14 flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-1.5 text-left text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
         >
           <span>{annotationErr}</span>
           <X className="h-3.5 w-3.5 shrink-0" />
@@ -996,7 +1110,7 @@ export const ArticleReader = memo(function ArticleReader({
 
       {/* Scrollable article body or embedded webpage */}
       {readMode === 'embed' && embedArticleURL ? (
-        <div className="flex flex-1 flex-col overflow-hidden">
+        <div className={`flex flex-1 flex-col overflow-hidden ${annotationErr && !noteModal ? 'pt-2' : 'pt-12'}`}>
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-stone-50 px-4 py-1.5 text-xs text-stone-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
             <span className="truncate">内嵌源网页视图 · 若页面因站点防嵌入策略显示空白，可一键切换：</span>
             <div className="flex items-center gap-2 shrink-0">
@@ -1044,7 +1158,7 @@ export const ArticleReader = memo(function ArticleReader({
           ref={scrollRef}
           onScroll={handleScroll}
           onClick={handleInkClick}
-          className="flex-1 overflow-y-auto px-5 py-8 sm:px-10"
+          className={`flex-1 overflow-y-auto px-5 pb-8 sm:px-10 ${annotationErr && !noteModal ? 'pt-4' : 'pt-16'}`}
         >
           <article className="mx-auto" style={{ maxWidth: `${contentWidth}px`, fontSize: `${fontSize}px` }}>
             {readMode === 'fulltext' && loadingFulltext && !entry.has_fulltext && (
@@ -1136,57 +1250,14 @@ export const ArticleReader = memo(function ArticleReader({
           )}
 
           {renderedHTML ? (
-            <div
-              ref={proseRef}
+            <ArticleProse
+              proseRef={proseRef}
+              proseHTMLObj={proseHTMLObj}
+              lineHeight={lineHeight}
+              wrapCode={wrapCode}
+              fontFamily={fontFamily}
               onMouseUp={handleProseMouseUp}
-              onClick={(e) => {
-                const target = e.target as HTMLElement
-                const mark = target.closest<HTMLElement>('mark[data-annotation-id]')
-                if (mark) {
-                  const annId = Number(mark.dataset.annotationId)
-                  const found = annotations.find((a) => a.id === annId)
-                  if (found) {
-                    e.stopPropagation()
-                    setSelectionAnchor(null)
-                    setAnnotationErr('')
-                    setNoteModal({
-                      mode: 'edit',
-                      annotationId: found.id,
-                      viewMode: found.view_mode,
-                      quote_text: found.quote_text,
-                      prefix_context: found.prefix_context,
-                      suffix_context: found.suffix_context,
-                      color: found.color,
-                      note: found.note,
-                    })
-                    return
-                  }
-                }
-                const anchor = target.closest('a')
-                if (anchor && isDesktopApp()) {
-                  const href = safeExternalURL(anchor.getAttribute('href') || undefined)
-                  if (href) {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    openExternalURL(href)
-                    return
-                  }
-                }
-                if (target.tagName === 'IMG' && !anchor) {
-                  e.stopPropagation()
-                  const img = target as HTMLImageElement
-                  const rawOrig = img.dataset.origSrc || img.currentSrc || img.src
-                  setLightboxZoomed(false)
-                  setLightboxError(false)
-                  setLightboxURL(img.currentSrc || img.src)
-                  setLightboxOrigURL(isInternalMediaProtocolURL(rawOrig) ? null : rawOrig)
-                }
-              }}
-              style={{ lineHeight }}
-              className={`feedweir-prose ${wrapCode ? 'wrap-code' : ''} ${
-                fontFamily === 'serif' ? 'font-serif-reading' : fontFamily === 'mono' ? 'font-mono-reading' : ''
-              }`}
-              dangerouslySetInnerHTML={proseHTMLObj}
+              onClick={handleProseClick}
             />
           ) : loadingContent ? (
             <div className="flex items-center gap-2 py-8 text-sm text-stone-400 dark:text-zinc-500">
@@ -1499,5 +1570,36 @@ export const ArticleReader = memo(function ArticleReader({
         </div>
       )}
     </main>
+  )
+})
+
+const ArticleProse = memo(function ArticleProse({
+  proseRef,
+  proseHTMLObj,
+  lineHeight,
+  wrapCode,
+  fontFamily,
+  onMouseUp,
+  onClick,
+}: {
+  proseRef: React.RefObject<HTMLDivElement | null>
+  proseHTMLObj: { __html: string }
+  lineHeight: number
+  wrapCode: boolean
+  fontFamily: string
+  onMouseUp: () => void
+  onClick: (e: React.MouseEvent<HTMLDivElement>) => void
+}) {
+  return (
+    <div
+      ref={proseRef}
+      onMouseUp={onMouseUp}
+      onClick={onClick}
+      style={{ lineHeight }}
+      className={`feedweir-prose ${wrapCode ? 'wrap-code' : ''} ${
+        fontFamily === 'serif' ? 'font-serif-reading' : fontFamily === 'mono' ? 'font-mono-reading' : ''
+      }`}
+      dangerouslySetInnerHTML={proseHTMLObj}
+    />
   )
 })

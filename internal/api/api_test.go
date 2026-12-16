@@ -3,8 +3,10 @@ package api
 import (
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -1262,5 +1264,124 @@ func TestPhaseCFeedCleanupRestoreAndUserRetentionAPI(t *testing.T) {
 	respAliStats.Body.Close()
 	if aliStatsOut.Stats.FeedCount != 0 || aliStatsOut.Stats.EntryCount != 0 {
 		t.Fatalf("expected all entries/feeds removed for alice after cleanup=all, got %+v", aliStatsOut.Stats)
+	}
+}
+
+func TestGzipAPIMiddlewareAndStaticCacheHeaders(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	cfg := &config.Config{
+		DataDir:           dir,
+		AssetsDir:         filepath.Join(dir, "assets"),
+		BackupsDir:        filepath.Join(dir, "backups"),
+		ExportsDir:        filepath.Join(dir, "exports"),
+		AllowPrivateFeeds: true,
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	authSvc := auth.NewService(store, false)
+	fetcherSvc := fetcher.NewService(store, "", true)
+	mediaSvc := media.NewService(store)
+	apiSrv := NewServer(cfg, store, authSvc, fetcherSvc, mediaSvc, webui.Handler())
+	defer apiSrv.Wait()
+
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	// Explicit Transport with DisableCompression so we can inspect raw Content-Encoding: gzip
+	rawClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+
+	reqGz, _ := http.NewRequest(http.MethodGet, appSrv.URL+"/api/health", nil)
+	reqGz.Header.Set("Accept-Encoding", "gzip")
+	respGz, err := rawClient.Do(reqGz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respGz.Body.Close()
+	if respGz.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding: gzip on /api/health, got %q", respGz.Header.Get("Content-Encoding"))
+	}
+	gr, err := gzip.NewReader(respGz.Body)
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	plain, _ := io.ReadAll(gr)
+	_ = gr.Close()
+	if !strings.Contains(string(plain), `"feedweir"`) {
+		t.Fatalf("expected gunzipped /api/health JSON, got %q", string(plain))
+	}
+
+	// Verify /api/media/asset skips gzip and keeps original binary headers
+	feedSub := "feed-1_Test"
+	assetFile := strings.Repeat("c", 64) + ".png"
+	_ = os.MkdirAll(filepath.Join(cfg.AssetsDir, feedSub), 0o755)
+	_ = os.WriteFile(filepath.Join(cfg.AssetsDir, feedSub, assetFile), []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, 0o644)
+
+	// Setup & login to get session cookie for media endpoint
+	setupResp, _ := rawClient.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"adm","password":"strongpassword"}`))
+	cookies := setupResp.Cookies()
+	setupResp.Body.Close()
+
+	reqMedia, _ := http.NewRequest(http.MethodGet, appSrv.URL+"/api/media/asset/"+feedSub+"/"+assetFile, nil)
+	reqMedia.Header.Set("Accept-Encoding", "gzip")
+	for _, c := range cookies {
+		reqMedia.AddCookie(c)
+	}
+	respMedia, err := rawClient.Do(reqMedia)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respMedia.Body.Close()
+	if respMedia.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("expected no gzip on /api/media/, got %q", respMedia.Header.Get("Content-Encoding"))
+	}
+	if !strings.Contains(respMedia.Header.Get("Cache-Control"), "immutable") {
+		t.Fatalf("expected immutable Cache-Control on media asset, got %q", respMedia.Header.Get("Cache-Control"))
+	}
+
+	// Verify HEAD /api/health and 204/206 responses do not emit Content-Encoding: gzip
+	reqHead, _ := http.NewRequest(http.MethodHead, appSrv.URL+"/api/health", nil)
+	reqHead.Header.Set("Accept-Encoding", "GZIP")
+	respHead, err := rawClient.Do(reqHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respHead.Body.Close()
+	if respHead.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("expected no gzip on HEAD request, got %q", respHead.Header.Get("Content-Encoding"))
+	}
+
+	// Verify case-insensitive Accept-Encoding: GZIP works on GET JSON
+	reqUpperGz, _ := http.NewRequest(http.MethodGet, appSrv.URL+"/api/health", nil)
+	reqUpperGz.Header.Set("Accept-Encoding", "GZIP")
+	respUpperGz, err := rawClient.Do(reqUpperGz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respUpperGz.Body.Close()
+	if respUpperGz.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected case-insensitive gzip header, got %q", respUpperGz.Header.Get("Content-Encoding"))
+	}
+
+	// Verify Range/206 on media asset skips gzip and preserves partial status
+	reqRange, _ := http.NewRequest(http.MethodGet, appSrv.URL+"/api/media/asset/"+feedSub+"/"+assetFile, nil)
+	reqRange.Header.Set("Accept-Encoding", "gzip")
+	reqRange.Header.Set("Range", "bytes=0-3")
+	for _, c := range cookies {
+		reqRange.AddCookie(c)
+	}
+	respRange, err := rawClient.Do(reqRange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respRange.Body.Close()
+	if respRange.StatusCode != http.StatusPartialContent || respRange.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("expected 206 without gzip, got status=%d encoding=%q", respRange.StatusCode, respRange.Header.Get("Content-Encoding"))
 	}
 }

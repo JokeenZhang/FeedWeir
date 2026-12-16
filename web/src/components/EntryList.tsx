@@ -14,7 +14,7 @@ import {
   Tag as TagIcon,
   X,
 } from 'lucide-react'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { isMacDesktopApp, openExternalURL } from '../platform/bridge'
 import type { Entry, ScopeState, Tag, ViewConfig } from '../types'
 import { formatRelativeTime, proxyImageURL, safeExternalURL } from '../utils/viewConfig'
@@ -50,6 +50,23 @@ interface Props {
   onSetStartPage: () => void
   onLoadMore: () => void
   onScrollMarkRead: (entryId: number) => Promise<boolean> | boolean | void
+}
+
+const DEFAULT_ROW_HEIGHT = 104
+const VIRTUAL_OVERSCAN = 6
+
+function findIndexForOffset(offsets: number[], target: number): number {
+  let lo = 0
+  let hi = offsets.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (offsets[mid] <= target) {
+      lo = mid
+    } else {
+      hi = mid - 1
+    }
+  }
+  return lo
 }
 
 export const EntryList = memo(function EntryList({
@@ -94,7 +111,118 @@ export const EntryList = memo(function EntryList({
   const entriesRef = useRef(entries)
   entriesRef.current = entries
 
-  const entryListKey = useMemo(() => entries.map((e) => e.id).join(','), [entries])
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(640)
+  const [containerWidth, setContainerWidth] = useState(0)
+  const scrollRafRef = useRef<number | null>(null)
+  const prevSelectedIdRef = useRef<number | null>(null)
+
+  const layoutSig = `${viewConfig.summary_lines}|${viewConfig.show_thumbnail}|${batchMode}|${containerWidth}|${scope.scope}|${scope.targetId}`
+  const rowHeightsRef = useRef<Map<number, number>>(new Map())
+  const [heightVersion, setHeightVersion] = useState(0)
+  const heightBumpRafRef = useRef<number | null>(null)
+  const rowObserverRef = useRef<ResizeObserver | null>(null)
+  const rowNodesRef = useRef<Map<number, HTMLElement>>(new Map())
+
+  useEffect(() => {
+    rowHeightsRef.current.clear()
+    rowNodesRef.current.forEach((el, entryId) => {
+      const h = el.offsetHeight
+      if (h > 0) {
+        rowHeightsRef.current.set(entryId, h)
+      }
+    })
+    setHeightVersion((v) => v + 1)
+  }, [layoutSig])
+
+  const scheduleHeightBump = useCallback(() => {
+    if (heightBumpRafRef.current !== null) return
+    heightBumpRafRef.current = window.requestAnimationFrame(() => {
+      heightBumpRafRef.current = null
+      setHeightVersion((v) => v + 1)
+    })
+  }, [])
+
+  useEffect(() => {
+    const ro = new ResizeObserver((items) => {
+      let changed = false
+      for (const item of items) {
+        const el = item.target as HTMLElement
+        const id = Number(el.dataset.entryId)
+        if (!id) continue
+        const h = Math.round(item.borderBoxSize?.[0]?.blockSize ?? el.getBoundingClientRect().height)
+        if (h > 0 && rowHeightsRef.current.get(id) !== h) {
+          rowHeightsRef.current.set(id, h)
+          changed = true
+        }
+      }
+      if (changed) {
+        scheduleHeightBump()
+      }
+    })
+    rowObserverRef.current = ro
+    rowNodesRef.current.forEach((el) => ro.observe(el))
+    return () => {
+      ro.disconnect()
+      rowObserverRef.current = null
+      if (heightBumpRafRef.current !== null) {
+        window.cancelAnimationFrame(heightBumpRafRef.current)
+        heightBumpRafRef.current = null
+      }
+    }
+  }, [scheduleHeightBump])
+
+  const bindRowRef = useCallback(
+    (entryId: number, el: HTMLDivElement | null) => {
+      const prev = rowNodesRef.current.get(entryId)
+      if (prev && prev !== el) {
+        rowObserverRef.current?.unobserve(prev)
+        rowNodesRef.current.delete(entryId)
+      }
+      if (el) {
+        if (prev === el) return
+        rowNodesRef.current.set(entryId, el)
+        rowObserverRef.current?.observe(el)
+        const h = el.offsetHeight
+        if (h > 0 && rowHeightsRef.current.get(entryId) !== h) {
+          rowHeightsRef.current.set(entryId, h)
+          scheduleHeightBump()
+        }
+      }
+    },
+    [scheduleHeightBump],
+  )
+
+  useEffect(() => {
+    const root = listContainerRef.current
+    if (!root) return
+    const syncSize = () => {
+      if (root.clientHeight > 0) {
+        setViewportHeight(root.clientHeight)
+      }
+      const nextW = Math.round(root.clientWidth)
+      if (nextW > 0) {
+        setContainerWidth((prev) => (Math.abs(prev - nextW) >= 4 ? nextW : prev))
+      }
+    }
+    syncSize()
+    const ro = new ResizeObserver(syncSize)
+    ro.observe(root)
+    return () => ro.disconnect()
+  }, [])
+
+  const { offsets, totalHeight } = useMemo(() => {
+    const offs = new Array<number>(entries.length)
+    let acc = 0
+    for (let i = 0; i < entries.length; i += 1) {
+      offs[i] = acc
+      acc += rowHeightsRef.current.get(entries[i].id) ?? DEFAULT_ROW_HEIGHT
+    }
+    return { offsets: offs, totalHeight: acc }
+  }, [entries, heightVersion])
+
+  const offsetsRef = useRef(offsets)
+  offsetsRef.current = offsets
 
   useEffect(() => {
     setBatchSelected([])
@@ -102,49 +230,120 @@ export const EntryList = memo(function EntryList({
 
   useEffect(() => {
     seenAboveRef.current.clear()
+    setScrollTop(0)
     if (listContainerRef.current) {
       listContainerRef.current.scrollTop = 0
     }
-  }, [scope.scope, scope.targetId, viewConfig.sort_asc])
+  }, [scope.scope, scope.targetId, viewConfig.sort_asc, viewConfig.only_unread, searchQuery])
+
+  const markReadOnScrollRef = useRef(viewConfig.mark_read_on_scroll)
+  markReadOnScrollRef.current = viewConfig.mark_read_on_scroll
+  const onScrollMarkReadRef = useRef(onScrollMarkRead)
+  onScrollMarkReadRef.current = onScrollMarkRead
+
+  const checkScrollMarkRead = useCallback((curScrollTop: number) => {
+    if (!markReadOnScrollRef.current || curScrollTop <= 0) return
+    const curEntries = entriesRef.current
+    const curOffsets = offsetsRef.current
+    if (curEntries.length === 0 || curOffsets.length !== curEntries.length) return
+    const cutoffIdx = findIndexForOffset(curOffsets, curScrollTop)
+    for (let i = 0; i <= cutoffIdx; i += 1) {
+      const e = curEntries[i]
+      const rowH = rowHeightsRef.current.get(e.id) ?? DEFAULT_ROW_HEIGHT
+      if (curOffsets[i] + rowH <= curScrollTop + 2) {
+        if (!seenAboveRef.current.has(e.id) && !e.is_read) {
+          seenAboveRef.current.add(e.id)
+          void Promise.resolve(onScrollMarkReadRef.current(e.id)).then((ok) => {
+            if (ok === false) {
+              seenAboveRef.current.delete(e.id)
+            }
+          })
+        }
+      }
+    }
+  }, [])
+
+  const handleListScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null
+      const root = listContainerRef.current
+      if (!root) return
+      const st = root.scrollTop
+      setScrollTop(st)
+      checkScrollMarkRead(st)
+    })
+  }, [checkScrollMarkRead])
 
   useEffect(() => {
-    if (!viewConfig.mark_read_on_scroll) return
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current)
+      }
+    }
+  }, [])
+
+  // Keep keyboard-selected row visible inside virtualized list (only on selection change)
+  useLayoutEffect(() => {
+    if (prevSelectedIdRef.current === selectedEntryId) return
+    prevSelectedIdRef.current = selectedEntryId
+    if (!selectedEntryId || !listContainerRef.current) return
+    const curEntries = entriesRef.current
+    const curOffsets = offsetsRef.current
+    const idx = curEntries.findIndex((e) => e.id === selectedEntryId)
+    if (idx < 0 || idx >= curOffsets.length) return
     const root = listContainerRef.current
-    if (!root) return
+    const top = curOffsets[idx] ?? 0
+    const rowH = rowHeightsRef.current.get(selectedEntryId) ?? DEFAULT_ROW_HEIGHT
+    const bottom = top + rowH
+    const curTop = root.scrollTop
+    const curBottom = curTop + root.clientHeight
+    if (top < curTop) {
+      root.scrollTop = top
+      setScrollTop(top)
+    } else if (bottom > curBottom && root.clientHeight > 0) {
+      const nextTop = Math.max(0, bottom - root.clientHeight)
+      root.scrollTop = nextTop
+      setScrollTop(nextTop)
+    }
+  }, [selectedEntryId])
 
-    const observer = new IntersectionObserver(
-      (records) => {
-        for (const rec of records) {
-          const id = Number((rec.target as HTMLElement).dataset.entryId)
-          if (!id) continue
-          if (
-            !rec.isIntersecting &&
-            rec.boundingClientRect.top < root.getBoundingClientRect().top &&
-            !seenAboveRef.current.has(id)
-          ) {
-            seenAboveRef.current.add(id)
-            const entry = entriesRef.current.find((e) => e.id === id)
-            if (entry && !entry.is_read) {
-              void Promise.resolve(onScrollMarkRead(id)).then((ok) => {
-                if (ok === false) {
-                  seenAboveRef.current.delete(id)
-                }
-              })
-            }
-          }
-        }
-      },
-      { root, threshold: 0 },
-    )
+  const batchSelectedSet = useMemo(() => new Set(batchSelected), [batchSelected])
 
-    const items = root.querySelectorAll('[data-entry-id]')
-    items.forEach((el) => observer.observe(el))
-    return () => observer.disconnect()
-  }, [entryListKey, viewConfig.mark_read_on_scroll, onScrollMarkRead])
+  const { startIdx, endIdx, offsetY } = useMemo(() => {
+    if (entries.length === 0) {
+      return { startIdx: 0, endIdx: -1, offsetY: 0 }
+    }
+    const firstVisible = findIndexForOffset(offsets, Math.max(0, scrollTop))
+    const lastVisible = findIndexForOffset(offsets, Math.max(0, scrollTop + viewportHeight))
+    const start = Math.max(0, firstVisible - VIRTUAL_OVERSCAN)
+    const end = Math.min(entries.length - 1, lastVisible + VIRTUAL_OVERSCAN)
+    return { startIdx: start, endIdx: end, offsetY: offsets[start] ?? 0 }
+  }, [entries.length, offsets, scrollTop, viewportHeight])
 
-  const toggleBatchId = (id: number) => {
+  const visibleSlice = useMemo(
+    () => (endIdx >= startIdx ? entries.slice(startIdx, endIdx + 1) : []),
+    [entries, startIdx, endIdx],
+  )
+
+  const toggleBatchId = useCallback((id: number) => {
     setBatchSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
-  }
+  }, [])
+
+  const handleRowClick = useCallback(
+    (entry: Entry) => {
+      if (batchMode) {
+        toggleBatchId(entry.id)
+        return
+      }
+      const safeUrl = safeExternalURL(entry.url)
+      if (viewConfig.open_in_new_tab && safeUrl) {
+        openExternalURL(safeUrl)
+      }
+      onSelectEntry(entry)
+    },
+    [batchMode, toggleBatchId, viewConfig.open_in_new_tab, onSelectEntry],
+  )
 
   const handleBatchApplyTag = async () => {
     const tid = Number(batchTagId)
@@ -391,8 +590,8 @@ export const EntryList = memo(function EntryList({
         </div>
       )}
 
-      {/* Entries (Magazine layout only) */}
-      <div ref={listContainerRef} className="flex-1 overflow-y-auto">
+      {/* Entries (Magazine layout, virtualized) */}
+      <div ref={listContainerRef} onScroll={handleListScroll} className="flex-1 overflow-y-auto">
         {loading && entries.length === 0 ? (
           <div className="flex h-40 items-center justify-center text-stone-400">
             <Loader2 className="h-5 w-5 animate-spin" />
@@ -403,129 +602,29 @@ export const EntryList = memo(function EntryList({
             <p className="mt-1 text-xs">试试点击右上角刷新或添加新订阅源</p>
           </div>
         ) : (
-          <div className="divide-y divide-stone-100 dark:divide-zinc-800/80">
-            {entries.map((entry) => {
-              const selected = entry.id === selectedEntryId
-              const isChecked = batchSelected.includes(entry.id)
-              const thumb = entry.thumbnail_url ? proxyImageURL(entry.thumbnail_url, entry.url) : ''
-              const hasAudio =
-                entry.enclosure_url &&
-                (entry.enclosure_type.startsWith('audio/') || /\.(mp3|m4a|aac|ogg|opus|wav)(\?|$)/i.test(entry.enclosure_url))
-
-              return (
-                <div
+          <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
+            <div
+              className="divide-y divide-stone-100 dark:divide-zinc-800/80"
+              style={{ transform: `translateY(${offsetY}px)`, willChange: 'transform' }}
+            >
+              {visibleSlice.map((entry) => (
+                <EntryRow
                   key={entry.id}
-                  data-entry-id={entry.id}
-                  onClick={() => {
-                    if (batchMode) {
-                      toggleBatchId(entry.id)
-                      return
-                    }
-                    const safeUrl = safeExternalURL(entry.url)
-                    if (viewConfig.open_in_new_tab && safeUrl) {
-                      openExternalURL(safeUrl)
-                    }
-                    onSelectEntry(entry)
-                  }}
-                  className={`feedweir-entry-item group cursor-pointer px-3.5 py-3 transition ${
-                    selected && !batchMode
-                      ? 'bg-teal-50/90 dark:bg-teal-950/35'
-                      : isChecked
-                        ? 'bg-teal-50/70 dark:bg-teal-950/30'
-                        : 'hover:bg-stone-50 dark:hover:bg-zinc-900/60'
-                  } ${entry.is_read ? 'opacity-65' : ''}`}
-                >
-                  <div className="flex items-start justify-between gap-2.5">
-                    {batchMode && (
-                      <input
-                        type="checkbox"
-                        checked={isChecked}
-                        onChange={() => toggleBatchId(entry.id)}
-                        onClick={(e) => e.stopPropagation()}
-                        className="mt-1 shrink-0"
-                      />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <div className="mb-1 flex items-center gap-1.5 text-[11px] text-stone-500 dark:text-zinc-400">
-                        {!batchMode ? (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              onToggleRead(entry)
-                            }}
-                            title={entry.is_read ? '标记为未读 (,)' : '标记为已读 (,)'}
-                            aria-label={entry.is_read ? '标记为未读' : '标记为已读'}
-                            className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-opacity ${
-                              entry.is_read
-                                ? 'text-stone-400 opacity-0 hover:bg-stone-200/70 group-hover:opacity-100 focus:opacity-100 dark:hover:bg-zinc-800'
-                                : 'text-teal-600 opacity-100 hover:bg-teal-100/70 dark:text-teal-400 dark:hover:bg-teal-950/60'
-                            }`}
-                          >
-                            <Circle className={`h-2.5 w-2.5 ${entry.is_read ? '' : 'fill-current'}`} />
-                          </button>
-                        ) : (
-                          !entry.is_read && (
-                            <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
-                              <Circle className="h-2.5 w-2.5 fill-teal-500 text-teal-500" />
-                            </span>
-                          )
-                        )}
-                        {onJumpToFeed && entry.feed_id > 0 && !(scope.scope === 'feed' && scope.targetId === entry.feed_id) ? (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              onJumpToFeed(entry.feed_id, entry.feed_title)
-                            }}
-                            title={`跳转到订阅源：${entry.feed_title}`}
-                            className="truncate font-medium hover:text-teal-700 hover:underline dark:hover:text-teal-400"
-                          >
-                            {entry.feed_title}
-                          </button>
-                        ) : (
-                          <span className="truncate font-medium">{entry.feed_title}</span>
-                        )}
-                        <span>·</span>
-                        <span className="shrink-0">{formatRelativeTime(entry.published_at)}</span>
-                        {hasAudio && <Headphones className="h-3 w-3 shrink-0 text-teal-600" />}
-                      </div>
-
-                      <h3 className="line-clamp-2 text-[14px] font-medium leading-snug text-stone-900 dark:text-zinc-100">
-                        {entry.title}
-                      </h3>
-
-                      {viewConfig.summary_lines > 0 && entry.summary && (
-                        <p
-                          className="mt-1 text-xs leading-relaxed text-stone-500 dark:text-zinc-400"
-                          style={{
-                            display: '-webkit-box',
-                            WebkitLineClamp: viewConfig.summary_lines,
-                            WebkitBoxOrient: 'vertical',
-                            overflow: 'hidden',
-                          }}
-                        >
-                          {entry.summary}
-                        </p>
-                      )}
-                    </div>
-
-                    {viewConfig.show_thumbnail && thumb && (
-                      <img
-                        src={thumb}
-                        alt=""
-                        loading="lazy"
-                        decoding="async"
-                        className="h-16 w-20 shrink-0 rounded-lg object-cover"
-                        onError={(e) => {
-                          e.currentTarget.style.display = 'none'
-                        }}
-                      />
-                    )}
-                  </div>
-                </div>
-              )
-            })}
+                  entry={entry}
+                  selected={entry.id === selectedEntryId}
+                  isChecked={batchSelectedSet.has(entry.id)}
+                  batchMode={batchMode}
+                  showThumbnail={viewConfig.show_thumbnail}
+                  summaryLines={viewConfig.summary_lines}
+                  canJumpToFeed={Boolean(onJumpToFeed && entry.feed_id > 0 && !(scope.scope === 'feed' && scope.targetId === entry.feed_id))}
+                  onBindRef={bindRowRef}
+                  onRowClick={handleRowClick}
+                  onToggleBatch={toggleBatchId}
+                  onToggleRead={onToggleRead}
+                  onJumpToFeed={onJumpToFeed}
+                />
+              ))}
+            </div>
           </div>
         )}
 
@@ -543,5 +642,143 @@ export const EntryList = memo(function EntryList({
         )}
       </div>
     </section>
+  )
+})
+
+const EntryRow = memo(function EntryRow({
+  entry,
+  selected,
+  isChecked,
+  batchMode,
+  showThumbnail,
+  summaryLines,
+  canJumpToFeed,
+  onBindRef,
+  onRowClick,
+  onToggleBatch,
+  onToggleRead,
+  onJumpToFeed,
+}: {
+  entry: Entry
+  selected: boolean
+  isChecked: boolean
+  batchMode: boolean
+  showThumbnail: boolean
+  summaryLines: number
+  canJumpToFeed: boolean
+  onBindRef: (entryId: number, el: HTMLDivElement | null) => void
+  onRowClick: (entry: Entry) => void
+  onToggleBatch: (id: number) => void
+  onToggleRead: (entry: Entry) => void
+  onJumpToFeed?: (feedId: number, feedTitle: string) => void
+}) {
+  const thumb = showThumbnail && entry.thumbnail_url ? proxyImageURL(entry.thumbnail_url, entry.url, true) : ''
+  const hasAudio =
+    entry.enclosure_url &&
+    (entry.enclosure_type.startsWith('audio/') || /\.(mp3|m4a|aac|ogg|opus|wav)(\?|$)/i.test(entry.enclosure_url))
+  const rowRef = useCallback((el: HTMLDivElement | null) => onBindRef(entry.id, el), [onBindRef, entry.id])
+
+  return (
+    <div
+      ref={rowRef}
+      data-entry-id={entry.id}
+      onClick={() => onRowClick(entry)}
+      className={`group cursor-pointer px-3.5 py-3 transition-colors ${
+        selected && !batchMode
+          ? 'bg-teal-50/90 dark:bg-teal-950/35'
+          : isChecked
+            ? 'bg-teal-50/70 dark:bg-teal-950/30'
+            : 'hover:bg-stone-50 dark:hover:bg-zinc-900/60'
+      } ${entry.is_read ? 'opacity-65' : ''}`}
+    >
+      <div className="flex items-start justify-between gap-2.5">
+        {batchMode && (
+          <input
+            type="checkbox"
+            checked={isChecked}
+            onChange={() => onToggleBatch(entry.id)}
+            onClick={(e) => e.stopPropagation()}
+            className="mt-1 shrink-0"
+          />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="mb-1 flex items-center gap-1.5 text-[11px] text-stone-500 dark:text-zinc-400">
+            {!batchMode ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onToggleRead(entry)
+                }}
+                title={entry.is_read ? '标记为未读 (,)' : '标记为已读 (,)'}
+                aria-label={entry.is_read ? '标记为未读' : '标记为已读'}
+                className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-opacity ${
+                  entry.is_read
+                    ? 'text-stone-400 opacity-0 hover:bg-stone-200/70 group-hover:opacity-100 focus:opacity-100 dark:hover:bg-zinc-800'
+                    : 'text-teal-600 opacity-100 hover:bg-teal-100/70 dark:text-teal-400 dark:hover:bg-teal-950/60'
+                }`}
+              >
+                <Circle className={`h-2.5 w-2.5 ${entry.is_read ? '' : 'fill-current'}`} />
+              </button>
+            ) : (
+              !entry.is_read && (
+                <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+                  <Circle className="h-2.5 w-2.5 fill-teal-500 text-teal-500" />
+                </span>
+              )
+            )}
+            {canJumpToFeed && onJumpToFeed ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onJumpToFeed(entry.feed_id, entry.feed_title)
+                }}
+                title={`跳转到订阅源：${entry.feed_title}`}
+                className="truncate font-medium hover:text-teal-700 hover:underline dark:hover:text-teal-400"
+              >
+                {entry.feed_title}
+              </button>
+            ) : (
+              <span className="truncate font-medium">{entry.feed_title}</span>
+            )}
+            <span>·</span>
+            <span className="shrink-0">{formatRelativeTime(entry.published_at)}</span>
+            {hasAudio && <Headphones className="h-3 w-3 shrink-0 text-teal-600" />}
+          </div>
+
+          <h3 className="line-clamp-2 text-[14px] font-medium leading-snug text-stone-900 dark:text-zinc-100">
+            {entry.title}
+          </h3>
+
+          {summaryLines > 0 && entry.summary && (
+            <p
+              className="mt-1 text-xs leading-relaxed text-stone-500 dark:text-zinc-400"
+              style={{
+                display: '-webkit-box',
+                WebkitLineClamp: summaryLines,
+                WebkitBoxOrient: 'vertical',
+                overflow: 'hidden',
+              }}
+            >
+              {entry.summary}
+            </p>
+          )}
+        </div>
+
+        {thumb && (
+          <img
+            src={thumb}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            className="h-16 w-20 shrink-0 rounded-lg object-cover"
+            onError={(e) => {
+              e.currentTarget.style.display = 'none'
+            }}
+          />
+        )}
+      </div>
+    </div>
   )
 })

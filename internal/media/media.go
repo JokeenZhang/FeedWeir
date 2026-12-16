@@ -1,12 +1,20 @@
 package media
 
 import (
+	"bytes"
+	"container/list"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	_ "image/gif"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"mime"
 	"net/http"
@@ -15,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/feedweir/feedweir/internal/db"
@@ -24,10 +33,15 @@ import (
 )
 
 const (
-	maxImageBytes       = 15 * 1024 * 1024
-	DefaultMediaSignTTL = 2 * time.Hour
-	mediaHMACSecretKey  = "media_hmac_secret"
-	assetURLCacheTTL    = 7 * 24 * time.Hour
+	maxImageBytes        = 15 * 1024 * 1024
+	DefaultMediaSignTTL  = 2 * time.Hour
+	mediaHMACSecretKey   = "media_hmac_secret"
+	assetURLCacheTTL     = 7 * 24 * time.Hour
+	thumbMaxWidth        = 240
+	thumbMaxPixels       = 36_000_000
+	thumbCacheMaxBytes   = 16 * 1024 * 1024
+	thumbCacheMaxEntries = 512
+	thumbSmallStaticMax  = 48 * 1024
 )
 
 var (
@@ -43,14 +57,226 @@ var (
 	}
 )
 
+type thumbCacheItem struct {
+	key         string
+	data        []byte
+	contentType string
+}
+
+type thumbLRU struct {
+	mu       sync.Mutex
+	maxBytes int
+	maxItems int
+	curBytes int
+	ll       *list.List
+	items    map[string]*list.Element
+}
+
+func newThumbLRU(maxBytes, maxItems int) *thumbLRU {
+	return &thumbLRU{
+		maxBytes: maxBytes,
+		maxItems: maxItems,
+		ll:       list.New(),
+		items:    make(map[string]*list.Element),
+	}
+}
+
+func (c *thumbLRU) Get(key string) ([]byte, string, bool) {
+	if c == nil {
+		return nil, "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		c.ll.MoveToFront(el)
+		item := el.Value.(*thumbCacheItem)
+		return item.data, item.contentType, true
+	}
+	return nil, "", false
+}
+
+func (c *thumbLRU) Set(key string, data []byte, contentType string) {
+	if c == nil || len(data) == 0 || len(data) > c.maxBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		old := el.Value.(*thumbCacheItem)
+		c.curBytes -= len(old.data)
+		old.data = data
+		old.contentType = contentType
+		c.curBytes += len(data)
+		c.ll.MoveToFront(el)
+	} else {
+		el := c.ll.PushFront(&thumbCacheItem{key: key, data: data, contentType: contentType})
+		c.items[key] = el
+		c.curBytes += len(data)
+	}
+	for (c.curBytes > c.maxBytes || c.ll.Len() > c.maxItems) && c.ll.Len() > 0 {
+		back := c.ll.Back()
+		if back == nil {
+			break
+		}
+		c.ll.Remove(back)
+		evicted := back.Value.(*thumbCacheItem)
+		delete(c.items, evicted.key)
+		c.curBytes -= len(evicted.data)
+	}
+}
+
 // Service handles anti-hotlink image proxying and offline asset archiving.
 type Service struct {
-	store *db.Store
+	store      *db.Store
+	thumbCache *thumbLRU
 }
 
 // NewService constructs a media service backed by Store.
 func NewService(store *db.Store) *Service {
-	return &Service{store: store}
+	return &Service{
+		store:      store,
+		thumbCache: newThumbLRU(thumbCacheMaxBytes, thumbCacheMaxEntries),
+	}
+}
+
+func buildThumbnail(raw []byte, safeMIME string, maxWidth int) ([]byte, string, bool) {
+	if len(raw) == 0 || len(raw) > maxImageBytes || maxWidth <= 0 {
+		return nil, "", false
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, "", false
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > thumbMaxPixels {
+		return nil, "", false
+	}
+	if safeMIME != "image/gif" && format != "gif" && cfg.Width <= maxWidth && len(raw) <= thumbSmallStaticMax {
+		return nil, "", false
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, "", false
+	}
+	bounds := img.Bounds()
+	srcW := bounds.Dx()
+	srcH := bounds.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return nil, "", false
+	}
+	dstW := srcW
+	dstH := srcH
+	if dstW > maxWidth {
+		dstH = (srcH*maxWidth + srcW/2) / srcW
+		if dstH < 1 {
+			dstH = 1
+		}
+		dstW = maxWidth
+	}
+	dst := downsampleNRGBA(img, dstW, dstH)
+	var out bytes.Buffer
+	if format == "png" && hasTransparency(dst) {
+		if err := png.Encode(&out, dst); err == nil && out.Len() < len(raw) {
+			return out.Bytes(), "image/png", true
+		}
+		out.Reset()
+	}
+	opaque := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	draw.Draw(opaque, opaque.Bounds(), &image.Uniform{C: color.White}, image.Point{}, draw.Src)
+	draw.Draw(opaque, opaque.Bounds(), dst, image.Point{}, draw.Over)
+	if err := jpeg.Encode(&out, opaque, &jpeg.Options{Quality: 80}); err != nil {
+		return nil, "", false
+	}
+	if format != "gif" && safeMIME != "image/gif" && out.Len() >= len(raw) {
+		return nil, "", false
+	}
+	return out.Bytes(), "image/jpeg", true
+}
+
+func downsampleNRGBA(src image.Image, dstW, dstH int) *image.NRGBA {
+	sb := src.Bounds()
+	srcW := sb.Dx()
+	srcH := sb.Dy()
+	srcNRGBA := image.NewNRGBA(image.Rect(0, 0, srcW, srcH))
+	draw.Draw(srcNRGBA, srcNRGBA.Bounds(), src, sb.Min, draw.Src)
+	if dstW == srcW && dstH == srcH {
+		return srcNRGBA
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	for y := 0; y < dstH; y++ {
+		sy0 := (y * srcH) / dstH
+		sy1 := ((y + 1) * srcH) / dstH
+		if sy1 <= sy0 {
+			sy1 = sy0 + 1
+		}
+		if sy1 > srcH {
+			sy1 = srcH
+		}
+		for x := 0; x < dstW; x++ {
+			sx0 := (x * srcW) / dstW
+			sx1 := ((x + 1) * srcW) / dstW
+			if sx1 <= sx0 {
+				sx1 = sx0 + 1
+			}
+			if sx1 > srcW {
+				sx1 = srcW
+			}
+			var sr, sg, sbSum, sa, cnt uint32
+			for py := sy0; py < sy1; py++ {
+				rowOff := py * srcNRGBA.Stride
+				for px := sx0; px < sx1; px++ {
+					off := rowOff + px*4
+					a := uint32(srcNRGBA.Pix[off+3])
+					sr += uint32(srcNRGBA.Pix[off]) * a
+					sg += uint32(srcNRGBA.Pix[off+1]) * a
+					sbSum += uint32(srcNRGBA.Pix[off+2]) * a
+					sa += a
+					cnt++
+				}
+			}
+			dOff := y*dst.Stride + x*4
+			if cnt == 0 {
+				continue
+			}
+			avgA := uint8(sa / cnt)
+			if sa > 0 {
+				dst.Pix[dOff] = uint8(sr / sa)
+				dst.Pix[dOff+1] = uint8(sg / sa)
+				dst.Pix[dOff+2] = uint8(sbSum / sa)
+			}
+			dst.Pix[dOff+3] = avgA
+		}
+	}
+	return dst
+}
+
+func hasTransparency(img *image.NRGBA) bool {
+	for y := 0; y < img.Rect.Dy(); y++ {
+		off := y * img.Stride
+		for x := 0; x < img.Rect.Dx(); x++ {
+			if img.Pix[off+x*4+3] < 250 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func writeMediaSecurityHeaders(w http.ResponseWriter, contentType, cacheControl string) {
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+}
+
+func (s *Service) serveCachedThumb(w http.ResponseWriter, key, cacheControl string) bool {
+	if cachedBytes, cachedCT, ok := s.thumbCache.Get(key); ok {
+		writeMediaSecurityHeaders(w, cachedCT, cacheControl)
+		_, _ = w.Write(cachedBytes)
+		return true
+	}
+	return false
 }
 
 // ProxyImage streams a remote image safely with SSRF protection and anti-hotlink Referer header.
@@ -69,6 +295,12 @@ func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL st
 			status = http.StatusForbidden
 		}
 		http.Error(w, err.Error(), status)
+		return
+	}
+
+	wantThumb := r.URL.Query().Get("thumb") == "1"
+	thumbCacheKey := "proxy:" + parsed.String()
+	if wantThumb && s.serveCachedThumb(w, thumbCacheKey, "private, max-age=604800") {
 		return
 	}
 
@@ -128,10 +360,25 @@ func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL st
 		return
 	}
 
-	w.Header().Set("Content-Type", safeMIME)
-	w.Header().Set("Cache-Control", "private, max-age=604800")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	if wantThumb {
+		var buf bytes.Buffer
+		buf.Write(prefixBuf[:n])
+		if maxImageBytes > n {
+			_, _ = io.Copy(&buf, io.LimitReader(resp.Body, int64(maxImageBytes-n)))
+		}
+		rawBytes := buf.Bytes()
+		if thumbBytes, thumbCT, ok := buildThumbnail(rawBytes, safeMIME, thumbMaxWidth); ok {
+			s.thumbCache.Set(thumbCacheKey, thumbBytes, thumbCT)
+			writeMediaSecurityHeaders(w, thumbCT, "private, max-age=604800")
+			_, _ = w.Write(thumbBytes)
+			return
+		}
+		writeMediaSecurityHeaders(w, safeMIME, "private, max-age=604800")
+		_, _ = w.Write(rawBytes)
+		return
+	}
+
+	writeMediaSecurityHeaders(w, safeMIME, "private, max-age=604800")
 	_, _ = w.Write(prefixBuf[:n])
 	if maxImageBytes > n {
 		_, _ = io.Copy(w, io.LimitReader(resp.Body, int64(maxImageBytes-n)))
@@ -160,9 +407,26 @@ func (s *Service) ServeAsset(w http.ResponseWriter, r *http.Request, prefix, fil
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	if r.URL.Query().Get("thumb") == "1" {
+		if s.serveCachedThumb(w, rel, "private, max-age=31536000, immutable") {
+			return
+		}
+		f, openErr := os.Open(target)
+		if openErr == nil {
+			rawBytes, readErr := io.ReadAll(io.LimitReader(f, maxImageBytes+1))
+			_ = f.Close()
+			if readErr == nil && len(rawBytes) > 0 && len(rawBytes) <= maxImageBytes {
+				sniffed := strings.ToLower(http.DetectContentType(rawBytes))
+				if thumbBytes, thumbCT, ok := buildThumbnail(rawBytes, sniffed, thumbMaxWidth); ok {
+					s.thumbCache.Set(rel, thumbBytes, thumbCT)
+					writeMediaSecurityHeaders(w, thumbCT, "private, max-age=31536000, immutable")
+					_, _ = w.Write(thumbBytes)
+					return
+				}
+			}
+		}
+	}
+	writeMediaSecurityHeaders(w, "", "private, max-age=31536000, immutable")
 	http.ServeFile(w, r, target)
 }
 

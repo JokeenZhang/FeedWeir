@@ -133,6 +133,40 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
   return btoa(binary)
 }
 
+const textDecoder = new TextDecoder()
+
+function decodeDesktopHttpFrame(raw: ArrayBuffer | Uint8Array | DesktopHttpResponse): {
+  status: number
+  contentType: string
+  bodyBytes: Uint8Array | string
+} {
+  if (!(raw instanceof ArrayBuffer) && !(raw instanceof Uint8Array)) {
+    return {
+      status: raw.status,
+      contentType: raw.contentType,
+      bodyBytes: raw.body,
+    }
+  }
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw)
+  if (bytes.byteLength < 4) {
+    throw new Error('桌面端响应帧格式无效')
+  }
+  const headerLen =
+    ((bytes[0] << 24) >>> 0) + (bytes[1] << 16) + (bytes[2] << 8) + bytes[3]
+  if (4 + headerLen > bytes.byteLength) {
+    throw new Error('桌面端响应头长度越界')
+  }
+  const header = JSON.parse(textDecoder.decode(bytes.subarray(4, 4 + headerLen))) as {
+    status: number
+    contentType?: string
+  }
+  return {
+    status: header.status,
+    contentType: header.contentType ?? '',
+    bodyBytes: bytes.subarray(4 + headerLen),
+  }
+}
+
 export async function desktopFetch(path: string, init?: RequestInit): Promise<Response> {
   if (!activeBaseURL) {
     throw new Error('请先配置并连接 FeedWeir 服务器')
@@ -173,7 +207,7 @@ export async function desktopFetch(path: string, init?: RequestInit): Promise<Re
     bodyStr = init.body
   }
 
-  const res = await invokeTauri<DesktopHttpResponse>('desktop_http_request', {
+  const rawResp = await invokeTauri<ArrayBuffer | Uint8Array | DesktopHttpResponse>('desktop_http_request', {
     request: {
       path,
       method,
@@ -182,11 +216,16 @@ export async function desktopFetch(path: string, init?: RequestInit): Promise<Re
       uploadFile: uploadFile ?? null,
     },
   })
+  const res = decodeDesktopHttpFrame(rawResp)
 
   if (res.status === 204 || res.status === 304) {
     return new Response(null, { status: res.status })
   }
-  return new Response(res.body, {
+  const bodyInit: BodyInit =
+    typeof res.bodyBytes === 'string'
+      ? res.bodyBytes
+      : (res.bodyBytes.slice().buffer as ArrayBuffer)
+  return new Response(bodyInit, {
     status: res.status,
     headers: res.contentType ? { 'Content-Type': res.contentType } : undefined,
   })

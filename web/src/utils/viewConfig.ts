@@ -107,15 +107,20 @@ export function resolveArticleReadMode(
   return { mode: 'feed', autoFetchFulltext: false }
 }
 
-export function proxyImageURL(rawURL: string, referer?: string): string {
+export function proxyImageURL(rawURL: string, referer?: string, thumb = false): string {
   const trimmed = rawURL.trim()
   if (!trimmed) return ''
   if (trimmed.startsWith('/api/media/asset/') || trimmed.startsWith('/api/media/proxy?')) {
-    return resolveMediaURL(trimmed)
+    if (!thumb) {
+      return resolveMediaURL(trimmed)
+    }
+    const sep = trimmed.includes('?') ? '&' : '?'
+    return resolveMediaURL(`${trimmed}${sep}thumb=1`)
   }
   if (/^https?:\/\//i.test(trimmed)) {
     const params = new URLSearchParams({ url: trimmed })
     if (referer) params.set('ref', referer)
+    if (thumb) params.set('thumb', '1')
     return resolveMediaURL(`/api/media/proxy?${params.toString()}`)
   }
   return ''
@@ -214,6 +219,7 @@ export function rewriteContentImages(html: string, referer: string, lazyLoad: bo
       if (lazyLoad) {
         img.setAttribute('loading', 'lazy')
       }
+      img.setAttribute('decoding', 'async')
     })
     frag.querySelectorAll('picture source').forEach((srcEl) => {
       const src = (srcEl.getAttribute('src') || '').trim()

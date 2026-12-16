@@ -20,8 +20,8 @@ interface TextSegment {
 interface TextIndex {
   rawText: string
   segments: TextSegment[]
-  nonWsText: string
-  nonWsToRaw: number[]
+  nonWsText: string | null
+  nonWsToRaw: number[] | null
 }
 
 function isSkippableElement(node: Node | null): boolean {
@@ -34,29 +34,39 @@ function isSkippableElement(node: Node | null): boolean {
 function buildTextIndex(root: HTMLElement): TextIndex {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
   const segments: TextSegment[] = []
-  let rawText = ''
+  const chunks: string[] = []
+  let len = 0
   let cur: Node | null
   while ((cur = walker.nextNode())) {
     if (isSkippableElement(cur)) continue
     const tNode = cur as Text
     const val = tNode.nodeValue ?? ''
     if (!val) continue
-    const start = rawText.length
-    rawText += val
-    segments.push({ node: tNode, start, end: start + val.length })
+    const start = len
+    chunks.push(val)
+    len += val.length
+    segments.push({ node: tNode, start, end: len })
   }
 
-  let nonWsText = ''
+  return { rawText: chunks.join(''), segments, nonWsText: null, nonWsToRaw: null }
+}
+
+function ensureCompactIndex(index: TextIndex): { nonWsText: string; nonWsToRaw: number[] } {
+  if (index.nonWsText !== null && index.nonWsToRaw !== null) {
+    return { nonWsText: index.nonWsText, nonWsToRaw: index.nonWsToRaw }
+  }
+  const chars: string[] = []
   const nonWsToRaw: number[] = []
-  for (let i = 0; i < rawText.length; i += 1) {
-    const ch = rawText[i]
+  for (let i = 0; i < index.rawText.length; i += 1) {
+    const ch = index.rawText[i]
     if (!/\s/.test(ch)) {
-      nonWsText += ch
+      chars.push(ch)
       nonWsToRaw.push(i)
     }
   }
-
-  return { rawText, segments, nonWsText, nonWsToRaw }
+  index.nonWsText = chars.join('')
+  index.nonWsToRaw = nonWsToRaw
+  return { nonWsText: index.nonWsText, nonWsToRaw }
 }
 
 function computeSelectionRawRange(range: Range, index: TextIndex): { start: number; end: number } | null {
@@ -117,10 +127,11 @@ export function captureSelectionAnchor(root: HTMLElement, selection: Selection |
   if (anchorStart < 0) {
     const compactQuote = quote.replace(/\s+/g, '')
     if (!compactQuote) return null
-    const compactHit = findBestMatch(index.nonWsText, compactQuote, '', '', [])
+    const compact = ensureCompactIndex(index)
+    const compactHit = findBestMatch(compact.nonWsText, compactQuote, '', '', [])
     if (!compactHit) return null
-    anchorStart = index.nonWsToRaw[compactHit.start]
-    anchorEnd = index.nonWsToRaw[compactHit.end - 1] + 1
+    anchorStart = compact.nonWsToRaw[compactHit.start]
+    anchorEnd = compact.nonWsToRaw[compactHit.end - 1] + 1
   }
 
   const prefix = index.rawText.slice(Math.max(0, anchorStart - 40), anchorStart)
@@ -221,15 +232,16 @@ export function applyAnnotationsToDOM(root: HTMLElement, annotations: EntryAnnot
     if (!match) {
       const compactQuote = ann.quote_text.replace(/\s+/g, '')
       if (compactQuote) {
+        const compact = ensureCompactIndex(index)
         const compactPrefix = ann.prefix_context.replace(/\s+/g, '')
         const compactSuffix = ann.suffix_context.replace(/\s+/g, '')
         match = findBestMatch(
-          index.nonWsText,
+          compact.nonWsText,
           compactQuote,
           compactPrefix,
           compactSuffix,
           usedRawRanges,
-          (cStart, cEnd) => [index.nonWsToRaw[cStart], index.nonWsToRaw[cEnd - 1] + 1],
+          (cStart, cEnd) => [compact.nonWsToRaw[cStart], compact.nonWsToRaw[cEnd - 1] + 1],
         )
       }
     }

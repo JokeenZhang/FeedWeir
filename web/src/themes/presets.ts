@@ -542,7 +542,13 @@ export function resolveThemeState(settings: SettingsMap, prefersDark: boolean): 
   }
 }
 
+let lastAppliedThemeSig = ''
+
 export function applyThemeToDocument(state: ResolvedThemeState): void {
+  const sig = `${state.eink ? '1' : '0'}|${state.isDark ? '1' : '0'}|${state.activePreset.id}`
+  if (sig === lastAppliedThemeSig) return
+  lastAppliedThemeSig = sig
+
   const root = document.documentElement
   root.classList.remove('sepia')
   root.classList.toggle('eink', state.eink)

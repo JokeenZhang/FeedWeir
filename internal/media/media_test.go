@@ -1,8 +1,13 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -508,5 +513,142 @@ func TestPerFeedAssetArchiveAndUnicodeSignedURL(t *testing.T) {
 	uid, ok := svc.VerifyMediaRequest(ctx, req)
 	if !ok || uid != 1 {
 		t.Fatalf("expected VerifyMediaRequest to succeed for Unicode signed path %q (parsed Path=%q), got uid=%d ok=%v", signed, req.URL.Path, uid, ok)
+	}
+}
+
+func makeTestPNG(w, h int) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	var state uint32 = 0x12345678
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			state ^= state << 13
+			state ^= state >> 17
+			state ^= state << 5
+			img.SetNRGBA(x, y, color.NRGBA{R: uint8(state), G: uint8(state >> 8), B: uint8(state >> 16), A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func makeTestAnimatedGIF(w, h, frames int) []byte {
+	pal := color.Palette{
+		color.Black,
+		color.White,
+		color.RGBA{R: 220, G: 40, B: 40, A: 255},
+		color.RGBA{R: 40, G: 180, B: 140, A: 255},
+		color.RGBA{R: 40, G: 90, B: 210, A: 255},
+		color.RGBA{R: 230, G: 190, B: 40, A: 255},
+	}
+	g := &gif.GIF{}
+	var state uint32 = 0xCAFEBABE
+	for f := 0; f < frames; f++ {
+		img := image.NewPaletted(image.Rect(0, 0, w, h), pal)
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				state ^= state << 13
+				state ^= state >> 17
+				state ^= state << 5
+				img.SetColorIndex(x, y, uint8(state%uint32(len(pal))))
+			}
+		}
+		g.Image = append(g.Image, img)
+		g.Delay = append(g.Delay, 5)
+	}
+	var buf bytes.Buffer
+	_ = gif.EncodeAll(&buf, g)
+	return buf.Bytes()
+}
+
+func TestThumbnailDownsamplingServeAssetAndProxy(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	svc := NewService(store)
+
+	// 1. Large PNG asset: ?thumb=1 scales down to width <= 240 and leaves non-thumb intact.
+	largePNG := makeTestPNG(800, 600)
+	feedSub := "feed-11_TestFeed"
+	assetName := strings.Repeat("a", 64) + ".png"
+	_ = os.MkdirAll(filepath.Join(store.AssetsDir, feedSub), 0o755)
+	if err := os.WriteFile(filepath.Join(store.AssetsDir, feedSub, assetName), largePNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reqFull := httptest.NewRequest(http.MethodGet, "/api/media/asset/"+feedSub+"/"+assetName, nil)
+	recFull := httptest.NewRecorder()
+	svc.ServeAsset(recFull, reqFull, feedSub, assetName)
+	if recFull.Code != http.StatusOK || recFull.Body.Len() != len(largePNG) {
+		t.Fatalf("expected untouched full asset (%d bytes), got code=%d len=%d", len(largePNG), recFull.Code, recFull.Body.Len())
+	}
+
+	reqThumb := httptest.NewRequest(http.MethodGet, "/api/media/asset/"+feedSub+"/"+assetName+"?thumb=1", nil)
+	recThumb := httptest.NewRecorder()
+	svc.ServeAsset(recThumb, reqThumb, feedSub, assetName)
+	if recThumb.Code != http.StatusOK {
+		t.Fatalf("expected 200 on asset thumb, got %d", recThumb.Code)
+	}
+	cfg, _, decErr := image.DecodeConfig(bytes.NewReader(recThumb.Body.Bytes()))
+	if decErr != nil {
+		t.Fatalf("decode asset thumb: %v", decErr)
+	}
+	if cfg.Width != thumbMaxWidth || recThumb.Body.Len() >= len(largePNG) {
+		t.Fatalf("expected resized asset thumb w=%d smaller than %d, got w=%d len=%d", thumbMaxWidth, len(largePNG), cfg.Width, recThumb.Body.Len())
+	}
+
+	// 2. ProxyImage?thumb=1 with custom http handler on buildThumbnail + thumbLRU path + ServeAsset GIF path
+	animGIF := makeTestAnimatedGIF(480, 320, 6)
+	gifThumb, gifThumbCT, ok := buildThumbnail(animGIF, "image/gif", thumbMaxWidth)
+	if !ok || gifThumbCT != "image/jpeg" {
+		t.Fatalf("expected buildThumbnail GIF->JPEG, got ok=%v ct=%s", ok, gifThumbCT)
+	}
+	gifCfg, gifFmt, err := image.DecodeConfig(bytes.NewReader(gifThumb))
+	if err != nil || gifFmt != "jpeg" || gifCfg.Width != thumbMaxWidth {
+		t.Fatalf("unexpected GIF thumb output: fmt=%s cfg=%+v err=%v", gifFmt, gifCfg, err)
+	}
+	if len(gifThumb) >= len(animGIF) {
+		t.Fatalf("expected GIF thumb (%d) smaller than animated GIF (%d)", len(gifThumb), len(animGIF))
+	}
+
+	// Verify ServeAsset serves GIF ?thumb=1 and caches it in thumbCache (second request still succeeds even if file removed)
+	gifAssetName := strings.Repeat("b", 64) + ".gif"
+	gifAssetFile := filepath.Join(store.AssetsDir, feedSub, gifAssetName)
+	if err := os.WriteFile(gifAssetFile, animGIF, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reqGif := httptest.NewRequest(http.MethodGet, "/api/media/asset/"+feedSub+"/"+gifAssetName+"?thumb=1", nil)
+	recGif := httptest.NewRecorder()
+	svc.ServeAsset(recGif, reqGif, feedSub, gifAssetName)
+	if recGif.Code != http.StatusOK || recGif.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("expected GIF thumb converted to image/jpeg, got code=%d ct=%s", recGif.Code, recGif.Header().Get("Content-Type"))
+	}
+	_ = os.Remove(gifAssetFile)
+	recGif2 := httptest.NewRecorder()
+	svc.ServeAsset(recGif2, reqGif, feedSub, gifAssetName)
+	if recGif2.Code != http.StatusOK || recGif2.Body.Len() != recGif.Body.Len() {
+		t.Fatalf("expected second GIF thumb request to hit in-memory LRU cache, got code=%d len=%d", recGif2.Code, recGif2.Body.Len())
+	}
+
+	// 3. ProxyImage?thumb=1 caches key in thumbCache and returns cached thumb without re-hitting upstream
+	var proxyHits int
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits++
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(largePNG)
+	}))
+	defer proxySrv.Close()
+	svc.thumbCache.Set("proxy:https://example.com/cached.png", gifThumb, "image/jpeg")
+	reqCachedProxy := httptest.NewRequest(http.MethodGet, "/api/media/proxy?url=https%3A%2F%2Fexample.com%2Fcached.png&thumb=1", nil)
+	recCachedProxy := httptest.NewRecorder()
+	svc.ProxyImage(recCachedProxy, reqCachedProxy, "")
+	if recCachedProxy.Code != http.StatusOK || recCachedProxy.Header().Get("Content-Type") != "image/jpeg" || recCachedProxy.Body.Len() != len(gifThumb) || proxyHits != 0 {
+		t.Fatalf("expected ProxyImage?thumb=1 cache hit, got code=%d ct=%s len=%d hits=%d", recCachedProxy.Code, recCachedProxy.Header().Get("Content-Type"), recCachedProxy.Body.Len(), proxyHits)
 	}
 }

@@ -1,10 +1,12 @@
 package api
 
 import (
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -157,7 +159,7 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("/", s.ui)
 	}
 
-	return withSecurityHeaders(s.withCORS(s.withSameOriginCheck(mux)))
+	return withSecurityHeaders(s.withCORS(s.withSameOriginCheck(withGzip(mux))))
 }
 
 // Wait waits for any detached background goroutines launched by API requests to drain.
@@ -190,6 +192,122 @@ func (s *Server) isAllowedCORSOrigin(origin string) bool {
 		}
 	}
 	return false
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		return gzip.NewWriter(io.Discard)
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	decided     bool
+	compress    bool
+	wroteHeader bool
+}
+
+func isCompressibleContentType(ct string) bool {
+	if ct == "" {
+		return false
+	}
+	lower := strings.ToLower(ct)
+	if idx := strings.IndexByte(lower, ';'); idx >= 0 {
+		lower = strings.TrimSpace(lower[:idx])
+	}
+	return lower == "application/json" ||
+		strings.HasPrefix(lower, "text/") ||
+		lower == "application/javascript" ||
+		lower == "text/javascript" ||
+		lower == "image/svg+xml" ||
+		lower == "application/xml" ||
+		lower == "application/manifest+json"
+}
+
+func (g *gzipResponseWriter) decide(status int) {
+	if g.decided {
+		return
+	}
+	g.decided = true
+	if status == http.StatusNoContent || status == http.StatusNotModified || status == http.StatusPartialContent || (status >= 100 && status < 200) {
+		return
+	}
+	h := g.Header()
+	if h.Get("Content-Encoding") != "" {
+		return
+	}
+	if !isCompressibleContentType(h.Get("Content-Type")) {
+		return
+	}
+	h.Del("Content-Length")
+	h.Add("Vary", "Accept-Encoding")
+	h.Set("Content-Encoding", "gzip")
+	gz := gzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(g.ResponseWriter)
+	g.gz = gz
+	g.compress = true
+}
+
+func (g *gzipResponseWriter) WriteHeader(statusCode int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	g.decide(statusCode)
+	g.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.compress && g.gz != nil {
+		return g.gz.Write(p)
+	}
+	return g.ResponseWriter.Write(p)
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if g.compress && g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (g *gzipResponseWriter) Close() {
+	if g.gz != nil {
+		_ = g.gz.Close()
+		g.gz.Reset(io.Discard)
+		gzipWriterPool.Put(g.gz)
+		g.gz = nil
+	}
+}
+
+func shouldSkipGzipPath(path string) bool {
+	return strings.HasPrefix(path, "/api/media/") ||
+		strings.HasPrefix(path, "/api/export/") ||
+		(strings.HasPrefix(path, "/api/backups/") && strings.HasSuffix(path, "/download"))
+}
+
+func acceptsGzip(headerVal string) bool {
+	return strings.Contains(strings.ToLower(headerVal), "gzip")
+}
+
+func withGzip(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead ||
+			!acceptsGzip(r.Header.Get("Accept-Encoding")) ||
+			shouldSkipGzipPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		defer gw.Close()
+		next.ServeHTTP(gw, r)
+	})
 }
 
 func withSecurityHeaders(next http.Handler) http.Handler {
