@@ -1,0 +1,75 @@
+name: Retry Desktop Build On Runner Shortage
+
+# 「Build Desktop Installers」失败且失败任务全部是「没分到机器」（runner_name 为空）时，
+# 自动 Re-run failed jobs，最多重试 2 次；真正的编译失败不重跑。
+# 在本 job 内循环等待重跑结果，不依赖重跑完成后再次触发 workflow_run
+# （由 GITHUB_TOKEN 发起的重跑可能不会再触发本 workflow）。
+
+on:
+  workflow_run:
+    workflows: ["Build Desktop Installers"]
+    types: [completed]
+
+permissions:
+  actions: write
+
+# 同一个 desktop run 的多个 retry 串行执行，后来者发现 run_attempt 已变就退出
+concurrency:
+  group: desktop-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 140
+    steps:
+      - name: Re-run jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          MAX_ATTEMPTS: 3
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          attempt=$ATTEMPT
+          while (( attempt < MAX_ATTEMPTS )); do
+            bad=$(gh api "$api/attempts/$attempt/jobs?per_page=100" \
+              --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled")]')
+            total=$(jq length <<<"$bad")
+            infra=$(jq '[.[] | select((.runner_name // "") == "")] | length' <<<"$bad")
+            jq -r '.[] | "  \(.name): \(.conclusion), runner=\(.runner_name // "<none>")"' <<<"$bad"
+            if (( total == 0 || infra != total )); then
+              echo "失败不全是排不上机器（$infra/$total），不自动重跑"
+              exit 0
+            fi
+
+            echo "第 $attempt 次尝试有 $total 个任务没分到机器，60 秒后重跑失败任务"
+            sleep 60
+            # 防重复：只有 run 仍停在本次尝试且已结束时才重跑
+            read -r cur status < <(gh api "$api" --jq '"\(.run_attempt) \(.status)"')
+            if (( cur != attempt )) || [[ "$status" != "completed" ]]; then
+              echo "run 已被重跑或仍在进行（attempt=$cur, status=$status），不重复触发"
+              exit 0
+            fi
+            gh api -X POST "$api/rerun-failed-jobs"
+            attempt=$((attempt + 1))
+
+            # 等待这次重跑结束（最多约 60 分钟）
+            finished=false
+            for _ in $(seq 1 60); do
+              sleep 60
+              read -r cur status conclusion < <(gh api "$api" --jq '"\(.run_attempt) \(.status) \(.conclusion)"')
+              if (( cur >= attempt )) && [[ "$status" == "completed" ]]; then
+                echo "第 $cur 次尝试结束：$conclusion"
+                [[ "$conclusion" == "success" ]] && exit 0
+                finished=true
+                break
+              fi
+            done
+            if [[ "$finished" != "true" ]]; then
+              echo "等待第 $attempt 次尝试超时，停止自动重试"
+              exit 0
+            fi
+          done
+          echo "已达最大尝试次数 $MAX_ATTEMPTS，需要手动处理"
