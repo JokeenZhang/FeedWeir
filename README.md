@@ -12,7 +12,7 @@
 ### 四层数据安全保障（支持 SSD + 机械硬盘冷热分离）
 1. **精准保护边界 + 180 天可控自动清理**：只有显式加入「稍后阅读」、打上标签或点击「永久离线归档」的文章才会**永久保留**（即使退订源也保留）；其余普通已读与普通未读文章默认按 **180 天**自动清理（管理员可在设置中改为 `0` 不清理，或自定义 `3~3650` 天，防止长期积压占满硬盘）。
 2. **全文章图片自动转本地内链 + 清理同步回收**：默认开启全站图片自动本地化（`archive_all_media = true`），新入库与抓全文后的文章会自动将 `<img>`、`srcset`、`<picture>`、`video[poster]` 与缩略图下载保存为 `/api/media/asset/...` 站内内链，防止源站删图导致裂图；当过期文章被自动清理或退订时，**不再被任何保留文章引用的图片文件也会同步回收删除**。
-3. **SQLite NAS 调优与每日热备份轮转**：开启 WAL + 64MB 内存页缓存（`cache_size`）+ 内存临时表（`temp_store=MEMORY`）+ 增量空间回收（`auto_vacuum=INCREMENTAL`），按日集中调度清理与 `VACUUM INTO` 热备份，减少对机械硬盘的唤醒。
+3. **SQLite NAS 调优与每日热备份轮转**：开启 WAL + 32MB 默认内存页缓存（`cache_size`，大内存主机可按需调至 64~128MB）+ 内存临时表（`temp_store=MEMORY`）+ 增量空间回收（`auto_vacuum=INCREMENTAL`），按日集中调度清理与 `VACUUM INTO` 热备份，减少对机械硬盘的唤醒。
 4. **开放标准零锁定全量导出**：
    - 标准 **OPML 2.0** 导入 / 导出（保留文件夹结构，可与其他主流 RSS 阅读器双向迁移）。
    - **一键下载全量便携归档 `.zip`**：内含 `subscriptions.opml`、`metadata.json` 及全部受保护文章的**独立 Markdown 文件（含 YAML Frontmatter）** 与对应本地图片，可直接放入 Obsidian / 思源笔记长期保存。
@@ -38,7 +38,7 @@
    ```bash
    cp .env.example .env
    ```
-   在 `.env` 中填入对应路径（也可顺带配置 `FEEDWEIR_PORT`、`FEEDWEIR_PROXY_URL`、`FEEDWEIR_SQLITE_CACHE_MB=64` 等）。
+   在 `.env` 中填入对应路径（也可顺带配置 `FEEDWEIR_PORT`、`FEEDWEIR_PROXY_URL`、`FEEDWEIR_SQLITE_CACHE_MB=32` 等）。
 
 ### 第 2 步：启动容器
 1. 在包含本仓库 `docker-compose.yml` 与 `.env` 的目录执行：
@@ -57,6 +57,50 @@
 ### 第 4 步：3-2-1 数据备份建议（推荐）
 - 讯堰每天会自动把 SQLite 热备份写入你所配置的 `backups` 目录（默认 `./data/backups/` 或分离后的机械硬盘备份目录）。
 - 使用 NAS 的同步备份功能（或 rsync / rclone 等工具），将 `backups` 与 `assets` 目录定期单向备份到云盘（OneDrive / WebDAV 等）或外接移动硬盘，即可实现**本地 RAID + 本地热备 + 异地备份**三重保险。
+
+---
+
+## 环境变量配置说明
+
+可直接写入 `.env`（供 `docker compose up -d` 读取）或在直接运行二进制 / `docker run -e` 时注入；除特别注明外，Compose 默认已针对 `512m` 内存 NAS 容器预设保守默认值。
+
+### 内存与 SQLite 调优
+
+| 变量 | 默认值 | 可选范围 | 说明 |
+|---|---|---|---|
+| `FEEDWEIR_SQLITE_CACHE_MB` | `32` | `2`–`2048`（MB） | SQLite 页缓存上限；512M NAS 容器建议 `32`，SSD + 大内存可调至 `64`–`128` |
+| `FEEDWEIR_SQLITE_MMAP_MB` | `0` | `0`–`4096`（MB） | SQLite `mmap_size`；仅当 `/data` 位于本地直连盘时建议设为 `256`，NFS/SMB 挂载请保持 `0` |
+| `FEEDWEIR_THUMB_CACHE_MB` | `8` | `0`–`64`（MB） | 服务端缩略图内存 LRU 缓存上限；设为 `0` 可完全关闭缓存（客户端仍有长期缓存） |
+| `FEEDWEIR_GOMEMLIMIT` / `GOMEMLIMIT` | `380MiB` | Go 内存格式 | Go 运行时软内存上限（Compose 用 `FEEDWEIR_GOMEMLIMIT` 注入到 `GOMEMLIMIT`），配合 `mem_limit: 512m` 防突发 OOM |
+| `FEEDWEIR_GOGC` / `GOGC` | `60` | 正整数或 `off` | Go GC 触发阈值（Compose 用 `FEEDWEIR_GOGC` 注入到 `GOGC`），降低长期运行的常驻堆占用 |
+
+### 网络、外挂渲染与安全
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `FEEDWEIR_PROXY_URL` | 空 | 全局 HTTP / SOCKS5 代理地址（如 `http://192.168.1.2:7890` 或 `socks5://127.0.0.1:1080`） |
+| `FEEDWEIR_RENDERER_URL` | 空 | 可选外挂 JS 渲染服务地址（兼容 Firecrawl `/v1/scrape`），普通 HTTP 抓取正文失败时自动回退 |
+| `FEEDWEIR_RENDERER_TOKEN` | 空 | 外挂 JS 渲染服务认证 Token |
+| `FEEDWEIR_CORS_ORIGINS` | 空 | 允许跨域访问的 Origin 白名单，逗号分隔（如 `tauri://localhost`，自动忽略 `*` 与 `null`） |
+| `FEEDWEIR_SECURE_COOKIE` | `false` | 经 HTTPS 反向代理访问时设为 `true` |
+| `FEEDWEIR_ALLOW_PRIVATE_FEEDS` | `false` | 允许抓取内网 / 回环地址订阅源（如部署在同一台 NAS 上的 RSSHub）时设为 `true` |
+
+### 服务端目录与 Docker Compose 编排
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `FEEDWEIR_PORT` | `8080` | Compose 宿主机对外映射端口 |
+| `FEEDWEIR_ADDR` | `:8080` | 服务端 HTTP 监听地址（非 Compose 直启二进制时常用） |
+| `FEEDWEIR_DATA_DIR` | `./data`（容器内 `/data`） | SQLite 主库（`feedweir.db`）所在目录 |
+| `FEEDWEIR_ASSETS_DIR` | `<DATA_DIR>/assets`（Compose `/assets`） | 离线图片归档目录 |
+| `FEEDWEIR_BACKUPS_DIR` | `<DATA_DIR>/backups`（Compose `/backups`） | 每日 SQLite 热备份目录 |
+| `FEEDWEIR_EXPORTS_DIR` | `<DATA_DIR>/exports`（Compose `/exports`） | 导出归档临时/输出目录 |
+| `FEEDWEIR_HOST_DATA_DIR` | `./data` | 宿主机映射至容器 `/data` 的路径（建议放 SSD） |
+| `FEEDWEIR_HOST_ASSETS_DIR` | `./data/assets` | 宿主机映射至容器 `/assets` 的路径 |
+| `FEEDWEIR_HOST_BACKUPS_DIR` | `./data/backups` | 宿主机映射至容器 `/backups` 的路径 |
+| `FEEDWEIR_HOST_EXPORTS_DIR` | `./data/exports` | 宿主机映射至容器 `/exports` 的路径 |
+| `TZ` | `Asia/Shanghai` | 容器时区（在 `docker-compose.yml` 中设置） |
+| `PUID` / `PGID` | `1000` / `1000` | 容器文件属主 UID/GID（取消 `docker-compose.yml` 中 `user:` 行注释后生效） |
 
 ---
 
