@@ -227,6 +227,8 @@ export const api = {
     request<Entry>(`/api/entries/${id}/fulltext${force ? '?force=true' : ''}`, { method: 'POST' }),
   archiveMedia: (id: number) =>
     request<{ archived_count: number; entry: Entry }>(`/api/entries/${id}/archive-media`, { method: 'POST' }),
+  unarchiveMedia: (id: number) =>
+    request<{ entry: Entry }>(`/api/entries/${id}/archive-media`, { method: 'DELETE' }),
 
   listUserAnnotations: (params?: { q?: string; limit?: number; offset?: number }) => {
     const sp = new URLSearchParams()

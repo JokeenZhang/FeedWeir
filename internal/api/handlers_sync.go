@@ -114,18 +114,20 @@ func (s *Server) handleSyncChanges(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"entries":           changes.Entries,
-		"deleted_entry_ids": changes.DeletedEntryIDs,
-		"has_more":          changes.HasMore,
-		"next_seq":          changes.NextSeq,
-		"latest_seq":        changes.LatestSeq,
-		"reset_required":    changes.ResetRequired,
-		"total_unread":      totalUnread,
-		"read_later_count":  readLaterCount,
-		"annotations_count": annotationsCount,
-		"folders":           folders,
-		"feeds":             feeds,
-		"tags":              tags,
+		"entries":                changes.Entries,
+		"deleted_entry_ids":      changes.DeletedEntryIDs,
+		"annotations":            changes.Annotations,
+		"deleted_annotation_ids": changes.DeletedAnnotationIDs,
+		"has_more":               changes.HasMore,
+		"next_seq":               changes.NextSeq,
+		"latest_seq":             changes.LatestSeq,
+		"reset_required":         changes.ResetRequired,
+		"total_unread":           totalUnread,
+		"read_later_count":       readLaterCount,
+		"annotations_count":      annotationsCount,
+		"folders":                folders,
+		"feeds":                  feeds,
+		"tags":                   tags,
 	})
 }
 

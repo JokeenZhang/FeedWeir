@@ -157,6 +157,7 @@ export interface EntryAnnotation {
   suffix_context: string
   color: AnnotationColor
   note: string
+  sync_seq?: number
   created_at: string
   updated_at: string
 }
@@ -215,6 +216,8 @@ export interface SyncBootstrapResponse {
 export interface SyncChangesResponse {
   entries: Entry[]
   deleted_entry_ids: number[]
+  annotations?: EntryAnnotation[]
+  deleted_annotation_ids?: number[]
   has_more: boolean
   next_seq: number
   latest_seq: number

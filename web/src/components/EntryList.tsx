@@ -8,15 +8,18 @@ import {
   Loader2,
   MoreVertical,
   PanelLeftOpen,
+  Pin,
   RefreshCw,
   Search,
+  Settings2,
   SlidersHorizontal,
   Tag as TagIcon,
+  Trash2,
   X,
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { isMacDesktopApp, openExternalURL } from '../platform/bridge'
-import type { Entry, ScopeState, Tag, ViewConfig } from '../types'
+import type { Entry, Feed, FeedDefaultView, ReadMode, ScopeState, Tag, ViewConfig } from '../types'
 import { formatRelativeTime, proxyImageURL, safeExternalURL } from '../utils/viewConfig'
 import { ViewOptionsPopover } from './ViewOptionsPopover'
 
@@ -49,6 +52,12 @@ interface Props {
   onSetStartPage: () => void
   onLoadMore: () => void
   onScrollMarkRead: (entryId: number) => Promise<boolean> | boolean | void
+  activeFeed?: Feed | null
+  globalDefaultReadMode?: ReadMode
+  onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
+  onEditFeed?: (feed: Feed) => void
+  onTogglePinFeed?: (feed: Feed) => void
+  onUnsubscribeFeed?: (feed: Feed) => void
 }
 
 const DEFAULT_ROW_HEIGHT = 104
@@ -97,6 +106,12 @@ export const EntryList = memo(function EntryList({
   onSetStartPage,
   onLoadMore,
   onScrollMarkRead,
+  activeFeed,
+  globalDefaultReadMode = 'feed',
+  onQuickUpdateFeedDefaultView,
+  onEditFeed,
+  onTogglePinFeed,
+  onUnsubscribeFeed,
 }: Props) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [viewOpen, setViewOpen] = useState(false)
@@ -105,6 +120,24 @@ export const EntryList = memo(function EntryList({
   const [batchSelected, setBatchSelected] = useState<number[]>([])
   const [batchTagId, setBatchTagId] = useState<string>('')
   const listContainerRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!menuOpen && (!batchMode || viewOpen)) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        if (menuOpen) {
+          e.stopPropagation()
+          setMenuOpen(false)
+        } else if (batchMode && !viewOpen) {
+          e.stopPropagation()
+          setBatchMode(false)
+          setBatchSelected([])
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [menuOpen, batchMode, viewOpen])
   const seenAboveRef = useRef<Set<number>>(new Set())
   const entriesRef = useRef(entries)
   entriesRef.current = entries
@@ -223,6 +256,7 @@ export const EntryList = memo(function EntryList({
   offsetsRef.current = offsets
 
   useEffect(() => {
+    setBatchMode(false)
     setBatchSelected([])
   }, [scope.scope, scope.targetId])
 
@@ -361,6 +395,10 @@ export const EntryList = memo(function EntryList({
   const remainingToLoad = viewConfig.only_unread
     ? Math.max(0, total - entries.filter((e) => !e.is_read).length)
     : Math.max(0, total - entries.length)
+  const hasSelectedInList = Boolean(selectedEntryId && entries.some((e) => e.id === selectedEntryId))
+  const hasActiveViewFilter = Boolean(
+    isCustomFeed || viewConfig.only_unread || viewConfig.sort_asc || viewConfig.open_in_new_tab,
+  )
   const macDesktop = isMacDesktopApp()
 
   return (
@@ -391,7 +429,7 @@ export const EntryList = memo(function EntryList({
               type="button"
               onClick={onExpandSidebar}
               className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 md:inline-flex dark:hover:bg-zinc-800"
-              title="展开侧边栏 (U)"
+              title="展开侧边栏 (S)"
             >
               <PanelLeftOpen className="h-4 w-4" />
             </button>
@@ -416,19 +454,27 @@ export const EntryList = memo(function EntryList({
           </button>
           <button
             type="button"
-            onClick={() => setSearchOpen((v) => !v)}
-            title="全文检索"
+            onClick={() => {
+              if (searchOpen || searchQuery) {
+                onSearchChange('')
+                setSearchOpen(false)
+              } else {
+                setSearchOpen(true)
+              }
+            }}
+            title={searchOpen || searchQuery ? '清空并收起搜索' : '全文检索'}
             className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-              searchOpen || searchQuery ? 'text-teal-600' : 'text-stone-500'
+              searchOpen || searchQuery ? 'bg-teal-50 text-teal-600 dark:bg-teal-950/50 dark:text-teal-300' : 'text-stone-500'
             }`}
           >
             <Search className="h-4 w-4" />
           </button>
           <button
             type="button"
+            disabled={!hasSelectedInList}
             onClick={onMarkAboveRead}
-            title="标记以上为已读 (M)"
-            className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
+            title={hasSelectedInList ? '标记以上为已读 (M)' : '请先选中一篇文章，再标记以上为已读 (M)'}
+            className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-35 disabled:pointer-events-none dark:hover:bg-zinc-800"
           >
             <CheckCheck className="h-4 w-4" />
           </button>
@@ -439,9 +485,9 @@ export const EntryList = memo(function EntryList({
                 setMenuOpen(false)
                 setViewOpen((v) => !v)
               }}
-              title="视图选项"
+              title="列表显示选项"
               className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-                viewOpen || isCustomFeed ? 'text-teal-600' : 'text-stone-500'
+                viewOpen || hasActiveViewFilter ? 'text-teal-600' : 'text-stone-500'
               }`}
             >
               <SlidersHorizontal className="h-4 w-4" />
@@ -452,9 +498,12 @@ export const EntryList = memo(function EntryList({
               config={viewConfig}
               isCustomFeed={isCustomFeed}
               deviceKey={deviceKey}
+              activeFeed={activeFeed}
+              globalDefaultReadMode={globalDefaultReadMode}
               onClose={() => setViewOpen(false)}
               onChange={onUpdateViewConfig}
               onResetToGlobal={onResetFeedOverride}
+              onQuickUpdateFeedDefaultView={onQuickUpdateFeedDefaultView}
             />
           </div>
           <div className="relative">
@@ -473,7 +522,51 @@ export const EntryList = memo(function EntryList({
             {menuOpen && (
               <>
                 <div className="fixed inset-0 z-30" onClick={() => setMenuOpen(false)} />
-                <div className="absolute right-0 top-9 z-40 w-44 rounded-xl border border-stone-200 bg-white py-1.5 text-sm shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="absolute right-0 top-9 z-40 w-48 rounded-xl border border-stone-200 bg-white py-1.5 text-sm shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+                  {activeFeed && (
+                    <>
+                      {onEditFeed && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false)
+                            onEditFeed(activeFeed)
+                          }}
+                          className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                        >
+                          <Settings2 className="h-3.5 w-3.5 text-teal-600" />
+                          编辑订阅源设置…
+                        </button>
+                      )}
+                      {onTogglePinFeed && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false)
+                            onTogglePinFeed(activeFeed)
+                          }}
+                          className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                        >
+                          <Pin className="h-3.5 w-3.5" />
+                          {activeFeed.is_pinned ? '取消置顶' : '置顶订阅源'}
+                        </button>
+                      )}
+                      {onUnsubscribeFeed && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false)
+                            onUnsubscribeFeed(activeFeed)
+                          }}
+                          className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          退订此订阅源…
+                        </button>
+                      )}
+                      <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -514,6 +607,56 @@ export const EntryList = memo(function EntryList({
         </div>
       </div>
 
+      {/* Active view filter chips */}
+      {hasActiveViewFilter && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-stone-200/80 bg-stone-50/80 px-3 py-1.5 text-[11px] dark:border-zinc-800 dark:bg-zinc-900/60">
+          {isCustomFeed && (
+            <button
+              type="button"
+              onClick={onResetFeedOverride}
+              title="点击恢复跟随全局列表视图配置"
+              className="inline-flex items-center gap-1 rounded-full border border-teal-300/80 bg-teal-50 px-2 py-0.5 font-medium text-teal-700 hover:bg-teal-100 dark:border-teal-800 dark:bg-teal-950/50 dark:text-teal-300"
+            >
+              <span>自定义此源</span>
+              <X className="h-3 w-3" />
+            </button>
+          )}
+          {viewConfig.only_unread && (
+            <button
+              type="button"
+              onClick={() => onUpdateViewConfig({ ...viewConfig, only_unread: false }, isCustomFeed)}
+              title="点击显示全部文章 (B)"
+              className="inline-flex items-center gap-1 rounded-full border border-stone-300 bg-white px-2 py-0.5 font-medium text-stone-700 hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+            >
+              <span>仅未读</span>
+              <X className="h-3 w-3" />
+            </button>
+          )}
+          {viewConfig.sort_asc && (
+            <button
+              type="button"
+              onClick={() => onUpdateViewConfig({ ...viewConfig, sort_asc: false }, isCustomFeed)}
+              title="点击恢复从新到旧排序"
+              className="inline-flex items-center gap-1 rounded-full border border-stone-300 bg-white px-2 py-0.5 font-medium text-stone-700 hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+            >
+              <span>从旧到新</span>
+              <X className="h-3 w-3" />
+            </button>
+          )}
+          {viewConfig.open_in_new_tab && (
+            <button
+              type="button"
+              onClick={() => onUpdateViewConfig({ ...viewConfig, open_in_new_tab: false }, isCustomFeed)}
+              title="点击关闭自动新标签打开源网页"
+              className="inline-flex items-center gap-1 rounded-full border border-stone-300 bg-white px-2 py-0.5 font-medium text-stone-700 hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+            >
+              <span>外部新页打开</span>
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Search bar */}
       {(searchOpen || searchQuery) && (
         <div className="flex items-center gap-2 border-b border-stone-200 bg-stone-50 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900">
@@ -522,19 +665,30 @@ export const EntryList = memo(function EntryList({
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                e.stopPropagation()
+                onSearchChange('')
+                setSearchOpen(false)
+              }
+            }}
             placeholder="全文搜索标题、摘要与已存正文…"
             autoFocus
             className="flex-1 bg-transparent text-sm outline-none"
           />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => onSearchChange('')}
-              className="text-stone-400 hover:text-stone-600"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              onSearchChange('')
+              setSearchOpen(false)
+            }}
+            title="清空并收起搜索"
+            aria-label="清空并收起搜索"
+            className="text-stone-400 hover:text-stone-600 dark:hover:text-zinc-200"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -549,7 +703,9 @@ export const EntryList = memo(function EntryList({
               }
               className="font-medium text-teal-700 hover:underline dark:text-teal-300"
             >
-              {batchSelected.length === entries.length && entries.length > 0 ? '取消全选' : '全选当前'}
+              {batchSelected.length === entries.length && entries.length > 0
+                ? `取消全选 (${entries.length})`
+                : `全选已加载 (${entries.length})`}
             </button>
             <span className="text-stone-500">已选 {batchSelected.length} 篇</span>
           </div>
@@ -594,9 +750,38 @@ export const EntryList = memo(function EntryList({
             <Loader2 className="h-5 w-5 animate-spin" />
           </div>
         ) : entries.length === 0 ? (
-          <div className="flex h-48 flex-col items-center justify-center px-6 text-center text-sm text-stone-400">
-            <p>当前列表暂无文章</p>
-            <p className="mt-1 text-xs">试试点击右上角刷新或添加新订阅源</p>
+          <div className="flex h-52 flex-col items-center justify-center px-6 text-center text-sm text-stone-400">
+            {searchQuery.trim() ? (
+              <>
+                <p>没有匹配「{searchQuery.trim()}」的文章</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSearchChange('')
+                    setSearchOpen(false)
+                  }}
+                  className="mt-3 rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                >
+                  清空搜索
+                </button>
+              </>
+            ) : viewConfig.only_unread ? (
+              <>
+                <p>当前范围已全部读完</p>
+                <button
+                  type="button"
+                  onClick={() => onUpdateViewConfig({ ...viewConfig, only_unread: false }, isCustomFeed)}
+                  className="mt-3 rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                >
+                  显示全部文章
+                </button>
+              </>
+            ) : (
+              <>
+                <p>当前列表暂无文章</p>
+                <p className="mt-1 text-xs">试试点击右上角刷新或添加新订阅源</p>
+              </>
+            )}
           </div>
         ) : (
           <div style={{ height: `${totalHeight}px`, position: 'relative' }}>

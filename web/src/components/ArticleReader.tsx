@@ -2,6 +2,7 @@ import {
   Archive,
   Bookmark,
   BookOpen,
+  Check,
   ChevronLeft,
   ChevronRight,
   Circle,
@@ -15,8 +16,11 @@ import {
   MessageSquareText,
   Minimize2,
   Minus,
+  MoreVertical,
   Palette,
   Plus,
+  RefreshCw,
+  Settings2,
   Tag as TagIcon,
   Trash2,
   Type,
@@ -36,13 +40,23 @@ import {
   openExternalURL,
   resolveMediaURL,
 } from '../platform/bridge'
-import type { AnnotationColor, Entry, EntryAnnotation, PodcastTrack, ReadMode, SettingsMap, Tag } from '../types'
+import type { AnnotationColor, Entry, EntryAnnotation, Feed, FeedDefaultView, PodcastTrack, ReadMode, SettingsMap, Tag } from '../types'
 import { ANNOTATION_COLORS, applyAnnotationsToDOM, captureSelectionAnchor, type SelectionAnchor } from '../utils/annotations'
 import { highlightCodeBlocks } from '../utils/highlight'
-import { isSearchProxyURL, rewriteContentImages, safeEmbedURL, safeExternalURL } from '../utils/viewConfig'
+import {
+  FEED_DEFAULT_VIEW_LABELS,
+  getEffectiveFeedReadMode,
+  isSearchProxyURL,
+  READ_MODE_LABELS,
+  rewriteContentImages,
+  safeEmbedURL,
+  safeExternalURL,
+} from '../utils/viewConfig'
 
 interface Props {
   entry: Entry | null
+  entryFeed?: Feed | null
+  globalDefaultReadMode?: ReadMode
   allTags: Tag[]
   settings: SettingsMap
   fullscreen: boolean
@@ -59,7 +73,10 @@ interface Props {
   annotationSyncVersion?: number
   activePodcastEntryId?: number | null
   canJumpToFeed?: boolean
-  onJumpToFeed?: (feedId: number, feedTitle: string) => void
+  onJumpToFeed?: (feedId: number, feedTitle: string, opts?: { keepEntry?: boolean }) => void
+  onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
+  onEditFeed?: (feed: Feed) => void
+  onRefetchFulltext?: () => void
   onAnnotationsChanged?: () => void
   onBackToList: () => void
   onPrev: () => void
@@ -69,15 +86,21 @@ interface Props {
   onFetchFulltext: () => void
   onArchiveMedia: () => void
   onToggleTag: (tagId: number, attached: boolean) => void
+  onSelectTagScope?: (tag: Tag) => void
+  onOpenCreateTagForEntry?: () => void
+  ttsToggleSeq?: number
   onToggleFullscreen: () => void
   onChangeFontSize: (delta: number) => void
   onUpdateReadingStyle: (patch: SettingsMap) => void
   onOpenThemeSettings?: () => void
   onPlayPodcast: (track: PodcastTrack) => void
+  onOverlayStateChange?: (blocking: boolean) => void
 }
 
 export const ArticleReader = memo(function ArticleReader({
   entry,
+  entryFeed,
+  globalDefaultReadMode = 'feed',
   allTags,
   settings,
   fullscreen,
@@ -89,12 +112,15 @@ export const ArticleReader = memo(function ArticleReader({
   loadingContent,
   archivingMedia,
   isResizing,
-  hasAnyAnnotations = true,
+  hasAnyAnnotations: _hasAnyAnnotations = true,
   focusAnnotation,
   annotationSyncVersion = 0,
   activePodcastEntryId,
   canJumpToFeed,
   onJumpToFeed,
+  onQuickUpdateFeedDefaultView,
+  onEditFeed,
+  onRefetchFulltext,
   onAnnotationsChanged,
   onBackToList,
   onPrev,
@@ -104,11 +130,15 @@ export const ArticleReader = memo(function ArticleReader({
   onFetchFulltext,
   onArchiveMedia,
   onToggleTag,
+  onSelectTagScope,
+  onOpenCreateTagForEntry,
+  ttsToggleSeq = 0,
   onToggleFullscreen,
   onChangeFontSize,
   onUpdateReadingStyle,
   onOpenThemeSettings,
   onPlayPodcast,
+  onOverlayStateChange,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const proseRef = useRef<HTMLDivElement | null>(null)
@@ -119,7 +149,19 @@ export const ArticleReader = memo(function ArticleReader({
   const [toolbarHidden, setToolbarHidden] = useState(false)
   const [tagMenuOpen, setTagMenuOpen] = useState(false)
   const [styleMenuOpen, setStyleMenuOpen] = useState(false)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const [copiedUrl, setCopiedUrl] = useState(false)
+  const copiedTimerRef = useRef<number | null>(null)
+  const tagMenuRef = useRef<HTMLDivElement | null>(null)
+  const styleMenuRef = useRef<HTMLDivElement | null>(null)
+  const moreMenuRef = useRef<HTMLDivElement | null>(null)
+  const anyHeaderMenuOpen = tagMenuOpen || styleMenuOpen || moreMenuOpen
+  const anyHeaderMenuOpenRef = useRef(anyHeaderMenuOpen)
+  anyHeaderMenuOpenRef.current = anyHeaderMenuOpen
   const [speaking, setSpeaking] = useState(false)
+  const speakingRef = useRef(speaking)
+  speakingRef.current = speaking
+  const lastTtsSeqRef = useRef(ttsToggleSeq)
   const [lightboxURL, setLightboxURL] = useState<string | null>(null)
   const [lightboxOrigURL, setLightboxOrigURL] = useState<string | null>(null)
   const [lightboxZoomed, setLightboxZoomed] = useState(false)
@@ -153,6 +195,8 @@ export const ArticleReader = memo(function ArticleReader({
   } | null>(null)
   const [savingAnnotation, setSavingAnnotation] = useState(false)
   const [annotationErr, setAnnotationErr] = useState('')
+  const [annotationsLoadErr, setAnnotationsLoadErr] = useState('')
+  const selectionChangeTimerRef = useRef<number | null>(null)
 
   const fontSize = Number(settings.font_size || 17)
   const fontFamily = settings.font_family || 'sans'
@@ -182,17 +226,28 @@ export const ArticleReader = memo(function ArticleReader({
     }
     setTagMenuOpen(false)
     setStyleMenuOpen(false)
+    setMoreMenuOpen(false)
+    setCopiedUrl(false)
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = null
+    }
     setLightboxURL(null)
     setLightboxError(false)
     setSelectionAnchor(null)
     setNoteModal(null)
     setAnnotationErr('')
+    setAnnotationsLoadErr('')
     setAnnotations([])
     annotationsLoadedEntryIdRef.current = null
     pendingJumpAnnotationIdRef.current = null
     if (mouseupTimerRef.current !== null) {
       window.clearTimeout(mouseupTimerRef.current)
       mouseupTimerRef.current = null
+    }
+    if (selectionChangeTimerRef.current !== null) {
+      window.clearTimeout(selectionChangeTimerRef.current)
+      selectionChangeTimerRef.current = null
     }
     if (pulseTimerRef.current !== null) {
       window.clearTimeout(pulseTimerRef.current)
@@ -234,35 +289,36 @@ export const ArticleReader = memo(function ArticleReader({
     }
   }, [readMode])
 
-  // Load highlights & notes when entry switches or external annotation sync occurs
-  useEffect(() => {
-    const targetId = entry?.id
+  const loadAnnotationsForEntry = useCallback((targetId: number | undefined) => {
     const seq = ++annotationReqSeqRef.current
     if (!targetId) {
       annotationsLoadedEntryIdRef.current = null
+      setAnnotationsLoadErr('')
       setAnnotations([])
       return
     }
-    if (!hasAnyAnnotations && !focusAnnotationRef.current && annotationSyncVersion === 0) {
-      annotationsLoadedEntryIdRef.current = targetId
-      setAnnotations((prev) => (prev.length === 0 ? prev : []))
-      return
-    }
+    setAnnotationsLoadErr('')
     void api
       .listAnnotations(targetId)
       .then((res) => {
         if (seq === annotationReqSeqRef.current) {
           annotationsLoadedEntryIdRef.current = targetId
+          setAnnotationsLoadErr('')
           setAnnotations(res.annotations || [])
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (seq === annotationReqSeqRef.current) {
           annotationsLoadedEntryIdRef.current = targetId
-          setAnnotations([])
+          setAnnotationsLoadErr((err as Error).message || '加载划线与笔记失败')
         }
       })
-  }, [entry?.id, annotationSyncVersion, hasAnyAnnotations])
+  }, [])
+
+  // Load highlights & notes when entry switches or external annotation sync occurs
+  useEffect(() => {
+    loadAnnotationsForEntry(entry?.id)
+  }, [entry?.id, annotationSyncVersion, loadAnnotationsForEntry])
 
   useEffect(() => {
     if (!focusAnnotation || !entry) return
@@ -287,20 +343,86 @@ export const ArticleReader = memo(function ArticleReader({
   useEffect(() => {
     if (!noteModal && !selectionAnchor) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.stopPropagation()
+        e.stopImmediatePropagation()
         setSelectionAnchor(null)
         setNoteModal(null)
       }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
   }, [noteModal, selectionAnchor])
+
+  useEffect(() => {
+    if (!anyHeaderMenuOpen) return
+    const closeAll = () => {
+      setTagMenuOpen(false)
+      setStyleMenuOpen(false)
+      setMoreMenuOpen(false)
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null
+      if (!target) return
+      if (tagMenuOpen && tagMenuRef.current?.contains(target)) return
+      if (styleMenuOpen && styleMenuRef.current?.contains(target)) return
+      if (moreMenuOpen && moreMenuRef.current?.contains(target)) return
+      closeAll()
+    }
+    const onWindowBlur = () => {
+      closeAll()
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        closeAll()
+      }
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('blur', onWindowBlur)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('blur', onWindowBlur)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [anyHeaderMenuOpen, tagMenuOpen, styleMenuOpen, moreMenuOpen])
+
+  useEffect(() => {
+    if (!annotationsDrawerOpen || noteModal || selectionAnchor || lightboxURL || anyHeaderMenuOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        setAnnotationsDrawerOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [annotationsDrawerOpen, noteModal, selectionAnchor, lightboxURL, anyHeaderMenuOpen])
+
+  useEffect(() => {
+    onOverlayStateChange?.(Boolean(noteModal || lightboxURL))
+  }, [noteModal, lightboxURL, onOverlayStateChange])
+
+  useEffect(() => {
+    return () => {
+      onOverlayStateChange?.(false)
+    }
+  }, [onOverlayStateChange])
 
   useEffect(() => {
     return () => {
       window.speechSynthesis?.cancel()
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current)
+      }
       if (mouseupTimerRef.current !== null) {
         window.clearTimeout(mouseupTimerRef.current)
+      }
+      if (selectionChangeTimerRef.current !== null) {
+        window.clearTimeout(selectionChangeTimerRef.current)
       }
       if (pulseTimerRef.current !== null) {
         window.clearTimeout(pulseTimerRef.current)
@@ -314,12 +436,14 @@ export const ArticleReader = memo(function ArticleReader({
   useEffect(() => {
     if (!lightboxURL) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.stopPropagation()
+        e.stopImmediatePropagation()
         setLightboxURL(null)
       }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
   }, [lightboxURL])
 
   const renderedHTML = useMemo(() => {
@@ -333,11 +457,53 @@ export const ArticleReader = memo(function ArticleReader({
 
   const proseHTMLObj = useMemo(() => ({ __html: renderedHTML }), [renderedHTML])
 
+  const activeModeKey: 'feed' | 'fulltext' = readMode === 'fulltext' && entry?.has_fulltext ? 'fulltext' : 'feed'
+  const otherModeKey: 'feed' | 'fulltext' = activeModeKey === 'fulltext' ? 'feed' : 'fulltext'
+
   const visibleAnnotations = useMemo(() => {
     if (readMode === 'embed') return []
-    const modeKey = readMode === 'fulltext' && entry?.has_fulltext ? 'fulltext' : 'feed'
-    return annotations.filter((a) => a.view_mode === modeKey)
-  }, [annotations, readMode, entry?.has_fulltext])
+    return annotations.filter((a) => a.view_mode === activeModeKey)
+  }, [annotations, readMode, activeModeKey])
+
+  const otherModeAnnotations = useMemo(() => {
+    if (readMode === 'embed') return []
+    return annotations.filter((a) => a.view_mode === otherModeKey)
+  }, [annotations, readMode, otherModeKey])
+
+  useEffect(() => {
+    if (!entry?.id || readMode === 'embed' || noteModal) return
+    const targetEntryId = entry.id
+    const onSelectionChange = () => {
+      if (selectionChangeTimerRef.current !== null) {
+        window.clearTimeout(selectionChangeTimerRef.current)
+      }
+      selectionChangeTimerRef.current = window.setTimeout(() => {
+        selectionChangeTimerRef.current = null
+        if (currentEntryIdRef.current !== targetEntryId) return
+        const container = proseRef.current
+        if (!container) return
+        const sel = window.getSelection()
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+          if (selectionAnchorRef.current) {
+            setSelectionAnchor(null)
+          }
+          return
+        }
+        const anchor = captureSelectionAnchor(container, sel)
+        if (anchor) {
+          setSelectionAnchor(anchor)
+        }
+      }, 180)
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      if (selectionChangeTimerRef.current !== null) {
+        window.clearTimeout(selectionChangeTimerRef.current)
+        selectionChangeTimerRef.current = null
+      }
+    }
+  }, [entry?.id, readMode, noteModal])
 
   useEffect(() => {
     const container = proseRef.current
@@ -409,7 +575,7 @@ export const ArticleReader = memo(function ArticleReader({
         progressFillRef.current.style.transform = `scaleX(${ratio})`
       }
 
-      if (!hideToolbarOnScroll) return
+      if (!hideToolbarOnScroll || anyHeaderMenuOpenRef.current) return
       const st = el.scrollTop
       if (selectionAnchorRef.current) {
         setSelectionAnchor(null)
@@ -601,21 +767,27 @@ export const ArticleReader = memo(function ArticleReader({
     }
   }
 
-  const toggleSpeech = () => {
+  const toggleSpeech = useCallback(() => {
     if (!entry || !('speechSynthesis' in window)) return
-    if (speaking) {
+    if (speakingRef.current) {
       window.speechSynthesis.cancel()
       setSpeaking(false)
       return
     }
     const text = scrollRef.current?.innerText || `${entry.title}\n${entry.summary}`
     const utter = new SpeechSynthesisUtterance(text)
-    utter.lang = 'zh-CN'
+    utter.lang = /[\u4e00-\u9fff]/.test(text) ? 'zh-CN' : 'en-US'
     utter.onend = () => setSpeaking(false)
     utter.onerror = () => setSpeaking(false)
     setSpeaking(true)
     window.speechSynthesis.speak(utter)
-  }
+  }, [entry])
+
+  useEffect(() => {
+    if (ttsToggleSeq === 0 || ttsToggleSeq === lastTtsSeqRef.current) return
+    lastTtsSeqRef.current = ttsToggleSeq
+    toggleSpeech()
+  }, [ttsToggleSeq, toggleSpeech])
 
   const annotationsRef = useRef<EntryAnnotation[]>(annotations)
   annotationsRef.current = annotations
@@ -666,10 +838,24 @@ export const ArticleReader = memo(function ArticleReader({
 
   if (!entry) {
     return (
-      <main className="hidden min-w-0 flex-1 flex-col items-center justify-center bg-stone-50/50 text-stone-400 md:flex dark:bg-zinc-950">
+      <main
+        className={`${
+          fullscreen ? 'flex' : 'hidden md:flex'
+        } min-w-0 flex-1 flex-col items-center justify-center bg-stone-50/50 text-stone-400 dark:bg-zinc-950`}
+      >
         <img src="/icon.svg" alt="" className="mb-3 h-12 w-12 opacity-40" />
         <p className="text-sm">选择一篇文章开始从容阅读</p>
         <p className="mt-1 text-xs">按 ? 查看全部快捷键 · J/K 切换条目</p>
+        {fullscreen && (
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-xl border border-stone-200 bg-white px-3.5 py-1.5 text-xs font-medium text-stone-700 shadow-xs hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            <Minimize2 className="h-3.5 w-3.5" />
+            退出全屏 (U)
+          </button>
+        )}
       </main>
     )
   }
@@ -683,16 +869,36 @@ export const ArticleReader = memo(function ArticleReader({
     Boolean(safeEnclosureURL) &&
     (entry.enclosure_type.startsWith('audio/') || /\.(mp3|m4a|aac|ogg|opus|wav)(\?|$)/i.test(safeEnclosureURL))
   const macDesktop = isMacDesktopApp()
-  const effectiveToolbarHidden = toolbarHidden && readMode !== 'embed'
+  const effectiveToolbarHidden = toolbarHidden && readMode !== 'embed' && !anyHeaderMenuOpen
+  const effectiveFeedMode = entryFeed ? getEffectiveFeedReadMode(entryFeed, globalDefaultReadMode) : globalDefaultReadMode
+  const canRememberCurrentMode = Boolean(
+    entryFeed &&
+      onQuickUpdateFeedDefaultView &&
+      readMode !== effectiveFeedMode &&
+      (readMode !== 'embed' || Boolean(embedArticleURL)),
+  )
 
   return (
     <main className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-white dark:bg-zinc-950">
       {customCSS && <style>{customCSS}</style>}
 
+      {effectiveToolbarHidden && (
+        <div
+          aria-hidden="true"
+          onMouseEnter={() => {
+            toolbarHiddenRef.current = false
+            setToolbarHidden(false)
+          }}
+          className="absolute left-0 right-0 top-0 z-10 h-3"
+        />
+      )}
+
       {/* Toolbar (transform-only hide avoids layout reflow while scrolling) */}
       <header
         data-tauri-drag-region={macDesktop ? '' : undefined}
-        className={`absolute left-0 right-0 top-0 z-20 flex h-12 items-center justify-between gap-2 border-b border-stone-200 bg-white px-3 transition-transform duration-200 will-change-transform dark:border-zinc-800 dark:bg-zinc-950 ${
+        className={`absolute left-0 right-0 top-0 ${
+          anyHeaderMenuOpen ? 'z-[35]' : 'z-20'
+        } flex h-12 items-center justify-between gap-2 border-b border-stone-200 bg-white px-3 transition-transform duration-200 will-change-transform dark:border-zinc-800 dark:bg-zinc-950 ${
           effectiveToolbarHidden ? '-translate-y-full pointer-events-none' : 'translate-y-0'
         } ${macDesktop && fullscreen ? 'md:pl-[76px]' : ''}`}
       >
@@ -812,26 +1018,45 @@ export const ArticleReader = memo(function ArticleReader({
           </button>
 
           {/* Tag dropdown */}
-          <div className="relative">
+          <div ref={tagMenuRef} className="relative">
             <button
               type="button"
-              onClick={() => setTagMenuOpen((v) => !v)}
+              aria-haspopup="true"
+              aria-expanded={tagMenuOpen}
+              onClick={() => {
+                setStyleMenuOpen(false)
+                setMoreMenuOpen(false)
+                setTagMenuOpen((v) => !v)
+              }}
               title="标签"
               className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-                entry.tags.length > 0 ? 'text-teal-600' : 'text-stone-500'
+                tagMenuOpen
+                  ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
+                  : entry.tags.length > 0
+                    ? 'text-teal-600'
+                    : 'text-stone-500'
               }`}
             >
               <TagIcon className="h-4 w-4" />
             </button>
             {tagMenuOpen && (
-              <>
-                <div className="fixed inset-0 z-30" onClick={() => setTagMenuOpen(false)} />
-                <div className="absolute right-0 top-9 z-40 w-48 rounded-xl border border-stone-200 bg-white p-2 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
-                  <div className="mb-1 px-1 text-xs font-semibold text-stone-500">文章标签</div>
-                  {allTags.length === 0 ? (
-                    <p className="px-1 py-2 text-xs text-stone-400">暂无标签，请在左侧栏创建</p>
-                  ) : (
-                    allTags.map((t) => {
+              <div className="absolute right-0 top-9 z-40 w-52 rounded-xl border border-stone-200 bg-white p-2 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="mb-1 flex items-center justify-between px-1">
+                  <span className="text-xs font-semibold text-stone-500">文章标签</span>
+                  <button
+                    type="button"
+                    onClick={() => setTagMenuOpen(false)}
+                    aria-label="关闭标签菜单"
+                    className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-600 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                {allTags.length === 0 ? (
+                  <p className="px-1 py-2 text-xs text-stone-400">暂无标签</p>
+                ) : (
+                  <div className="max-h-60 overflow-y-auto">
+                    {allTags.map((t) => {
                       const attached = entry.tags.some((et) => et.id === t.id)
                       return (
                         <label
@@ -839,8 +1064,8 @@ export const ArticleReader = memo(function ArticleReader({
                           className="flex cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
                         >
                           <span className="inline-flex items-center gap-1.5 truncate">
-                            <span className="h-2 w-2 rounded-full" style={{ backgroundColor: t.color }} />
-                            {t.name}
+                            <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: t.color }} />
+                            <span className="truncate">{t.name}</span>
                           </span>
                           <input
                             type="checkbox"
@@ -849,10 +1074,25 @@ export const ArticleReader = memo(function ArticleReader({
                           />
                         </label>
                       )
-                    })
-                  )}
-                </div>
-              </>
+                    })}
+                  </div>
+                )}
+                {onOpenCreateTagForEntry && (
+                  <div className="mt-1.5 border-t border-stone-100 pt-1.5 dark:border-zinc-800">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTagMenuOpen(false)
+                        onOpenCreateTagForEntry()
+                      }}
+                      className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-teal-700 hover:bg-teal-50 dark:text-teal-300 dark:hover:bg-teal-950/40"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      新建标签
+                    </button>
+                  </div>
+                )}
+              </div>
             )}
           </div>
 
@@ -862,11 +1102,13 @@ export const ArticleReader = memo(function ArticleReader({
             disabled={archivingMedia}
             title={
               entry.is_media_pinned
-                ? '已永久离线归档（免自动清理，点击可补全图片）'
+                ? '已永久离线归档（免自动清理，点击取消）'
                 : '设为永久离线归档（免自动清理并本地保存全部配图）'
             }
-            className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-              entry.is_media_pinned ? 'text-emerald-600' : entry.is_media_archived ? 'text-teal-600' : 'text-stone-500'
+            className={`hidden rounded-lg p-1.5 hover:bg-stone-100 xl:inline-flex dark:hover:bg-zinc-800 ${
+              entry.is_media_pinned
+                ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400'
+                : 'text-stone-500'
             }`}
           >
             {archivingMedia ? <Loader2 className="h-4 w-4 animate-spin" /> : <Archive className="h-4 w-4" />}
@@ -876,7 +1118,7 @@ export const ArticleReader = memo(function ArticleReader({
             type="button"
             onClick={() => setAnnotationsDrawerOpen((v) => !v)}
             title={`划线与笔记 (${annotations.length})`}
-            className={`relative rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+            className={`relative hidden rounded-lg p-1.5 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800 ${
               annotationsDrawerOpen || annotations.length > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-stone-500'
             }`}
           >
@@ -892,7 +1134,7 @@ export const ArticleReader = memo(function ArticleReader({
             type="button"
             onClick={toggleSpeech}
             title="语音朗读 (T)"
-            className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+            className={`hidden rounded-lg p-1.5 hover:bg-stone-100 xl:inline-flex dark:hover:bg-zinc-800 ${
               speaking ? 'text-teal-600' : 'text-stone-500'
             }`}
           >
@@ -900,12 +1142,16 @@ export const ArticleReader = memo(function ArticleReader({
           </button>
 
           {/* Typography Aa Popover */}
-          <div className="relative">
+          <div ref={styleMenuRef} className="relative">
             <button
               type="button"
               aria-haspopup="true"
               aria-expanded={styleMenuOpen}
-              onClick={() => setStyleMenuOpen((v) => !v)}
+              onClick={() => {
+                setTagMenuOpen(false)
+                setMoreMenuOpen(false)
+                setStyleMenuOpen((v) => !v)
+              }}
               title="排版与主题设置"
               className={`rounded-lg px-2 py-1.5 text-xs font-semibold hover:bg-stone-100 dark:hover:bg-zinc-800 ${
                 styleMenuOpen ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300' : 'text-stone-600 dark:text-zinc-300'
@@ -917,12 +1163,11 @@ export const ArticleReader = memo(function ArticleReader({
               </span>
             </button>
             {styleMenuOpen && (
-              <>
-                <div className="fixed inset-0 z-30" onClick={() => setStyleMenuOpen(false)} />
-                <div className="absolute right-0 top-9 z-40 w-72 space-y-3 rounded-xl border border-stone-200 bg-white p-3.5 text-xs shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
-                  <div>
-                    <div className="mb-1.5 flex items-center justify-between">
-                      <span className="font-medium text-stone-500">外观主题</span>
+              <div className="absolute right-0 top-9 z-40 w-72 space-y-3 rounded-xl border border-stone-200 bg-white p-3.5 text-xs shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="font-medium text-stone-500">外观主题</span>
+                    <div className="flex items-center gap-1.5">
                       {onOpenThemeSettings && (
                         <button
                           type="button"
@@ -936,7 +1181,16 @@ export const ArticleReader = memo(function ArticleReader({
                           32套主题 / 墨水屏
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => setStyleMenuOpen(false)}
+                        aria-label="关闭排版设置"
+                        className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-600 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
                     </div>
+                  </div>
                     <div className="grid grid-cols-4 gap-1">
                       {[
                         { id: 'auto', label: '自动' },
@@ -1068,7 +1322,6 @@ export const ArticleReader = memo(function ArticleReader({
                     </div>
                   </div>
                 </div>
-              </>
             )}
           </div>
 
@@ -1076,10 +1329,213 @@ export const ArticleReader = memo(function ArticleReader({
             type="button"
             onClick={onToggleFullscreen}
             title="切换全屏 (U)"
-            className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 md:inline-flex dark:hover:bg-zinc-800"
+            className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 lg:inline-flex dark:hover:bg-zinc-800"
           >
             {fullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
           </button>
+
+          {/* More actions menu */}
+          <div ref={moreMenuRef} className="relative">
+            <button
+              type="button"
+              aria-haspopup="true"
+              aria-expanded={moreMenuOpen}
+              onClick={() => {
+                setTagMenuOpen(false)
+                setStyleMenuOpen(false)
+                setCopiedUrl(false)
+                setMoreMenuOpen((v) => !v)
+              }}
+              title="更多文章与订阅源操作"
+              className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+                moreMenuOpen ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300' : 'text-stone-500'
+              }`}
+            >
+              <MoreVertical className="h-4 w-4" />
+            </button>
+            {moreMenuOpen && (
+              <div className="absolute right-0 top-9 z-40 w-64 rounded-xl border border-stone-200 bg-white py-1.5 text-xs text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
+                {entryFeed && (
+                  <>
+                    <div className="border-b border-stone-100 px-3 py-2 dark:border-zinc-800">
+                      <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-zinc-400">
+                        <span className="truncate font-medium">「{entryFeed.title}」默认阅读模式</span>
+                        {(entryFeed.default_view || 'global') === 'global' && (
+                          <span className="shrink-0 text-[10px]">全局: {READ_MODE_LABELS[globalDefaultReadMode]}</span>
+                        )}
+                      </div>
+                      {canRememberCurrentMode && onQuickUpdateFeedDefaultView && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMoreMenuOpen(false)
+                            onQuickUpdateFeedDefaultView(entryFeed, readMode)
+                          }}
+                          className="mb-1.5 flex w-full items-center justify-center gap-1 rounded-lg bg-teal-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-teal-700"
+                        >
+                          <Check className="h-3 w-3" />
+                          将「{READ_MODE_LABELS[readMode]}」设为默认
+                        </button>
+                      )}
+                      {onQuickUpdateFeedDefaultView && (
+                        <div className="grid grid-cols-2 gap-1">
+                          {(['global', 'feed', 'fulltext', 'embed'] as const).map((mode) => {
+                            const active = (entryFeed.default_view || 'global') === mode
+                            return (
+                              <button
+                                key={mode}
+                                type="button"
+                                onClick={() => {
+                                  setMoreMenuOpen(false)
+                                  onQuickUpdateFeedDefaultView(entryFeed, mode)
+                                }}
+                                className={`rounded-lg border px-1.5 py-1 text-[11px] font-medium transition ${
+                                  active
+                                    ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
+                                    : 'border-stone-200 text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                                }`}
+                              >
+                                {FEED_DEFAULT_VIEW_LABELS[mode]}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+                    {onEditFeed && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false)
+                          onEditFeed(entryFeed)
+                        }}
+                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                      >
+                        <Settings2 className="h-3.5 w-3.5 text-teal-600" />
+                        编辑此订阅源设置…
+                      </button>
+                    )}
+                  </>
+                )}
+
+                {onRefetchFulltext && (
+                  <button
+                    type="button"
+                    disabled={loadingFulltext || searchProxyURL || !safeArticleURL}
+                    onClick={() => {
+                      setMoreMenuOpen(false)
+                      onRefetchFulltext()
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-zinc-800"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loadingFulltext ? 'animate-spin' : ''}`} />
+                    重新提取网页全文
+                  </button>
+                )}
+
+                {(entryFeed || onRefetchFulltext) && (
+                  <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
+                )}
+
+                {safeArticleURL && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false)
+                        openExternalURL(safeArticleURL)
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      在浏览器打开原文 (V)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const writeP = navigator.clipboard?.writeText(safeArticleURL)
+                        if (!writeP) return
+                        void writeP
+                          .then(() => {
+                            setCopiedUrl(true)
+                            if (copiedTimerRef.current !== null) {
+                              window.clearTimeout(copiedTimerRef.current)
+                            }
+                            copiedTimerRef.current = window.setTimeout(() => {
+                              copiedTimerRef.current = null
+                              setCopiedUrl(false)
+                            }, 1200)
+                          })
+                          .catch(() => {})
+                      }}
+                      className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        {copiedUrl ? <Check className="h-3.5 w-3.5 text-teal-600" /> : <Copy className="h-3.5 w-3.5" />}
+                        {copiedUrl ? '已复制链接' : '复制原文链接 (Shift+C)'}
+                      </span>
+                    </button>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  disabled={archivingMedia}
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    onArchiveMedia()
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-zinc-800"
+                >
+                  <Archive className={`h-3.5 w-3.5 ${entry.is_media_pinned ? 'text-emerald-600' : ''}`} />
+                  {entry.is_media_pinned ? '取消永久离线归档' : '设为永久离线归档'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    setAnnotationsDrawerOpen((v) => !v)
+                  }}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Highlighter className="h-3.5 w-3.5 text-amber-500" />
+                    划线与笔记
+                  </span>
+                  {annotations.length > 0 && (
+                    <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                      {annotations.length}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    toggleSpeech()
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                >
+                  {speaking ? <VolumeX className="h-3.5 w-3.5 text-teal-600" /> : <Volume2 className="h-3.5 w-3.5" />}
+                  {speaking ? '停止语音朗读 (T)' : '语音朗读 (T)'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    onToggleFullscreen()
+                  }}
+                  className="hidden w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 md:flex dark:hover:bg-zinc-800"
+                >
+                  {fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                  {fullscreen ? '退出全屏 (U)' : '进入全屏 (U)'}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -1149,7 +1605,7 @@ export const ArticleReader = memo(function ArticleReader({
           <iframe
             src={embedArticleURL}
             title={entry.title}
-            className={`h-full w-full flex-1 border-0 bg-white ${isResizing ? 'pointer-events-none' : ''}`}
+            className={`h-full w-full flex-1 border-0 bg-white ${isResizing || anyHeaderMenuOpen ? 'pointer-events-none' : ''}`}
             sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
             referrerPolicy="no-referrer"
           />
@@ -1162,7 +1618,7 @@ export const ArticleReader = memo(function ArticleReader({
           className={`flex-1 overflow-y-auto px-5 pb-8 sm:px-10 ${annotationErr && !noteModal ? 'pt-4' : 'pt-16'}`}
         >
           <article className="mx-auto" style={{ maxWidth: `${contentWidth}px`, fontSize: `${fontSize}px` }}>
-            {readMode === 'fulltext' && loadingFulltext && !entry.has_fulltext && (
+            {readMode === 'fulltext' && loadingFulltext && !entry.has_fulltext && Boolean(renderedHTML) && (
               <div className="mb-5 flex items-center gap-2 rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2 text-xs text-teal-800 dark:border-teal-900 dark:bg-teal-950/40 dark:text-teal-300">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 正在自动提取网页全文…
@@ -1184,18 +1640,41 @@ export const ArticleReader = memo(function ArticleReader({
                 entry.title
               )}
             </h1>
-            <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-stone-500 dark:text-zinc-400">
-              {canJumpToFeed && onJumpToFeed && entry.feed_id > 0 ? (
+            <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-stone-500 dark:text-zinc-400">
+              <div className="inline-flex items-center gap-1">
+                {canJumpToFeed && onJumpToFeed && entry.feed_id > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => onJumpToFeed(entry.feed_id, entry.feed_title, { keepEntry: true })}
+                    title={`在左侧定位订阅源：${entry.feed_title}`}
+                    className="font-medium text-teal-700 hover:underline dark:text-teal-400"
+                  >
+                    {entry.feed_title}
+                  </button>
+                ) : (
+                  <span className="font-medium text-teal-700 dark:text-teal-400">{entry.feed_title}</span>
+                )}
+                {entryFeed && onEditFeed && (
+                  <button
+                    type="button"
+                    onClick={() => onEditFeed(entryFeed)}
+                    title={`编辑「${entryFeed.title}」订阅源设置`}
+                    aria-label="编辑此订阅源设置"
+                    className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-teal-700 dark:hover:bg-zinc-800 dark:hover:text-teal-300"
+                  >
+                    <Settings2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+              {canRememberCurrentMode && entryFeed && onQuickUpdateFeedDefaultView && (
                 <button
                   type="button"
-                  onClick={() => onJumpToFeed(entry.feed_id, entry.feed_title)}
-                  title={`跳转到订阅源：${entry.feed_title}`}
-                  className="font-medium text-teal-700 hover:underline dark:text-teal-400"
+                  onClick={() => onQuickUpdateFeedDefaultView(entryFeed, readMode)}
+                  title={`将「${READ_MODE_LABELS[readMode]}」设为「${entryFeed.title}」的默认阅读模式`}
+                  className="inline-flex items-center gap-1 rounded-full border border-teal-300/80 bg-teal-50/70 px-2 py-0.5 text-[11px] font-medium text-teal-700 hover:bg-teal-100/80 dark:border-teal-800 dark:bg-teal-950/40 dark:text-teal-300 dark:hover:bg-teal-950/70"
                 >
-                  {entry.feed_title}
+                  设为「{entryFeed.title}」默认
                 </button>
-              ) : (
-                <span className="font-medium text-teal-700 dark:text-teal-400">{entry.feed_title}</span>
               )}
               {entry.author && <span>作者：{entry.author}</span>}
               <span>{new Date(entry.published_at).toLocaleString('zh-CN')}</span>
@@ -1213,12 +1692,57 @@ export const ArticleReader = memo(function ArticleReader({
               {entry.tags.map((t) => (
                 <span
                   key={t.id}
-                  className="rounded-full px-2 py-0.5 text-[11px] font-medium text-white"
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium text-white"
                   style={{ backgroundColor: t.color }}
                 >
-                  {t.name}
+                  {onSelectTagScope ? (
+                    <button
+                      type="button"
+                      onClick={() => onSelectTagScope(t)}
+                      title={`查看「${t.name}」标签下的全部文章`}
+                      className="hover:underline"
+                    >
+                      {t.name}
+                    </button>
+                  ) : (
+                    <span>{t.name}</span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onToggleTag(t.id, true)}
+                    title={`移除标签「${t.name}」`}
+                    aria-label={`移除标签 ${t.name}`}
+                    className="rounded-full p-0.5 opacity-80 hover:bg-black/20 hover:opacity-100"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
                 </span>
               ))}
+              {otherModeAnnotations.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
+                      onFetchFulltext()
+                    } else {
+                      onChangeReadMode(otherModeKey)
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-300/80 bg-amber-50/80 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100/80 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                >
+                  <Highlighter className="h-3 w-3" />
+                  {otherModeKey === 'fulltext' ? '提取全文' : 'RSS原文'}中有 {otherModeAnnotations.length} 条划线 · 切换查看
+                </button>
+              )}
+              {annotationsLoadErr && (
+                <button
+                  type="button"
+                  onClick={() => loadAnnotationsForEntry(entry.id)}
+                  className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                >
+                  划线加载失败 · 点击重试
+                </button>
+              )}
             </div>
             </header>
 
@@ -1258,9 +1782,15 @@ export const ArticleReader = memo(function ArticleReader({
               wrapCode={wrapCode}
               fontFamily={fontFamily}
               onMouseUp={handleProseMouseUp}
+              onTouchEnd={handleProseMouseUp}
               onClick={handleProseClick}
             />
-          ) : loadingContent ? (
+          ) : readMode === 'fulltext' && loadingFulltext && !entry.has_fulltext ? (
+            <div className="flex items-center gap-2 py-8 text-sm text-teal-700 dark:text-teal-300">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              正在提取网页全文…
+            </div>
+          ) : loadingContent || (readMode === 'fulltext' && loadingFulltext) ? (
             <div className="flex items-center gap-2 py-8 text-sm text-stone-400 dark:text-zinc-500">
               <Loader2 className="h-4 w-4 animate-spin" />
               正在加载正文…
@@ -1292,6 +1822,34 @@ export const ArticleReader = memo(function ArticleReader({
             </button>
           </div>
           <div className="flex-1 space-y-2.5 overflow-y-auto p-3 text-xs">
+            {annotationsLoadErr && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
+                <span className="truncate">{annotationsLoadErr}</span>
+                <button
+                  type="button"
+                  onClick={() => loadAnnotationsForEntry(entry.id)}
+                  className="shrink-0 font-medium underline"
+                >
+                  重试
+                </button>
+              </div>
+            )}
+            {otherModeAnnotations.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
+                    onFetchFulltext()
+                  } else {
+                    onChangeReadMode(otherModeKey)
+                  }
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-left text-[11px] font-medium text-amber-800 hover:bg-amber-100/80 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300"
+              >
+                <span>另一视图（{otherModeKey === 'fulltext' ? '提取全文' : 'RSS原文'}）有 {otherModeAnnotations.length} 条划线</span>
+                <span className="shrink-0 underline">切换</span>
+              </button>
+            )}
             {annotations.length === 0 ? (
               <div className="py-10 text-center text-stone-400 dark:text-zinc-500">
                 <p>暂无划线或笔记。</p>
@@ -1415,11 +1973,12 @@ export const ArticleReader = memo(function ArticleReader({
           aria-modal="true"
           aria-label="编辑划线与笔记"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
-          onClick={() => setNoteModal(null)}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !savingAnnotation) setNoteModal(null)
+          }}
         >
           <form
             onSubmit={(e) => void handleSaveNoteModal(e)}
-            onClick={(e) => e.stopPropagation()}
             className="w-full max-w-md space-y-3 rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
           >
             <div className="flex items-center justify-between">
@@ -1581,6 +2140,7 @@ const ArticleProse = memo(function ArticleProse({
   wrapCode,
   fontFamily,
   onMouseUp,
+  onTouchEnd,
   onClick,
 }: {
   proseRef: React.RefObject<HTMLDivElement | null>
@@ -1589,12 +2149,14 @@ const ArticleProse = memo(function ArticleProse({
   wrapCode: boolean
   fontFamily: string
   onMouseUp: () => void
+  onTouchEnd: () => void
   onClick: (e: React.MouseEvent<HTMLDivElement>) => void
 }) {
   return (
     <div
       ref={proseRef}
       onMouseUp={onMouseUp}
+      onTouchEnd={onTouchEnd}
       onClick={onClick}
       style={{ lineHeight }}
       className={`feedweir-prose ${wrapCode ? 'wrap-code' : ''} ${

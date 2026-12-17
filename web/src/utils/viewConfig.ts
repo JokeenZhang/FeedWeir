@@ -1,6 +1,6 @@
 import DOMPurify from 'dompurify'
 import { isRelativeMediaPath, resolveMediaURL } from '../platform/bridge'
-import type { Entry, Feed, ReadMode, ScopeState, SettingsMap, ViewConfig } from '../types'
+import type { Entry, Feed, FeedDefaultView, ReadMode, ScopeState, SettingsMap, ViewConfig } from '../types'
 
 export const DEFAULT_VIEW_CONFIG: ViewConfig = {
   layout: 'magazine',
@@ -65,6 +65,24 @@ export function safeEmbedURL(rawURL: string | undefined): string {
     // invalid url
   }
   return ''
+}
+
+export const READ_MODE_LABELS: Record<ReadMode, string> = {
+  feed: 'RSS 原文',
+  fulltext: '提取全文',
+  embed: '内嵌网页',
+}
+
+export const FEED_DEFAULT_VIEW_LABELS: Record<FeedDefaultView, string> = {
+  global: '跟随全局',
+  feed: 'RSS 原文',
+  fulltext: '提取全文',
+  embed: '内嵌网页',
+}
+
+export function getEffectiveFeedReadMode(feed: Feed | null | undefined, globalDefaultReadMode: ReadMode): ReadMode {
+  const dv = feed?.default_view || 'global'
+  return dv === 'global' ? globalDefaultReadMode : dv
 }
 
 export function normalizeReadMode(raw: string | undefined): ReadMode {

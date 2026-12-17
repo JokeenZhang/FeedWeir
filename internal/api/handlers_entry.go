@@ -510,6 +510,57 @@ func (s *Server) handleArchiveEntryMedia(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"archived_count": count, "entry": updated})
 }
 
+func (s *Server) handleUnarchiveEntryMedia(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid entry id")
+		return
+	}
+	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if entry == nil {
+		writeErr(w, http.StatusNotFound, "entry not found")
+		return
+	}
+
+	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_media_pinned = 0 WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{id}); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if updated == nil {
+		writeErr(w, http.StatusNotFound, "entry not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entry": updated})
+}
+
 func (s *Server) listTagsForUser(ctx context.Context, userID int64) ([]db.Tag, error) {
 	rows, err := s.store.DB.QueryContext(ctx, `
 		SELECT t.id, t.user_id, t.name, t.color, COUNT(et.entry_id) AS cnt, t.created_at

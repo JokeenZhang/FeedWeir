@@ -1,22 +1,25 @@
 import { Loader2, Plus, Search, Upload, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api } from '../api/client'
-import type { Folder } from '../types'
+import type { FeedDefaultView, Folder, ReadMode } from '../types'
+import { READ_MODE_LABELS } from '../utils/viewConfig'
 
 interface Props {
   open: boolean
   initialTab?: 'feed' | 'opml'
   folders: Folder[]
+  globalDefaultReadMode?: ReadMode
   onClose: () => void
   onAdded: (opts?: { isOpml?: boolean }) => void
 }
 
-export function AddFeedModal({ open, initialTab = 'feed', folders, onClose, onAdded }: Props) {
+export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefaultReadMode = 'feed', onClose, onAdded }: Props) {
   const [tab, setTab] = useState<'feed' | 'opml'>(initialTab)
 
   useEffect(() => {
     if (open) {
       setTab(initialTab)
+      setDefaultView('global')
       setError('')
       setOpmlResult('')
     }
@@ -29,10 +32,24 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, onClose, onAd
   const [title, setTitle] = useState('')
   const [siteUrl, setSiteUrl] = useState('')
   const [folderId, setFolderId] = useState<string>('')
+  const [defaultView, setDefaultView] = useState<FeedDefaultView>('global')
   const [autoFulltext, setAutoFulltext] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [opmlResult, setOpmlResult] = useState('')
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing && !submitting) {
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [open, submitting, onClose])
 
   if (!open) return null
 
@@ -69,6 +86,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, onClose, onAd
         title: title.trim() || undefined,
         site_url: siteUrl.trim() || undefined,
         folder_id: folderId ? Number(folderId) : null,
+        default_view: defaultView,
         auto_fulltext: autoFulltext,
         use_proxy: useProxy,
       })
@@ -105,10 +123,17 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, onClose, onAd
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={tab === 'feed' ? '添加订阅源' : '导入 OPML'}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !submitting) onClose()
+      }}
+    >
       <div
         className="w-full max-w-lg rounded-2xl border border-stone-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
           <div className="flex gap-2">
@@ -137,8 +162,9 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, onClose, onAd
           </div>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
+            className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:hover:bg-zinc-800"
           >
             <X className="h-5 w-5" />
           </button>
@@ -226,26 +252,55 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, onClose, onAd
               </div>
             </div>
 
-            <div className="flex flex-wrap gap-4 text-sm">
-              <label className="flex cursor-pointer items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={autoFulltext}
-                  onChange={(e) => setAutoFulltext(e.target.checked)}
-                />
-                <span>抓取新文章时自动存网页全文</span>
-              </label>
-              <label className="flex cursor-pointer items-center gap-2">
-                <input type="checkbox" checked={useProxy} onChange={(e) => setUseProxy(e.target.checked)} />
-                <span>通过全局代理抓取</span>
-              </label>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-600 dark:text-zinc-400">默认阅读模式</label>
+              <select
+                value={defaultView}
+                onChange={(e) => setDefaultView(e.target.value as FeedDefaultView)}
+                className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500 dark:border-zinc-700 dark:bg-zinc-800"
+              >
+                <option value="global">跟随全局（当前：{READ_MODE_LABELS[globalDefaultReadMode]}）</option>
+                <option value="feed">RSS 原文</option>
+                <option value="fulltext">提取全文（打开时自动加载）</option>
+                <option value="embed">内嵌网页</option>
+              </select>
+            </div>
+
+            <div className="space-y-2 text-sm">
+              <div className="flex flex-wrap gap-4">
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={autoFulltext}
+                    onChange={(e) => setAutoFulltext(e.target.checked)}
+                  />
+                  <span>抓取新文章时后台预存网页全文</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input type="checkbox" checked={useProxy} onChange={(e) => setUseProxy(e.target.checked)} />
+                  <span>通过全局代理抓取</span>
+                </label>
+              </div>
+              {autoFulltext && (defaultView === 'feed' || (defaultView === 'global' && globalDefaultReadMode === 'feed')) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                  <span>提示：当前默认阅读模式仍为「RSS 原文」，打开文章不会自动切到已存全文。</span>
+                  <button
+                    type="button"
+                    onClick={() => setDefaultView('fulltext')}
+                    className="shrink-0 font-medium text-teal-700 hover:underline dark:text-teal-300"
+                  >
+                    顺便设为提取全文
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
+                disabled={submitting}
                 onClick={onClose}
-                className="rounded-lg px-4 py-2 text-sm text-stone-600 hover:bg-stone-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                className="rounded-lg px-4 py-2 text-sm text-stone-600 hover:bg-stone-100 disabled:opacity-50 dark:text-zinc-300 dark:hover:bg-zinc-800"
               >
                 取消
               </button>

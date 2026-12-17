@@ -107,6 +107,7 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("PATCH /api/entries/{id}", s.handleUpdateEntry)
 	priv.HandleFunc("POST /api/entries/{id}/fulltext", s.handleFetchFulltext)
 	priv.HandleFunc("POST /api/entries/{id}/archive-media", s.handleArchiveEntryMedia)
+	priv.HandleFunc("DELETE /api/entries/{id}/archive-media", s.handleUnarchiveEntryMedia)
 	priv.HandleFunc("GET /api/annotations", s.handleListUserAnnotations)
 	priv.HandleFunc("GET /api/entries/{id}/annotations", s.handleListEntryAnnotations)
 	priv.HandleFunc("POST /api/entries/{id}/annotations", s.handleCreateEntryAnnotation)

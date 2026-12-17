@@ -451,3 +451,195 @@ func TestAnnotationsFeedListAndUnicodeFeedAssetServe(t *testing.T) {
 		t.Fatalf("expected 200 serving Unicode per-feed signed asset %q, got %d", signBody.Items[0].SignedURL, assetResp.StatusCode)
 	}
 }
+
+func TestUnarchiveEntryMedia(t *testing.T) {
+	ctx := context.Background()
+	srv, store, adminTok, adminID, bobTok, _ := setupTwoUsersForPhaseD(t)
+
+	fRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'ArchiveFeed', 'https://example.com/archive.xml')`, adminID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+	feedDir := db.BuildFeedAssetDir(feedID, "ArchiveFeed")
+	assetName := strings.Repeat("d", 64) + ".png"
+	assetRel := feedDir + "/" + assetName
+	assetFullPath := filepath.Join(store.AssetsDir, filepath.FromSlash(assetRel))
+	if err := os.MkdirAll(filepath.Dir(assetFullPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(assetFullPath, []byte("png-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	expectedHTML := fmt.Sprintf(`<p>text <img src="/api/media/asset/%s"></p>`, assetRel)
+	eRes, err := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (?, ?, 'arch-1', 'ArchiveItem', ?)`, adminID, feedID, expectedHTML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryID, _ := eRes.LastInsertId()
+
+	// 1. Pin permanent offline archive
+	resp := doBearerJSON(t, http.MethodPost, fmt.Sprintf("%s/api/entries/%d/archive-media", srv.URL, entryID), adminTok, nil)
+	var archBody struct {
+		Entry db.Entry `json:"entry"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&archBody)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !archBody.Entry.IsMediaPinned {
+		t.Fatalf("expected is_media_pinned=true after POST archive-media, got status=%d entry=%+v", resp.StatusCode, archBody.Entry)
+	}
+	pinnedSeq := archBody.Entry.SyncSeq
+
+	// 2. Other user cannot unarchive admin's entry
+	resp = doBearerJSON(t, http.MethodDelete, fmt.Sprintf("%s/api/entries/%d/archive-media", srv.URL, entryID), bobTok, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when bob tries to unarchive admin entry, got %d", resp.StatusCode)
+	}
+
+	// 3. Admin unarchives -> is_media_pinned=false and sync_seq increments
+	resp = doBearerJSON(t, http.MethodDelete, fmt.Sprintf("%s/api/entries/%d/archive-media", srv.URL, entryID), adminTok, nil)
+	var unarchBody struct {
+		Entry db.Entry `json:"entry"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&unarchBody)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || unarchBody.Entry.IsMediaPinned {
+		t.Fatalf("expected is_media_pinned=false after DELETE archive-media, got status=%d entry=%+v", resp.StatusCode, unarchBody.Entry)
+	}
+	if unarchBody.Entry.SyncSeq <= pinnedSeq {
+		t.Fatalf("expected sync_seq > %d after unarchive, got %d", pinnedSeq, unarchBody.Entry.SyncSeq)
+	}
+	if unarchBody.Entry.ContentHTML != expectedHTML {
+		t.Fatalf("expected content_html preserved after unarchive, got %q", unarchBody.Entry.ContentHTML)
+	}
+	if _, statErr := os.Stat(assetFullPath); statErr != nil {
+		t.Fatalf("expected cached asset %q preserved after unarchive: %v", assetFullPath, statErr)
+	}
+}
+
+func TestSyncChangesIncludesAnnotationsAndTombstones(t *testing.T) {
+	ctx := context.Background()
+	srv, store, adminTok, adminID, bobTok, _ := setupTwoUsersForPhaseD(t)
+
+	fRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'AnnSyncFeed', 'https://example.com/ann.xml')`, adminID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+	eRes, err := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (?, ?, 'ann-1', 'AnnEntry', '<p>hello world</p>')`, adminID, feedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryID, _ := eRes.LastInsertId()
+
+	type syncResp struct {
+		Entries              []db.Entry           `json:"entries"`
+		DeletedEntryIDs      []int64              `json:"deleted_entry_ids"`
+		Annotations          []db.EntryAnnotation `json:"annotations"`
+		DeletedAnnotationIDs []int64              `json:"deleted_annotation_ids"`
+		NextSeq              int64                `json:"next_seq"`
+	}
+
+	// 0. Legacy pre-existing annotation with sync_seq = 0 is returned on since_seq=0
+	legacyRes, err := store.DB.ExecContext(ctx, `
+		INSERT INTO entry_annotations(user_id, entry_id, view_mode, quote_text, color, note, sync_seq)
+		VALUES (?, ?, 'feed', 'legacy quote', 'yellow', 'legacy note', 0)
+	`, adminID, entryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyID, _ := legacyRes.LastInsertId()
+
+	// 1. Create annotation via API -> sync/changes from seq=0 returns both legacy and newly created annotations
+	resp := doBearerJSON(t, http.MethodPost, fmt.Sprintf("%s/api/entries/%d/annotations", srv.URL, entryID), adminTok, map[string]any{
+		"view_mode":  "feed",
+		"quote_text": "hello",
+		"color":      "yellow",
+		"note":       "first note",
+	})
+	var created db.EntryAnnotation
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || created.ID <= 0 || created.SyncSeq <= 0 {
+		t.Fatalf("create annotation failed: status=%d body=%+v", resp.StatusCode, created)
+	}
+
+	resp = doBearerJSON(t, http.MethodGet, srv.URL+"/api/sync/changes?since_seq=0&include_content=false", adminTok, nil)
+	var s1 syncResp
+	_ = json.NewDecoder(resp.Body).Decode(&s1)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(s1.Annotations) != 2 || s1.Annotations[0].ID != legacyID || s1.Annotations[1].ID != created.ID || s1.Annotations[1].Note != "first note" {
+		t.Fatalf("expected legacy and created annotations in sync/changes, got status=%d %+v", resp.StatusCode, s1)
+	}
+
+	// Bob must NOT see admin's annotations
+	resp = doBearerJSON(t, http.MethodGet, srv.URL+"/api/sync/changes?since_seq=0&include_content=false", bobTok, nil)
+	var bobS1 syncResp
+	_ = json.NewDecoder(resp.Body).Decode(&bobS1)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(bobS1.Annotations) != 0 {
+		t.Fatalf("expected 0 annotations for bob, got %+v", bobS1.Annotations)
+	}
+
+	// 2. Update annotation -> incremental sync from s1.NextSeq returns updated note
+	resp = doBearerJSON(t, http.MethodPatch, fmt.Sprintf("%s/api/annotations/%d", srv.URL, created.ID), adminTok, map[string]any{
+		"note":  "updated note",
+		"color": "blue",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update annotation failed: %d", resp.StatusCode)
+	}
+
+	resp = doBearerJSON(t, http.MethodGet, fmt.Sprintf("%s/api/sync/changes?since_seq=%d&include_content=false", srv.URL, s1.NextSeq), adminTok, nil)
+	var s2 syncResp
+	_ = json.NewDecoder(resp.Body).Decode(&s2)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(s2.Annotations) != 1 || s2.Annotations[0].Note != "updated note" || s2.Annotations[0].Color != "blue" {
+		t.Fatalf("expected updated annotation in sync/changes, got status=%d %+v", resp.StatusCode, s2)
+	}
+
+	// 3. Delete annotation -> incremental sync returns tombstone in deleted_annotation_ids
+	resp = doBearerJSON(t, http.MethodDelete, fmt.Sprintf("%s/api/annotations/%d", srv.URL, created.ID), adminTok, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete annotation failed: %d", resp.StatusCode)
+	}
+
+	resp = doBearerJSON(t, http.MethodGet, fmt.Sprintf("%s/api/sync/changes?since_seq=%d&include_content=false", srv.URL, s2.NextSeq), adminTok, nil)
+	var s3 syncResp
+	_ = json.NewDecoder(resp.Body).Decode(&s3)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(s3.DeletedAnnotationIDs) != 1 || s3.DeletedAnnotationIDs[0] != created.ID {
+		t.Fatalf("expected deleted_annotation_ids=[%d], got status=%d %+v", created.ID, resp.StatusCode, s3)
+	}
+
+	// 4. Create second annotation and cascade-delete via DELETE /api/feeds/{id}?cleanup=all -> tombstone recorded
+	resp = doBearerJSON(t, http.MethodPost, fmt.Sprintf("%s/api/entries/%d/annotations", srv.URL, entryID), adminTok, map[string]any{
+		"view_mode":  "feed",
+		"quote_text": "world",
+		"color":      "green",
+		"note":       "cascade test",
+	})
+	var created2 db.EntryAnnotation
+	_ = json.NewDecoder(resp.Body).Decode(&created2)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || created2.ID <= 0 {
+		t.Fatalf("create second annotation failed: %d", resp.StatusCode)
+	}
+
+	resp = doBearerJSON(t, http.MethodDelete, fmt.Sprintf("%s/api/feeds/%d?cleanup=all", srv.URL, feedID), adminTok, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete feed cleanup=all failed: %d", resp.StatusCode)
+	}
+
+	resp = doBearerJSON(t, http.MethodGet, fmt.Sprintf("%s/api/sync/changes?since_seq=%d&include_content=false", srv.URL, s3.NextSeq), adminTok, nil)
+	var s4 syncResp
+	_ = json.NewDecoder(resp.Body).Decode(&s4)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(s4.DeletedAnnotationIDs) != 2 || s4.DeletedAnnotationIDs[0] != legacyID || s4.DeletedAnnotationIDs[1] != created2.ID {
+		t.Fatalf("expected cascaded deleted_annotation_ids=[%d %d], got status=%d %+v", legacyID, created2.ID, resp.StatusCode, s4)
+	}
+}

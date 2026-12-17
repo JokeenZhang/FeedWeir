@@ -22,6 +22,7 @@ type EntryAnnotation struct {
 	SuffixContext string    `json:"suffix_context"`
 	Color         string    `json:"color"`
 	Note          string    `json:"note"`
+	SyncSeq       int64     `json:"sync_seq"`
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
 }
@@ -59,7 +60,7 @@ func (s *Store) ListEntryAnnotations(ctx context.Context, userID, entryID int64)
 		return nil, err
 	}
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, created_at, updated_at
+		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq, created_at, updated_at
 		FROM entry_annotations
 		WHERE user_id = ? AND entry_id = ?
 		ORDER BY id ASC
@@ -73,7 +74,7 @@ func (s *Store) ListEntryAnnotations(ctx context.Context, userID, entryID int64)
 		var a EntryAnnotation
 		if err := rows.Scan(
 			&a.ID, &a.UserID, &a.EntryID, &a.ViewMode, &a.QuoteText,
-			&a.PrefixContext, &a.SuffixContext, &a.Color, &a.Note, &a.CreatedAt, &a.UpdatedAt,
+			&a.PrefixContext, &a.SuffixContext, &a.Color, &a.Note, &a.SyncSeq, &a.CreatedAt, &a.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -88,7 +89,7 @@ func (s *Store) ListAllAnnotationsForUser(ctx context.Context, userID int64) ([]
 		return nil, fmt.Errorf("user_id is required")
 	}
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, created_at, updated_at
+		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq, created_at, updated_at
 		FROM entry_annotations
 		WHERE user_id = ?
 		ORDER BY entry_id ASC, id ASC
@@ -102,7 +103,7 @@ func (s *Store) ListAllAnnotationsForUser(ctx context.Context, userID int64) ([]
 		var a EntryAnnotation
 		if err := rows.Scan(
 			&a.ID, &a.UserID, &a.EntryID, &a.ViewMode, &a.QuoteText,
-			&a.PrefixContext, &a.SuffixContext, &a.Color, &a.Note, &a.CreatedAt, &a.UpdatedAt,
+			&a.PrefixContext, &a.SuffixContext, &a.Color, &a.Note, &a.SyncSeq, &a.CreatedAt, &a.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -166,7 +167,7 @@ func (s *Store) ListUserAnnotations(ctx context.Context, userID int64, query str
 	}
 
 	listSQL := fmt.Sprintf(`
-		SELECT a.id, a.user_id, a.entry_id, a.view_mode, a.quote_text, a.prefix_context, a.suffix_context, a.color, a.note, a.created_at, a.updated_at,
+		SELECT a.id, a.user_id, a.entry_id, a.view_mode, a.quote_text, a.prefix_context, a.suffix_context, a.color, a.note, a.sync_seq, a.created_at, a.updated_at,
 		       e.title, e.url, e.published_at, COALESCE(e.feed_id, 0),
 		       COALESCE(f.title, NULLIF(e.feed_title_snapshot, ''), '已归档订阅源')
 		FROM entry_annotations a
@@ -188,7 +189,7 @@ func (s *Store) ListUserAnnotations(ctx context.Context, userID int64, query str
 		var item EntryAnnotationItem
 		if err := rows.Scan(
 			&item.ID, &item.UserID, &item.EntryID, &item.ViewMode, &item.QuoteText,
-			&item.PrefixContext, &item.SuffixContext, &item.Color, &item.Note, &item.CreatedAt, &item.UpdatedAt,
+			&item.PrefixContext, &item.SuffixContext, &item.Color, &item.Note, &item.SyncSeq, &item.CreatedAt, &item.UpdatedAt,
 			&item.EntryTitle, &item.EntryURL, &item.EntryPublishedAt, &item.FeedID, &item.FeedTitle,
 		); err != nil {
 			return nil, 0, err
@@ -239,10 +240,15 @@ func (s *Store) CreateEntryAnnotation(ctx context.Context, userID, entryID int64
 		return nil, err
 	}
 
+	annSeq, err := NextSyncSeqTx(ctx, tx, 1)
+	if err != nil {
+		return nil, err
+	}
+
 	res, err := tx.ExecContext(ctx, `
-		INSERT INTO entry_annotations(user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, userID, entryID, viewMode, quote, prefix, suffix, color, note)
+		INSERT INTO entry_annotations(user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, userID, entryID, viewMode, quote, prefix, suffix, color, note, annSeq)
 	if err != nil {
 		return nil, err
 	}
@@ -254,12 +260,12 @@ func (s *Store) CreateEntryAnnotation(ctx context.Context, userID, entryID int64
 
 	var out EntryAnnotation
 	if err := tx.QueryRowContext(ctx, `
-		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, created_at, updated_at
+		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq, created_at, updated_at
 		FROM entry_annotations
 		WHERE id = ? AND user_id = ?
 	`, id, userID).Scan(
 		&out.ID, &out.UserID, &out.EntryID, &out.ViewMode, &out.QuoteText,
-		&out.PrefixContext, &out.SuffixContext, &out.Color, &out.Note, &out.CreatedAt, &out.UpdatedAt,
+		&out.PrefixContext, &out.SuffixContext, &out.Color, &out.Note, &out.SyncSeq, &out.CreatedAt, &out.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -307,11 +313,16 @@ func (s *Store) UpdateEntryAnnotation(ctx context.Context, userID, annotationID 
 		nextNote = strings.TrimSpace(*note)
 	}
 
+	annSeq, err := NextSyncSeqTx(ctx, tx, 1)
+	if err != nil {
+		return nil, err
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE entry_annotations
-		SET color = ?, note = ?, updated_at = CURRENT_TIMESTAMP
+		SET color = ?, note = ?, sync_seq = ?, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND user_id = ?
-	`, nextColor, nextNote, annotationID, userID); err != nil {
+	`, nextColor, nextNote, annSeq, annotationID, userID); err != nil {
 		return nil, err
 	}
 
@@ -321,12 +332,12 @@ func (s *Store) UpdateEntryAnnotation(ctx context.Context, userID, annotationID 
 
 	var out EntryAnnotation
 	if err := tx.QueryRowContext(ctx, `
-		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, created_at, updated_at
+		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq, created_at, updated_at
 		FROM entry_annotations
 		WHERE id = ? AND user_id = ?
 	`, annotationID, userID).Scan(
 		&out.ID, &out.UserID, &out.EntryID, &out.ViewMode, &out.QuoteText,
-		&out.PrefixContext, &out.SuffixContext, &out.Color, &out.Note, &out.CreatedAt, &out.UpdatedAt,
+		&out.PrefixContext, &out.SuffixContext, &out.Color, &out.Note, &out.SyncSeq, &out.CreatedAt, &out.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -361,8 +372,41 @@ func (s *Store) DeleteEntryAnnotation(ctx context.Context, userID, annotationID 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return sql.ErrNoRows
 	}
+	if _, err := RecordDeletedAnnotationsTx(ctx, tx, userID, []int64{annotationID}); err != nil {
+		return err
+	}
 	if _, err := TouchEntriesSyncSeqTx(ctx, tx, []int64{entryID}); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// RecordDeletedAnnotationsTx inserts deletion tombstones for annotations with monotonically increasing sync_seq.
+func RecordDeletedAnnotationsTx(ctx context.Context, tx *sql.Tx, userID int64, annotationIDs []int64) (int64, error) {
+	if userID <= 0 || len(annotationIDs) == 0 {
+		return 0, nil
+	}
+	firstSeq, err := NextSyncSeqTx(ctx, tx, int64(len(annotationIDs)))
+	if err != nil {
+		return 0, err
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO deleted_annotations(user_id, annotation_id, sync_seq, deleted_at)
+		VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(user_id, annotation_id) DO UPDATE SET sync_seq = excluded.sync_seq, deleted_at = CURRENT_TIMESTAMP
+	`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+
+	var lastSeq int64
+	for i, aid := range annotationIDs {
+		seq := firstSeq + int64(i)
+		if _, err := stmt.ExecContext(ctx, userID, aid, seq); err != nil {
+			return 0, err
+		}
+		lastSeq = seq
+	}
+	return lastSeq, nil
 }

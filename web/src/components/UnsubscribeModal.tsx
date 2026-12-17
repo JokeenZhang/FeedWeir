@@ -59,11 +59,13 @@ export function UnsubscribeModal({ feed, onClose, onCompleted }: Props) {
     if (!feed) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing && !submitting) {
+        e.stopPropagation()
+        e.stopImmediatePropagation()
         onClose()
       }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
   }, [feed, submitting, onClose])
 
   if (!feed) return null

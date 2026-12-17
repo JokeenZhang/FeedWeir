@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
-import type { ScopeState, ViewConfig } from '../types'
+import type { Feed, FeedDefaultView, ReadMode, ScopeState, ViewConfig } from '../types'
+import { FEED_DEFAULT_VIEW_LABELS, READ_MODE_LABELS } from '../utils/viewConfig'
 
 interface Props {
   open: boolean
@@ -7,9 +8,12 @@ interface Props {
   config: ViewConfig
   isCustomFeed: boolean
   deviceKey: 'desktop' | 'mobile'
+  activeFeed?: Feed | null
+  globalDefaultReadMode?: ReadMode
   onClose: () => void
   onChange: (next: ViewConfig, customForFeed: boolean) => void
   onResetToGlobal: () => void
+  onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
 }
 
 export function ViewOptionsPopover({
@@ -18,17 +22,24 @@ export function ViewOptionsPopover({
   config,
   isCustomFeed,
   deviceKey,
+  activeFeed,
+  globalDefaultReadMode = 'feed',
   onClose,
   onChange,
   onResetToGlobal,
+  onQuickUpdateFeedDefaultView,
 }: Props) {
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        onClose()
+      }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
   }, [open, onClose])
 
   if (!open) return null
@@ -42,7 +53,7 @@ export function ViewOptionsPopover({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-3 flex items-center justify-between">
-          <span className="text-sm font-semibold">视图选项 · 杂志视图</span>
+          <span className="text-sm font-semibold">列表显示选项</span>
           <span className="rounded bg-stone-100 px-2 py-0.5 text-[11px] text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
             {deviceKey === 'mobile' ? '移动端配置' : '桌面端配置'}
           </span>
@@ -131,6 +142,38 @@ export function ViewOptionsPopover({
             />
           </div>
         </div>
+
+        {canCustomFeed && activeFeed && onQuickUpdateFeedDefaultView && (
+          <div className="mt-3.5 border-t border-stone-200/80 pt-3 dark:border-zinc-800">
+            <div className="mb-1.5 flex items-center justify-between text-xs">
+              <span className="font-semibold text-stone-700 dark:text-zinc-200">此源默认阅读模式</span>
+              {(activeFeed.default_view || 'global') === 'global' && (
+                <span className="text-[11px] text-stone-400">
+                  全局：{READ_MODE_LABELS[globalDefaultReadMode]}
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-1 text-xs">
+              {(['global', 'feed', 'fulltext', 'embed'] as const).map((mode) => {
+                const active = (activeFeed.default_view || 'global') === mode
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => onQuickUpdateFeedDefaultView(activeFeed, mode)}
+                    className={`rounded-lg border px-2 py-1.5 font-medium transition ${
+                      active
+                        ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
+                        : 'border-stone-200 text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                    }`}
+                  >
+                    {FEED_DEFAULT_VIEW_LABELS[mode]}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
       </div>
     </>
   )

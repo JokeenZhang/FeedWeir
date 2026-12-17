@@ -2,20 +2,15 @@ import { Trash2, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api } from '../api/client'
 import type { Feed, FeedDefaultView, Folder, ReadMode } from '../types'
+import { READ_MODE_LABELS } from '../utils/viewConfig'
 
 interface Props {
   feed: Feed | null
   folders: Folder[]
   globalDefaultReadMode?: ReadMode
   onClose: () => void
-  onUpdated: () => void
+  onUpdated: (updatedFeed?: Feed) => void
   onRequestUnsubscribe: (feed: Feed) => void
-}
-
-const READ_MODE_LABELS: Record<ReadMode, string> = {
-  feed: '订阅源文本',
-  fulltext: '自动加载网页全文',
-  embed: '内嵌源网页',
 }
 
 export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', onClose, onUpdated, onRequestUnsubscribe }: Props) {
@@ -52,6 +47,19 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
     }
   }, [feed])
 
+  useEffect(() => {
+    if (!feed) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing && !saving) {
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [feed, saving, onClose])
+
   if (!feed) return null
 
   const handleSave = async (e: React.FormEvent) => {
@@ -59,7 +67,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
     setSaving(true)
     setError('')
     try {
-      await api.updateFeed(feed.id, {
+      const updated = await api.updateFeed(feed.id, {
         title: title.trim() || feed.title,
         folder_id: folderId ? Number(folderId) : null,
         clear_folder: !folderId,
@@ -76,7 +84,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
             ? { request_cookie: requestCookie.trim() }
             : {}),
       })
-      onUpdated()
+      onUpdated(updated)
       onClose()
     } catch (err) {
       setError((err as Error).message || '保存订阅设置失败')
@@ -91,17 +99,25 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="编辑订阅源"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !saving) onClose()
+      }}
+    >
       <div
         className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-stone-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-base font-semibold">编辑订阅源</h2>
           <button
             type="button"
+            disabled={saving}
             onClick={onClose}
-            className="rounded-lg p-1 text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
+            className="rounded-lg p-1 text-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:hover:bg-zinc-800"
           >
             <X className="h-5 w-5" />
           </button>
@@ -156,15 +172,15 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-stone-500">缺省视图（阅读模式）</label>
+            <label className="mb-1 block text-xs text-stone-500">默认阅读模式</label>
             <select
               value={defaultView}
               onChange={(e) => setDefaultView(e.target.value as FeedDefaultView)}
               className="w-full rounded-lg border border-stone-300 px-3 py-2 outline-none dark:border-zinc-700 dark:bg-zinc-800"
             >
-              <option value="global">使用全局设置（当前：{READ_MODE_LABELS[globalDefaultReadMode]}）</option>
-              <option value="feed">订阅源文本</option>
-              <option value="fulltext">网页全文（打开时自动加载）</option>
+              <option value="global">跟随全局（当前：{READ_MODE_LABELS[globalDefaultReadMode]}）</option>
+              <option value="feed">RSS 原文</option>
+              <option value="fulltext">提取全文（打开时自动加载）</option>
               <option value="embed">内嵌网页</option>
             </select>
           </div>
@@ -177,6 +193,18 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
             <input type="checkbox" checked={autoFulltext} onChange={(e) => setAutoFulltext(e.target.checked)} />
             <span>抓取新文章时后台预存网页全文（离线归档推荐）</span>
           </label>
+          {autoFulltext && (defaultView === 'feed' || (defaultView === 'global' && globalDefaultReadMode === 'feed')) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+              <span>提示：当前默认阅读模式仍为「RSS 原文」，打开文章不会自动切到已存全文。</span>
+              <button
+                type="button"
+                onClick={() => setDefaultView('fulltext')}
+                className="shrink-0 font-medium text-teal-700 hover:underline dark:text-teal-300"
+              >
+                顺便设为提取全文
+              </button>
+            </div>
+          )}
           <label className="flex cursor-pointer items-center gap-2">
             <input type="checkbox" checked={useProxy} onChange={(e) => setUseProxy(e.target.checked)} />
             <span>优先通过全局代理拉取此订阅源</span>
@@ -269,8 +297,9 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
             <div className="flex gap-2">
               <button
                 type="button"
+                disabled={saving}
                 onClick={onClose}
-                className="rounded-lg px-3 py-2 text-stone-600 hover:bg-stone-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                className="rounded-lg px-3 py-2 text-stone-600 hover:bg-stone-100 disabled:opacity-50 dark:text-zinc-300 dark:hover:bg-zinc-800"
               >
                 取消
               </button>

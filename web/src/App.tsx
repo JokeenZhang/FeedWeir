@@ -1,6 +1,7 @@
 import { Loader2, RefreshCw, Server } from 'lucide-react'
 import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, setTokenUpdatedHandler, setUnauthorizedHandler } from './api/client'
+import { ActionDialog, type ActionDialogConfig } from './components/ActionDialog'
 import { ArticleReader } from './components/ArticleReader'
 import { GlobalPodcastBar } from './components/AudioPlayer'
 import { EntryList } from './components/EntryList'
@@ -33,6 +34,7 @@ import type {
   Entry,
   EntryAnnotationItem,
   Feed,
+  FeedDefaultView,
   Folder,
   PodcastTrack,
   ReadMode,
@@ -44,6 +46,7 @@ import type {
 } from './types'
 import { buildAppURL, parseAppURL } from './utils/urlSync'
 import {
+  FEED_DEFAULT_VIEW_LABELS,
   normalizeReadMode,
   parseJSONSafe,
   parseStartPage,
@@ -151,6 +154,9 @@ export default function App() {
   const [totalUnread, setTotalUnread] = useState(0)
   const [readLaterCount, setReadLaterCount] = useState(0)
   const [annotationsCount, setAnnotationsCount] = useState(0)
+  const annotationsCountRef = useRef(annotationsCount)
+  annotationsCountRef.current = annotationsCount
+  const [focusFeedSeq, setFocusFeedSeq] = useState(0)
 
   const [scope, setScope] = useState<ScopeState>({ scope: 'all', targetId: 0, label: '全部订阅源' })
   const [searchQuery, setSearchQuery] = useState('')
@@ -191,6 +197,9 @@ export default function App() {
   const [addFeedInitialTab, setAddFeedInitialTab] = useState<'feed' | 'opml'>('feed')
   const [editingFeed, setEditingFeed] = useState<Feed | null>(null)
   const [unsubscribingFeed, setUnsubscribingFeed] = useState<Feed | null>(null)
+  const [readerOverlayOpen, setReaderOverlayOpen] = useState(false)
+  const [actionDialog, setActionDialog] = useState<ActionDialogConfig | null>(null)
+  const [ttsToggleSeq, setTtsToggleSeq] = useState(0)
   const [loadingFulltext, setLoadingFulltext] = useState(false)
   const [loadingEntryDetail, setLoadingEntryDetail] = useState(false)
   const [archivingMedia, setArchivingMedia] = useState(false)
@@ -393,6 +402,9 @@ export default function App() {
       setAddFeedInitialTab('feed')
       setEditingFeed(null)
       setUnsubscribingFeed(null)
+      setReaderOverlayOpen(false)
+      setActionDialog(null)
+      setTtsToggleSeq(0)
       setLoadingFulltext(false)
       setLoadingEntryDetail(false)
       setArchivingMedia(false)
@@ -840,6 +852,7 @@ export default function App() {
           syncSeqRef.current = res.latest_seq
           void loadMetadata()
           void loadEntries(0, false)
+          setAnnotationSyncVersion((v) => v + 1)
           if (scopeRef.current.scope === 'annotations') {
             void loadUserAnnotations(0, false)
           }
@@ -850,7 +863,12 @@ export default function App() {
           syncSeqRef.current = res.next_seq
         }
 
-        const hasDeltas = res.entries.length > 0 || res.deleted_entry_ids.length > 0 || res.latest_seq > startSeq
+        const hasAnnotationDeltas =
+          (res.annotations?.length ?? 0) > 0 || (res.deleted_annotation_ids?.length ?? 0) > 0
+        const countChanged =
+          typeof res.annotations_count === 'number' && res.annotations_count !== annotationsCountRef.current
+        const hasDeltas =
+          res.entries.length > 0 || res.deleted_entry_ids.length > 0 || hasAnnotationDeltas || res.latest_seq > startSeq
         if (hasDeltas || forceRefreshMetadata) {
           if (hasDeltas) {
             syncEpochRef.current += 1
@@ -866,6 +884,15 @@ export default function App() {
           if (hasDeltas && scopeRef.current.scope === 'annotations') {
             void loadUserAnnotations(0, false)
           }
+        }
+        const curSelectedId = selectedEntryIdRef.current
+        const curAnnotationChanged =
+          countChanged ||
+          Boolean(res.deleted_annotation_ids?.length) ||
+          Boolean(curSelectedId && res.annotations?.some((a) => a.entry_id === curSelectedId)) ||
+          Boolean(!res.annotations && curSelectedId && res.entries.some((d) => d.id === curSelectedId))
+        if (curAnnotationChanged) {
+          setAnnotationSyncVersion((v) => v + 1)
         }
 
         if (res.entries.length > 0 || res.deleted_entry_ids.length > 0) {
@@ -1023,12 +1050,14 @@ export default function App() {
   )
 
   const fetchFulltextDeduped = useCallback(
-    (entryId: number): Promise<Entry> => {
-      const existing = fulltextPromiseMapRef.current.get(entryId)
-      if (existing) return existing
+    (entryId: number, force = false): Promise<Entry> => {
+      if (!force) {
+        const existing = fulltextPromiseMapRef.current.get(entryId)
+        if (existing) return existing
+      }
       const epoch = sessionEpochRef.current
       const p = api
-        .fetchFulltext(entryId)
+        .fetchFulltext(entryId, force)
         .then((updated) => {
           if (sessionEpochRef.current === epoch && userRef.current) {
             putEntryDetailCache(updated)
@@ -1036,7 +1065,7 @@ export default function App() {
           return updated
         })
         .finally(() => {
-          if (sessionEpochRef.current === epoch) {
+          if (sessionEpochRef.current === epoch && fulltextPromiseMapRef.current.get(entryId) === p) {
             fulltextPromiseMapRef.current.delete(entryId)
           }
         })
@@ -1047,7 +1076,7 @@ export default function App() {
   )
 
   const triggerFulltextFetch = useCallback(
-    async (entry: Entry, isAuto = false) => {
+    async (entry: Entry, isAuto = false, force = false) => {
       const epoch = sessionEpochRef.current
       const reqSeq = ++fulltextReqSeqRef.current
       const manualToggleAtStart = manualToggleCountRef.current
@@ -1056,7 +1085,7 @@ export default function App() {
       }
       setLoadingFulltext(true)
       try {
-        const updated = await fetchFulltextDeduped(entry.id)
+        const updated = await fetchFulltextDeduped(entry.id, force)
         if (!userRef.current || sessionEpochRef.current !== epoch) return
         putEntryDetailCache(updated)
         const stripped = stripEntryContent(updated)
@@ -1076,6 +1105,31 @@ export default function App() {
           addBoundedSetItem(autoFetchFailedIdsRef.current, entry.id)
           if (selectedEntryIdRef.current === entry.id && reqSeq === fulltextReqSeqRef.current) {
             setReadMode((cur) => (cur === 'fulltext' ? 'feed' : cur))
+            if (!selectedEntryRef.current?.content_html) {
+              const detailSeq = ++entryDetailReqSeqRef.current
+              setLoadingEntryDetail(true)
+              void fetchEntryDetailDeduped(entry.id)
+                .then((detail) => {
+                  if (
+                    !userRef.current ||
+                    sessionEpochRef.current !== epoch ||
+                    detailSeq !== entryDetailReqSeqRef.current ||
+                    selectedEntryIdRef.current !== entry.id
+                  ) {
+                    return
+                  }
+                  const latestRow = entriesRef.current.find((e) => e.id === entry.id) ?? entry
+                  const merged = mergeEntryStateWithDetail(detail, latestRow)
+                  putEntryDetailCache(merged)
+                  setSelectedEntry(merged)
+                  setLoadingEntryDetail(false)
+                })
+                .catch(() => {
+                  if (sessionEpochRef.current === epoch && detailSeq === entryDetailReqSeqRef.current) {
+                    setLoadingEntryDetail(false)
+                  }
+                })
+            }
           }
         }
         notifyError(err)
@@ -1089,8 +1143,8 @@ export default function App() {
   )
 
   const handleFetchFulltext = useCallback(
-    async (entry: Entry) => {
-      await triggerFulltextFetch(entry, false)
+    async (entry: Entry, force = false) => {
+      await triggerFulltextFetch(entry, false, force)
     },
     [triggerFulltextFetch],
   )
@@ -1136,9 +1190,16 @@ export default function App() {
       }
 
       const resolvedInitial = resolveArticleReadMode(entry, feedsRef.current, settingsRef.current)
+      const shouldDirectFulltext =
+        resolvedInitial.autoFetchFulltext && !entry.has_fulltext && !autoFetchFailedIdsRef.current.has(entry.id)
       setReadMode(resolvedInitial.mode)
       setSelectedEntry(entry)
       setActivePane('article')
+      if (shouldDirectFulltext) {
+        setLoadingEntryDetail(false)
+        void triggerFulltextFetch(entry, true)
+        return
+      }
       setLoadingEntryDetail(true)
 
       const epoch = sessionEpochRef.current
@@ -1316,11 +1377,16 @@ export default function App() {
       return
     }
     if (nextURL !== curURL) {
-      const nextPath = nextURL.split('#')[0]
-      if (nextPath === window.location.pathname && !window.location.search) {
+      const [nextBeforeHash] = nextURL.split('#')
+      const [nextPath, nextQuery = ''] = nextBeforeHash.split('?')
+      const nextSearch = nextQuery ? `?${nextQuery}` : ''
+      const isEntryPath = (p: string) => /^\/entries\/\d+$/.test(p)
+      if (nextPath === window.location.pathname && nextSearch === window.location.search) {
         window.history.replaceState(null, '', nextURL)
+      } else if (isEntryPath(window.location.pathname) && isEntryPath(nextPath)) {
+        window.history.replaceState({ kind: 'entry' }, '', nextURL)
       } else {
-        window.history.pushState(null, '', nextURL)
+        window.history.pushState({ kind: isEntryPath(nextPath) ? 'entry' : pageMode }, '', nextURL)
       }
     }
   }, [user, pageMode, scope, selectedEntry, feeds])
@@ -1438,9 +1504,10 @@ export default function App() {
   const handleArchiveMedia = useCallback(
     async (entry: Entry) => {
       const epoch = sessionEpochRef.current
+      const unpin = Boolean(entry.is_media_pinned)
       setArchivingMedia(true)
       try {
-        const res = await api.archiveMedia(entry.id)
+        const res = unpin ? await api.unarchiveMedia(entry.id) : await api.archiveMedia(entry.id)
         if (sessionEpochRef.current !== epoch) return
         if (entryDetailCacheRef.current.has(res.entry.id) || selectedEntryIdRef.current === res.entry.id) {
           putEntryDetailCache(res.entry)
@@ -1451,6 +1518,7 @@ export default function App() {
           setLoadingEntryDetail(false)
           setSelectedEntry(res.entry)
         }
+        notifyInfo(unpin ? '已取消永久离线归档' : '已设为永久离线归档（免自动清理）')
       } catch (err) {
         if (sessionEpochRef.current === epoch) {
           notifyError(err)
@@ -1461,7 +1529,7 @@ export default function App() {
         }
       }
     },
-    [notifyError, putEntryDetailCache],
+    [notifyError, notifyInfo, putEntryDetailCache],
   )
 
   const handleToggleTag = useCallback(
@@ -1539,9 +1607,12 @@ export default function App() {
     const curEntries = entriesRef.current
     if (curEntries.length === 0) return
     const curSelectedId = selectedEntryIdRef.current
-    const idx = curSelectedId ? curEntries.findIndex((e) => e.id === curSelectedId) : curEntries.length - 1
-    const targetIdx = idx >= 0 ? idx : curEntries.length - 1
-    const ids = curEntries.slice(0, targetIdx + 1).filter((e) => !e.is_read).map((e) => e.id)
+    const idx = curSelectedId ? curEntries.findIndex((e) => e.id === curSelectedId) : -1
+    if (idx < 0) {
+      notifyInfo('请先选中一篇文章')
+      return
+    }
+    const ids = curEntries.slice(0, idx + 1).filter((e) => !e.is_read).map((e) => e.id)
     if (ids.length === 0) return
     const idSet = new Set(ids)
     try {
@@ -1555,28 +1626,43 @@ export default function App() {
     } catch (err) {
       notifyError(err)
     }
-  }, [loadEntries, loadMetadata, notifyError])
+  }, [loadEntries, loadMetadata, notifyInfo, notifyError])
 
-  const handleMarkAllRead = useCallback(async () => {
-    try {
-      await api.markRead({ scope: scope.scope, target_id: scope.targetId })
-      clearEntryDetailCache()
-      const curSelected = selectedEntryRef.current
-      if (curSelected && !curSelected.is_read) {
-        const epoch = sessionEpochRef.current
-        void fetchEntryDetailDeduped(curSelected.id)
-          .then((fresh) => {
-            if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === fresh.id) {
-              setSelectedEntry(fresh)
-            }
-          })
-          .catch(() => {})
+  const executeMarkAllRead = useCallback(
+    async (targetScope: ScopeState) => {
+      try {
+        await api.markRead({ scope: targetScope.scope, target_id: targetScope.targetId })
+        clearEntryDetailCache()
+        const curSelected = selectedEntryRef.current
+        if (curSelected && !curSelected.is_read) {
+          const epoch = sessionEpochRef.current
+          void fetchEntryDetailDeduped(curSelected.id)
+            .then((fresh) => {
+              if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === fresh.id) {
+                setSelectedEntry(fresh)
+              }
+            })
+            .catch(() => {})
+        }
+        await Promise.all([loadEntries(0, false), loadMetadata()])
+      } catch (err) {
+        notifyError(err)
       }
-      await Promise.all([loadEntries(0, false), loadMetadata()])
-    } catch (err) {
-      notifyError(err)
-    }
-  }, [scope, loadEntries, loadMetadata, notifyError, fetchEntryDetailDeduped, clearEntryDetailCache])
+    },
+    [loadEntries, loadMetadata, notifyError, fetchEntryDetailDeduped, clearEntryDetailCache],
+  )
+
+  const handleMarkAllRead = useCallback(() => {
+    const targetScope = scopeRef.current
+    setActionDialog({
+      kind: 'confirm',
+      title: '全部标记为已读',
+      description: `确定将「${targetScope.label}」中的所有未读文章标记为已读吗？此操作不可撤销。`,
+      confirmLabel: '全部标已读',
+      danger: true,
+      onConfirm: () => executeMarkAllRead(targetScope),
+    })
+  }, [executeMarkAllRead])
 
   const handleRefreshAll = useCallback(async () => {
     const epoch = sessionEpochRef.current
@@ -1655,7 +1741,19 @@ export default function App() {
 
   // Global Keyboard Shortcuts (including H / L / ArrowLeft / ArrowRight)
   useEffect(() => {
-    if (!user || pageMode !== 'reader' || feedbackOpen || Boolean(unsubscribingFeed) || Boolean(editingFeed)) return
+    if (
+      !user ||
+      pageMode !== 'reader' ||
+      feedbackOpen ||
+      Boolean(unsubscribingFeed) ||
+      Boolean(editingFeed) ||
+      shortcutsOpen ||
+      addFeedOpen ||
+      readerOverlayOpen ||
+      Boolean(actionDialog)
+    ) {
+      return
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement)?.isContentEditable) {
@@ -1719,6 +1817,7 @@ export default function App() {
         e.preventDefault()
         void handleUpdateViewConfig({ ...viewConfig, only_unread: !viewConfig.only_unread }, isCustomFeed)
       } else if (key === 'm') {
+        if (scopeRef.current.scope === 'annotations') return
         e.preventDefault()
         if (e.shiftKey) {
           void handleMarkAllRead()
@@ -1763,6 +1862,11 @@ export default function App() {
       } else if (key === 'u') {
         e.preventDefault()
         setFullscreen((v) => !v)
+      } else if (key === 's' && !e.shiftKey) {
+        if (!isMobile) {
+          e.preventDefault()
+          setSidebarCollapsed((v) => !v)
+        }
       } else if (e.key === '=' || e.key === '+') {
         e.preventDefault()
         void handleChangeFontSize(1)
@@ -1771,7 +1875,7 @@ export default function App() {
         void handleChangeFontSize(-1)
       } else if (key === 't' && selectedEntry) {
         e.preventDefault()
-        document.querySelector<HTMLButtonElement>('button[title="语音朗读 (T)"]')?.click()
+        setTtsToggleSeq((n) => n + 1)
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -1782,6 +1886,10 @@ export default function App() {
     feedbackOpen,
     unsubscribingFeed,
     editingFeed,
+    shortcutsOpen,
+    addFeedOpen,
+    readerOverlayOpen,
+    actionDialog,
     activePane,
     isMobile,
     sidebarCollapsed,
@@ -1954,118 +2062,162 @@ export default function App() {
     }
   }, [scope, handleCommitSettings, notifyInfo, notifyError])
 
-  const handleCreateFolder = useCallback(async () => {
-    const name = window.prompt('请输入新建文件夹名称：')
-    if (!name?.trim()) return
-    try {
-      await api.createFolder(name.trim())
-      void loadMetadata()
-    } catch (err) {
-      notifyError(err)
-    }
-  }, [loadMetadata, notifyError])
+  const handleCreateFolder = useCallback(() => {
+    setActionDialog({
+      kind: 'prompt',
+      title: '新建文件夹',
+      label: '文件夹名称',
+      placeholder: '请输入文件夹名称',
+      confirmLabel: '创建',
+      onSubmit: async (name) => {
+        await api.createFolder(name)
+        await loadMetadata()
+      },
+    })
+  }, [loadMetadata])
 
   const handleRenameFolder = useCallback(
-    async (folder: Folder) => {
-      const name = window.prompt('重命名文件夹：', folder.name)
-      if (!name?.trim() || name.trim() === folder.name) return
-      try {
-        await api.updateFolder(folder.id, name.trim())
-        if (scopeRef.current.scope === 'folder' && scopeRef.current.targetId === folder.id) {
-          setScope({ ...scopeRef.current, label: name.trim() })
-        }
-        void loadMetadata()
-      } catch (err) {
-        notifyError(err)
-      }
+    (folder: Folder) => {
+      setActionDialog({
+        kind: 'prompt',
+        title: '重命名文件夹',
+        label: '文件夹名称',
+        defaultValue: folder.name,
+        confirmLabel: '保存',
+        onSubmit: async (nextName) => {
+          if (nextName === folder.name) return
+          await api.updateFolder(folder.id, nextName)
+          if (scopeRef.current.scope === 'folder' && scopeRef.current.targetId === folder.id) {
+            setScope({ ...scopeRef.current, label: nextName })
+          }
+          await loadMetadata()
+        },
+      })
     },
-    [loadMetadata, notifyError],
+    [loadMetadata],
   )
 
   const handleDeleteFolder = useCallback(
-    async (folder: Folder) => {
-      if (!window.confirm(`确定删除文件夹「${folder.name}」吗？（其下订阅源将移至未分类，不会被删除）`)) return
-      try {
-        await api.deleteFolder(folder.id)
-        if (scopeRef.current.scope === 'folder' && scopeRef.current.targetId === folder.id) {
-          setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
-        }
-        void loadMetadata()
-      } catch (err) {
-        notifyError(err)
-      }
+    (folder: Folder) => {
+      setActionDialog({
+        kind: 'confirm',
+        title: `删除文件夹「${folder.name}」`,
+        description: '其下订阅源将移至未分类，不会被删除或取消订阅。',
+        confirmLabel: '删除文件夹',
+        danger: true,
+        onConfirm: async () => {
+          await api.deleteFolder(folder.id)
+          if (scopeRef.current.scope === 'folder' && scopeRef.current.targetId === folder.id) {
+            setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
+          }
+          await loadMetadata()
+        },
+      })
     },
-    [loadMetadata, notifyError],
+    [loadMetadata],
   )
 
-  const handleCreateTag = useCallback(async () => {
-    const name = window.prompt('请输入新建标签名称：')
-    if (!name?.trim()) return
-    try {
-      await api.createTag(name.trim())
-      void loadMetadata()
-    } catch (err) {
-      notifyError(err)
-    }
-  }, [loadMetadata, notifyError])
+  const handleCreateTag = useCallback(() => {
+    setActionDialog({
+      kind: 'tag',
+      title: '新建标签',
+      confirmLabel: '创建标签',
+      onSubmit: async (name, color) => {
+        await api.createTag(name, color)
+        await loadMetadata()
+      },
+    })
+  }, [loadMetadata])
+
+  const handleCreateTagAndAttachToCurrent = useCallback(() => {
+    const targetEntryId = selectedEntryRef.current?.id
+    setActionDialog({
+      kind: 'tag',
+      title: targetEntryId ? '新建标签并打到当前文章' : '新建标签',
+      confirmLabel: '创建',
+      onSubmit: async (name, color) => {
+        const created = await api.createTag(name, color)
+        if (targetEntryId) {
+          const updated = await api.attachTag(targetEntryId, created.id)
+          putEntryDetailCache(updated)
+          if (selectedEntryIdRef.current === targetEntryId) {
+            setSelectedEntry((prev) => (prev?.id === targetEntryId ? updated : prev))
+          }
+          const stripped = stripEntryContent(updated)
+          entriesRef.current = entriesRef.current.map((e) => (e.id === updated.id ? stripped : e))
+          setEntries((prev) => prev.map((e) => (e.id === updated.id ? stripped : e)))
+        }
+        await loadMetadata()
+      },
+    })
+  }, [loadMetadata, putEntryDetailCache])
 
   const handleRenameTag = useCallback(
-    async (tag: Tag) => {
-      const name = window.prompt('重命名标签：', tag.name)
-      if (!name?.trim() || name.trim() === tag.name) return
-      const nextName = name.trim()
-      try {
-        await api.updateTag(tag.id, { name: nextName })
-        if (scopeRef.current.scope === 'tag' && scopeRef.current.targetId === tag.id) {
-          setScope({ ...scopeRef.current, label: nextName })
-        }
-        entryDetailCacheRef.current.forEach((cached, id) => {
-          if (cached.tags.some((t) => t.id === tag.id)) {
-            entryDetailCacheRef.current.set(id, {
-              ...cached,
-              tags: cached.tags.map((t) => (t.id === tag.id ? { ...t, name: nextName } : t)),
-            })
+    (tag: Tag) => {
+      setActionDialog({
+        kind: 'tag',
+        title: '编辑标签',
+        defaultName: tag.name,
+        defaultColor: tag.color,
+        confirmLabel: '保存修改',
+        onSubmit: async (nextName, nextColor) => {
+          if (nextName === tag.name && nextColor.toLowerCase() === tag.color.toLowerCase()) return
+          await api.updateTag(tag.id, { name: nextName, color: nextColor })
+          if (scopeRef.current.scope === 'tag' && scopeRef.current.targetId === tag.id) {
+            setScope({ ...scopeRef.current, label: nextName })
           }
-        })
-        setSelectedEntry((prev) =>
-          prev ? { ...prev, tags: prev.tags.map((t) => (t.id === tag.id ? { ...t, name: nextName } : t)) } : prev,
-        )
-        await Promise.all([loadMetadata(), loadEntries(0, false)])
-      } catch (err) {
-        notifyError(err)
-      }
+          entryDetailCacheRef.current.forEach((cached, id) => {
+            if (cached.tags.some((t) => t.id === tag.id)) {
+              entryDetailCacheRef.current.set(id, {
+                ...cached,
+                tags: cached.tags.map((t) => (t.id === tag.id ? { ...t, name: nextName, color: nextColor } : t)),
+              })
+            }
+          })
+          setSelectedEntry((prev) =>
+            prev
+              ? { ...prev, tags: prev.tags.map((t) => (t.id === tag.id ? { ...t, name: nextName, color: nextColor } : t)) }
+              : prev,
+          )
+          await Promise.all([loadMetadata(), loadEntries(0, false)])
+        },
+      })
     },
-    [loadMetadata, loadEntries, notifyError],
+    [loadMetadata, loadEntries],
   )
 
   const handleDeleteTag = useCallback(
-    async (id: number) => {
-      if (!window.confirm('确认删除该标签吗？（不会删除已关联的文章）')) return
-      try {
-        await api.deleteTag(id)
-        if (scopeRef.current.scope === 'tag' && scopeRef.current.targetId === id) {
-          setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
-        }
-        entryDetailCacheRef.current.forEach((cached, eid) => {
-          if (cached.tags.some((t) => t.id === id)) {
-            entryDetailCacheRef.current.set(eid, {
-              ...cached,
-              tags: cached.tags.filter((t) => t.id !== id),
-            })
+    (id: number) => {
+      setActionDialog({
+        kind: 'confirm',
+        title: '删除标签',
+        description: '确认删除该标签吗？已关联的文章不会被删除，仅移除标签关系。',
+        confirmLabel: '删除标签',
+        danger: true,
+        onConfirm: async () => {
+          await api.deleteTag(id)
+          if (scopeRef.current.scope === 'tag' && scopeRef.current.targetId === id) {
+            setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
           }
-        })
-        setEntries((prev) =>
-          prev.map((e) => (e.tags.some((t) => t.id === id) ? { ...e, tags: e.tags.filter((t) => t.id !== id) } : e)),
-        )
-        setSelectedEntry((prev) =>
-          prev ? { ...prev, tags: prev.tags.filter((t) => t.id !== id) } : prev,
-        )
-        void loadMetadata()
-      } catch (err) {
-        notifyError(err)
-      }
+          entryDetailCacheRef.current.forEach((cached, eid) => {
+            if (cached.tags.some((t) => t.id === id)) {
+              entryDetailCacheRef.current.set(eid, {
+                ...cached,
+                tags: cached.tags.filter((t) => t.id !== id),
+              })
+            }
+          })
+          setEntries((prev) =>
+            prev.map((e) => (e.tags.some((t) => t.id === id) ? { ...e, tags: e.tags.filter((t) => t.id !== id) } : e)),
+          )
+          setSelectedEntry((prev) =>
+            prev ? { ...prev, tags: prev.tags.filter((t) => t.id !== id) } : prev,
+          )
+          await loadMetadata()
+        },
+      })
     },
-    [loadMetadata, notifyError],
+    [loadMetadata],
   )
 
   const handleBatchMarkRead = useCallback(
@@ -2187,24 +2339,103 @@ export default function App() {
   }, [loadMetadata, loadUserAnnotations])
 
   const handleJumpToFeed = useCallback(
-    (feedId: number, feedTitle: string) => {
+    (feedId: number, feedTitle: string, opts?: { keepEntry?: boolean }) => {
       if (feedId <= 0) return
       const found = feedsRef.current.find((f) => f.id === feedId)
       if (!found) {
         notifyError(new Error('该订阅源已退订或不存在'))
         return
       }
-      entryDetailReqSeqRef.current += 1
-      setLoadingEntryDetail(false)
-      setFocusAnnotation(null)
+      const keepEntry = Boolean(opts?.keepEntry)
+      if (!keepEntry) {
+        entryDetailReqSeqRef.current += 1
+        setLoadingEntryDetail(false)
+        setFocusAnnotation(null)
+      }
+      if (!isMobile) {
+        setSidebarCollapsed(false)
+      }
+      setFocusFeedSeq((n) => n + 1)
       startTransition(() => {
         setScope({ scope: 'feed', targetId: found.id, label: found.title || feedTitle })
-        setSelectedEntry(null)
+        if (!keepEntry) {
+          setSelectedEntry(null)
+        }
         setFullscreen(false)
         setActivePane('list')
       })
     },
-    [notifyError],
+    [isMobile, notifyError],
+  )
+
+  const handleRefreshSingleFeed = useCallback(
+    async (feed: Feed) => {
+      const epoch = sessionEpochRef.current
+      try {
+        const res = await api.refreshFeed(feed.id)
+        if (sessionEpochRef.current !== epoch) return
+        notifyInfo(
+          res.inserted > 0
+            ? `「${feed.title}」已更新 ${res.inserted} 篇新文章`
+            : `「${feed.title}」当前已是最新`,
+        )
+        await Promise.all([loadEntries(0, false), loadMetadata()])
+      } catch (err) {
+        if (sessionEpochRef.current === epoch) {
+          notifyError(err)
+          void pollSyncChanges(true)
+        }
+      }
+    },
+    [loadEntries, loadMetadata, pollSyncChanges, notifyInfo, notifyError],
+  )
+
+  const syncCurrentEntryReadMode = useCallback(
+    (feedId: number, nextFeeds: Feed[], clearFailure = false): boolean => {
+      const cur = selectedEntryRef.current
+      if (!cur || cur.feed_id !== feedId) return false
+      if (clearFailure) {
+        autoFetchFailedIdsRef.current.delete(cur.id)
+      }
+      // If entry detail is still loading, let openEntryWithDefaultMode finish resolving once full HTML arrives
+      if (!cur.content_html && !cur.fulltext_html) {
+        return false
+      }
+      manualReadModeSeqRef.current = entryDetailReqSeqRef.current
+      const resolved = resolveArticleReadMode(cur, nextFeeds, settingsRef.current)
+      if (resolved.autoFetchFulltext) {
+        if (!autoFetchFailedIdsRef.current.has(cur.id)) {
+          setReadMode('fulltext')
+          void triggerFulltextFetch(cur, true)
+          return true
+        }
+        setReadMode('feed')
+        return false
+      }
+      setReadMode(resolved.mode)
+      return false
+    },
+    [triggerFulltextFetch],
+  )
+
+  const handleQuickUpdateFeedDefaultView = useCallback(
+    async (feed: Feed, defaultView: FeedDefaultView) => {
+      const epoch = sessionEpochRef.current
+      try {
+        const updated = await api.updateFeed(feed.id, { default_view: defaultView })
+        if (sessionEpochRef.current !== epoch) return
+        const nextFeeds = feedsRef.current.map((f) => (f.id === feed.id ? updated : f))
+        feedsRef.current = nextFeeds
+        setFeeds(nextFeeds)
+        notifyInfo(`已将「${updated.title}」默认阅读模式设为${FEED_DEFAULT_VIEW_LABELS[defaultView]}`)
+        syncCurrentEntryReadMode(feed.id, nextFeeds)
+      } catch (err) {
+        if (sessionEpochRef.current === epoch) {
+          notifyError(err)
+        }
+      }
+    },
+    [notifyInfo, notifyError, syncCurrentEntryReadMode],
   )
 
   const handleSelectScope = useCallback((s: ScopeState) => {
@@ -2217,6 +2448,14 @@ export default function App() {
       setActivePane('list')
     })
   }, [])
+
+  const handleSelectTagScope = useCallback(
+    (tag: Tag) => {
+      handleSelectScope({ scope: 'tag', targetId: tag.id, label: tag.name })
+      setFullscreen(false)
+    },
+    [handleSelectScope],
+  )
 
   const handleToggleSidebarCollapse = useCallback(() => setSidebarCollapsed((v) => !v), [])
   const handleExpandSidebar = useCallback(() => setSidebarCollapsed(false), [])
@@ -2253,7 +2492,11 @@ export default function App() {
   }, [handleToggleReadLater])
   const handleReaderFetchFulltext = useCallback(() => {
     const cur = selectedEntryRef.current
-    if (cur) void handleFetchFulltext(cur)
+    if (cur) void handleFetchFulltext(cur, false)
+  }, [handleFetchFulltext])
+  const handleRefetchFulltext = useCallback(() => {
+    const cur = selectedEntryRef.current
+    if (cur) void handleFetchFulltext(cur, true)
   }, [handleFetchFulltext])
   const handleReaderArchiveMedia = useCallback(() => {
     const cur = selectedEntryRef.current
@@ -2366,6 +2609,15 @@ export default function App() {
   }, [resetSessionState])
 
   const startPageSerialized = useMemo(() => serializeStartPage(scope), [scope])
+  const globalDefaultReadMode = useMemo(() => normalizeReadMode(settings.default_read_mode), [settings.default_read_mode])
+  const activeFeed = useMemo(
+    () => (scope.scope === 'feed' && scope.targetId > 0 ? feeds.find((f) => f.id === scope.targetId) ?? null : null),
+    [scope.scope, scope.targetId, feeds],
+  )
+  const entryFeed = useMemo(
+    () => (selectedEntry && selectedEntry.feed_id > 0 ? feeds.find((f) => f.id === selectedEntry.feed_id) ?? null : null),
+    [selectedEntry, feeds],
+  )
   const canJumpFromReader = Boolean(
     selectedEntry &&
       selectedEntry.feed_id > 0 &&
@@ -2503,7 +2755,11 @@ export default function App() {
             onEditFeed={setEditingFeed}
             onUnsubscribeFeed={setUnsubscribingFeed}
             onTogglePinFeed={handleTogglePinFeed}
+            onRefreshFeed={handleRefreshSingleFeed}
+            onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
+            globalDefaultReadMode={globalDefaultReadMode}
             onRefreshAll={handleRefreshAll}
+            focusFeedSeq={focusFeedSeq}
             desktopMode={desktopMode}
             onSwitchServer={handleSwitchServer}
             onNotifyError={notifyError}
@@ -2550,6 +2806,7 @@ export default function App() {
                 onSelectAnnotation={(item) => {
                   void handleSelectAnnotation(item)
                 }}
+                onJumpToFeed={handleJumpToFeed}
                 onDeleteAnnotation={handleDeleteUserAnnotation}
                 onLoadMore={handleLoadMoreAnnotations}
               />
@@ -2584,6 +2841,12 @@ export default function App() {
               onSetStartPage={handleSetStartPage}
               onLoadMore={handleLoadMore}
               onScrollMarkRead={handleScrollMarkRead}
+              activeFeed={activeFeed}
+              globalDefaultReadMode={globalDefaultReadMode}
+              onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
+              onEditFeed={setEditingFeed}
+              onTogglePinFeed={handleTogglePinFeed}
+              onUnsubscribeFeed={setUnsubscribingFeed}
             />
           )
         )}
@@ -2614,6 +2877,8 @@ export default function App() {
         {(!isMobile || activePane === 'article') && (
           <ArticleReader
             entry={selectedEntry}
+            entryFeed={entryFeed}
+            globalDefaultReadMode={globalDefaultReadMode}
             allTags={tags}
             settings={settings}
             fullscreen={fullscreen}
@@ -2631,6 +2896,9 @@ export default function App() {
             activePodcastEntryId={activePodcast?.entryId ?? null}
             canJumpToFeed={canJumpFromReader}
             onJumpToFeed={handleJumpToFeed}
+            onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
+            onEditFeed={setEditingFeed}
+            onRefetchFulltext={handleRefetchFulltext}
             onAnnotationsChanged={handleAnnotationsChanged}
             onBackToList={handleBackToList}
             onPrev={handlePrevEntry}
@@ -2640,11 +2908,15 @@ export default function App() {
             onFetchFulltext={handleReaderFetchFulltext}
             onArchiveMedia={handleReaderArchiveMedia}
             onToggleTag={handleToggleTag}
+            onSelectTagScope={handleSelectTagScope}
+            onOpenCreateTagForEntry={handleCreateTagAndAttachToCurrent}
+            ttsToggleSeq={ttsToggleSeq}
             onToggleFullscreen={handleToggleFullscreen}
             onChangeFontSize={handleChangeFontSize}
             onUpdateReadingStyle={handleUpdateReadingStyle}
             onOpenThemeSettings={handleOpenThemeSettings}
             onPlayPodcast={handlePlayPodcast}
+            onOverlayStateChange={setReaderOverlayOpen}
           />
         )}
       </div>
@@ -2730,6 +3002,7 @@ export default function App() {
             open={addFeedOpen}
             initialTab={addFeedInitialTab}
             folders={folders}
+            globalDefaultReadMode={globalDefaultReadMode}
             onClose={() => setAddFeedOpen(false)}
             onAdded={(opts) => {
               void loadMetadata()
@@ -2746,21 +3019,49 @@ export default function App() {
           <FeedEditModal
             feed={editingFeed}
             folders={folders}
-            globalDefaultReadMode={normalizeReadMode(settings.default_read_mode)}
+            globalDefaultReadMode={globalDefaultReadMode}
             onClose={() => setEditingFeed(null)}
             onRequestUnsubscribe={setUnsubscribingFeed}
-            onUpdated={() => {
+            onUpdated={(updatedFeed) => {
               clearEntryDetailCache()
-              if (editingFeed && selectedEntryRef.current?.feed_id === editingFeed.id) {
-                const eid = selectedEntryRef.current.id
-                const epoch = sessionEpochRef.current
-                void fetchEntryDetailDeduped(eid)
-                  .then((fresh) => {
-                    if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === eid) {
-                      setSelectedEntry(fresh)
-                    }
-                  })
-                  .catch(() => {})
+              const prevFeed = editingFeed
+              let nextFeeds = feedsRef.current
+              if (updatedFeed) {
+                nextFeeds = feedsRef.current.map((f) => (f.id === updatedFeed.id ? updatedFeed : f))
+                feedsRef.current = nextFeeds
+                setFeeds(nextFeeds)
+                if (scopeRef.current.scope === 'feed' && scopeRef.current.targetId === updatedFeed.id && scopeRef.current.label !== updatedFeed.title) {
+                  setScope((prev) => (prev.scope === 'feed' && prev.targetId === updatedFeed.id ? { ...prev, label: updatedFeed.title } : prev))
+                }
+              }
+              const cur = selectedEntryRef.current
+              if (prevFeed && cur?.feed_id === prevFeed.id) {
+                const rulesChanged = Boolean(
+                  updatedFeed &&
+                    (updatedFeed.scraper_selector !== prevFeed.scraper_selector ||
+                      updatedFeed.user_agent !== prevFeed.user_agent ||
+                      updatedFeed.has_cookie !== prevFeed.has_cookie),
+                )
+                const triggeredFulltext =
+                  updatedFeed && (updatedFeed.default_view !== prevFeed.default_view || rulesChanged)
+                    ? syncCurrentEntryReadMode(prevFeed.id, nextFeeds, rulesChanged)
+                    : false
+                if (!triggeredFulltext) {
+                  const eid = cur.id
+                  const epoch = sessionEpochRef.current
+                  const detailSeq = ++entryDetailReqSeqRef.current
+                  void fetchEntryDetailDeduped(eid)
+                    .then((fresh) => {
+                      if (
+                        sessionEpochRef.current === epoch &&
+                        detailSeq === entryDetailReqSeqRef.current &&
+                        selectedEntryIdRef.current === eid
+                      ) {
+                        setSelectedEntry(fresh)
+                      }
+                    })
+                    .catch(() => {})
+                }
               }
               void loadMetadata()
               void loadEntries(0, false)
@@ -2821,6 +3122,7 @@ export default function App() {
           />
         </Suspense>
       )}
+      <ActionDialog config={actionDialog} onClose={() => setActionDialog(null)} />
     </div>
   )
 }

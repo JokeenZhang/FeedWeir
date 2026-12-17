@@ -1,4 +1,5 @@
 import { X } from 'lucide-react'
+import { useEffect } from 'react'
 
 interface Props {
   open: boolean
@@ -14,7 +15,8 @@ const GROUPS = [
       ['J / K 或 ↓ / ↑', '下一篇 / 上一篇列表条目'],
       ['H / L 或 ← / →', '在侧栏、列表与正文间跳转'],
       ['O / Enter', '打开当前选中文章'],
-      ['U', '切换阅读区全屏 / 折叠侧栏'],
+      ['S', '折叠 / 展开左侧订阅栏'],
+      ['U', '切换阅读区全屏'],
     ],
   },
   {
@@ -43,12 +45,32 @@ const GROUPS = [
 ]
 
 export function ShortcutsModal({ open, onClose }: Props) {
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [open, onClose])
+
   if (!open) return null
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="键盘快捷键"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
       <div
         className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-stone-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-lg font-semibold">键盘快捷键</h2>

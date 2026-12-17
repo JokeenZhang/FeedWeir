@@ -1,6 +1,7 @@
 import {
   Archive,
   Ban,
+  BookOpen,
   Check,
   CheckCircle2,
   Clock,
@@ -27,6 +28,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
+import { ActionDialog, type ActionDialogConfig } from '../components/ActionDialog'
 import { downloadAuthenticatedFile, isDesktopApp, isMacDesktopApp } from '../platform/bridge'
 import {
   DARK_THEME_PRESETS,
@@ -103,13 +105,48 @@ export function SettingsPage({
   const [form, setForm] = useState<SettingsMap>(settings)
   const [saving, setSaving] = useState(false)
   const [savingTheme, setSavingTheme] = useState(false)
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState<{ kind: 'info' | 'error'; message: string } | null>(null)
+  const noticeTimerRef = useRef<number | null>(null)
+  const [dialogConfig, setDialogConfig] = useState<ActionDialogConfig | null>(null)
   const themePatchSeqRef = useRef(0)
   const dirtyKeysRef = useRef<Set<string>>(new Set())
   const settingsRef = useRef(settings)
   settingsRef.current = settings
   const formRef = useRef(form)
   formRef.current = form
+
+  const clearNotice = useCallback(() => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current)
+      noticeTimerRef.current = null
+    }
+    setNotice(null)
+  }, [])
+
+  const showNotice = useCallback((kind: 'info' | 'error', message: string) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current)
+    }
+    setNotice({ kind, message })
+    noticeTimerRef.current = window.setTimeout(
+      () => {
+        noticeTimerRef.current = null
+        setNotice((cur) => (cur && cur.kind === kind && cur.message === message ? null : cur))
+      },
+      kind === 'error' ? 7000 : 4000,
+    )
+  }, [])
+
+  const showInfo = useCallback((msg: string) => showNotice('info', msg), [showNotice])
+  const showError = useCallback((msg: string) => showNotice('error', msg), [showNotice])
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current)
+      }
+    }
+  }, [])
   const [backups, setBackups] = useState<BackupRecord[]>([])
   const [stats, setStats] = useState<StorageStats | null>(null)
   const [retentionPolicy, setRetentionPolicy] = useState<RetentionPolicy | null>(null)
@@ -140,6 +177,23 @@ export function SettingsPage({
   const [wdRestoringFile, setWdRestoringFile] = useState<string | null>(null)
   const [wdRestoreTarget, setWdRestoreTarget] = useState<WebDAVBackupFile | null>(null)
   const wdDirtyRef = useRef(false)
+  const wdSavedRef = useRef<{
+    enabled: boolean
+    url: string
+    username: string
+    has_password: boolean
+    path: string
+    mode: 'profile' | 'full'
+    keep_count: string
+  }>({
+    enabled: false,
+    url: '',
+    username: '',
+    has_password: false,
+    path: '/FeedWeir',
+    mode: 'profile',
+    keep_count: '10',
+  })
 
   // Admin user management state
   const [users, setUsers] = useState<AdminUser[]>([])
@@ -155,11 +209,65 @@ export function SettingsPage({
     e.preventDefault()
     void downloadAuthenticatedFile(path, suggestedFilename)
       .then((saved) => {
-        if (saved) setNotice(`已保存 ${suggestedFilename}`)
+        if (saved) showInfo(`已保存 ${suggestedFilename}`)
       })
-      .catch((err) => setNotice((err as Error).message))
+      .catch((err) => showError((err as Error).message))
   }
   const [newPwd, setNewPwd] = useState('')
+
+  const discardUnsavedChanges = useCallback(() => {
+    dirtyKeysRef.current.clear()
+    wdDirtyRef.current = false
+    setForm({ ...settingsRef.current })
+    const savedWd = wdSavedRef.current
+    if (savedWd) {
+      setWdEnabled(savedWd.enabled)
+      setWdUrl(savedWd.url)
+      setWdUsername(savedWd.username)
+      setWdHasPassword(savedWd.has_password)
+      setWdClearPassword(false)
+      setWdPassword('')
+      setWdPath(savedWd.path)
+      setWdMode(savedWd.mode)
+      setWdKeepCount(savedWd.keep_count)
+    }
+  }, [])
+
+  const runWithUnsavedGuard = useCallback(
+    (proceed: () => void) => {
+      if (dirtyKeysRef.current.size === 0 && !wdDirtyRef.current) {
+        proceed()
+        return
+      }
+      setDialogConfig({
+        kind: 'confirm',
+        title: '放弃未保存的更改？',
+        description: '当前页面有尚未保存的表单修改，离开或切换标签页将丢失这些改动。',
+        confirmLabel: '放弃并继续',
+        danger: true,
+        onConfirm: () => {
+          discardUnsavedChanges()
+          proceed()
+        },
+      })
+    },
+    [discardUnsavedChanges],
+  )
+
+  const handleRequestClose = useCallback(() => {
+    runWithUnsavedGuard(onBack)
+  }, [runWithUnsavedGuard, onBack])
+
+  const handleSelectSection = useCallback(
+    (next: SettingsSection) => {
+      if (next === section) return
+      runWithUnsavedGuard(() => {
+        clearNotice()
+        setSection(next)
+      })
+    },
+    [section, runWithUnsavedGuard, clearNotice],
+  )
 
   useEffect(() => {
     setForm((prev) => {
@@ -176,19 +284,21 @@ export function SettingsPage({
   }, [initialSection])
 
   useEffect(() => {
-    if (disableEsc) return
+    if (disableEsc || dialogConfig) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing) {
+        e.stopPropagation()
+        e.stopImmediatePropagation()
         if (wdRestoreTarget) {
           if (!wdRestoringFile) setWdRestoreTarget(null)
           return
         }
-        onBack()
+        handleRequestClose()
       }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [disableEsc, onBack, wdRestoreTarget, wdRestoringFile])
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [disableEsc, dialogConfig, handleRequestClose, wdRestoreTarget, wdRestoringFile])
 
   const loadSafetyData = useCallback(async () => {
     try {
@@ -206,6 +316,15 @@ export function SettingsPage({
       }
       setUnsubscribedFeeds(unsubRes.feeds)
       if (wdRes?.config) {
+        wdSavedRef.current = {
+          enabled: wdRes.config.enabled,
+          url: wdRes.config.url,
+          username: wdRes.config.username,
+          has_password: wdRes.config.has_password,
+          path: wdRes.config.path || '/FeedWeir',
+          mode: wdRes.config.mode,
+          keep_count: String(wdRes.config.keep_count || 10),
+        }
         if (!wdDirtyRef.current) {
           setWdEnabled(wdRes.config.enabled)
           setWdUrl(wdRes.config.url)
@@ -220,9 +339,9 @@ export function SettingsPage({
         setWdLastError(wdRes.config.last_error || '')
       }
     } catch (err) {
-      setNotice((err as Error).message || '加载统计或备份信息失败')
+      showError((err as Error).message || '加载统计或备份信息失败')
     }
-  }, [isAdmin])
+  }, [isAdmin, showError])
 
   const loadUsers = useCallback(async () => {
     if (!isAdmin) return
@@ -230,9 +349,9 @@ export function SettingsPage({
       const res = await api.listUsers()
       setUsers(res.users)
     } catch (err) {
-      setNotice((err as Error).message)
+      showError((err as Error).message)
     }
-  }, [isAdmin])
+  }, [isAdmin, showError])
 
   useEffect(() => {
     void loadSafetyData()
@@ -243,7 +362,7 @@ export function SettingsPage({
 
   const saveFormKeys = async (keys: readonly string[]) => {
     setSaving(true)
-    setNotice('')
+    clearNotice()
     try {
       const payload: SettingsMap = {}
       for (const k of keys) {
@@ -262,12 +381,12 @@ export function SettingsPage({
         })
         return next
       })
-      setNotice('配置已保存')
+      showInfo('配置已保存')
       if (keys === GLOBAL_SETTING_KEYS || keys === USER_RETENTION_KEYS) {
         await loadSafetyData()
       }
     } catch (err) {
-      setNotice((err as Error).message)
+      showError((err as Error).message)
     } finally {
       setSaving(false)
     }
@@ -275,17 +394,17 @@ export function SettingsPage({
 
   const handleRunMyPruneNow = async () => {
     setPruningMy(true)
-    setNotice('')
+    clearNotice()
     try {
       const res = await api.runMyPrune()
-      setNotice(`已清理我的过期文章 ${res.pruned_entries} 篇，回收无引用图片 ${res.removed_assets} 个`)
+      showInfo(`已清理我的过期文章 ${res.pruned_entries} 篇，回收无引用图片 ${res.removed_assets} 个`)
       if (res.retention_policy) {
         setRetentionPolicy(res.retention_policy)
       }
       await loadSafetyData()
       onFeedsChanged?.()
     } catch (err) {
-      setNotice((err as Error).message || '执行个人清理失败')
+      showError((err as Error).message || '执行个人清理失败')
     } finally {
       setPruningMy(false)
     }
@@ -304,79 +423,93 @@ export function SettingsPage({
     if (workingFeedIdsRef.current.has(feed.id)) return
     workingFeedIdsRef.current.add(feed.id)
     setFeedWorking(feed.id, true)
-    setNotice('')
+    clearNotice()
     try {
       await api.restoreFeed(feed.id)
-      setNotice(`已恢复订阅「${feed.title}」及其历史文章`)
+      showInfo(`已恢复订阅「${feed.title}」及其历史文章`)
       await loadSafetyData()
       onFeedsChanged?.()
     } catch (err) {
-      setNotice((err as Error).message || '恢复订阅失败')
+      showError((err as Error).message || '恢复订阅失败')
     } finally {
       workingFeedIdsRef.current.delete(feed.id)
       setFeedWorking(feed.id, false)
     }
   }
 
-  const handlePurgeArchivedFeed = async (feed: Feed, cleanup: 'unprotected' | 'all') => {
+  const handlePurgeArchivedFeed = (feed: Feed, cleanup: 'unprotected' | 'all') => {
     if (workingFeedIdsRef.current.has(feed.id)) return
     const confirmMsg =
       cleanup === 'all'
         ? `确定彻底删除「${feed.title}」及名下全部 ${feed.entry_count ?? 0} 篇文章（含收藏和标签）吗？不可恢复。`
         : `确定移除「${feed.title}」并清理普通文章吗？（仅保留稍后阅读、带标签或永久归档文章）`
-    if (!window.confirm(confirmMsg)) return
-    workingFeedIdsRef.current.add(feed.id)
-    setFeedWorking(feed.id, true)
-    setNotice('')
-    try {
-      await api.deleteFeed(feed.id, cleanup)
-      setNotice(cleanup === 'all' ? `已彻底清除「${feed.title}」全部数据` : `已清理并移除归档源「${feed.title}」`)
-      await loadSafetyData()
-      onFeedsChanged?.()
-    } catch (err) {
-      setNotice((err as Error).message || '清理归档源失败')
-    } finally {
-      workingFeedIdsRef.current.delete(feed.id)
-      setFeedWorking(feed.id, false)
-    }
+    setDialogConfig({
+      kind: 'confirm',
+      title: cleanup === 'all' ? `彻底删除「${feed.title}」` : `清理归档源「${feed.title}」`,
+      description: confirmMsg,
+      confirmLabel: cleanup === 'all' ? '彻底删除' : '清理并移除',
+      danger: cleanup === 'all',
+      onConfirm: async () => {
+        if (workingFeedIdsRef.current.has(feed.id)) return
+        workingFeedIdsRef.current.add(feed.id)
+        setFeedWorking(feed.id, true)
+        clearNotice()
+        try {
+          await api.deleteFeed(feed.id, cleanup)
+          showInfo(cleanup === 'all' ? `已彻底清除「${feed.title}」全部数据` : `已清理并移除归档源「${feed.title}」`)
+          await loadSafetyData()
+          onFeedsChanged?.()
+        } catch (err) {
+          showError((err as Error).message || '清理归档源失败')
+          throw err
+        } finally {
+          workingFeedIdsRef.current.delete(feed.id)
+          setFeedWorking(feed.id, false)
+        }
+      },
+    })
   }
 
   const handleCreateBackup = async () => {
     setCreatingBackup(true)
-    setNotice('')
+    clearNotice()
     try {
       const rec = await api.createBackup()
-      setNotice(`已生成一致性热备份：${rec.filename}`)
+      showInfo(`已生成一致性热备份：${rec.filename}`)
       await loadSafetyData()
     } catch (err) {
-      setNotice((err as Error).message)
+      showError((err as Error).message)
     } finally {
       setCreatingBackup(false)
     }
   }
 
-  const handleDeleteBackup = async (filename: string) => {
-    if (!window.confirm(`确定删除备份文件 ${filename} 吗？`)) return
-    setNotice('')
-    try {
-      await api.deleteBackup(filename)
-      setNotice(`已删除备份文件：${filename}`)
-      await loadSafetyData()
-    } catch (err) {
-      setNotice((err as Error).message || '删除备份失败')
-    }
+  const handleDeleteBackup = (filename: string) => {
+    setDialogConfig({
+      kind: 'confirm',
+      title: '删除热备份快照',
+      description: `确定删除备份文件 ${filename} 吗？删除后不可恢复。`,
+      confirmLabel: '删除备份',
+      danger: true,
+      onConfirm: async () => {
+        clearNotice()
+        await api.deleteBackup(filename)
+        showInfo(`已删除备份文件：${filename}`)
+        await loadSafetyData()
+      },
+    })
   }
 
   const handleRunPruneNow = async () => {
     setPruning(true)
-    setNotice('')
+    clearNotice()
     try {
       const res = await api.runMaintenancePrune()
-      setNotice(`清理完成：清除过期文章 ${res.pruned_entries} 篇，回收无引用图片 ${res.removed_assets} 个`)
+      showInfo(`清理完成：清除过期文章 ${res.pruned_entries} 篇，回收无引用图片 ${res.removed_assets} 个`)
       await loadSafetyData()
       onFeedsChanged?.()
     } catch (err) {
-      setNotice((err as Error).message || '执行清理失败')
+      showError((err as Error).message || '执行清理失败')
     } finally {
       setPruning(false)
     }
@@ -386,7 +519,7 @@ export function SettingsPage({
     e.preventDefault()
     if (wdSaving) return
     setWdSaving(true)
-    setNotice('')
+    clearNotice()
     try {
       const res = await api.updateWebDAVConfig({
         enabled: wdEnabled,
@@ -399,6 +532,15 @@ export function SettingsPage({
         keep_count: Math.max(1, Math.min(100, Number(wdKeepCount) || 10)),
       })
       wdDirtyRef.current = false
+      wdSavedRef.current = {
+        enabled: res.config.enabled,
+        url: res.config.url,
+        username: res.config.username,
+        has_password: res.config.has_password,
+        path: res.config.path,
+        mode: res.config.mode,
+        keep_count: String(res.config.keep_count),
+      }
       setWdPassword('')
       setWdClearPassword(false)
       setWdEnabled(res.config.enabled)
@@ -410,9 +552,9 @@ export function SettingsPage({
       setWdKeepCount(String(res.config.keep_count))
       setWdLastBackupAt(res.config.last_backup_at || '')
       setWdLastError(res.config.last_error || '')
-      setNotice('WebDAV 个人备份配置已保存')
+      showInfo('WebDAV 个人备份配置已保存')
     } catch (err) {
-      setNotice((err as Error).message || '保存 WebDAV 配置失败')
+      showError((err as Error).message || '保存 WebDAV 配置失败')
     } finally {
       setWdSaving(false)
     }
@@ -421,7 +563,7 @@ export function SettingsPage({
   const handleTestWebDAV = async () => {
     if (wdTesting) return
     setWdTesting(true)
-    setNotice('')
+    clearNotice()
     try {
       await api.testWebDAV({
         url: wdUrl.trim(),
@@ -430,9 +572,9 @@ export function SettingsPage({
         clear_password: wdClearPassword,
         path: wdPath.trim() || '/FeedWeir',
       })
-      setNotice('WebDAV 连接与认证测试成功')
+      showInfo('WebDAV 连接与认证测试成功')
     } catch (err) {
-      setNotice((err as Error).message || 'WebDAV 连接测试失败')
+      showError((err as Error).message || 'WebDAV 连接测试失败')
     } finally {
       setWdTesting(false)
     }
@@ -441,7 +583,7 @@ export function SettingsPage({
   const handleRunWebDAVBackupNow = async () => {
     if (wdBackingUp) return
     setWdBackingUp(true)
-    setNotice('')
+    clearNotice()
     try {
       if (wdDirtyRef.current) {
         const saved = await api.updateWebDAVConfig({
@@ -455,15 +597,24 @@ export function SettingsPage({
           keep_count: Math.max(1, Math.min(100, Number(wdKeepCount) || 10)),
         })
         wdDirtyRef.current = false
+        wdSavedRef.current = {
+          enabled: saved.config.enabled,
+          url: saved.config.url,
+          username: saved.config.username,
+          has_password: saved.config.has_password,
+          path: saved.config.path,
+          mode: saved.config.mode,
+          keep_count: String(saved.config.keep_count),
+        }
         setWdPassword('')
         setWdClearPassword(false)
         setWdHasPassword(saved.config.has_password)
       }
       const res = await api.runWebDAVBackup(wdMode)
-      setNotice(`云端备份成功：${res.filename}（${formatBytes(res.size_bytes)}）`)
+      showInfo(`云端备份成功：${res.filename}（${formatBytes(res.size_bytes)}）`)
       await Promise.all([loadSafetyData(), handleLoadWebDAVBackups()])
     } catch (err) {
-      setNotice((err as Error).message || '执行 WebDAV 备份失败')
+      showError((err as Error).message || '执行 WebDAV 备份失败')
       await loadSafetyData()
     } finally {
       setWdBackingUp(false)
@@ -477,7 +628,7 @@ export function SettingsPage({
       const res = await api.listWebDAVBackups()
       setWdFiles(res.files || [])
     } catch (err) {
-      setNotice((err as Error).message || '读取 WebDAV 云端备份列表失败')
+      showError((err as Error).message || '读取 WebDAV 云端备份列表失败')
     } finally {
       setWdLoadingFiles(false)
     }
@@ -487,17 +638,17 @@ export function SettingsPage({
     if (!wdRestoreTarget || wdRestoringFile) return
     const target = wdRestoreTarget
     setWdRestoringFile(target.name)
-    setNotice('')
+    clearNotice()
     try {
       const res = await api.restoreWebDAVBackup(target.name)
       setWdRestoreTarget(null)
-      setNotice(
+      showInfo(
         `已从云端备份恢复：更新个人设置 ${res.restored_settings} 项，新增订阅 ${res.imported_feeds} 个，恢复归档订阅 ${res.restored_feeds} 个，恢复标签 ${res.restored_tags} 个`,
       )
       await loadSafetyData()
       onFeedsChanged?.()
     } catch (err) {
-      setNotice((err as Error).message || '从 WebDAV 恢复失败')
+      showError((err as Error).message || '从 WebDAV 恢复失败')
     } finally {
       setWdRestoringFile(null)
     }
@@ -506,85 +657,112 @@ export function SettingsPage({
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault()
     setCreatingUser(true)
-    setNotice('')
+    clearNotice()
     try {
       const res = await api.createUser(newUsername, newUserPwd, newUserRole)
       setNewUsername('')
       setNewUserPwd('')
       setNewUserRole('user')
-      setNotice(`已创建用户：${res.user.username}`)
+      showInfo(`已创建用户：${res.user.username}`)
       await loadUsers()
     } catch (err) {
-      setNotice((err as Error).message)
+      showError((err as Error).message)
     } finally {
       setCreatingUser(false)
     }
   }
 
-  const handleToggleUserRole = async (target: AdminUser) => {
+  const handleToggleUserRole = (target: AdminUser) => {
     const nextRole = target.role === 'admin' ? 'user' : 'admin'
     const actionLabel = nextRole === 'admin' ? '设为管理员' : '降为普通用户'
-    if (!window.confirm(`确定将用户「${target.username}」${actionLabel}吗？`)) return
-    setNotice('')
-    try {
-      await api.updateUser(target.id, { role: nextRole })
-      setNotice(`已将「${target.username}」${actionLabel}`)
-      await loadUsers()
-    } catch (err) {
-      setNotice((err as Error).message)
-    }
+    setDialogConfig({
+      kind: 'confirm',
+      title: `${actionLabel}：${target.username}`,
+      description: `确定将用户「${target.username}」${actionLabel}吗？`,
+      confirmLabel: actionLabel,
+      onConfirm: async () => {
+        clearNotice()
+        await api.updateUser(target.id, { role: nextRole })
+        showInfo(`已将「${target.username}」${actionLabel}`)
+        await loadUsers()
+      },
+    })
   }
 
-  const handleToggleUserDisabled = async (target: AdminUser) => {
+  const handleToggleUserDisabled = (target: AdminUser) => {
     const next = !target.disabled
     const actionLabel = next ? '禁用' : '启用'
-    if (next && !window.confirm(`确定禁用用户「${target.username}」吗？其当前登录会话将立即失效。`)) return
-    setNotice('')
-    try {
-      await api.updateUser(target.id, { disabled: next })
-      setNotice(`已${actionLabel}用户：${target.username}`)
-      await loadUsers()
-    } catch (err) {
-      setNotice((err as Error).message)
-    }
-  }
-
-  const handleResetUserPassword = async (target: AdminUser) => {
-    const pwd = window.prompt(`为「${target.username}」设置新密码（6-72 字节）：`)
-    if (!pwd) return
-    setNotice('')
-    try {
-      await api.updateUser(target.id, { new_password: pwd })
-      setNotice(`已重置「${target.username}」密码，对方需使用新密码重新登录`)
-    } catch (err) {
-      setNotice((err as Error).message)
-    }
-  }
-
-  const handleDeleteUser = async (target: AdminUser) => {
-    if (!window.confirm(`确定永久删除用户「${target.username}」及其名下所有订阅、文章与标签吗？此操作不可恢复。`)) {
+    if (!next) {
+      clearNotice()
+      void api
+        .updateUser(target.id, { disabled: false })
+        .then(async () => {
+          showInfo(`已启用用户：${target.username}`)
+          await loadUsers()
+        })
+        .catch((err) => showError((err as Error).message))
       return
     }
-    setNotice('')
-    try {
-      await api.deleteUser(target.id)
-      setNotice(`已删除用户：${target.username}`)
-      await loadUsers()
-    } catch (err) {
-      setNotice((err as Error).message)
-    }
+    setDialogConfig({
+      kind: 'confirm',
+      title: `禁用用户「${target.username}」`,
+      description: '禁用后该用户无法登录，且当前登录会话将立即失效。',
+      confirmLabel: actionLabel,
+      danger: true,
+      onConfirm: async () => {
+        clearNotice()
+        await api.updateUser(target.id, { disabled: true })
+        showInfo(`已禁用用户：${target.username}`)
+        await loadUsers()
+      },
+    })
+  }
+
+  const handleResetUserPassword = (target: AdminUser) => {
+    setDialogConfig({
+      kind: 'prompt',
+      title: `重置「${target.username}」密码`,
+      description: '密码长度需在 6-72 个字符之间，对方需使用新密码重新登录。',
+      label: '新密码',
+      placeholder: '请输入至少 6 位新密码',
+      inputType: 'password',
+      minLength: 6,
+      maxLength: 72,
+      confirmLabel: '确认重置',
+      onSubmit: async (pwd) => {
+        clearNotice()
+        await api.updateUser(target.id, { new_password: pwd })
+        showInfo(`已重置「${target.username}」密码，对方需使用新密码重新登录`)
+      },
+    })
+  }
+
+  const handleDeleteUser = (target: AdminUser) => {
+    setDialogConfig({
+      kind: 'confirm',
+      title: `永久删除用户「${target.username}」`,
+      description: '将同步删除其名下所有订阅、文章与标签数据，此操作不可恢复。',
+      confirmLabel: '永久删除',
+      danger: true,
+      onConfirm: async () => {
+        clearNotice()
+        await api.deleteUser(target.id)
+        showInfo(`已删除用户：${target.username}`)
+        await loadUsers()
+      },
+    })
   }
 
   const handleChangePwd = async (e: React.FormEvent) => {
     e.preventDefault()
-    setNotice('')
+    clearNotice()
     try {
       await api.changePassword(curPwd, newPwd)
       setCurPwd('')
       setNewPwd('')
-      setNotice('密码修改成功')
+      showInfo('密码修改成功')
     } catch (err) {
-      setNotice((err as Error).message)
+      showError((err as Error).message)
     }
   }
 
@@ -609,7 +787,7 @@ export function SettingsPage({
     }
     setForm((prev) => ({ ...prev, ...patch }))
     setSavingTheme(true)
-    setNotice('')
+    clearNotice()
     try {
       const nextSettings = await onCommitSettings(patch)
       if (seq !== themePatchSeqRef.current) return
@@ -620,7 +798,7 @@ export function SettingsPage({
         })
         return next
       })
-      setNotice(customNotice || '外观主题已更新')
+      showInfo(customNotice || '外观主题已更新')
     } catch (err) {
       if (seq !== themePatchSeqRef.current) return
       setForm((prev) => {
@@ -635,7 +813,7 @@ export function SettingsPage({
         }
         return rolled
       })
-      setNotice((err as Error).message || '保存外观主题失败')
+      showError((err as Error).message || '保存外观主题失败')
     } finally {
       if (seq === themePatchSeqRef.current) {
         setSavingTheme(false)
@@ -646,7 +824,7 @@ export function SettingsPage({
   const navItems = [
     { id: 'safety' as const, label: isAdmin ? '数据安全中心' : '个人数据与导出', Icon: ShieldCheck },
     { id: 'theme' as const, label: '外观主题', Icon: Palette },
-    { id: 'reader' as const, label: '阅读与排版', Icon: FileArchive },
+    { id: 'reader' as const, label: '阅读与排版', Icon: BookOpen },
     ...(isAdmin
       ? [
           { id: 'users' as const, label: '用户管理', Icon: Users },
@@ -662,7 +840,7 @@ export function SettingsPage({
       aria-modal="true"
       aria-label={isAdmin ? '系统设置与数据安全中心' : '个人设置'}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onBack()
+        if (e.target === e.currentTarget) handleRequestClose()
       }}
       className="fixed inset-0 z-[45] flex items-center justify-center bg-black/45 md:p-4 md:backdrop-blur-[2px]"
     >
@@ -690,17 +868,12 @@ export function SettingsPage({
             </span>
           </div>
           <div className="flex items-center gap-2.5">
-            {notice && (
-              <span className="max-w-xs truncate rounded-lg bg-teal-50 px-3 py-1 text-xs font-medium text-teal-700 dark:bg-teal-950 dark:text-teal-300">
-                {notice}
-              </span>
-            )}
             <kbd className="hidden rounded border border-stone-200 bg-stone-100 px-1.5 py-0.5 font-mono text-[11px] text-stone-500 md:inline-block dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-400">
               Esc
             </kbd>
             <button
               type="button"
-              onClick={onBack}
+              onClick={handleRequestClose}
               aria-label="关闭设置"
               title="关闭设置 (Esc)"
               className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
@@ -710,6 +883,27 @@ export function SettingsPage({
           </div>
         </header>
 
+        {notice && (
+          <div
+            role={notice.kind === 'error' ? 'alert' : 'status'}
+            className={`flex shrink-0 items-start justify-between gap-3 border-b px-4 py-2.5 text-xs font-medium md:px-6 ${
+              notice.kind === 'error'
+                ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300'
+                : 'border-teal-200 bg-teal-50 text-teal-800 dark:border-teal-900/60 dark:bg-teal-950/40 dark:text-teal-300'
+            }`}
+          >
+            <span className="break-words leading-relaxed">{notice.message}</span>
+            <button
+              type="button"
+              onClick={clearNotice}
+              aria-label="关闭提示"
+              className="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
         <div className="mx-auto flex min-h-0 w-full flex-1 flex-col gap-5 overflow-y-auto p-4 md:flex-row md:p-6">
           {/* Left Nav */}
           <nav className="flex shrink-0 flex-wrap gap-1 md:w-52 md:flex-col">
@@ -717,7 +911,7 @@ export function SettingsPage({
               <button
                 key={id}
                 type="button"
-                onClick={() => setSection(id)}
+                onClick={() => handleSelectSection(id)}
                 className={`flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition ${
                   section === id
                     ? 'bg-teal-600 text-white shadow-sm'
@@ -1710,16 +1904,16 @@ export function SettingsPage({
                     onChange={(e) => setVal('default_read_mode', e.target.value)}
                     className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
                   >
-                    <option value="feed">订阅源文本（默认）</option>
-                    <option value="fulltext">自动加载网页全文</option>
-                    <option value="embed">内嵌源网页</option>
+                    <option value="feed">RSS 原文（默认）</option>
+                    <option value="fulltext">提取全文（自动加载）</option>
+                    <option value="embed">内嵌网页</option>
                   </select>
                 </div>
                 <div>
                   <label className="mb-1 block text-xs text-stone-500">外观主题</label>
                   <button
                     type="button"
-                    onClick={() => setSection('theme')}
+                    onClick={() => handleSelectSection('theme')}
                     className="flex w-full items-center justify-between rounded-lg border border-stone-300 px-3 py-2 text-left hover:bg-stone-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700/70"
                   >
                     <span className="truncate">{themeState.summaryLabel}</span>
@@ -1990,12 +2184,11 @@ export function SettingsPage({
         aria-modal="true"
         aria-label="确认从 WebDAV 恢复个人配置与订阅"
         className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
-        onClick={() => {
-          if (!wdRestoringFile) setWdRestoreTarget(null)
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget && !wdRestoringFile) setWdRestoreTarget(null)
         }}
       >
         <div
-          onClick={(e) => e.stopPropagation()}
           className="w-full max-w-md space-y-3 rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
         >
           <div className="flex items-center justify-between">
@@ -2037,6 +2230,8 @@ export function SettingsPage({
         </div>
       </div>
     )}
+
+    <ActionDialog config={dialogConfig} onClose={() => setDialogConfig(null)} />
   </div>
   )
 }

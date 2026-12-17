@@ -228,11 +228,22 @@ CREATE TABLE IF NOT EXISTS entry_annotations (
 	suffix_context TEXT NOT NULL DEFAULT '',
 	color TEXT NOT NULL DEFAULT 'yellow' CHECK (color IN ('yellow', 'green', 'blue', 'pink')),
 	note TEXT NOT NULL DEFAULT '',
+	sync_seq INTEGER NOT NULL DEFAULT 0,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_entry ON entry_annotations(user_id, entry_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_updated ON entry_annotations(user_id, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_seq ON entry_annotations(user_id, sync_seq);
+
+CREATE TABLE IF NOT EXISTS deleted_annotations (
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	annotation_id INTEGER NOT NULL,
+	sync_seq INTEGER NOT NULL,
+	deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (user_id, annotation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_deleted_annotations_user_seq ON deleted_annotations(user_id, sync_seq);
 
 CREATE TABLE IF NOT EXISTS settings (
 	key TEXT PRIMARY KEY,
@@ -900,7 +911,7 @@ func (s *Store) ensureAssetURLCacheTable(ctx context.Context) error {
 }
 
 func (s *Store) ensureAnnotationsTable(ctx context.Context) error {
-	_, err := s.DB.ExecContext(ctx, `
+	if _, err := s.DB.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS entry_annotations (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -911,12 +922,48 @@ func (s *Store) ensureAnnotationsTable(ctx context.Context) error {
 			suffix_context TEXT NOT NULL DEFAULT '',
 			color TEXT NOT NULL DEFAULT 'yellow' CHECK (color IN ('yellow', 'green', 'blue', 'pink')),
 			note TEXT NOT NULL DEFAULT '',
+			sync_seq INTEGER NOT NULL DEFAULT 0,
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 		);
 		CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_entry ON entry_annotations(user_id, entry_id, id ASC);
 		CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_updated ON entry_annotations(user_id, updated_at DESC, id DESC);
-	`)
+		CREATE TABLE IF NOT EXISTS deleted_annotations (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			annotation_id INTEGER NOT NULL,
+			sync_seq INTEGER NOT NULL,
+			deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, annotation_id)
+		);
+		CREATE INDEX IF NOT EXISTS idx_deleted_annotations_user_seq ON deleted_annotations(user_id, sync_seq);
+	`); err != nil {
+		return err
+	}
+
+	rows, err := s.DB.QueryContext(ctx, `PRAGMA table_info(entry_annotations)`)
+	if err != nil {
+		return err
+	}
+	hasSyncSeq := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "sync_seq" {
+			hasSyncSeq = true
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasSyncSeq {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entry_annotations ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	_, err = s.DB.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_seq ON entry_annotations(user_id, sync_seq)`)
 	return err
 }
 
@@ -1755,6 +1802,33 @@ func (s *Store) DeleteFeedAndAllEntries(ctx context.Context, userID, feedID int6
 		return err
 	}
 
+	annRows, err := tx.QueryContext(ctx, `
+		SELECT id FROM entry_annotations
+		WHERE user_id = ? AND entry_id IN (SELECT id FROM entries WHERE feed_id = ? AND user_id = ?)
+		ORDER BY id ASC
+	`, userID, feedID, userID)
+	if err != nil {
+		return err
+	}
+	var annIDs []int64
+	for annRows.Next() {
+		var aid int64
+		if scanErr := annRows.Scan(&aid); scanErr != nil {
+			annRows.Close()
+			return scanErr
+		}
+		annIDs = append(annIDs, aid)
+	}
+	annRows.Close()
+	if err := annRows.Err(); err != nil {
+		return err
+	}
+	if len(annIDs) > 0 {
+		if _, err := RecordDeletedAnnotationsTx(ctx, tx, userID, annIDs); err != nil {
+			return err
+		}
+	}
+
 	assets, err := deleteFeedEntriesTx(ctx, tx, userID, feedID)
 	if err != nil {
 		return err
@@ -2462,12 +2536,14 @@ func scanEntry(scanner interface{ Scan(dest ...any) error }) (Entry, error) {
 
 // SyncChangesResult holds a paginated slice of user-scoped entry updates and tombstones since since_seq.
 type SyncChangesResult struct {
-	Entries         []Entry
-	DeletedEntryIDs []int64
-	LatestSeq       int64
-	NextSeq         int64
-	HasMore         bool
-	ResetRequired   bool
+	Entries              []Entry
+	DeletedEntryIDs      []int64
+	Annotations          []EntryAnnotation
+	DeletedAnnotationIDs []int64
+	LatestSeq            int64
+	NextSeq              int64
+	HasMore              bool
+	ResetRequired        bool
 }
 
 // ListEntriesSince returns ordered incremental changes and deletion tombstones strictly scoped to userID within a single read-only snapshot.
@@ -2498,10 +2574,12 @@ func (s *Store) ListEntriesSince(ctx context.Context, userID, sinceSeq int64, li
 	_ = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM sync_meta WHERE key = 'min_valid_seq'), 0)`).Scan(&minValidSeq)
 
 	res := &SyncChangesResult{
-		Entries:         []Entry{},
-		DeletedEntryIDs: []int64{},
-		LatestSeq:       latestSeq,
-		NextSeq:         latestSeq,
+		Entries:              []Entry{},
+		DeletedEntryIDs:      []int64{},
+		Annotations:          []EntryAnnotation{},
+		DeletedAnnotationIDs: []int64{},
+		LatestSeq:            latestSeq,
+		NextSeq:              latestSeq,
 	}
 	if sinceSeq > latestSeq || (sinceSeq > 0 && sinceSeq < minValidSeq) {
 		res.ResetRequired = true
@@ -2550,78 +2628,134 @@ func (s *Store) ListEntriesSince(ctx context.Context, userID, sinceSeq int64, li
 		if res.NextSeq < sinceSeq {
 			res.NextSeq = sinceSeq
 		}
-		return res, nil
-	}
-
-	var entryIDs []int64
-	for _, ev := range events {
-		if ev.isDeleted {
-			res.DeletedEntryIDs = append(res.DeletedEntryIDs, ev.id)
-		} else {
-			entryIDs = append(entryIDs, ev.id)
-		}
-	}
-
-	if len(entryIDs) > 0 {
-		cols := entrySelectColumns
-		if !includeContent {
-			cols = entrySelectColumnsNoContent
-		}
-		placeholders := make([]string, len(entryIDs))
-		args := make([]any, 0, len(entryIDs)+1)
-		args = append(args, userID)
-		for i, id := range entryIDs {
-			placeholders[i] = "?"
-			args = append(args, id)
-		}
-		query := fmt.Sprintf(`
-			SELECT %s
-			FROM entries e
-			LEFT JOIN feeds f ON f.id = e.feed_id
-			WHERE e.user_id = ? AND e.id IN (%s)
-			ORDER BY e.sync_seq ASC, e.id ASC
-		`, cols, strings.Join(placeholders, ","))
-		rows, err := tx.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			e, scanErr := scanEntry(rows)
-			if scanErr != nil {
-				rows.Close()
-				return nil, scanErr
+	} else {
+		var entryIDs []int64
+		for _, ev := range events {
+			if ev.isDeleted {
+				res.DeletedEntryIDs = append(res.DeletedEntryIDs, ev.id)
+			} else {
+				entryIDs = append(entryIDs, ev.id)
 			}
-			res.Entries = append(res.Entries, e)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
 		}
 
-		if len(res.Entries) > 0 {
-			fetchedIDs := make([]int64, len(res.Entries))
-			for i := range res.Entries {
-				fetchedIDs[i] = res.Entries[i].ID
+		if len(entryIDs) > 0 {
+			cols := entrySelectColumns
+			if !includeContent {
+				cols = entrySelectColumnsNoContent
 			}
-			tagMap, err := loadTagsForEntriesQuery(ctx, tx, fetchedIDs)
+			placeholders := make([]string, len(entryIDs))
+			args := make([]any, 0, len(entryIDs)+1)
+			args = append(args, userID)
+			for i, id := range entryIDs {
+				placeholders[i] = "?"
+				args = append(args, id)
+			}
+			query := fmt.Sprintf(`
+				SELECT %s
+				FROM entries e
+				LEFT JOIN feeds f ON f.id = e.feed_id
+				WHERE e.user_id = ? AND e.id IN (%s)
+				ORDER BY e.sync_seq ASC, e.id ASC
+			`, cols, strings.Join(placeholders, ","))
+			rows, err := tx.QueryContext(ctx, query, args...)
 			if err != nil {
 				return nil, err
 			}
-			for i := range res.Entries {
-				if tags, ok := tagMap[res.Entries[i].ID]; ok {
-					res.Entries[i].Tags = tags
+			for rows.Next() {
+				e, scanErr := scanEntry(rows)
+				if scanErr != nil {
+					rows.Close()
+					return nil, scanErr
 				}
+				res.Entries = append(res.Entries, e)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+
+			if len(res.Entries) > 0 {
+				fetchedIDs := make([]int64, len(res.Entries))
+				for i := range res.Entries {
+					fetchedIDs[i] = res.Entries[i].ID
+				}
+				tagMap, err := loadTagsForEntriesQuery(ctx, tx, fetchedIDs)
+				if err != nil {
+					return nil, err
+				}
+				for i := range res.Entries {
+					if tags, ok := tagMap[res.Entries[i].ID]; ok {
+						res.Entries[i].Tags = tags
+					}
+				}
+			}
+		}
+
+		if res.HasMore {
+			res.NextSeq = events[len(events)-1].seq
+		} else {
+			res.NextSeq = latestSeq
+			if res.NextSeq < sinceSeq {
+				res.NextSeq = sinceSeq
 			}
 		}
 	}
 
-	if res.HasMore {
-		res.NextSeq = events[len(events)-1].seq
+	var annRows *sql.Rows
+	if sinceSeq == 0 {
+		annRows, err = tx.QueryContext(ctx, `
+			SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq, created_at, updated_at
+			FROM entry_annotations
+			WHERE user_id = ? AND sync_seq <= ?
+			ORDER BY sync_seq ASC, id ASC
+		`, userID, res.NextSeq)
 	} else {
-		res.NextSeq = latestSeq
-		if res.NextSeq < sinceSeq {
-			res.NextSeq = sinceSeq
+		annRows, err = tx.QueryContext(ctx, `
+			SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq, created_at, updated_at
+			FROM entry_annotations
+			WHERE user_id = ? AND sync_seq > ? AND sync_seq <= ?
+			ORDER BY sync_seq ASC, id ASC
+		`, userID, sinceSeq, res.NextSeq)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for annRows.Next() {
+		var a EntryAnnotation
+		if scanErr := annRows.Scan(
+			&a.ID, &a.UserID, &a.EntryID, &a.ViewMode, &a.QuoteText,
+			&a.PrefixContext, &a.SuffixContext, &a.Color, &a.Note, &a.SyncSeq, &a.CreatedAt, &a.UpdatedAt,
+		); scanErr != nil {
+			annRows.Close()
+			return nil, scanErr
 		}
+		res.Annotations = append(res.Annotations, a)
+	}
+	annRows.Close()
+	if err := annRows.Err(); err != nil {
+		return nil, err
+	}
+
+	delAnnRows, err := tx.QueryContext(ctx, `
+		SELECT annotation_id
+		FROM deleted_annotations
+		WHERE user_id = ? AND sync_seq > ? AND sync_seq <= ?
+		ORDER BY sync_seq ASC, annotation_id ASC
+	`, userID, sinceSeq, res.NextSeq)
+	if err != nil {
+		return nil, err
+	}
+	for delAnnRows.Next() {
+		var aid int64
+		if scanErr := delAnnRows.Scan(&aid); scanErr != nil {
+			delAnnRows.Close()
+			return nil, scanErr
+		}
+		res.DeletedAnnotationIDs = append(res.DeletedAnnotationIDs, aid)
+	}
+	delAnnRows.Close()
+	if err := delAnnRows.Err(); err != nil {
+		return nil, err
 	}
 	return res, nil
 }

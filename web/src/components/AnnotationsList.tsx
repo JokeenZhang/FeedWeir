@@ -25,6 +25,7 @@ interface Props {
   onExpandSidebar: () => void
   onMobileBack: () => void
   onSelectAnnotation: (item: EntryAnnotationItem) => void
+  onJumpToFeed?: (feedId: number, feedTitle: string) => void
   onDeleteAnnotation: (id: number) => Promise<void>
   onLoadMore: () => void
 }
@@ -41,6 +42,7 @@ export const AnnotationsList = memo(function AnnotationsList({
   onExpandSidebar,
   onMobileBack,
   onSelectAnnotation,
+  onJumpToFeed,
   onDeleteAnnotation,
   onLoadMore,
 }: Props) {
@@ -92,7 +94,7 @@ export const AnnotationsList = memo(function AnnotationsList({
               type="button"
               onClick={onExpandSidebar}
               className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 md:inline-flex dark:hover:bg-zinc-800"
-              title="展开侧边栏 (U)"
+              title="展开侧边栏 (S)"
             >
               <PanelLeftOpen className="h-4 w-4" />
             </button>
@@ -154,7 +156,21 @@ export const AnnotationsList = memo(function AnnotationsList({
                   <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-zinc-400">
                     <span className="inline-flex min-w-0 items-center gap-1.5">
                       <span className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
-                      <span className="truncate font-medium text-teal-700 dark:text-teal-400">{item.feed_title}</span>
+                      {onJumpToFeed && item.feed_id > 0 ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onJumpToFeed(item.feed_id, item.feed_title)
+                          }}
+                          title={`在左侧定位订阅源：${item.feed_title}`}
+                          className="truncate font-medium text-teal-700 hover:underline dark:text-teal-400"
+                        >
+                          {item.feed_title}
+                        </button>
+                      ) : (
+                        <span className="truncate font-medium text-teal-700 dark:text-teal-400">{item.feed_title}</span>
+                      )}
                       <span>·</span>
                       <span className="shrink-0">{formatRelativeTime(item.updated_at)}</span>
                       <span className="rounded bg-stone-100 px-1 py-0.5 text-[10px] dark:bg-zinc-800">

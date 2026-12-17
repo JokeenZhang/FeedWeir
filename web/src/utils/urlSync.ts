@@ -6,6 +6,28 @@ export interface ParsedRoute {
   entryId?: number
 }
 
+function parseScopeFromParams(sp: URLSearchParams): ScopeState | undefined {
+  const scope = sp.get('scope')
+  if (!scope) return undefined
+  const target = Number(sp.get('target') || '0')
+  switch (scope) {
+    case 'feed':
+      return target > 0 ? { scope: 'feed', targetId: target, label: '订阅源' } : undefined
+    case 'folder':
+      return target > 0 ? { scope: 'folder', targetId: target, label: '文件夹' } : undefined
+    case 'tag':
+      return target > 0 ? { scope: 'tag', targetId: target, label: '标签' } : undefined
+    case 'read_later':
+      return { scope: 'read_later', targetId: 0, label: '稍后阅读' }
+    case 'annotations':
+      return { scope: 'annotations', targetId: 0, label: '划线与笔记' }
+    case 'all':
+      return { scope: 'all', targetId: 0, label: '全部订阅源' }
+    default:
+      return undefined
+  }
+}
+
 export function parseAppURL(pathname: string, search: string): ParsedRoute {
   const cleanPath = pathname.replace(/\/+$/, '') || '/'
   if (cleanPath === '/settings') {
@@ -13,11 +35,12 @@ export function parseAppURL(pathname: string, search: string): ParsedRoute {
   }
 
   const sp = new URLSearchParams(search)
+  const queryScope = parseScopeFromParams(sp)
   const queryEntry = sp.get('entry')
   if (queryEntry && /^\d+$/.test(queryEntry)) {
     const id = Number(queryEntry)
     if (id > 0) {
-      return { pageMode: 'reader', entryId: id }
+      return { pageMode: 'reader', scope: queryScope, entryId: id }
     }
   }
 
@@ -25,7 +48,7 @@ export function parseAppURL(pathname: string, search: string): ParsedRoute {
   if (entryMatch) {
     const id = Number(entryMatch[1])
     if (id > 0) {
-      return { pageMode: 'reader', entryId: id }
+      return { pageMode: 'reader', scope: queryScope, entryId: id }
     }
   }
 
@@ -74,7 +97,16 @@ export function buildAppURL(
     return '/settings'
   }
   if (selectedEntry) {
-    return selectedEntry.url ? `/entries/${selectedEntry.id}#${selectedEntry.url}` : `/entries/${selectedEntry.id}`
+    let qs = ''
+    if (scope.scope === 'feed' || scope.scope === 'folder' || scope.scope === 'tag') {
+      if (scope.targetId > 0) {
+        qs = `?scope=${scope.scope}&target=${scope.targetId}`
+      }
+    } else if (scope.scope === 'read_later' || scope.scope === 'annotations') {
+      qs = `?scope=${scope.scope}`
+    }
+    const base = `/entries/${selectedEntry.id}${qs}`
+    return selectedEntry.url ? `${base}#${selectedEntry.url}` : base
   }
   if (scope.scope === 'feed' && scope.targetId > 0) {
     const f = feeds.find((item) => item.id === scope.targetId)
