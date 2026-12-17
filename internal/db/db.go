@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,6 +41,8 @@ type Store struct {
 	BackupsDir string
 	ExportsDir string
 	backupMu   sync.Mutex
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 // Open initializes the SQLite database in WAL mode using dataDir for all subdirectories.
@@ -73,6 +76,7 @@ func OpenWithOptions(opts Options) (*Store, error) {
 	if err := applyPendingRestore(dataDir, backupsDir); err != nil {
 		return nil, fmt.Errorf("apply pending db restore: %w", err)
 	}
+	cleanupStaleStagingFiles(dataDir, time.Hour)
 
 	cacheMB := opts.CacheSizeMB
 	if cacheMB <= 0 {
@@ -116,6 +120,9 @@ func OpenWithOptions(opts Options) (*Store, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	if qc, qcErr := store.QuickCheck(context.Background()); qcErr != nil || !strings.EqualFold(strings.TrimSpace(qc), "ok") {
+		applog.L("db").Error("startup SQLite quick_check reported anomaly", "result", qc, "error", applog.RedactError(qcErr))
+	}
 	if migrated, migErr := store.MigrateLegacyAssetsToFeedDirs(context.Background()); migErr != nil {
 		applog.L("db").Warn("legacy asset migration incomplete", "migrated", migrated, "error", applog.RedactError(migErr))
 	} else if migrated > 0 {
@@ -133,12 +140,79 @@ func (s *Store) ShrinkMemory(ctx context.Context) error {
 	return err
 }
 
-// Close closes the underlying database connection.
-func (s *Store) Close() error {
-	if s.DB == nil {
+// QuickCheck runs SQLite PRAGMA quick_check(1) to detect structural index/page anomalies quickly.
+func (s *Store) QuickCheck(ctx context.Context) (string, error) {
+	if s == nil || s.DB == nil {
+		return "", nil
+	}
+	var res string
+	err := s.DB.QueryRowContext(ctx, `PRAGMA quick_check(1)`).Scan(&res)
+	return res, err
+}
+
+// CheckpointWAL runs SQLite PRAGMA wal_checkpoint in mode (PASSIVE, TRUNCATE, or RESTART).
+func (s *Store) CheckpointWAL(ctx context.Context, mode string) error {
+	if s == nil || s.DB == nil {
 		return nil
 	}
-	return s.DB.Close()
+	switch strings.ToUpper(strings.TrimSpace(mode)) {
+	case "TRUNCATE":
+		mode = "TRUNCATE"
+	case "RESTART":
+		mode = "RESTART"
+	default:
+		mode = "PASSIVE"
+	}
+	_, err := s.DB.ExecContext(ctx, fmt.Sprintf("PRAGMA wal_checkpoint(%s)", mode))
+	return err
+}
+
+// Optimize runs SQLite PRAGMA optimize so query planner statistics stay current.
+func (s *Store) Optimize(ctx context.Context) error {
+	if s == nil || s.DB == nil {
+		return nil
+	}
+	_, err := s.DB.ExecContext(ctx, `PRAGMA optimize`)
+	return err
+}
+
+// Close optimizes planner stats, checkpoints WAL, and closes the database connection once safely across concurrent callers.
+func (s *Store) Close() error {
+	if s == nil || s.DB == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := s.Optimize(closeCtx); err != nil {
+			applog.L("db").Warn("sqlite optimize on close failed", "error", applog.RedactError(err))
+		}
+		if err := s.CheckpointWAL(closeCtx, "TRUNCATE"); err != nil {
+			applog.L("db").Warn("wal checkpoint on close failed", "error", applog.RedactError(err))
+		}
+		cancel()
+		s.closeErr = s.DB.Close()
+	})
+	return s.closeErr
+}
+
+func cleanupStaleStagingFiles(dataDir string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasPrefix(ent.Name(), "feedweir.db.restore-staging-") {
+			continue
+		}
+		info, iErr := ent.Info()
+		if iErr != nil {
+			continue
+		}
+		if maxAge <= 0 || now.Sub(info.ModTime()) >= maxAge {
+			_ = os.Remove(filepath.Join(dataDir, ent.Name()))
+		}
+	}
 }
 
 func verifySQLiteHeaderFile(path string) error {

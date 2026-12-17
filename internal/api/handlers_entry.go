@@ -392,9 +392,26 @@ func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(r.Context(), `
+	resUpdate, err := tx.ExecContext(r.Context(), `
 		UPDATE entries SET fulltext_html = ?, has_fulltext = 1 WHERE id = ? AND user_id = ?
-	`, res.ContentHTML, id, user.ID); err != nil {
+	`, res.ContentHTML, id, user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if affected, _ := resUpdate.RowsAffected(); affected == 0 {
+		writeErr(w, http.StatusNotFound, "entry not found")
+		return
+	}
+	var curTitle, curSummary, curContentHTML string
+	if err := tx.QueryRowContext(r.Context(),
+		`SELECT title, summary, content_html FROM entries WHERE id = ? AND user_id = ?`,
+		id, user.ID,
+	).Scan(&curTitle, &curSummary, &curContentHTML); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "entry not found")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -402,11 +419,14 @@ func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if err := db.SyncEntryFTSTx(r.Context(), tx, id, curTitle, curSummary, readability.ExtractPlainText(curContentHTML), res.PlainText); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.store.SyncEntryFTS(r.Context(), entry.ID, entry.Title, entry.Summary, readability.ExtractPlainText(entry.ContentHTML), res.PlainText)
 
 	if s.store.GetSetting(r.Context(), "archive_all_media") != "false" ||
 		(s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" && (entry.IsReadLater || entry.IsMediaPinned || len(entry.Tags) > 0)) {

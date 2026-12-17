@@ -2,6 +2,7 @@ package fetcher
 
 import (
 	"context"
+	"fmt"
 	"runtime/debug"
 	"strconv"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/feedweir/feedweir/internal/applog"
+	"github.com/feedweir/feedweir/internal/readability"
 )
 
 // StartScheduler launches background loops for periodic feed fetching and daily maintenance (pruning, asset GC, hot backups).
@@ -171,7 +173,16 @@ func (s *Service) RefreshFeedsConcurrentWithProgress(
 				if ctx.Err() != nil {
 					return
 				}
-				n, err := s.FetchFeed(ctx, id)
+				n, err := func(feedID int64) (inserted int, fetchErr error) {
+					defer func() {
+						if rec := recover(); rec != nil {
+							applog.L("fetcher").Error("feed refresh worker panic recovered", "feed_id", feedID, "panic", fmt.Sprint(rec))
+							inserted = 0
+							fetchErr = fmt.Errorf("panic fetching feed %d: %v", feedID, rec)
+						}
+					}()
+					return s.FetchFeed(ctx, feedID)
+				}(id)
 				if err != nil {
 					errCount.Add(1)
 				} else {
@@ -188,85 +199,155 @@ func (s *Service) RefreshFeedsConcurrentWithProgress(
 	return int(okCount.Load()), int(errCount.Load()), int(insertedTotal.Load())
 }
 
+type maintenanceState struct {
+	lastPruneDay       string
+	pruneRetryDay      string
+	pruneFailuresToday int
+	lastBackupDay      string
+	lastWebDAVDay      string
+}
+
 func (s *Service) runMaintenanceLoop(ctx context.Context) {
 	ticker := time.NewTicker(15 * time.Minute)
 	defer ticker.Stop()
 
-	lastPruneDay := ""
-	lastBackupDay := ""
-	lastWebDAVDay := ""
+	var state maintenanceState
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			today := now.Format("2006-01-02")
-			backupHour, _ := strconv.Atoi(s.store.GetSetting(ctx, "backup_hour"))
-			if now.Hour() < backupHour {
-				continue
-			}
+			s.runDailyMaintenanceTick(ctx, now, &state)
+		}
+	}
+}
 
-			didWork := false
-			if lastPruneDay != today {
-				didWork = true
-				pruneStart := time.Now()
-				prunedEntries, removedAssets, pruneErr := s.store.PruneOldEntriesForAllUsers(ctx)
-				if pruneErr != nil {
-					applog.L("maintenance").Error("prune old entries failed", "error", applog.RedactError(pruneErr))
-				}
-				sweptAssets, _, sweepErr := s.store.SweepOrphanAssets(ctx, 15*time.Minute)
-				if sweepErr != nil {
-					applog.L("maintenance").Error("sweep orphan assets failed", "error", applog.RedactError(sweepErr))
-				}
-				cleanedMutations, mutErr := s.store.CleanupOldProcessedMutations(ctx, 30*24*time.Hour)
-				if mutErr != nil {
-					applog.L("maintenance").Error("cleanup processed mutations failed", "error", applog.RedactError(mutErr))
-				}
-				if pruneErr == nil && sweepErr == nil && mutErr == nil {
-					applog.L("maintenance").Info("daily maintenance prune completed",
-						"pruned_entries", prunedEntries,
-						"removed_assets", removedAssets,
-						"swept_orphan_assets", sweptAssets,
-						"cleaned_mutations", cleanedMutations,
-						"duration_ms", time.Since(pruneStart).Milliseconds(),
-					)
-				}
-				lastPruneDay = today
-			}
+func (s *Service) runDailyMaintenanceTick(ctx context.Context, now time.Time, state *maintenanceState) {
+	today := now.Format("2006-01-02")
+	backupHour, _ := strconv.Atoi(s.store.GetSetting(ctx, "backup_hour"))
+	if now.Hour() < backupHour {
+		return
+	}
 
-			enabled := s.store.GetSetting(ctx, "backup_enabled") == "true"
-			keepCount, _ := strconv.Atoi(s.store.GetSetting(ctx, "backup_keep_count"))
-			if keepCount <= 0 {
-				keepCount = 14
-			}
-			if enabled && lastBackupDay != today {
-				didWork = true
-				backupStart := time.Now()
-				if rec, err := s.store.CreateBackup(ctx, "auto", keepCount); err != nil {
-					applog.L("maintenance").Error("auto backup failed", "error", applog.RedactError(err))
-				} else {
-					lastBackupDay = today
-					applog.L("maintenance").Info("auto backup completed",
-						"backup_file", rec.Filename,
-						"size_bytes", rec.SizeBytes,
-						"duration_ms", time.Since(backupStart).Milliseconds(),
-					)
+	didWork := false
+	if state.lastPruneDay != today {
+		didWork = true
+		pruneOK := func() (ok bool) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					applog.L("maintenance").Error("daily prune/repair panic recovered", "panic", fmt.Sprint(rec))
+					ok = false
 				}
+			}()
+			pruneStart := time.Now()
+			prunedEntries, removedAssets, pruneErr := s.store.PruneOldEntriesForAllUsers(ctx)
+			if pruneErr != nil {
+				applog.L("maintenance").Error("prune old entries failed", "error", applog.RedactError(pruneErr))
 			}
+			sweptAssets, _, sweepErr := s.store.SweepOrphanAssets(ctx, 15*time.Minute)
+			if sweepErr != nil {
+				applog.L("maintenance").Error("sweep orphan assets failed", "error", applog.RedactError(sweepErr))
+			}
+			cleanedMutations, mutErr := s.store.CleanupOldProcessedMutations(ctx, 30*24*time.Hour)
+			if mutErr != nil {
+				applog.L("maintenance").Error("cleanup processed mutations failed", "error", applog.RedactError(mutErr))
+			}
+			cleanedSessions, sessErr := s.store.CleanupExpiredSessions(ctx)
+			if sessErr != nil {
+				applog.L("maintenance").Error("cleanup expired sessions failed", "error", applog.RedactError(sessErr))
+			}
+			purgedEntryTombs, purgedAnnTombs, newMinSeq, tombErr := s.store.CompactSyncTombstones(ctx, 90*24*time.Hour)
+			if tombErr != nil {
+				applog.L("maintenance").Error("compact sync tombstones failed", "error", applog.RedactError(tombErr))
+			}
+			ftsRepaired, ftsOrphans, ftsErr := s.store.RepairFTSIndex(ctx, readability.ExtractPlainText)
+			if ftsErr != nil {
+				applog.L("maintenance").Error("repair FTS index failed", "error", applog.RedactError(ftsErr))
+			}
+			walErr := s.store.CheckpointWAL(ctx, "PASSIVE")
+			if walErr != nil {
+				applog.L("maintenance").Warn("wal passive checkpoint failed", "error", applog.RedactError(walErr))
+			}
+			_ = s.store.Optimize(ctx)
 
-			if lastWebDAVDay != today {
-				s.bgMu.RLock()
-				hook := s.dailyHook
-				s.bgMu.RUnlock()
-				if hook != nil {
-					didWork = true
-					hook(ctx)
-				}
-				lastWebDAVDay = today
+			if pruneErr == nil && sweepErr == nil && mutErr == nil && sessErr == nil && tombErr == nil && ftsErr == nil {
+				applog.L("maintenance").Info("daily maintenance prune completed",
+					"pruned_entries", prunedEntries,
+					"removed_assets", removedAssets,
+					"swept_orphan_assets", sweptAssets,
+					"cleaned_mutations", cleanedMutations,
+					"cleaned_sessions", cleanedSessions,
+					"purged_entry_tombstones", purgedEntryTombs,
+					"purged_annotation_tombstones", purgedAnnTombs,
+					"min_valid_seq", newMinSeq,
+					"fts_repaired", ftsRepaired,
+					"fts_orphans_removed", ftsOrphans,
+					"duration_ms", time.Since(pruneStart).Milliseconds(),
+				)
+				return true
 			}
-			if didWork {
-				s.releaseIdleMemory(ctx)
+			return false
+		}()
+		if pruneOK {
+			state.lastPruneDay = today
+			state.pruneFailuresToday = 0
+		} else {
+			if state.pruneRetryDay != today {
+				state.pruneRetryDay = today
+				state.pruneFailuresToday = 0
+			}
+			state.pruneFailuresToday++
+			if state.pruneFailuresToday >= 3 {
+				state.lastPruneDay = today
 			}
 		}
+	}
+
+	enabled := s.store.GetSetting(ctx, "backup_enabled") == "true"
+	keepCount, _ := strconv.Atoi(s.store.GetSetting(ctx, "backup_keep_count"))
+	if keepCount <= 0 {
+		keepCount = 14
+	}
+	if enabled && state.lastBackupDay != today {
+		didWork = true
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					applog.L("maintenance").Error("auto backup panic recovered", "panic", fmt.Sprint(rec))
+				}
+			}()
+			backupStart := time.Now()
+			if rec, err := s.store.CreateBackup(ctx, "auto", keepCount); err != nil {
+				applog.L("maintenance").Error("auto backup failed", "error", applog.RedactError(err))
+			} else {
+				state.lastBackupDay = today
+				applog.L("maintenance").Info("auto backup completed",
+					"backup_file", rec.Filename,
+					"size_bytes", rec.SizeBytes,
+					"duration_ms", time.Since(backupStart).Milliseconds(),
+				)
+			}
+		}()
+	}
+
+	if state.lastWebDAVDay != today {
+		s.bgMu.RLock()
+		hook := s.dailyHook
+		s.bgMu.RUnlock()
+		if hook != nil {
+			didWork = true
+			func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						applog.L("maintenance").Error("webdav daily hook panic recovered", "panic", fmt.Sprint(rec))
+					}
+				}()
+				hook(ctx)
+			}()
+		}
+		state.lastWebDAVDay = today
+	}
+	if didWork {
+		s.releaseIdleMemory(ctx)
 	}
 }

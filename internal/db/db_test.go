@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -1631,5 +1632,139 @@ func TestExportSnapshotAndStagedBootRestore(t *testing.T) {
 	eff, _ := reopened.GetEffectiveSettings(ctx, 1, true)
 	if eff["proxy_url"] != "http://192.168.1.9:7890" || eff["webdav_mode"] != "db" || eff["webdav_asset_scope"] != "none" {
 		t.Fatalf("unexpected effective settings: proxy=%q mode=%q scope=%q", eff["proxy_url"], eff["webdav_mode"], eff["webdav_asset_scope"])
+	}
+}
+
+func TestPhase4DBIndexesTombstonesFTSRepairSessionsAndTempSweep(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	// Pre-seed stale staging file older than 1h and verify OpenWithOptions cleans it up
+	staleStage := filepath.Join(dataDir, "feedweir.db.restore-staging-old")
+	_ = os.WriteFile(staleStage, []byte("junk"), 0o644)
+	oldTime := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(staleStage, oldTime, oldTime)
+
+	store, err := Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if _, err := os.Stat(staleStage); !os.IsNotExist(err) {
+		t.Fatalf("expected stale staging file cleaned on startup")
+	}
+
+	// 1. Performance indexes exist
+	for _, idxName := range []string{
+		"idx_feeds_user_unsub",
+		"idx_entries_user_unread_feed",
+		"idx_entry_tags_tag_entry",
+		"idx_sessions_user_id",
+		"idx_sessions_expires_at",
+	} {
+		var found int
+		if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, idxName).Scan(&found); err != nil || found != 1 {
+			t.Fatalf("expected performance index %s to exist, got found=%d err=%v", idxName, found, err)
+		}
+	}
+
+	seedTestUser(t, store)
+
+	// 2. Expired vs active session cleanup
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO sessions(user_id, token_hash, expires_at) VALUES (1, 'exp1', datetime('now', '-1 hour'))`)
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO sessions(user_id, token_hash, expires_at) VALUES (1, 'act1', datetime('now', '+1 day'))`)
+	cleanedSess, err := store.CleanupExpiredSessions(ctx)
+	if err != nil || cleanedSess != 1 {
+		t.Fatalf("expected 1 expired session removed, got %d err=%v", cleanedSess, err)
+	}
+	var activeSess int
+	_ = store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE token_hash = 'act1'`).Scan(&activeSess)
+	if activeSess != 1 {
+		t.Fatalf("expected active session preserved")
+	}
+
+	// 3. Tombstone compaction advances min_valid_seq and triggers ResetRequired
+	fRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'F4', 'https://example.com/f4.xml')`)
+	feedID, _ := fRes.LastInsertId()
+	eRes, _ := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'g-p4', 'Phase4FTSEntry', '<p>UniqueFTSRepairToken</p>')`, feedID)
+	entryID, _ := eRes.LastInsertId()
+
+	oldStamp := time.Now().UTC().Add(-100 * 24 * time.Hour).Format("2006-01-02 15:04:05")
+	freshStamp := time.Now().UTC().Add(-time.Hour).Format("2006-01-02 15:04:05")
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO deleted_entries(user_id, entry_id, sync_seq, deleted_at) VALUES (1, 1001, 5, ?)`, oldStamp)
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO deleted_entries(user_id, entry_id, sync_seq, deleted_at) VALUES (1, 1002, 12, ?)`, freshStamp)
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO deleted_annotations(user_id, annotation_id, sync_seq, deleted_at) VALUES (1, 2001, 8, ?)`, oldStamp)
+	_, _ = store.DB.ExecContext(ctx, `UPDATE sync_meta SET value = 20 WHERE key = 'last_seq'`)
+	delEnt, delAnn, minSeq, err := store.CompactSyncTombstones(ctx, 90*24*time.Hour)
+	if err != nil || delEnt != 1 || delAnn != 1 || minSeq != 8 {
+		t.Fatalf("unexpected CompactSyncTombstones result: delEnt=%d delAnn=%d minSeq=%d err=%v", delEnt, delAnn, minSeq, err)
+	}
+	// Calling CompactSyncTombstones with nothing left to purge preserves returned minSeq=8
+	delEnt2, delAnn2, minSeq2, err := store.CompactSyncTombstones(ctx, 90*24*time.Hour)
+	if err != nil || delEnt2 != 0 || delAnn2 != 0 || minSeq2 != 8 {
+		t.Fatalf("expected second CompactSyncTombstones to preserve minSeq=8, got delEnt=%d delAnn=%d minSeq=%d err=%v", delEnt2, delAnn2, minSeq2, err)
+	}
+	changes, err := store.ListEntriesSince(ctx, 1, 7, 50, false)
+	if err != nil || !changes.ResetRequired {
+		t.Fatalf("expected ResetRequired=true when since_seq (7) < min_valid_seq (8), got %+v err=%v", changes, err)
+	}
+
+	// 4. FTS repair removes orphan rows and rebuilds missing rows (and fast-path returns 0,0)
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO entries_fts(rowid, title, summary, content_text, fulltext_text) VALUES (99999, 'Orphan', '', '', '')`)
+	repaired, orphans, err := store.RepairFTSIndex(ctx, func(raw string) string {
+		return strings.ReplaceAll(strings.ReplaceAll(raw, "<p>", ""), "</p>", "")
+	})
+	if err != nil || repaired != 1 || orphans != 1 {
+		t.Fatalf("expected repaired=1 orphans=1, got repaired=%d orphans=%d err=%v", repaired, orphans, err)
+	}
+	repaired2, orphans2, err := store.RepairFTSIndex(ctx, nil)
+	if err != nil || repaired2 != 0 || orphans2 != 0 {
+		t.Fatalf("expected fast-path RepairFTSIndex=0,0, got repaired=%d orphans=%d err=%v", repaired2, orphans2, err)
+	}
+	var ftsHits int
+	_ = store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'UniqueFTSRepairToken'`).Scan(&ftsHits)
+	if ftsHits != 1 {
+		t.Fatalf("expected FTS5 match after repair for entry %d", entryID)
+	}
+
+	// 5. SweepOrphanAssets removes old temp files while keeping fresh ones
+	subDir := filepath.Join(store.AssetsDir, "feed-1_F4")
+	_ = os.MkdirAll(subDir, 0o755)
+	oldTmp := filepath.Join(subDir, ".tmp-stale")
+	freshTmp := filepath.Join(subDir, ".tmp-fresh")
+	_ = os.WriteFile(oldTmp, []byte("old"), 0o644)
+	_ = os.WriteFile(freshTmp, []byte("fresh"), 0o644)
+	_ = os.Chtimes(oldTmp, oldTime, oldTime)
+	removed, _, sweepErr := store.SweepOrphanAssets(ctx, 15*time.Minute)
+	if sweepErr != nil || removed != 1 {
+		t.Fatalf("expected 1 stale temp asset swept, got %d err=%v", removed, sweepErr)
+	}
+	if _, err := os.Stat(oldTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected old tmp asset removed")
+	}
+	if _, err := os.Stat(freshTmp); err != nil {
+		t.Fatalf("expected fresh tmp asset preserved: %v", err)
+	}
+
+	// 6. QuickCheck & concurrent Close
+	qc, err := store.QuickCheck(ctx)
+	if err != nil || qc != "ok" {
+		t.Fatalf("QuickCheck failed: qc=%q err=%v", qc, err)
+	}
+	var closeWG sync.WaitGroup
+	closeErrs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			closeErrs <- store.Close()
+		}()
+	}
+	closeWG.Wait()
+	close(closeErrs)
+	for cErr := range closeErrs {
+		if cErr != nil {
+			t.Fatalf("concurrent Close failed: %v", cErr)
+		}
 	}
 }

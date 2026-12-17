@@ -15,6 +15,8 @@ import (
 	"golang.org/x/net/proxy"
 )
 
+const maxCachedTransports = 16
+
 var ErrBlockedHost = errors.New("access to private or loopback network address is blocked")
 
 type transportKey struct {
@@ -150,6 +152,15 @@ func getOrCreateTransport(opts ClientOptions) (*http.Transport, error) {
 		}
 	}
 
+	if len(transportCache) >= maxCachedTransports {
+		for k, tr := range transportCache {
+			tr.CloseIdleConnections()
+			delete(transportCache, k)
+			if len(transportCache) < maxCachedTransports {
+				break
+			}
+		}
+	}
 	transportCache[key] = transport
 	return transport, nil
 }

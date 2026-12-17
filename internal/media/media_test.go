@@ -813,3 +813,94 @@ func TestThumbnailSingleFlightConcurrencyLimitAndCacheBudget(t *testing.T) {
 		t.Fatalf("expected active follower to promote after leader cancellation, followerOK=%v calls=%d", followerOK, promotedCalls.Load())
 	}
 }
+
+func TestArchiveEntryMediaConcurrentSerialization(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'h', 'admin')`)
+	fRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'MedFeed', 'https://example.com/med.xml')`)
+	feedID, _ := fRes.LastInsertId()
+
+	var imgBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 10, 10))
+	for y := 0; y < 10; y++ {
+		for x := 0; x < 10; x++ {
+			img.Set(x, y, color.RGBA{R: 10, G: 120, B: 200, A: 255})
+		}
+	}
+	if err := png.Encode(&imgBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := imgBuf.Bytes()
+
+	var reqCount atomic.Int32
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer imgSrv.Close()
+
+	eRes, _ := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, content_html)
+		VALUES (1, ?, 'med-g1', 'Concurrent Media Entry', ?)
+	`, feedID, fmt.Sprintf(`<p>pic</p><img src="%s/pic.png">`, imgSrv.URL))
+	entryID, _ := eRes.LastInsertId()
+
+	svc := NewService(store)
+
+	// Verify canceled context aborts lock wait cleanly
+	unlockHold, err := svc.acquireEntryLock(ctx, entryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cCtx, cCancel := context.WithCancel(ctx)
+	cCancel()
+	if _, err := svc.ArchiveEntryMediaWithFallback(cCtx, entryID, "", "", true); !errors.Is(err, context.Canceled) {
+		unlockHold()
+		t.Fatalf("expected context.Canceled while lock held, got %v", err)
+	}
+	unlockHold()
+
+	// Run 4 concurrent archival calls on the same entry
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, aErr := svc.ArchiveEntryMediaWithFallback(ctx, entryID, "", "", true)
+			errs <- aErr
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for aErr := range errs {
+		if aErr != nil {
+			t.Fatalf("concurrent ArchiveEntryMediaWithFallback failed: %v", aErr)
+		}
+	}
+
+	got, err := store.GetEntry(ctx, entryID)
+	if err != nil || got == nil || !strings.Contains(got.ContentHTML, "/api/media/asset/") {
+		t.Fatalf("expected rewritten /api/media/asset/ in ContentHTML, got %+v err=%v", got, err)
+	}
+	if reqCount.Load() != 1 {
+		t.Fatalf("expected serialized workers to download upstream image only once, got %d requests", reqCount.Load())
+	}
+	svc.entryLockMu.Lock()
+	leftLocks := len(svc.entryLocks)
+	svc.entryLockMu.Unlock()
+	if leftLocks != 0 {
+		t.Fatalf("expected entryLocks map cleaned up after releases, got %d", leftLocks)
+	}
+}

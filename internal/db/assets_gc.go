@@ -274,6 +274,21 @@ func (s *Store) SweepOrphanAssets(ctx context.Context, minAge time.Duration) (in
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
+		base := filepath.Base(path)
+		if strings.HasPrefix(base, ".tmp-") || strings.HasPrefix(base, ".mig-") || strings.HasPrefix(base, ".restore-asset-") {
+			info, iErr := d.Info()
+			if iErr != nil {
+				return nil
+			}
+			if minAge <= 0 || now.Sub(info.ModTime()) >= minAge {
+				if rmErr := os.Remove(path); rmErr == nil {
+					removedCount++
+					reclaimedBytes += info.Size()
+					removeEmptyAssetSubdir(absRoot, filepath.Dir(path))
+				}
+			}
+			return nil
+		}
 		if !validAssetRelRegexp.MatchString(relSlash) {
 			return nil
 		}

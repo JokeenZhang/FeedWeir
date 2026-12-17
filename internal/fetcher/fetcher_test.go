@@ -346,3 +346,48 @@ func TestShouldRetryWithProxyAndStrictSSRFProxyFallback(t *testing.T) {
 		t.Fatalf("expected loopback feed never to reach proxy, got proxyHits=%d", proxyHits.Load())
 	}
 }
+
+func TestFetchFeedAtomicFTSAndMaintenanceRecovery(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'h', 'admin')`)
+
+	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>FTSFeed</title><link>https://example.com</link><item><guid>fts1</guid><title>AtomicFTSTitle</title><link>https://example.com/fts1</link><description><![CDATA[<p>AtomicFTSBodyUniqueWord</p>]]></description></item></channel></rss>`)
+	}))
+	defer feedSrv.Close()
+
+	fRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'FTSFeed', ?)`, feedSrv.URL)
+	feedID, _ := fRes.LastInsertId()
+
+	svc := NewService(store, "", true)
+	n, err := svc.FetchFeed(ctx, feedID)
+	if err != nil || n != 1 {
+		t.Fatalf("FetchFeed: n=%d err=%v", n, err)
+	}
+
+	var ftsCount int
+	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'AtomicFTSBodyUniqueWord'`).Scan(&ftsCount); err != nil || ftsCount != 1 {
+		t.Fatalf("expected atomic FTS5 row after FetchFeed, got count=%d err=%v", ftsCount, err)
+	}
+
+	var callbacks atomic.Int32
+	okCnt, errCnt, inserted := svc.RefreshFeedsConcurrentWithProgress(ctx, []int64{feedID, 999999}, 2, func(_ int64, _ int, _ error) {
+		callbacks.Add(1)
+	})
+	if okCnt != 1 || errCnt != 1 || inserted != 0 || callbacks.Load() != 2 {
+		t.Fatalf("unexpected concurrent progress stats: ok=%d err=%d ins=%d cb=%d", okCnt, errCnt, inserted, callbacks.Load())
+	}
+
+	_ = store.UpdateSettingsForUser(ctx, 1, true, map[string]string{"backup_hour": "0"})
+	var mState maintenanceState
+	svc.runDailyMaintenanceTick(ctx, time.Now(), &mState)
+	if mState.lastPruneDay == "" || mState.lastBackupDay == "" || mState.lastWebDAVDay == "" {
+		t.Fatalf("expected daily maintenance tick to advance all completion markers, got %+v", mState)
+	}
+}

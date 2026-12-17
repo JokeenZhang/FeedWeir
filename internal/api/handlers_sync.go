@@ -22,6 +22,12 @@ func (s *Server) handleSyncBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 
+	// Capture sync_seq before snapshot queries so clients never receive a cursor ahead of the returned state.
+	syncSeq, err := s.store.GetLatestSyncSeq(ctx)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	folders, err := s.listFoldersForUser(ctx, user.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -38,11 +44,6 @@ func (s *Server) handleSyncBootstrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	settings, err := s.store.GetEffectiveSettings(ctx, user.ID, user.Role == auth.RoleAdmin)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	syncSeq, err := s.store.GetLatestSyncSeq(ctx)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

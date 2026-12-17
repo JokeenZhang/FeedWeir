@@ -164,6 +164,11 @@ type thumbFlight struct {
 	leaderCanceled bool
 }
 
+type entryLock struct {
+	ch   chan struct{}
+	refs int
+}
+
 // Service handles anti-hotlink image proxying and offline asset archiving.
 type Service struct {
 	store         *db.Store
@@ -171,6 +176,8 @@ type Service struct {
 	thumbSem      chan struct{}
 	thumbFlightMu sync.Mutex
 	thumbFlights  map[string]*thumbFlight
+	entryLockMu   sync.Mutex
+	entryLocks    map[int64]*entryLock
 }
 
 // NewService constructs a media service backed by Store.
@@ -180,6 +187,47 @@ func NewService(store *db.Store) *Service {
 		thumbCache:   newThumbLRU(thumbCacheMaxBytes, thumbCacheMaxEntries),
 		thumbSem:     make(chan struct{}, thumbDecodeConcurrency),
 		thumbFlights: make(map[string]*thumbFlight),
+		entryLocks:   make(map[int64]*entryLock),
+	}
+}
+
+func (s *Service) acquireEntryLock(ctx context.Context, entryID int64) (func(), error) {
+	if s == nil || entryID <= 0 {
+		return func() {}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.entryLockMu.Lock()
+	if s.entryLocks == nil {
+		s.entryLocks = make(map[int64]*entryLock)
+	}
+	lk, ok := s.entryLocks[entryID]
+	if !ok {
+		lk = &entryLock{ch: make(chan struct{}, 1)}
+		s.entryLocks[entryID] = lk
+	}
+	lk.refs++
+	s.entryLockMu.Unlock()
+
+	releaseRef := func() {
+		s.entryLockMu.Lock()
+		lk.refs--
+		if lk.refs == 0 && s.entryLocks[entryID] == lk {
+			delete(s.entryLocks, entryID)
+		}
+		s.entryLockMu.Unlock()
+	}
+
+	select {
+	case lk.ch <- struct{}{}:
+		return func() {
+			<-lk.ch
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
 	}
 }
 
@@ -601,6 +649,12 @@ func (s *Service) ArchiveEntryMedia(ctx context.Context, entryID int64, proxyURL
 // ArchiveEntryMediaWithFallback downloads images (img src, srcset, picture source, video poster, thumbnail)
 // using primaryProxy and retrying with fallbackProxy if needed, rewriting URLs to /api/media/asset/...
 func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int64, primaryProxy, fallbackProxy string, allowPrivate bool) (int, error) {
+	unlock, lockErr := s.acquireEntryLock(ctx, entryID)
+	if lockErr != nil {
+		return 0, lockErr
+	}
+	defer unlock()
+
 	entry, err := s.store.GetEntry(ctx, entryID)
 	if err != nil || entry == nil {
 		return 0, fmt.Errorf("entry not found")
@@ -831,37 +885,41 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 
 	changed := false
 	if newContent != entry.ContentHTML {
-		if _, err := tx.ExecContext(ctx, `
+		if res, err := tx.ExecContext(ctx, `
 			UPDATE entries SET content_html = ?, is_media_archived = 1
 			WHERE id = ? AND content_html = ?
 		`, newContent, entryID, entry.ContentHTML); err != nil {
 			return downloaded, err
+		} else if n, _ := res.RowsAffected(); n > 0 {
+			changed = true
 		}
-		changed = true
 	}
 	if newFulltext != entry.FulltextHTML {
-		if _, err := tx.ExecContext(ctx, `
+		if res, err := tx.ExecContext(ctx, `
 			UPDATE entries SET fulltext_html = ?, is_media_archived = 1
 			WHERE id = ? AND fulltext_html = ?
 		`, newFulltext, entryID, entry.FulltextHTML); err != nil {
 			return downloaded, err
+		} else if n, _ := res.RowsAffected(); n > 0 {
+			changed = true
 		}
-		changed = true
 	}
 	if newThumb != entry.ThumbnailURL {
-		if _, err := tx.ExecContext(ctx, `
+		if res, err := tx.ExecContext(ctx, `
 			UPDATE entries SET thumbnail_url = ?, is_media_archived = 1
 			WHERE id = ? AND thumbnail_url = ?
 		`, newThumb, entryID, entry.ThumbnailURL); err != nil {
 			return downloaded, err
+		} else if n, _ := res.RowsAffected(); n > 0 {
+			changed = true
 		}
-		changed = true
 	}
 	if downloaded > 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE entries SET is_media_archived = 1 WHERE id = ?`, entryID); err != nil {
+		if res, err := tx.ExecContext(ctx, `UPDATE entries SET is_media_archived = 1 WHERE id = ? AND is_media_archived = 0`, entryID); err != nil {
 			return downloaded, err
+		} else if n, _ := res.RowsAffected(); n > 0 {
+			changed = true
 		}
-		changed = true
 	}
 	if changed {
 		if _, err := db.TouchEntriesSyncSeqTx(ctx, tx, []int64{entryID}); err != nil {

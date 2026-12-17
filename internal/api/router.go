@@ -589,7 +589,25 @@ func (s *Server) allowAuthAttempt(r *http.Request) bool {
 	return true
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if s.store == nil || s.store.DB == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status": "degraded",
+			"app":    "feedweir",
+			"error":  "database unavailable",
+		})
+		return
+	}
+	if err := s.store.DB.PingContext(pingCtx); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status": "degraded",
+			"app":    "feedweir",
+			"error":  "database unavailable",
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "app": "feedweir"})
 }
 

@@ -3,6 +3,7 @@ package httputil
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -239,5 +240,31 @@ func TestNormalizeProxyURL(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("NormalizeProxyURL(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestTransportCacheBounded(t *testing.T) {
+	transportMu.Lock()
+	for k, tr := range transportCache {
+		tr.CloseIdleConnections()
+		delete(transportCache, k)
+	}
+	transportMu.Unlock()
+
+	for i := 0; i < maxCachedTransports+10; i++ {
+		_, err := getOrCreateTransport(ClientOptions{
+			ProxyURL:       fmt.Sprintf("http://127.0.0.1:%d", 18000+i),
+			AllowPrivateIP: false,
+		})
+		if err != nil {
+			t.Fatalf("getOrCreateTransport(%d): %v", i, err)
+		}
+	}
+
+	transportMu.Lock()
+	size := len(transportCache)
+	transportMu.Unlock()
+	if size > maxCachedTransports {
+		t.Fatalf("expected transportCache len <= %d, got %d", maxCachedTransports, size)
 	}
 }

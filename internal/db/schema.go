@@ -389,6 +389,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.ensureUnsubscribedHistoryTable(ctx); err != nil {
 			return err
 		}
+		if err := s.ensurePerformanceIndexes(ctx); err != nil {
+			return err
+		}
 		return s.ensureDefaultSettings(ctx)
 	}
 
@@ -416,6 +419,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		if err := s.ensureUnsubscribedHistoryTable(ctx); err != nil {
+			return err
+		}
+		if err := s.ensurePerformanceIndexes(ctx); err != nil {
 			return err
 		}
 		return s.ensureDefaultSettings(ctx)
@@ -651,8 +657,193 @@ func (s *Store) migrateV1ToV2(ctx context.Context) error {
 	if err := s.ensureUnsubscribedHistoryTable(ctx); err != nil {
 		return err
 	}
+	if err := s.ensurePerformanceIndexes(ctx); err != nil {
+		return err
+	}
 
 	return s.ensureDefaultSettings(ctx)
+}
+
+func (s *Store) ensurePerformanceIndexes(ctx context.Context) error {
+	stmts := []string{
+		`CREATE INDEX IF NOT EXISTS idx_feeds_user_unsub ON feeds(user_id, unsubscribed_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_user_unread_feed ON entries(user_id, feed_id) WHERE is_read = 0`,
+		`CREATE INDEX IF NOT EXISTS idx_entry_tags_tag_entry ON entry_tags(tag_id, entry_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CleanupExpiredSessions purges expired authentication sessions across all users.
+func (s *Store) CleanupExpiredSessions(ctx context.Context) (int64, error) {
+	res, err := s.DB.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= CURRENT_TIMESTAMP`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// CompactSyncTombstones removes deletion tombstones older than maxAge and advances sync_meta.min_valid_seq safely.
+func (s *Store) CompactSyncTombstones(ctx context.Context, maxAge time.Duration) (deletedEntries int64, deletedAnnotations int64, newMinSeq int64, err error) {
+	if maxAge <= 0 {
+		return 0, 0, 0, nil
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cutoff := time.Now().UTC().Add(-maxAge).Format("2006-01-02 15:04:05")
+	var maxEntrySeq, maxAnnSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sync_seq), 0) FROM deleted_entries WHERE deleted_at < ?`, cutoff).Scan(&maxEntrySeq); err != nil {
+		return 0, 0, 0, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sync_seq), 0) FROM deleted_annotations WHERE deleted_at < ?`, cutoff).Scan(&maxAnnSeq); err != nil {
+		return 0, 0, 0, err
+	}
+
+	if res, dErr := tx.ExecContext(ctx, `DELETE FROM deleted_entries WHERE deleted_at < ?`, cutoff); dErr != nil {
+		return 0, 0, 0, dErr
+	} else {
+		deletedEntries, _ = res.RowsAffected()
+	}
+	if res, dErr := tx.ExecContext(ctx, `DELETE FROM deleted_annotations WHERE deleted_at < ?`, cutoff); dErr != nil {
+		return 0, 0, 0, dErr
+	} else {
+		deletedAnnotations, _ = res.RowsAffected()
+	}
+
+	maxPurgedSeq := maxEntrySeq
+	if maxAnnSeq > maxPurgedSeq {
+		maxPurgedSeq = maxAnnSeq
+	}
+	if maxPurgedSeq > 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO sync_meta(key, value) VALUES ('min_valid_seq', 0)`); err != nil {
+			return 0, 0, 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE sync_meta SET value = MAX(value, ?) WHERE key = 'min_valid_seq'`, maxPurgedSeq); err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	_ = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM sync_meta WHERE key = 'min_valid_seq'), 0)`).Scan(&newMinSeq)
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, 0, err
+	}
+	return deletedEntries, deletedAnnotations, newMinSeq, nil
+}
+
+// RepairFTSIndex reconciles orphan or missing entries_fts rows in bounded batches.
+func (s *Store) RepairFTSIndex(ctx context.Context, extractPlainText func(string) string) (repaired int, removedOrphans int, err error) {
+	readTx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, 0, err
+	}
+	var entryCount, ftsCount, hasMissing int
+	if err := readTx.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries`).Scan(&entryCount); err != nil {
+		_ = readTx.Rollback()
+		return 0, 0, err
+	}
+	if err := readTx.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries_fts`).Scan(&ftsCount); err != nil {
+		_ = readTx.Rollback()
+		return 0, 0, err
+	}
+	if err := readTx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM entries e LEFT JOIN entries_fts f ON f.rowid = e.id WHERE f.rowid IS NULL)`).Scan(&hasMissing); err != nil {
+		_ = readTx.Rollback()
+		return 0, 0, err
+	}
+	if entryCount == ftsCount && hasMissing == 0 {
+		_ = readTx.Rollback()
+		return 0, 0, nil
+	}
+
+	var missingIDs []int64
+	if hasMissing != 0 {
+		rows, qErr := readTx.QueryContext(ctx, `
+			SELECT e.id FROM entries e
+			LEFT JOIN entries_fts f ON f.rowid = e.id
+			WHERE f.rowid IS NULL
+			ORDER BY e.id ASC
+		`)
+		if qErr != nil {
+			_ = readTx.Rollback()
+			return 0, 0, qErr
+		}
+		for rows.Next() {
+			var id int64
+			if scanErr := rows.Scan(&id); scanErr != nil {
+				rows.Close()
+				_ = readTx.Rollback()
+				return 0, 0, scanErr
+			}
+			missingIDs = append(missingIDs, id)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			rows.Close()
+			_ = readTx.Rollback()
+			return 0, 0, rowsErr
+		}
+		rows.Close()
+	}
+	_ = readTx.Rollback()
+
+	if res, dErr := s.DB.ExecContext(ctx, `DELETE FROM entries_fts WHERE NOT EXISTS (SELECT 1 FROM entries e WHERE e.id = entries_fts.rowid)`); dErr != nil {
+		return 0, 0, dErr
+	} else {
+		n, _ := res.RowsAffected()
+		removedOrphans = int(n)
+	}
+
+	const batchSize = 100
+	for start := 0; start < len(missingIDs); start += batchSize {
+		if ctx.Err() != nil {
+			return repaired, removedOrphans, ctx.Err()
+		}
+		end := start + batchSize
+		if end > len(missingIDs) {
+			end = len(missingIDs)
+		}
+		tx, txErr := s.DB.BeginTx(ctx, nil)
+		if txErr != nil {
+			return repaired, removedOrphans, txErr
+		}
+		for _, id := range missingIDs[start:end] {
+			var title, summary, contentHTML, fulltextHTML string
+			if qErr := tx.QueryRowContext(ctx,
+				`SELECT title, summary, content_html, fulltext_html FROM entries WHERE id = ?`,
+				id,
+			).Scan(&title, &summary, &contentHTML, &fulltextHTML); qErr != nil {
+				if errors.Is(qErr, sql.ErrNoRows) {
+					continue
+				}
+				_ = tx.Rollback()
+				return repaired, removedOrphans, qErr
+			}
+			contentText := contentHTML
+			fulltextText := fulltextHTML
+			if extractPlainText != nil {
+				contentText = extractPlainText(contentHTML)
+				fulltextText = extractPlainText(fulltextHTML)
+			}
+			if fErr := SyncEntryFTSTx(ctx, tx, id, title, summary, contentText, fulltextText); fErr != nil {
+				_ = tx.Rollback()
+				return repaired, removedOrphans, fErr
+			}
+			repaired++
+		}
+		if cErr := tx.Commit(); cErr != nil {
+			return repaired, removedOrphans, cErr
+		}
+	}
+	return repaired, removedOrphans, nil
 }
 
 func (s *Store) ensureSessionColumns(ctx context.Context) error {

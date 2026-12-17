@@ -243,7 +243,17 @@ func (s *Service) enqueueMediaArchive(entryID int64, feedProxy, globalProxy stri
 }
 
 func (s *Service) runMediaWorker() {
-	defer s.mediaWG.Done()
+	defer func() {
+		if rec := recover(); rec != nil {
+			applog.L("media").Error("media worker panic recovered", "panic", fmt.Sprint(rec))
+			s.mediaMu.Lock()
+			if s.mediaWorkers > 0 {
+				s.mediaWorkers--
+			}
+			s.mediaMu.Unlock()
+		}
+		s.mediaWG.Done()
+	}()
 	for {
 		parentCtx := s.backgroundContext()
 		s.mediaMu.Lock()
@@ -270,15 +280,21 @@ func (s *Service) runMediaWorker() {
 		}
 		s.mediaMu.Unlock()
 
-		jobCtx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
-		if _, err := s.media.ArchiveEntryMediaWithFallback(jobCtx, job.entryID, job.feedProxy, job.globalProxy, s.allowPrivate); err != nil && parentCtx.Err() == nil {
-			applog.L("media").Warn("background media archive failed", "entry_id", job.entryID, "error", applog.RedactError(err))
-		}
-		cancel()
-
-		s.mediaMu.Lock()
-		delete(s.mediaPending, job.entryID)
-		s.mediaMu.Unlock()
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					applog.L("media").Error("media archive job panic recovered", "entry_id", job.entryID, "panic", fmt.Sprint(rec))
+				}
+				s.mediaMu.Lock()
+				delete(s.mediaPending, job.entryID)
+				s.mediaMu.Unlock()
+			}()
+			jobCtx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
+			defer cancel()
+			if _, err := s.media.ArchiveEntryMediaWithFallback(jobCtx, job.entryID, job.feedProxy, job.globalProxy, s.allowPrivate); err != nil && parentCtx.Err() == nil {
+				applog.L("media").Warn("background media archive failed", "entry_id", job.entryID, "error", applog.RedactError(err))
+			}
+		}()
 	}
 }
 
@@ -693,6 +709,10 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 				_ = tx.Rollback()
 				continue
 			}
+			if ftsErr := db.SyncEntryFTSTx(ctx, tx, entryID, title, summary, plain, ""); ftsErr != nil {
+				_ = tx.Rollback()
+				continue
+			}
 		}
 		if cErr := tx.Commit(); cErr != nil {
 			_ = tx.Rollback()
@@ -701,7 +721,6 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 		if affected > 0 {
 			insertedCount++
 			insertedIDs = append(insertedIDs, entryID)
-			_ = s.store.SyncEntryFTS(ctx, entryID, title, summary, plain, "")
 			if feed.AutoFulltext && entryURL != "" {
 				newFulltextQueue = append(newFulltextQueue, struct {
 					id  int64
@@ -804,12 +823,21 @@ func (s *Service) fetchAndSaveEntryFulltext(
 		_ = ftTx.Rollback()
 		return false
 	}
-	if ftTx.Commit() != nil {
+	var eTitle, eSummary, eContentHTML string
+	if qErr := ftTx.QueryRowContext(ctx,
+		`SELECT title, summary, content_html FROM entries WHERE id = ? AND user_id = ?`,
+		entryID, feed.UserID,
+	).Scan(&eTitle, &eSummary, &eContentHTML); qErr != nil {
 		_ = ftTx.Rollback()
 		return false
 	}
-	if e, err := s.store.GetEntry(ctx, entryID); err == nil && e != nil {
-		_ = s.store.SyncEntryFTS(ctx, e.ID, e.Title, e.Summary, readability.ExtractPlainText(e.ContentHTML), ft.PlainText)
+	if ftsErr := db.SyncEntryFTSTx(ctx, ftTx, entryID, eTitle, eSummary, readability.ExtractPlainText(eContentHTML), ft.PlainText); ftsErr != nil {
+		_ = ftTx.Rollback()
+		return false
+	}
+	if ftTx.Commit() != nil {
+		_ = ftTx.Rollback()
+		return false
 	}
 	return true
 }
@@ -875,7 +903,15 @@ func (s *Service) BackfillFeedEntriesFulltext(ctx context.Context, userID, feedI
 				if hasFT != 0 || strings.TrimSpace(entryURL) == "" {
 					continue
 				}
-				ok := s.fetchAndSaveEntryFulltext(ctx, feed, allowedCookieHosts, usedProxyURL, globalProxy, rendererURL, rendererToken, entryID, entryURL)
+				ok := func() (success bool) {
+					defer func() {
+						if rec := recover(); rec != nil {
+							applog.L("fetcher").Error("backfill fulltext worker panic recovered", "feed_id", feedID, "entry_id", entryID, "panic", fmt.Sprint(rec))
+							success = false
+						}
+					}()
+					return s.fetchAndSaveEntryFulltext(ctx, feed, allowedCookieHosts, usedProxyURL, globalProxy, rendererURL, rendererToken, entryID, entryURL)
+				}()
 				mu.Lock()
 				if ok {
 					succeeded++
