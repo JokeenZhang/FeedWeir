@@ -119,6 +119,7 @@ export class AppController {
   @Trace scrollToFeedSeq: number = 0;
 
   @Trace refreshRunning: boolean = false;
+  @Trace refreshTarget: 'sidebar' | 'list' = 'sidebar';
   @Trace refreshCompleted: number = 0;
   @Trace refreshTotal: number = 0;
   @Trace refreshLabel: string = '';
@@ -642,6 +643,7 @@ export class AppController {
   async refreshAllFeedsAndSync(): Promise<void> {
     try {
       await this.api.refreshAllFeeds();
+      this.refreshTarget = 'sidebar';
       this.refreshRunning = true;
       this.refreshCompleted = 0;
       this.refreshTotal = this.feeds.length;
@@ -1350,13 +1352,73 @@ export class AppController {
     }
   }
 
-  async refreshSingleFeed(feed: Feed): Promise<void> {
+  async toggleEntryTag(entry: Entry, tag: Tag): Promise<void> {
+    if (!this.connectedUrl || !this.api.getToken()) {
+      this.showToast('当前处于离线模式，无法修改标签');
+      return;
+    }
+    const attached = Boolean(entry.tags && entry.tags.some((t) => t.id === tag.id));
+    try {
+      const updated = attached
+        ? await this.api.detachEntryTag(entry.id, tag.id)
+        : await this.api.attachEntryTag(entry.id, tag.id);
+      await this.db.setEntryTagLocal(entry.id, tag.id, !attached);
+      const localUpdated = await this.db.getEntryById(entry.id);
+      const merged = localUpdated ?? {
+        id: entry.id,
+        feed_id: entry.feed_id,
+        feed_title: entry.feed_title,
+        feed_icon_url: entry.feed_icon_url,
+        title: entry.title,
+        url: entry.url,
+        author: entry.author,
+        summary: entry.summary,
+        content_html: updated.content_html || entry.content_html,
+        fulltext_html: updated.fulltext_html || entry.fulltext_html,
+        has_fulltext: updated.has_fulltext || entry.has_fulltext,
+        thumbnail_url: entry.thumbnail_url,
+        enclosure_url: entry.enclosure_url,
+        enclosure_type: entry.enclosure_type,
+        is_read: entry.is_read,
+        is_read_later: entry.is_read_later,
+        is_media_archived: entry.is_media_archived,
+        is_media_pinned: entry.is_media_pinned,
+        published_at: entry.published_at,
+        created_at: entry.created_at,
+        updated_at: updated.updated_at || entry.updated_at,
+        sync_seq: Math.max(entry.sync_seq, updated.sync_seq),
+        tags: updated.tags ?? []
+      };
+      if (this.selectedEntry && this.selectedEntry.id === entry.id) {
+        this.selectedEntry = merged;
+      }
+      this.updateEntryAcrossSources(merged);
+      this.showToast(attached ? `已移除标签「${tag.name}」` : `已添加标签「${tag.name}」`);
+    } catch (err) {
+      this.showToast((err as Error).message || '更新文章标签失败');
+    }
+  }
+
+  async refreshSingleFeed(feed: Feed, target: 'sidebar' | 'list' = 'sidebar'): Promise<void> {
+    const startedOwnProgress = !this.refreshRunning;
+    if (startedOwnProgress) {
+      this.refreshTarget = target;
+      this.refreshRunning = true;
+      this.refreshCompleted = 0;
+      this.refreshTotal = 0;
+      this.refreshLabel = `正在刷新「${feed.title || feed.feed_url}」...`;
+    }
     try {
       await this.api.refreshFeed(feed.id);
       this.showToast(`已刷新「${feed.title}」`);
       await this.syncNow(false);
     } catch (err) {
       this.showToast((err as Error).message || '刷新订阅失败');
+    } finally {
+      if (startedOwnProgress && this.refreshTotal === 0) {
+        this.refreshRunning = false;
+        this.refreshLabel = '';
+      }
     }
   }
 

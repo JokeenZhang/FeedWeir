@@ -10,7 +10,7 @@ import { HeaderGradientBlurOverlay } from '../components/HeaderGradientBlurOverl
 import { PageHeader } from '../components/PageHeader';
 import { RefreshProgressBar } from '../components/RefreshProgressBar';
 import { formatRelativeTime } from '../components/RelativeTime';
-import { Entry, ReadingListSource, ScopeFilter } from '../model/Types';
+import { Entry, ReadingListSource, ScopeFilter, Tag } from '../model/Types';
 import { AppController } from '../state/AppController';
 
 @ComponentV2
@@ -287,6 +287,55 @@ export struct EntryListView {
     .height('100%')
   }
 
+  private entryHasTag(entry: Entry, tagId: number): boolean {
+    if (!entry.tags || entry.tags.length === 0) {
+      return false;
+    }
+    return entry.tags.some((t) => t.id === tagId);
+  }
+
+  private entryTagsKey(entry: Entry): string {
+    if (!entry.tags || entry.tags.length === 0) {
+      return '';
+    }
+    return entry.tags.map((t) => String(t.id)).join(',');
+  }
+
+  @Builder
+  private entryContextMenuBuilder(entry: Entry) {
+    Menu() {
+      if (entry.url) {
+        MenuItem({ content: '在新页面打开源网页' })
+          .onClick(() => {
+            this.controller.openExternalUrl(entry.url);
+          })
+      }
+
+      MenuItem({ content: entry.is_read ? '标记为未读' : '标记为已读' })
+        .onClick(() => {
+          void this.controller.toggleEntryReadWithUndo(entry).then((act) => {
+            this.showUndoSnackBar(act.message, act.entryId, act.op, act.prevRead, act.prevReadLater);
+          });
+        })
+
+      MenuItem({ content: entry.is_read_later ? '取消稍后阅读 ✓' : '稍后阅读' })
+        .onClick(() => {
+          void this.controller.toggleEntryReadLaterWithUndo(entry).then((act) => {
+            this.showUndoSnackBar(act.message, act.entryId, act.op, act.prevRead, act.prevReadLater);
+          });
+        })
+
+      ForEach(this.controller.tags, (tag: Tag) => {
+        MenuItem({
+          content: `标签：# ${tag.name}${this.entryHasTag(entry, tag.id) ? ' ✓' : ''}`
+        })
+          .onClick(() => {
+            void this.controller.toggleEntryTag(entry, tag);
+          })
+      }, (tag: Tag) => `entry_ctx_tag_${entry.id}_${tag.id}_${this.entryHasTag(entry, tag.id) ? 1 : 0}`)
+    }
+  }
+
   @Builder
   private headerTrailingBuilder() {
     Row({ space: 8 }) {
@@ -326,6 +375,27 @@ export struct EntryListView {
           label: '设置',
           onTap: () => {
             this.onOpenSettings();
+          }
+        })
+      }
+
+      if (this.mode === 'main') {
+        CircleIconButton({
+          symbol: $r('sys.symbol.arrow_clockwise'),
+          iconSize: IconButtonMetrics.GLYPH_SIZE,
+          bgColor: $r('app.color.surface_subtle'),
+          iconColor: $r('app.color.text_secondary'),
+          enabledBtn: !this.controller.syncing && !this.controller.refreshRunning,
+          label: '刷新',
+          onTap: () => {
+            if (this.controller.scope.scope === 'feed' && this.controller.scope.targetId > 0) {
+              const targetFeed = this.controller.feeds.find((f) => f.id === this.controller.scope.targetId);
+              if (targetFeed) {
+                void this.controller.refreshSingleFeed(targetFeed, 'list');
+                return;
+              }
+            }
+            void this.controller.refreshAllFeedsAndSync();
           }
         })
       }
@@ -428,6 +498,10 @@ export struct EntryListView {
         : $r('app.color.surface_background')
     )
     .border({ width: 0.5, color: $r('app.color.card_border') })
+    .bindContextMenu(
+      this.entryContextMenuBuilder(entry),
+      this.controller.breakpoint === 'sm' ? ResponseType.LongPress : ResponseType.RightClick
+    )
   }
 
   build() {
@@ -530,7 +604,7 @@ export struct EntryListView {
               .onClick(() => {
                 this.onOpenEntry(entry, this.mode);
               })
-            }, (entry: Entry) => `${entry.id}_${entry.is_read}_${entry.is_read_later}_${entry.thumbnail_url ?? ''}`)
+            }, (entry: Entry) => `${entry.id}_${entry.is_read}_${entry.is_read_later}_${entry.thumbnail_url ?? ''}_${this.entryTagsKey(entry)}`)
           }
 
           // Bottom clearance spacer for floating HdsTabs / miniBar
@@ -568,10 +642,12 @@ export struct EntryListView {
         suppressed: this.refreshing || this.pullDownOffset > 2
       })
 
-      RefreshProgressBar({
-        controller: this.controller,
-        topOffsetVp: this.headerHeight()
-      })
+      if (this.controller.breakpoint === 'sm' || this.controller.refreshTarget === 'list') {
+        RefreshProgressBar({
+          controller: this.controller,
+          topOffsetVp: this.headerHeight()
+        })
+      }
 
       if (this.refreshing || this.pullDownOffset > 6) {
         Column() {

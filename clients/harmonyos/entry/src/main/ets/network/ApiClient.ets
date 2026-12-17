@@ -57,6 +57,10 @@ interface CommentContentPayload {
   content: string;
 }
 
+interface TagIdPayload {
+  tag_id: number;
+}
+
 export class HttpStatusError extends Error {
   status: number;
 
@@ -251,6 +255,22 @@ export class ApiClient {
     return this.request<ArchiveEntryMediaResponse>(
       http.RequestMethod.DELETE,
       `/api/entries/${entryId}/archive-media`
+    );
+  }
+
+  async attachEntryTag(entryId: number, tagId: number): Promise<Entry> {
+    const body: TagIdPayload = { tag_id: tagId };
+    return this.request<Entry>(
+      http.RequestMethod.POST,
+      `/api/entries/${entryId}/tags`,
+      JSON.stringify(body)
+    );
+  }
+
+  async detachEntryTag(entryId: number, tagId: number): Promise<Entry> {
+    return this.request<Entry>(
+      http.RequestMethod.DELETE,
+      `/api/entries/${entryId}/tags/${tagId}`
     );
   }
 

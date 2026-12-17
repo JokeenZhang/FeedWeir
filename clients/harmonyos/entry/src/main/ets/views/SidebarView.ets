@@ -433,10 +433,12 @@ export struct SidebarView {
           bottom: 8
         })
 
-        RefreshProgressBar({
-          controller: this.controller,
-          topOffsetVp: 0
-        })
+        if (this.controller.refreshTarget === 'sidebar') {
+          RefreshProgressBar({
+            controller: this.controller,
+            topOffsetVp: 0
+          })
+        }
 
         List({ space: 2, scroller: this.sidebarScroller }) {
           ListItem() {

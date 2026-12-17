@@ -1,8 +1,13 @@
 import {
+  Bookmark,
+  Check,
   CheckCheck,
+  CheckCircle2,
   CheckSquare,
   ChevronLeft,
+  ChevronRight,
   Circle,
+  ExternalLink,
   Headphones,
   Home,
   Loader2,
@@ -41,6 +46,8 @@ interface Props {
   onMobileBack: () => void
   onSelectEntry: (entry: Entry) => void
   onToggleRead: (entry: Entry) => void
+  onToggleReadLater?: (entry: Entry) => void
+  onToggleEntryTag?: (entry: Entry, tagId: number, attached: boolean) => void | Promise<void>
   onJumpToFeed?: (feedId: number, feedTitle: string) => void
   onMarkAboveRead: () => void
   onMarkAllRead: () => void
@@ -79,6 +86,66 @@ function findIndexForOffset(offsets: number[], target: number): number {
   return lo
 }
 
+function clampMenuPos(rawX: number, rawY: number, menuW: number, menuH: number): { x: number; y: number } {
+  const maxX = typeof window !== 'undefined' ? Math.max(8, window.innerWidth - menuW - 8) : rawX
+  const maxY = typeof window !== 'undefined' ? Math.max(8, window.innerHeight - menuH - 8) : rawY
+  return {
+    x: Math.max(8, Math.min(rawX, maxX)),
+    y: Math.max(8, Math.min(rawY, maxY)),
+  }
+}
+
+function useLongPressContextMenu() {
+  const timerRef = useRef<number | null>(null)
+  const startRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
+  const firedRef = useRef(false)
+
+  const clear = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => clear, [clear])
+
+  return useCallback(
+    (onTrigger: (x: number, y: number) => void) => ({
+      onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+        if (e.pointerType === 'mouse') return
+        const target = e.target as HTMLElement | null
+        if (target?.closest('button, a, input')) return
+        clear()
+        firedRef.current = false
+        const cx = e.clientX
+        const cy = e.clientY
+        startRef.current = { x: cx, y: cy }
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null
+          firedRef.current = true
+          onTrigger(cx, cy)
+        }, 450)
+      },
+      onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
+        if (timerRef.current === null) return
+        if (Math.hypot(e.clientX - startRef.current.x, e.clientY - startRef.current.y) > 8) {
+          clear()
+        }
+      },
+      onPointerUp: clear,
+      onPointerCancel: clear,
+      onClickCapture: (e: React.MouseEvent<HTMLElement>) => {
+        if (firedRef.current) {
+          firedRef.current = false
+          e.preventDefault()
+          e.stopPropagation()
+        }
+      },
+    }),
+    [clear],
+  )
+}
+
 export const EntryList = memo(function EntryList({
   scope,
   entries,
@@ -96,6 +163,8 @@ export const EntryList = memo(function EntryList({
   onMobileBack,
   onSelectEntry,
   onToggleRead,
+  onToggleReadLater,
+  onToggleEntryTag,
   onJumpToFeed,
   onMarkAboveRead,
   onMarkAllRead,
@@ -122,13 +191,19 @@ export const EntryList = memo(function EntryList({
   const [batchMode, setBatchMode] = useState(false)
   const [batchSelected, setBatchSelected] = useState<number[]>([])
   const [batchTagId, setBatchTagId] = useState<string>('')
+  const [contextMenu, setContextMenu] = useState<{ entryId: number; x: number; y: number } | null>(null)
+  const [tagSubmenuOpen, setTagSubmenuOpen] = useState(false)
   const listContainerRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
-    if (!menuOpen && (!batchMode || viewOpen)) return
+    if (!menuOpen && !contextMenu && (!batchMode || viewOpen)) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing) {
-        if (menuOpen) {
+        if (contextMenu) {
+          e.stopPropagation()
+          setContextMenu(null)
+          setTagSubmenuOpen(false)
+        } else if (menuOpen) {
           e.stopPropagation()
           setMenuOpen(false)
         } else if (batchMode && !viewOpen) {
@@ -299,6 +374,8 @@ export const EntryList = memo(function EntryList({
   }, [])
 
   const handleListScroll = useCallback(() => {
+    setContextMenu((cur) => (cur ? null : cur))
+    setTagSubmenuOpen(false)
     if (scrollRafRef.current !== null) return
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = null
@@ -394,6 +471,29 @@ export const EntryList = memo(function EntryList({
     setBatchSelected([])
     setBatchMode(false)
   }
+
+  const handleOpenEntryContextMenu = useCallback((entry: Entry, x: number, y: number) => {
+    const pos = clampMenuPos(x, y, 224, 210)
+    setMenuOpen(false)
+    setViewOpen(false)
+    setTagSubmenuOpen(false)
+    setContextMenu({ entryId: entry.id, x: pos.x, y: pos.y })
+  }, [])
+
+  const contextMenuEntry = useMemo(
+    () => (contextMenu ? entries.find((e) => e.id === contextMenu.entryId) ?? null : null),
+    [contextMenu, entries],
+  )
+  const contextEntryUrl = contextMenuEntry ? safeExternalURL(contextMenuEntry.url) : ''
+  const tagSubmenuPos = useMemo(() => {
+    if (!contextMenu) return { x: 0, y: 0 }
+    const winW = typeof window !== 'undefined' ? window.innerWidth : 1200
+    const subW = 196
+    const subH = Math.min(260, Math.max(88, allTags.length * 36 + 16))
+    const openLeft = contextMenu.x + 224 + 6 + subW > winW - 8
+    const rawX = openLeft ? contextMenu.x - subW - 6 : contextMenu.x + 224 + 6
+    return clampMenuPos(rawX, contextMenu.y + 112, subW, subH)
+  }, [contextMenu, allTags.length])
 
   const remainingToLoad = viewConfig.only_unread
     ? Math.max(0, total - entries.filter((e) => !e.is_read).length)
@@ -808,6 +908,7 @@ export const EntryList = memo(function EntryList({
                   onRowClick={handleRowClick}
                   onToggleBatch={toggleBatchId}
                   onToggleRead={onToggleRead}
+                  onOpenMenu={handleOpenEntryContextMenu}
                   onJumpToFeed={onJumpToFeed}
                 />
               ))}
@@ -828,6 +929,139 @@ export const EntryList = memo(function EntryList({
           </div>
         )}
       </div>
+
+      {contextMenu && contextMenuEntry && (
+        <>
+          <div
+            className="fixed inset-0 z-40"
+            onClick={() => {
+              setContextMenu(null)
+              setTagSubmenuOpen(false)
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault()
+              setContextMenu(null)
+              setTagSubmenuOpen(false)
+            }}
+          />
+          <div
+            style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+            className="fixed z-50 w-56 rounded-xl border border-stone-200 bg-white py-1.5 text-sm shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
+          >
+            <button
+              type="button"
+              disabled={!contextEntryUrl}
+              onMouseEnter={() => setTagSubmenuOpen(false)}
+              onClick={() => {
+                if (contextEntryUrl) openExternalURL(contextEntryUrl)
+                setContextMenu(null)
+              }}
+              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-stone-100 disabled:pointer-events-none disabled:opacity-40 dark:hover:bg-zinc-800"
+            >
+              <span className="pl-5">在新页面打开源网页</span>
+              <ExternalLink className="h-4 w-4 shrink-0 text-stone-500 dark:text-zinc-400" />
+            </button>
+
+            <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
+
+            <button
+              type="button"
+              onMouseEnter={() => setTagSubmenuOpen(false)}
+              onClick={() => {
+                onToggleRead(contextMenuEntry)
+                setContextMenu(null)
+              }}
+              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+            >
+              <span className="pl-5">{contextMenuEntry.is_read ? '标记为未读' : '标记为已读'}</span>
+              {contextMenuEntry.is_read ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
+              ) : (
+                <Circle className="h-4 w-4 shrink-0 text-stone-500 dark:text-zinc-400" />
+              )}
+            </button>
+
+            {onToggleReadLater && (
+              <button
+                type="button"
+                onMouseEnter={() => setTagSubmenuOpen(false)}
+                onClick={() => {
+                  onToggleReadLater(contextMenuEntry)
+                  setContextMenu(null)
+                }}
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+              >
+                <span className="flex items-center gap-2">
+                  <span
+                    className={`inline-flex h-3.5 w-3.5 items-center justify-center rounded border ${
+                      contextMenuEntry.is_read_later
+                        ? 'border-teal-600 bg-teal-600 text-white'
+                        : 'border-stone-400 dark:border-zinc-500'
+                    }`}
+                  >
+                    {contextMenuEntry.is_read_later && <Check className="h-2.5 w-2.5" />}
+                  </span>
+                  <span>稍后阅读</span>
+                </span>
+                <Bookmark className="h-4 w-4 shrink-0 text-stone-500 dark:text-zinc-400" />
+              </button>
+            )}
+
+            {onToggleEntryTag && (
+              <button
+                type="button"
+                onMouseEnter={() => setTagSubmenuOpen(true)}
+                onClick={() => setTagSubmenuOpen((v) => !v)}
+                className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+                  tagSubmenuOpen ? 'bg-stone-100 dark:bg-zinc-800' : ''
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <ChevronRight className="h-3.5 w-3.5 text-stone-500 dark:text-zinc-400" />
+                  <span>标签</span>
+                </span>
+                <TagIcon className="h-4 w-4 shrink-0 text-stone-500 dark:text-zinc-400" />
+              </button>
+            )}
+          </div>
+
+          {onToggleEntryTag && tagSubmenuOpen && (
+            <div
+              style={{ left: `${tagSubmenuPos.x}px`, top: `${tagSubmenuPos.y}px` }}
+              className="fixed z-50 max-h-64 w-48 overflow-y-auto rounded-xl border border-stone-200 bg-white py-1.5 text-xs shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
+            >
+              {allTags.length === 0 ? (
+                <div className="px-3 py-2 text-stone-400">暂无标签，请在侧边栏新建</div>
+              ) : (
+                allTags.map((tag) => {
+                  const attached = Boolean(contextMenuEntry.tags?.some((t) => t.id === tag.id))
+                  return (
+                    <button
+                      key={tag.id}
+                      type="button"
+                      onClick={() => {
+                        void onToggleEntryTag(contextMenuEntry, tag.id, attached)
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                    >
+                      <span
+                        className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
+                          attached
+                            ? 'border-teal-600 bg-teal-600 text-white'
+                            : 'border-stone-400 dark:border-zinc-500'
+                        }`}
+                      >
+                        {attached && <Check className="h-2.5 w-2.5" />}
+                      </span>
+                      <span className="truncate"># {tag.name}</span>
+                    </button>
+                  )
+                })
+              )}
+            </div>
+          )}
+        </>
+      )}
     </section>
   )
 })
@@ -844,6 +1078,7 @@ const EntryRow = memo(function EntryRow({
   onRowClick,
   onToggleBatch,
   onToggleRead,
+  onOpenMenu,
   onJumpToFeed,
 }: {
   entry: Entry
@@ -857,6 +1092,7 @@ const EntryRow = memo(function EntryRow({
   onRowClick: (entry: Entry) => void
   onToggleBatch: (id: number) => void
   onToggleRead: (entry: Entry) => void
+  onOpenMenu: (entry: Entry, x: number, y: number) => void
   onJumpToFeed?: (feedId: number, feedTitle: string) => void
 }) {
   const thumb = showThumbnail && entry.thumbnail_url ? proxyImageURL(entry.thumbnail_url, entry.url, true) : ''
@@ -864,13 +1100,19 @@ const EntryRow = memo(function EntryRow({
     entry.enclosure_url &&
     (entry.enclosure_type.startsWith('audio/') || /\.(mp3|m4a|aac|ogg|opus|wav)(\?|$)/i.test(entry.enclosure_url))
   const rowRef = useCallback((el: HTMLDivElement | null) => onBindRef(entry.id, el), [onBindRef, entry.id])
+  const bindLongPress = useLongPressContextMenu()
 
   return (
     <div
       ref={rowRef}
       data-entry-id={entry.id}
       onClick={() => onRowClick(entry)}
-      className={`group cursor-pointer px-3.5 py-3 transition-colors ${
+      onContextMenu={(e) => {
+        e.preventDefault()
+        onOpenMenu(entry, e.clientX, e.clientY)
+      }}
+      {...bindLongPress((x, y) => onOpenMenu(entry, x, y))}
+      className={`group cursor-pointer select-none px-3.5 py-3 transition-colors ${
         selected && !batchMode
           ? 'bg-teal-50/90 dark:bg-teal-950/35'
           : isChecked

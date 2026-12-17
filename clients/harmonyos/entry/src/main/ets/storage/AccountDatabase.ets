@@ -555,6 +555,23 @@ export class AccountDatabase {
     });
   }
 
+  setEntryTagLocal(entryId: number, tagId: number, attached: boolean): Promise<void> {
+    return this.runSerialized(async () => {
+      const rdb = this.requireStore();
+      if (attached) {
+        await rdb.executeSql(
+          'INSERT OR REPLACE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)',
+          [entryId, tagId]
+        );
+      } else {
+        await rdb.executeSql(
+          'DELETE FROM entry_tags WHERE entry_id = ? AND tag_id = ?',
+          [entryId, tagId]
+        );
+      }
+    });
+  }
+
   upsertFeed(feed: Feed): Promise<void> {
     return this.runSerialized(async () => {
       const rdb = this.requireStore();
@@ -937,6 +954,49 @@ export class AccountDatabase {
     };
   }
 
+  private async loadTagsForEntryIds(
+    rdb: relationalStore.RdbStore,
+    entryIds: number[]
+  ): Promise<Map<number, Tag[]>> {
+    const out: Map<number, Tag[]> = new Map();
+    if (entryIds.length === 0) {
+      return out;
+    }
+    const placeholders: string[] = [];
+    const args: relationalStore.ValueType[] = [];
+    for (let i = 0; i < entryIds.length; i++) {
+      placeholders.push('?');
+      args.push(entryIds[i]);
+    }
+    const rs = await rdb.querySql(
+      `SELECT et.entry_id, t.id, t.name, t.color
+       FROM entry_tags et
+       INNER JOIN tags t ON t.id = et.tag_id
+       WHERE et.entry_id IN (${placeholders.join(',')})
+       ORDER BY t.name ASC`,
+      args
+    );
+    try {
+      while (rs.goToNextRow()) {
+        const entryId = rs.getLong(0);
+        const tag: Tag = {
+          id: rs.getLong(1),
+          name: rs.getString(2),
+          color: rs.getString(3)
+        };
+        const existing = out.get(entryId);
+        if (existing) {
+          existing.push(tag);
+        } else {
+          out.set(entryId, [tag]);
+        }
+      }
+    } finally {
+      rs.close();
+    }
+    return out;
+  }
+
   queryEntries(scope: ScopeFilter, query: string, onlyUnread: boolean): Promise<Entry[]> {
     return this.runSerialized(async () => {
       const rdb = this.requireStore();
@@ -985,14 +1045,26 @@ export class AccountDatabase {
       `;
       const rs = await rdb.querySql(sql, args);
       const out: Entry[] = [];
+      const ids: number[] = [];
       try {
         while (rs.goToNextRow()) {
-          out.push(this.readEntryFromRow(rs));
+          const item = this.readEntryFromRow(rs);
+          out.push(item);
+          ids.push(item.id);
         }
-        return out;
       } finally {
         rs.close();
       }
+      if (ids.length > 0) {
+        const tagMap = await this.loadTagsForEntryIds(rdb, ids);
+        for (let i = 0; i < out.length; i++) {
+          const attached = tagMap.get(out[i].id);
+          if (attached) {
+            out[i].tags = attached;
+          }
+        }
+      }
+      return out;
     });
   }
 
@@ -1011,14 +1083,18 @@ export class AccountDatabase {
          WHERE e.id = ?`,
         [entryId]
       );
+      let entry: Entry | null = null;
       try {
         if (!rs.goToFirstRow()) {
           return null;
         }
-        return this.readEntryFromRow(rs);
+        entry = this.readEntryFromRow(rs);
       } finally {
         rs.close();
       }
+      const tagMap = await this.loadTagsForEntryIds(rdb, [entry.id]);
+      entry.tags = tagMap.get(entry.id) ?? [];
+      return entry;
     });
   }
 }

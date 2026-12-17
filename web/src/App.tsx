@@ -316,8 +316,8 @@ export default function App() {
   const workspaceSaveTimerRef = useRef<number | null>(null)
   const lastSavedWorkspaceKeyRef = useRef('')
   const [refreshStatus, setRefreshStatus] = useState<RefreshStatus | null>(null)
-  const [refreshSummary, setRefreshSummary] = useState<string | null>(null)
-  const [singleRefreshing, setSingleRefreshing] = useState(false)
+  const [refreshSummary, setRefreshSummary] = useState<{ text: string; target: 'sidebar' | 'list' } | null>(null)
+  const [singleRefreshTarget, setSingleRefreshTarget] = useState<'sidebar' | 'list' | null>(null)
   const refreshPollTimerRef = useRef<number | null>(null)
   const refreshSummaryTimerRef = useRef<number | null>(null)
   const refreshLastSyncCompletedRef = useRef(0)
@@ -336,11 +336,11 @@ export default function App() {
     }
   }, [])
 
-  const showRefreshSummary = useCallback((text: string) => {
+  const showRefreshSummary = useCallback((text: string, target: 'sidebar' | 'list' = 'sidebar') => {
     if (refreshSummaryTimerRef.current !== null) {
       window.clearTimeout(refreshSummaryTimerRef.current)
     }
-    setRefreshSummary(text)
+    setRefreshSummary({ text, target })
     refreshSummaryTimerRef.current = window.setTimeout(() => {
       refreshSummaryTimerRef.current = null
       setRefreshSummary(null)
@@ -437,7 +437,7 @@ export default function App() {
       clearRefreshProgressTimers()
       setRefreshStatus(null)
       setRefreshSummary(null)
-      setSingleRefreshing(false)
+      setSingleRefreshTarget(null)
       refreshLastSyncCompletedRef.current = 0
       refreshBootCheckedRef.current = false
       lastSavedWorkspaceKeyRef.current = ''
@@ -1719,10 +1719,8 @@ export default function App() {
     [notifyError, notifyInfo, putEntryDetailCache],
   )
 
-  const handleToggleTag = useCallback(
-    async (tagId: number, attached: boolean) => {
-      const target = selectedEntryRef.current
-      if (!target) return
+  const handleToggleEntryTag = useCallback(
+    async (target: Entry, tagId: number, attached: boolean) => {
       const targetEntryId = target.id
       const epoch = sessionEpochRef.current
       const syncAtStart = syncEpochRef.current
@@ -1731,7 +1729,9 @@ export default function App() {
           ? await api.detachTag(targetEntryId, tagId)
           : await api.attachTag(targetEntryId, tagId)
         if (sessionEpochRef.current !== epoch) return
-        putEntryDetailCache(updated)
+        if (entryDetailCacheRef.current.has(updated.id) || selectedEntryIdRef.current === updated.id) {
+          putEntryDetailCache(updated)
+        }
         if (selectedEntryIdRef.current === targetEntryId) {
           if (updated.content_html || updated.fulltext_html) {
             entryDetailReqSeqRef.current += 1
@@ -1755,6 +1755,15 @@ export default function App() {
       }
     },
     [notifyError, putEntryDetailCache],
+  )
+
+  const handleToggleTag = useCallback(
+    async (tagId: number, attached: boolean) => {
+      const target = selectedEntryRef.current
+      if (!target) return
+      await handleToggleEntryTag(target, tagId, attached)
+    },
+    [handleToggleEntryTag],
   )
 
   const handleUpdateViewConfig = useCallback(
@@ -1871,11 +1880,11 @@ export default function App() {
   const handleRefresh = useCallback(async () => {
     const epoch = sessionEpochRef.current
     if (scope.scope === 'feed' && scope.targetId > 0) {
-      setSingleRefreshing(true)
+      setSingleRefreshTarget('list')
       try {
         const res = await api.refreshFeed(scope.targetId)
         if (sessionEpochRef.current !== epoch) return
-        showRefreshSummary(res.inserted > 0 ? `已更新 ${res.inserted} 篇` : '已是最新')
+        showRefreshSummary(res.inserted > 0 ? `已更新 ${res.inserted} 篇` : '已是最新', 'list')
         await Promise.all([loadEntries(0, false), loadMetadata()])
       } catch (err) {
         if (sessionEpochRef.current === epoch) {
@@ -1884,7 +1893,7 @@ export default function App() {
         }
       } finally {
         if (sessionEpochRef.current === epoch) {
-          setSingleRefreshing(false)
+          setSingleRefreshTarget((cur) => (cur === 'list' ? null : cur))
         }
       }
     } else {
@@ -2556,11 +2565,11 @@ export default function App() {
   const handleRefreshSingleFeed = useCallback(
     async (feed: Feed) => {
       const epoch = sessionEpochRef.current
-      setSingleRefreshing(true)
+      setSingleRefreshTarget('sidebar')
       try {
         const res = await api.refreshFeed(feed.id)
         if (sessionEpochRef.current !== epoch) return
-        showRefreshSummary(res.inserted > 0 ? `已更新 ${res.inserted} 篇` : '已是最新')
+        showRefreshSummary(res.inserted > 0 ? `已更新 ${res.inserted} 篇` : '已是最新', 'sidebar')
         await Promise.all([loadEntries(0, false), loadMetadata()])
       } catch (err) {
         if (sessionEpochRef.current === epoch) {
@@ -2569,7 +2578,7 @@ export default function App() {
         }
       } finally {
         if (sessionEpochRef.current === epoch) {
-          setSingleRefreshing(false)
+          setSingleRefreshTarget((cur) => (cur === 'sidebar' ? null : cur))
         }
       }
     },
@@ -2904,7 +2913,8 @@ export default function App() {
     () => (scope.scope === 'feed' && scope.targetId > 0 ? feeds.find((f) => f.id === scope.targetId) ?? null : null),
     [scope.scope, scope.targetId, feeds],
   )
-  const refreshBar = useMemo<RefreshBarState | null>(() => {
+  const sidebarVisible = !fullscreen && !(sidebarCollapsed && !isMobile) && (!isMobile || activePane === 'sidebar')
+  const sidebarRefreshBar = useMemo<RefreshBarState | null>(() => {
     if (refreshStatus?.running) {
       return {
         active: true,
@@ -2914,14 +2924,33 @@ export default function App() {
         label: refreshStatus.total > 0 ? `刷新中 ${refreshStatus.completed}/${refreshStatus.total}` : '刷新中…',
       }
     }
-    if (singleRefreshing) {
+    if (singleRefreshTarget === 'sidebar') {
       return { active: true, indeterminate: true, completed: 0, total: 1, label: '刷新中…' }
     }
-    if (refreshSummary) {
-      return { active: false, completed: 1, total: 1, label: refreshSummary }
+    if (refreshSummary?.target === 'sidebar') {
+      return { active: false, completed: 1, total: 1, label: refreshSummary.text }
     }
     return null
-  }, [refreshStatus, singleRefreshing, refreshSummary])
+  }, [refreshStatus, singleRefreshTarget, refreshSummary])
+
+  const listRefreshBar = useMemo<RefreshBarState | null>(() => {
+    if (singleRefreshTarget === 'list') {
+      return { active: true, indeterminate: true, completed: 0, total: 1, label: '刷新中…' }
+    }
+    if (!sidebarVisible && refreshStatus?.running) {
+      return {
+        active: true,
+        indeterminate: refreshStatus.total <= 0,
+        completed: refreshStatus.completed,
+        total: refreshStatus.total,
+        label: refreshStatus.total > 0 ? `刷新中 ${refreshStatus.completed}/${refreshStatus.total}` : '刷新中…',
+      }
+    }
+    if (refreshSummary && (refreshSummary.target === 'list' || !sidebarVisible)) {
+      return { active: false, completed: 1, total: 1, label: refreshSummary.text }
+    }
+    return null
+  }, [refreshStatus, singleRefreshTarget, refreshSummary, sidebarVisible])
 
   const entryFeed = useMemo(
     () => (selectedEntry && selectedEntry.feed_id > 0 ? feeds.find((f) => f.id === selectedEntry.feed_id) ?? null : null),
@@ -3071,7 +3100,7 @@ export default function App() {
             onCollapsedFoldersChange={handleCollapsedFoldersChange}
             globalDefaultReadMode={globalDefaultReadMode}
             onRefreshAll={handleRefreshAll}
-            refreshBar={refreshBar}
+            refreshBar={sidebarRefreshBar}
             focusFeedSeq={focusFeedSeq}
             desktopMode={desktopMode}
             onSwitchServer={handleSwitchServer}
@@ -3142,13 +3171,15 @@ export default function App() {
               onMobileBack={handleMobileBackToSidebar}
               onSelectEntry={selectAndOpenEntry}
               onToggleRead={handleToggleRead}
+              onToggleReadLater={handleToggleReadLater}
+              onToggleEntryTag={handleToggleEntryTag}
               onJumpToFeed={handleJumpToFeed}
               onMarkAboveRead={handleMarkAboveRead}
               onMarkAllRead={handleMarkAllRead}
               onBatchMarkRead={handleBatchMarkRead}
               onBatchAttachTag={handleBatchAttachTag}
               onRefresh={handleRefresh}
-              refreshBar={refreshBar}
+              refreshBar={listRefreshBar}
               onUpdateViewConfig={handleUpdateViewConfig}
               onResetFeedOverride={handleResetFeedOverride}
               isStartPage={(settings.start_page || 'all') === startPageSerialized}
