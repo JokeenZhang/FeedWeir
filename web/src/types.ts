@@ -302,3 +302,25 @@ export interface BackfillFulltextResult {
   queued: number
   already_running?: boolean
 }
+
+export interface ClashNode {
+  name: string
+  type: string
+  delay: number
+}
+
+export interface ClashStatus {
+  enabled: boolean
+  running: boolean
+  binary_found: boolean
+  binary_path?: string
+  version?: string
+  subscription_url: string
+  update_interval_hours: number
+  proxy_url?: string
+  selected_node: string
+  active_node?: string
+  nodes: ClashNode[]
+  last_updated_at?: string
+  last_error?: string
+}

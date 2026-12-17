@@ -1553,6 +1553,16 @@ func (s *Store) GetSetting(ctx context.Context, key string) string {
 	return defaultSettingsMap()[key]
 }
 
+// SetInternalSetting persists an internal/admin-only global key without exposing it via public settings APIs.
+func (s *Store) SetInternalSetting(ctx context.Context, key, value string) error {
+	_, err := s.DB.ExecContext(ctx,
+		`INSERT INTO settings(key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`,
+		key, value,
+	)
+	return err
+}
+
 // UpdateSettingsForUser persists user keys to user_settings and global keys (admin only) to settings.
 func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin bool, updates map[string]string) error {
 	for k, v := range updates {

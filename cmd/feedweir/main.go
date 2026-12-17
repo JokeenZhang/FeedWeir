@@ -11,6 +11,7 @@ import (
 	"github.com/feedweir/feedweir/internal/api"
 	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/auth"
+	"github.com/feedweir/feedweir/internal/clash"
 	"github.com/feedweir/feedweir/internal/config"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/fetcher"
@@ -48,15 +49,20 @@ func main() {
 	defer stop()
 
 	authSvc := auth.NewService(store, cfg.SecureCookie)
+	clashSvc := clash.NewService(store, cfg.DataDir)
 	fetcherSvc := fetcher.NewService(store, cfg.ProxyURL, cfg.AllowPrivateFeeds)
 	fetcherSvc.SetRendererDefaults(cfg.RendererURL, cfg.RendererToken)
+	fetcherSvc.SetDynamicProxy(clashSvc.ActiveProxyURL)
 	mediaSvc := media.NewService(store)
 	mediaSvc.SetThumbCacheMaxMB(cfg.ThumbCacheMB)
 	fetcherSvc.SetMediaService(mediaSvc)
 	apiSrv := api.NewServer(cfg, store, authSvc, fetcherSvc, mediaSvc, webui.Handler(), ctx)
+	apiSrv.SetClashService(clashSvc)
+
+	go clashSvc.StartFromConfig(ctx)
 
 	fetcherSvc.SetDailyMaintenanceHook(func(ctx context.Context) {
-		webdav.RunScheduledBackups(ctx, store, cfg.ProxyURL, cfg.AllowPrivateFeeds)
+		webdav.RunScheduledBackupsWithOverride(ctx, store, clashSvc.ActiveProxyURL(), cfg.ProxyURL, cfg.AllowPrivateFeeds)
 	})
 	fetcherSvc.StartScheduler(ctx)
 
@@ -107,5 +113,6 @@ func main() {
 	_ = srv.Shutdown(shutdownCtx)
 	apiSrv.Wait()
 	fetcherSvc.Wait()
+	_ = clashSvc.Close()
 	appLog.Info("FeedWeir shutdown complete", "duration_ms", time.Since(shutdownStart).Milliseconds())
 }

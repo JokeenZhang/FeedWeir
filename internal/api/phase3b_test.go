@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/feedweir/feedweir/internal/clash"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/webdav"
 )
@@ -302,5 +303,152 @@ func TestAdminProxyDiagnosticsAndSettingsNormalization(t *testing.T) {
 	resp.Body.Close()
 	if !diag.OK || diag.StatusCode != http.StatusNoContent || diag.TestURL != "http://example.com/generate_204" {
 		t.Fatalf("unexpected proxy test result: %+v", diag)
+	}
+}
+
+func TestAdminClashEndpoints(t *testing.T) {
+	ctx := context.Background()
+	apiSrv, srv, store := newTestSyncServer(t, nil)
+	apiSrv.SetClashService(clash.NewService(store, t.TempDir()))
+
+	resp := doBearerJSON(t, http.MethodPost, srv.URL+"/api/auth/setup", "", map[string]string{
+		"username": "admin",
+		"password": "password123",
+	})
+	resp.Body.Close()
+
+	resp = doBearerJSON(t, http.MethodPost, srv.URL+"/api/auth/login", "", map[string]string{
+		"username":    "admin",
+		"password":    "password123",
+		"client_type": "desktop",
+	})
+	var adminLogin struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&adminLogin)
+	resp.Body.Close()
+
+	resp = doBearerJSON(t, http.MethodPost, srv.URL+"/api/admin/users", adminLogin.Token, map[string]string{
+		"username": "bob",
+		"password": "bobpassword123",
+		"role":     "user",
+	})
+	resp.Body.Close()
+
+	resp = doBearerJSON(t, http.MethodPost, srv.URL+"/api/auth/login", "", map[string]string{
+		"username":    "bob",
+		"password":    "bobpassword123",
+		"client_type": "desktop",
+	})
+	var bobLogin struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&bobLogin)
+	resp.Body.Close()
+
+	// Non-admin receives 403 on all 6 /api/admin/clash/* endpoints.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/admin/clash/status", nil},
+		{http.MethodPut, "/api/admin/clash/config", map[string]any{"enabled": false}},
+		{http.MethodPost, "/api/admin/clash/refresh", nil},
+		{http.MethodPost, "/api/admin/clash/select", map[string]any{"node": "HK-1"}},
+		{http.MethodPost, "/api/admin/clash/test", nil},
+		{http.MethodPost, "/api/admin/clash/install-binary", nil},
+	} {
+		r := doBearerJSON(t, tc.method, srv.URL+tc.path, bobLogin.Token, tc.body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-admin on %s %s, got %d", tc.method, tc.path, r.StatusCode)
+		}
+	}
+
+	// Admin gets 200 on GET /api/admin/clash/status.
+	resp = doBearerJSON(t, http.MethodGet, srv.URL+"/api/admin/clash/status", adminLogin.Token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /api/admin/clash/status, got %d", resp.StatusCode)
+	}
+	var st clash.Status
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if st.Enabled {
+		t.Fatalf("expected enabled=false initially, got %+v", st)
+	}
+
+	// Invalid subscription URL rejected with 400.
+	resp = doBearerJSON(t, http.MethodPut, srv.URL+"/api/admin/clash/config", adminLogin.Token, map[string]any{
+		"subscription_url": "ftp://invalid.example.com/sub",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid subscription URL, got %d", resp.StatusCode)
+	}
+
+	// Valid URL saved cleanly with enabled=false (without needing running binary).
+	resp = doBearerJSON(t, http.MethodPut, srv.URL+"/api/admin/clash/config", adminLogin.Token, map[string]any{
+		"enabled":               false,
+		"subscription_url":      "https://sub.example.com/clash?token=abc",
+		"update_interval_hours": 6,
+	})
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("expected 200 saving valid config while disabled, got %d: %s", resp.StatusCode, string(b))
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if st.SubscriptionURL != "https://sub.example.com/clash?token=abc" || st.UpdateIntervalHours != 6 {
+		t.Fatalf("unexpected saved clash status: %+v", st)
+	}
+
+	// Operations requiring running Clash return 409 Conflict when disabled.
+	for _, tc := range []struct {
+		path string
+		body any
+	}{
+		{"/api/admin/clash/refresh", nil},
+		{"/api/admin/clash/select", map[string]any{"node": "HK-01"}},
+		{"/api/admin/clash/test", nil},
+	} {
+		r := doBearerJSON(t, http.MethodPost, srv.URL+tc.path, adminLogin.Token, tc.body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusConflict {
+			t.Fatalf("expected 409 Conflict when Clash disabled on %s, got %d", tc.path, r.StatusCode)
+		}
+	}
+
+	// Point fallback proxy at closed local port so POST /api/admin/clash/install-binary fails fast without touching GitHub,
+	// confirming the route is registered (never 404).
+	resp = doBearerJSON(t, http.MethodPut, srv.URL+"/api/settings", adminLogin.Token, map[string]any{
+		"settings": map[string]string{"proxy_url": "http://127.0.0.1:1"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("failed setting closed proxy_url: %d", resp.StatusCode)
+	}
+	resp = doBearerJSON(t, http.MethodPost, srv.URL+"/api/admin/clash/install-binary", adminLogin.Token, nil)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		t.Fatalf("POST /api/admin/clash/install-binary returned 404; backend route mismatch")
+	}
+
+	// clash_* internal keys must never leak into GET /api/settings.
+	resp = doBearerJSON(t, http.MethodGet, srv.URL+"/api/settings", adminLogin.Token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/settings failed: %d", resp.StatusCode)
+	}
+	var setRes struct {
+		Settings map[string]string `json:"settings"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&setRes)
+	resp.Body.Close()
+	if _, leaked := setRes.Settings[clash.SettingClashSubURL]; leaked {
+		t.Fatalf("clash_subscription_url leaked into GET /api/settings")
+	}
+	if _, err := store.GetUserSettings(ctx, 1); err != nil {
+		t.Fatalf("GetUserSettings sanity check failed: %v", err)
 	}
 }

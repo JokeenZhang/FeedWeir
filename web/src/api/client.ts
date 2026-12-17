@@ -11,6 +11,7 @@ import type {
   AnnotationColor,
   BackfillFulltextResult,
   BackupRecord,
+  ClashStatus,
   Entry,
   EntryAnnotation,
   EntryAnnotationItem,
@@ -390,5 +391,33 @@ export const api = {
     request<ProxyTestResult>('/api/admin/proxy/test', {
       method: 'POST',
       body: JSON.stringify(payload ?? {}),
+    }),
+  getAdminClashStatus: () => request<ClashStatus>('/api/admin/clash/status'),
+  updateAdminClashConfig: (payload: {
+    enabled?: boolean
+    subscription_url?: string
+    update_interval_hours?: number
+    selected_node?: string
+  }) =>
+    request<ClashStatus>('/api/admin/clash/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  refreshAdminClash: () =>
+    request<ClashStatus>('/api/admin/clash/refresh', {
+      method: 'POST',
+    }),
+  selectAdminClashNode: (node: string) =>
+    request<ClashStatus>('/api/admin/clash/select', {
+      method: 'POST',
+      body: JSON.stringify({ node }),
+    }),
+  testAdminClashDelays: () =>
+    request<ClashStatus>('/api/admin/clash/test', {
+      method: 'POST',
+    }),
+  installAdminClashBinary: () =>
+    request<ClashStatus>('/api/admin/clash/install-binary', {
+      method: 'POST',
     }),
 }

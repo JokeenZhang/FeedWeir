@@ -49,6 +49,7 @@ type Service struct {
 	store                *db.Store
 	media                *media.Service
 	defaultProxy         string
+	dynamicProxyFn       func() string
 	defaultRendererURL   string
 	defaultRendererToken string
 	allowPrivate         bool
@@ -78,6 +79,13 @@ func NewService(store *db.Store, defaultProxy string, allowPrivate bool) *Servic
 func (s *Service) SetRendererDefaults(rendererURL, rendererToken string) {
 	s.defaultRendererURL = strings.TrimSpace(rendererURL)
 	s.defaultRendererToken = strings.TrimSpace(rendererToken)
+}
+
+// SetDynamicProxy registers a runtime proxy callback (e.g. built-in Mihomo) evaluated before static proxy_url.
+func (s *Service) SetDynamicProxy(fn func() string) {
+	s.bgMu.Lock()
+	s.dynamicProxyFn = fn
+	s.bgMu.Unlock()
 }
 
 // SetDailyMaintenanceHook registers an optional daily maintenance callback (e.g., per-user WebDAV backups).
@@ -302,13 +310,18 @@ func (s *Service) effectiveProxy(ctx context.Context, useProxy bool) string {
 	if !useProxy {
 		return ""
 	}
-	if p := strings.TrimSpace(s.store.GetSetting(ctx, "proxy_url")); p != "" {
-		return p
-	}
-	return s.defaultProxy
+	return s.globalProxy(ctx)
 }
 
 func (s *Service) globalProxy(ctx context.Context) string {
+	s.bgMu.RLock()
+	fn := s.dynamicProxyFn
+	s.bgMu.RUnlock()
+	if fn != nil {
+		if p := strings.TrimSpace(fn()); p != "" {
+			return p
+		}
+	}
 	if p := strings.TrimSpace(s.store.GetSetting(ctx, "proxy_url")); p != "" {
 		return p
 	}

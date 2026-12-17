@@ -17,11 +17,15 @@ COPY internal/ ./internal/
 COPY --from=web-builder /app/internal/webui/dist ./internal/webui/dist
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /feedweir ./cmd/feedweir
 
+# Stage 2.5: Built-in Mihomo (Clash Meta) core binary
+FROM metacubex/mihomo:latest AS mihomo-bin
+
 # Stage 3: Minimal runtime image
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata wget
 WORKDIR /app
 COPY --from=go-builder /feedweir /usr/local/bin/feedweir
+COPY --from=mihomo-bin /mihomo /usr/local/bin/mihomo
 
 ENV FEEDWEIR_ADDR=:8080
 ENV FEEDWEIR_DATA_DIR=/data

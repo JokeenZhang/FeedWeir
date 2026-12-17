@@ -20,6 +20,7 @@ import (
 
 	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/auth"
+	"github.com/feedweir/feedweir/internal/clash"
 	"github.com/feedweir/feedweir/internal/config"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/fetcher"
@@ -33,6 +34,7 @@ type Server struct {
 	auth           *auth.Service
 	fetcher        *fetcher.Service
 	media          *media.Service
+	clash          *clash.Service
 	ui             http.Handler
 	baseCtx        context.Context
 	bgWG           sync.WaitGroup
@@ -157,6 +159,12 @@ func (s *Server) Handler() http.Handler {
 	adminMux.HandleFunc("PATCH /api/admin/users/{id}", s.handleAdminUpdateUser)
 	adminMux.HandleFunc("DELETE /api/admin/users/{id}", s.handleAdminDeleteUser)
 	adminMux.HandleFunc("POST /api/admin/proxy/test", s.handleAdminTestProxy)
+	adminMux.HandleFunc("GET /api/admin/clash/status", s.handleAdminClashStatus)
+	adminMux.HandleFunc("PUT /api/admin/clash/config", s.handleAdminClashUpdateConfig)
+	adminMux.HandleFunc("POST /api/admin/clash/refresh", s.handleAdminClashRefresh)
+	adminMux.HandleFunc("POST /api/admin/clash/select", s.handleAdminClashSelectNode)
+	adminMux.HandleFunc("POST /api/admin/clash/test", s.handleAdminClashTestDelays)
+	adminMux.HandleFunc("POST /api/admin/clash/install-binary", s.handleAdminClashInstallBinary)
 	adminMux.HandleFunc("GET /api/backups", s.handleListBackups)
 	adminMux.HandleFunc("POST /api/backups", s.handleCreateBackup)
 	adminMux.HandleFunc("GET /api/backups/{filename}/download", s.handleDownloadBackup)
@@ -909,7 +917,17 @@ func mustUser(w http.ResponseWriter, r *http.Request) (*auth.User, bool) {
 	return u, true
 }
 
+// SetClashService registers the built-in Clash/Mihomo lifecycle manager.
+func (s *Server) SetClashService(svc *clash.Service) {
+	s.clash = svc
+}
+
 func (s *Server) effectiveProxy(ctx context.Context) string {
+	if s.clash != nil {
+		if p := strings.TrimSpace(s.clash.ActiveProxyURL()); p != "" {
+			return p
+		}
+	}
 	if p := strings.TrimSpace(s.store.GetSetting(ctx, "proxy_url")); p != "" {
 		return p
 	}
