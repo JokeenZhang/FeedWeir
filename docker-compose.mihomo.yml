@@ -1,0 +1,23 @@
+services:
+  mihomo:
+    # 如需固定小版本可在上线前替换为具体 Release 标签（例如 metacubex/mihomo:v1.19.10）
+    image: metacubex/mihomo:latest
+    container_name: feedweir-mihomo
+    restart: unless-stopped
+    mem_limit: 128m
+    volumes:
+      - ${FEEDWEIR_MIHOMO_CONFIG_DIR:-./mihomo}:/root/.config/mihomo
+    ports:
+      # 仅绑定本机回环用于查看面板，避免将代理控制器直接暴露到公网/局域网
+      - "127.0.0.1:${FEEDWEIR_MIHOMO_API_PORT:-9090}:9090"
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  feedweir:
+    depends_on:
+      - mihomo
+    environment:
+      - FEEDWEIR_PROXY_URL=${FEEDWEIR_PROXY_URL:-http://mihomo:7890}

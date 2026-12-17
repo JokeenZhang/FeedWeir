@@ -38,7 +38,19 @@ import {
   resolveThemeState,
   type ThemePreset,
 } from '../themes/presets'
-import type { AdminUser, BackupRecord, Feed, RetentionPolicy, SettingsMap, StorageStats, User, WebDAVBackupFile } from '../types'
+import type {
+  AdminUser,
+  BackupRecord,
+  Feed,
+  ProxyTestResult,
+  RetentionPolicy,
+  SettingsMap,
+  StorageStats,
+  User,
+  WebDAVAssetScope,
+  WebDAVBackupFile,
+  WebDAVMode,
+} from '../types'
 import { formatBytes } from '../utils/viewConfig'
 
 export type SettingsSection = 'safety' | 'theme' | 'reader' | 'fetcher' | 'users' | 'account'
@@ -168,7 +180,8 @@ export function SettingsPage({
   const [wdHasPassword, setWdHasPassword] = useState(false)
   const [wdClearPassword, setWdClearPassword] = useState(false)
   const [wdPath, setWdPath] = useState('/FeedWeir')
-  const [wdMode, setWdMode] = useState<'profile' | 'full'>('profile')
+  const [wdMode, setWdMode] = useState<WebDAVMode>('profile')
+  const [wdAssetScope, setWdAssetScope] = useState<WebDAVAssetScope>('protected')
   const [wdKeepCount, setWdKeepCount] = useState('10')
   const [wdLastBackupAt, setWdLastBackupAt] = useState('')
   const [wdLastError, setWdLastError] = useState('')
@@ -179,6 +192,7 @@ export function SettingsPage({
   const [wdLoadingFiles, setWdLoadingFiles] = useState(false)
   const [wdRestoringFile, setWdRestoringFile] = useState<string | null>(null)
   const [wdRestoreTarget, setWdRestoreTarget] = useState<WebDAVBackupFile | null>(null)
+  const [wdRestartNotice, setWdRestartNotice] = useState<string | null>(null)
   const wdDirtyRef = useRef(false)
   const wdSavedRef = useRef<{
     enabled: boolean
@@ -186,7 +200,8 @@ export function SettingsPage({
     username: string
     has_password: boolean
     path: string
-    mode: 'profile' | 'full'
+    mode: WebDAVMode
+    asset_scope: WebDAVAssetScope
     keep_count: string
   }>({
     enabled: false,
@@ -195,8 +210,15 @@ export function SettingsPage({
     has_password: false,
     path: '/FeedWeir',
     mode: 'profile',
+    asset_scope: 'protected',
     keep_count: '10',
   })
+
+  // Admin proxy diagnostics state
+  const [proxyTestUrl, setProxyTestUrl] = useState('https://cp.cloudflare.com/generate_204')
+  const [testingProxy, setTestingProxy] = useState(false)
+  const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null)
+  const [proxyTestError, setProxyTestError] = useState('')
 
   // Admin user management state
   const [users, setUsers] = useState<AdminUser[]>([])
@@ -232,6 +254,7 @@ export function SettingsPage({
       setWdPassword('')
       setWdPath(savedWd.path)
       setWdMode(savedWd.mode)
+      setWdAssetScope(savedWd.asset_scope)
       setWdKeepCount(savedWd.keep_count)
     }
   }, [])
@@ -326,6 +349,7 @@ export function SettingsPage({
           has_password: wdRes.config.has_password,
           path: wdRes.config.path || '/FeedWeir',
           mode: wdRes.config.mode,
+          asset_scope: wdRes.config.asset_scope || 'protected',
           keep_count: String(wdRes.config.keep_count || 10),
         }
         if (!wdDirtyRef.current) {
@@ -336,6 +360,7 @@ export function SettingsPage({
           setWdClearPassword(false)
           setWdPath(wdRes.config.path || '/FeedWeir')
           setWdMode(wdRes.config.mode)
+          setWdAssetScope(wdRes.config.asset_scope || 'protected')
           setWdKeepCount(String(wdRes.config.keep_count || 10))
         }
         setWdLastBackupAt(wdRes.config.last_backup_at || '')
@@ -532,6 +557,7 @@ export function SettingsPage({
         clear_password: wdClearPassword,
         path: wdPath.trim() || '/FeedWeir',
         mode: wdMode,
+        asset_scope: wdAssetScope,
         keep_count: Math.max(1, Math.min(100, Number(wdKeepCount) || 10)),
       })
       wdDirtyRef.current = false
@@ -542,6 +568,7 @@ export function SettingsPage({
         has_password: res.config.has_password,
         path: res.config.path,
         mode: res.config.mode,
+        asset_scope: res.config.asset_scope || 'protected',
         keep_count: String(res.config.keep_count),
       }
       setWdPassword('')
@@ -552,6 +579,7 @@ export function SettingsPage({
       setWdHasPassword(res.config.has_password)
       setWdPath(res.config.path)
       setWdMode(res.config.mode)
+      setWdAssetScope(res.config.asset_scope || 'protected')
       setWdKeepCount(String(res.config.keep_count))
       setWdLastBackupAt(res.config.last_backup_at || '')
       setWdLastError(res.config.last_error || '')
@@ -597,6 +625,7 @@ export function SettingsPage({
           clear_password: wdClearPassword,
           path: wdPath.trim() || '/FeedWeir',
           mode: wdMode,
+          asset_scope: wdAssetScope,
           keep_count: Math.max(1, Math.min(100, Number(wdKeepCount) || 10)),
         })
         wdDirtyRef.current = false
@@ -607,13 +636,14 @@ export function SettingsPage({
           has_password: saved.config.has_password,
           path: saved.config.path,
           mode: saved.config.mode,
+          asset_scope: saved.config.asset_scope || 'protected',
           keep_count: String(saved.config.keep_count),
         }
         setWdPassword('')
         setWdClearPassword(false)
         setWdHasPassword(saved.config.has_password)
       }
-      const res = await api.runWebDAVBackup(wdMode)
+      const res = await api.runWebDAVBackup(wdMode, wdMode === 'full' ? wdAssetScope : undefined)
       showInfo(`云端备份成功：${res.filename}（${formatBytes(res.size_bytes)}）`)
       await Promise.all([loadSafetyData(), handleLoadWebDAVBackups()])
     } catch (err) {
@@ -645,15 +675,56 @@ export function SettingsPage({
     try {
       const res = await api.restoreWebDAVBackup(target.name)
       setWdRestoreTarget(null)
-      showInfo(
-        `已从云端备份恢复：更新个人设置 ${res.restored_settings} 项，新增订阅 ${res.imported_feeds} 个，恢复归档订阅 ${res.restored_feeds} 个，恢复标签 ${res.restored_tags} 个`,
-      )
+      if (res.restart_required) {
+        const msg = `整库 SQLite 快照已校验并暂存（${res.staged_path || 'feedweir.db.pending-restore'}）。请重启 FeedWeir 容器以完成整库切换（启动时将自动备份原数据库）。`
+        setWdRestartNotice(msg)
+        showInfo(msg)
+      } else {
+        const parts = [
+          `更新个人设置 ${res.restored_settings} 项`,
+          `新增订阅 ${res.imported_feeds} 个`,
+          `恢复归档订阅 ${res.restored_feeds} 个`,
+          `恢复标签 ${res.restored_tags} 个`,
+        ]
+        if ((res.restored_entries ?? 0) > 0) {
+          parts.push(`恢复文章 ${res.restored_entries} 篇`)
+        }
+        if ((res.restored_annotations ?? 0) > 0) {
+          parts.push(`恢复划线笔记 ${res.restored_annotations} 条`)
+        }
+        if ((res.restored_assets ?? 0) > 0) {
+          parts.push(`恢复离线图片 ${res.restored_assets} 个`)
+        }
+        showInfo(`已从云端备份恢复：${parts.join('，')}`)
+      }
       await loadSafetyData()
       onFeedsChanged?.()
     } catch (err) {
       showError((err as Error).message || '从 WebDAV 恢复失败')
     } finally {
       setWdRestoringFile(null)
+    }
+  }
+
+  const handleTestAdminProxy = async () => {
+    if (testingProxy) return
+    setTestingProxy(true)
+    setProxyTestResult(null)
+    setProxyTestError('')
+    clearNotice()
+    try {
+      const res = await api.testAdminProxy({
+        proxy_url: (form.proxy_url ?? '').trim() || undefined,
+        test_url: proxyTestUrl.trim() || undefined,
+      })
+      setProxyTestResult(res)
+      showInfo(`代理连通性测试通过：HTTP ${res.status_code}（耗时 ${res.latency_ms} ms）`)
+    } catch (err) {
+      const msg = (err as Error).message || '代理连通性测试失败'
+      setProxyTestError(msg)
+      showError(msg)
+    } finally {
+      setTestingProxy(false)
     }
   }
 
@@ -1022,6 +1093,20 @@ export function SettingsPage({
                   </div>
                 )}
 
+                {wdRestartNotice && (
+                  <div className="flex items-start justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                    <span className="leading-relaxed">{wdRestartNotice}</span>
+                    <button
+                      type="button"
+                      onClick={() => setWdRestartNotice(null)}
+                      aria-label="关闭重启提示"
+                      className="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
                 <div className="grid gap-4 text-sm sm:grid-cols-2">
                   <div className="sm:col-span-2">
                     <label className="mb-1 block text-xs text-stone-500">WebDAV 服务根地址</label>
@@ -1097,12 +1182,15 @@ export function SettingsPage({
                         value={wdMode}
                         onChange={(e) => {
                           wdDirtyRef.current = true
-                          setWdMode(e.target.value as 'profile' | 'full')
+                          setWdMode(e.target.value as WebDAVMode)
                         }}
                         className="w-full rounded-lg border border-stone-300 px-2.5 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-800"
                       >
-                        <option value="profile">轻量快照 (配置+OPML+笔记)</option>
-                        <option value="full">全量归档 (.zip 含图片)</option>
+                        <option value="profile">轻量快照 (配置 + OPML + 笔记，不含图片)</option>
+                        <option value="full">全量便携归档 (.zip，含文章、笔记与可选图片)</option>
+                        {isAdmin && (
+                          <option value="db">整库 SQLite 快照 (.zip，用于新容器完整灾备)</option>
+                        )}
                       </select>
                     </div>
                     <div>
@@ -1120,6 +1208,26 @@ export function SettingsPage({
                       />
                     </div>
                   </div>
+                  {wdMode === 'full' && (
+                    <div className="sm:col-span-2">
+                      <label className="mb-1 block text-xs text-stone-500">全量归档图片打包策略</label>
+                      <select
+                        value={wdAssetScope}
+                        onChange={(e) => {
+                          wdDirtyRef.current = true
+                          setWdAssetScope(e.target.value as WebDAVAssetScope)
+                        }}
+                        className="w-full rounded-lg border border-stone-300 px-2.5 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-800"
+                      >
+                        <option value="protected">仅受保护文章图片（推荐：稍后阅读 / 标签 / 笔记 / 永久归档）</option>
+                        <option value="none">不打包图片（最小体积，仅保留文字与订阅结构）</option>
+                        <option value="all">打包全部本地缓存图片（体积较大）</option>
+                      </select>
+                      <p className="mt-1 text-[11px] text-stone-400">
+                        普通未收藏文章的历史配图无需打包到云盘；恢复订阅后若需看图仍可直接回源拉取。
+                      </p>
+                    </div>
+                  )}
                   <div className="sm:col-span-2">
                     <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
                       <input
@@ -1181,7 +1289,7 @@ export function SettingsPage({
                           <div className="flex items-center gap-2">
                             <span className="truncate font-mono font-medium text-stone-800 dark:text-zinc-100">{wf.name}</span>
                             <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
-                              {wf.mode === 'full' ? '全量 ZIP' : '轻量配置'}
+                              {wf.mode === 'db' ? '整库 DB' : wf.mode === 'full' ? '全量 ZIP' : '轻量配置'}
                             </span>
                           </div>
                           <div className="mt-0.5 text-[11px] text-stone-500">
@@ -2080,20 +2188,67 @@ export function SettingsPage({
               className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
             >
               <h2 className="text-base font-semibold">全站抓取调度与代理设置（管理员）</h2>
-              <div>
-                <label className="mb-1 block text-xs text-stone-500">
-                  全局代理地址（可选，支持 http:// / https:// / socks5://）
-                </label>
-                <input
-                  type="text"
-                  value={form.proxy_url ?? ''}
-                  onChange={(e) => setVal('proxy_url', e.target.value)}
-                  placeholder="http://192.168.1.2:7890"
-                  className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                />
-                <p className="mt-1 text-[11px] text-stone-400">
-                  勾选了「优先通过全局代理」的订阅源会直接走此代理；其余订阅源在直连超时、被墙或遇到 403/5xx 时也会自动回退此代理重试一次（覆盖 RSS、全文与图片下载）。
-                </p>
+              <div className="space-y-2.5">
+                <div>
+                  <label className="mb-1 block text-xs text-stone-500">
+                    全局代理地址（可选，支持 http:// / https:// / socks5:// / socks5h://）
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="text"
+                      value={form.proxy_url ?? ''}
+                      onChange={(e) => {
+                        setVal('proxy_url', e.target.value)
+                        setProxyTestResult(null)
+                        setProxyTestError('')
+                      }}
+                      placeholder="http://192.168.1.2:7890 或 http://mihomo:7890"
+                      className="min-w-[220px] flex-1 rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                    />
+                    <input
+                      type="url"
+                      value={proxyTestUrl}
+                      onChange={(e) => setProxyTestUrl(e.target.value)}
+                      placeholder="https://cp.cloudflare.com/generate_204"
+                      aria-label="代理测试目标 URL"
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 font-mono text-xs sm:w-64 dark:border-zinc-700 dark:bg-zinc-800"
+                    />
+                    <button
+                      type="button"
+                      disabled={testingProxy}
+                      onClick={() => void handleTestAdminProxy()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-3.5 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                    >
+                      {testingProxy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                      测试代理连通性
+                    </button>
+                  </div>
+                  <p className="mt-1 text-[11px] text-stone-400">
+                    勾选了「优先通过全局代理」的订阅源会直接走此代理；其余订阅源在直连超时、被墙或遇到 403/5xx 时也会自动回退此代理重试一次（覆盖 RSS、全文、WebDAV 与图片下载）。
+                  </p>
+                  {proxyTestResult && (
+                    <div className="mt-2 rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-xs text-teal-800 dark:border-teal-900/60 dark:bg-teal-950/40 dark:text-teal-300">
+                      通过代理 <span className="font-mono">{proxyTestResult.proxy_url}</span> 访问 <span className="font-mono">{proxyTestResult.test_url}</span> 成功：HTTP {proxyTestResult.status_code} · 延迟 {proxyTestResult.latency_ms} ms
+                    </div>
+                  )}
+                  {proxyTestError && (
+                    <div className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+                      {proxyTestError}
+                    </div>
+                  )}
+                </div>
+                <div className="rounded-xl border border-stone-200 bg-stone-50/80 p-3 text-xs text-stone-600 dark:border-zinc-800 dark:bg-zinc-800/50 dark:text-zinc-300">
+                  <div className="font-medium text-stone-800 dark:text-zinc-100">海外 RSS 代理建议：局域网 Clash Verge 或可选 Mihomo Sidecar</div>
+                  <p className="mt-1 leading-relaxed">
+                    为保持讯堰主容器轻量化与内存可控，推荐填写局域网 Clash Verge 混合端口（开启 Allow LAN），或在 NAS 使用仓库自带的可选伴生编排启动 Mihomo（Clash Meta 内核）：
+                  </p>
+                  <code className="mt-1.5 block overflow-x-auto rounded bg-white px-2.5 py-1.5 font-mono text-[11px] text-stone-800 dark:bg-zinc-900 dark:text-zinc-200">
+                    docker compose -f docker-compose.yml -f docker-compose.mihomo.yml up -d
+                  </code>
+                  <p className="mt-1 text-[11px] text-stone-500 dark:text-zinc-400">
+                    启用该伴生容器后，全局代理地址可直接填 <span className="font-mono">http://mihomo:7890</span>。
+                  </p>
+                </div>
               </div>
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
@@ -2245,9 +2400,19 @@ export function SettingsPage({
           </div>
           <div className="rounded-xl bg-stone-50 p-3 text-xs text-stone-600 dark:bg-zinc-800/70 dark:text-zinc-300">
             <div className="truncate font-mono font-medium text-stone-800 dark:text-zinc-100">{wdRestoreTarget.name}</div>
-            <p className="mt-1.5 leading-relaxed">
-              恢复过程为无损合并：将恢复个人阅读/主题/视图设置、导入并恢复已归档的订阅源与文件夹、恢复标签定义；不会删除当前已有的文章，也不会覆盖当前的 WebDAV 连接与密码配置。
-            </p>
+            {wdRestoreTarget.mode === 'db' ? (
+              <p className="mt-1.5 leading-relaxed text-amber-800 dark:text-amber-300">
+                整库恢复模式：将下载并校验 SQLite 快照中的核心表结构与完整性，暂存为待生效数据库（feedweir.db.pending-restore）。下次重启 FeedWeir 容器时将自动备份当前数据库并切换为该快照（若需离线图片，请配合全量归档恢复或同步 /assets 卷）。
+              </p>
+            ) : wdRestoreTarget.mode === 'full' ? (
+              <p className="mt-1.5 leading-relaxed">
+                全量无损合并恢复：将恢复个人阅读/主题/视图设置、订阅源及单源偏好、历史文章、标签、划线与评论时间线，以及归档包内携带的离线图片；不会删除当前已有的文章，也不会覆盖当前的 WebDAV 连接与密码配置。
+              </p>
+            ) : (
+              <p className="mt-1.5 leading-relaxed">
+                恢复过程为无损合并：将恢复个人阅读/主题/视图设置、导入并恢复已归档的订阅源与文件夹、恢复标签定义；不会删除当前已有的文章，也不会覆盖当前的 WebDAV 连接与密码配置。
+              </p>
+            )}
           </div>
           <div className="flex justify-end gap-2 pt-1">
             <button

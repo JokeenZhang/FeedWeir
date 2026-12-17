@@ -340,3 +340,70 @@ func TestStreamingMultiBatchArchiveZIP(t *testing.T) {
 		t.Fatalf("README.txt missing expected entry count:\n%s", files["README.txt"])
 	}
 }
+
+func TestArchiveAssetScopes(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'h', 'admin')`)
+	fRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'ScopeFeed', 'https://example.com/scope.xml')`)
+	feedID, _ := fRes.LastInsertId()
+
+	protectedRel := "aa/" + strings.Repeat("1", 64) + ".png"
+	unprotectedRel := "bb/" + strings.Repeat("2", 64) + ".png"
+	_ = os.MkdirAll(filepath.Join(store.AssetsDir, "aa"), 0o755)
+	_ = os.MkdirAll(filepath.Join(store.AssetsDir, "bb"), 0o755)
+	_ = os.WriteFile(filepath.Join(store.AssetsDir, protectedRel), []byte("prot"), 0o644)
+	_ = os.WriteFile(filepath.Join(store.AssetsDir, unprotectedRel), []byte("unprot"), 0o644)
+
+	now := time.Now().UTC()
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, content_html, is_read_later, is_media_archived, published_at)
+		VALUES (1, ?, 'p1', 'Protected', ?, 1, 1, ?)
+	`, feedID, `<img src="/api/media/asset/`+protectedRel+`">`, now)
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, content_html, is_read_later, is_media_archived, published_at)
+		VALUES (1, ?, 'u1', 'Unprotected', ?, 0, 1, ?)
+	`, feedID, `<img src="/api/media/asset/`+unprotectedRel+`">`, now.Add(-time.Minute))
+
+	collectZipNames := func(scope AssetScope) map[string]bool {
+		prep, pErr := PrepareArchiveWithOptions(ctx, store, 1, ArchiveOptions{AssetScope: scope})
+		if pErr != nil {
+			t.Fatalf("PrepareArchiveWithOptions(%s): %v", scope, pErr)
+		}
+		var buf bytes.Buffer
+		if wErr := prep.WriteZIP(&buf); wErr != nil {
+			t.Fatalf("WriteZIP(%s): %v", scope, wErr)
+		}
+		zr, zErr := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+		if zErr != nil {
+			t.Fatal(zErr)
+		}
+		names := make(map[string]bool, len(zr.File))
+		for _, f := range zr.File {
+			names[f.Name] = true
+		}
+		return names
+	}
+
+	protNames := collectZipNames(AssetScopeProtected)
+	if !protNames["assets/"+protectedRel] || protNames["assets/"+unprotectedRel] {
+		t.Fatalf("protected scope should bundle only protected asset, got %+v", protNames)
+	}
+	noneNames := collectZipNames(AssetScopeNone)
+	if noneNames["assets/"+protectedRel] || noneNames["assets/"+unprotectedRel] {
+		t.Fatalf("none scope should bundle no assets, got %+v", noneNames)
+	}
+	allNames := collectZipNames(AssetScopeAll)
+	if !allNames["assets/"+protectedRel] || !allNames["assets/"+unprotectedRel] {
+		t.Fatalf("all scope should bundle both assets, got %+v", allNames)
+	}
+}

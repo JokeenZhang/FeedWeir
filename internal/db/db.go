@@ -3,15 +3,23 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/feedweir/feedweir/internal/applog"
 	_ "modernc.org/sqlite"
 )
+
+// PendingRestoreFilename is the staged SQLite file in DataDir applied on next OpenWithOptions.
+const PendingRestoreFilename = "feedweir.db.pending-restore"
+
+const sqliteFileHeader = "SQLite format 3\x00"
 
 // Options configures database and separated NAS media/backup paths plus SQLite tuning.
 type Options struct {
@@ -61,6 +69,9 @@ func OpenWithOptions(opts Options) (*Store, error) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("ensure dir %s: %w", dir, err)
 		}
+	}
+	if err := applyPendingRestore(dataDir, backupsDir); err != nil {
+		return nil, fmt.Errorf("apply pending db restore: %w", err)
 	}
 
 	cacheMB := opts.CacheSizeMB
@@ -128,4 +139,118 @@ func (s *Store) Close() error {
 		return nil
 	}
 	return s.DB.Close()
+}
+
+func verifySQLiteHeaderFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() || !info.Mode().IsRegular() || info.Size() < 100 {
+		return errors.New("not a valid regular sqlite file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var hdr [16]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return fmt.Errorf("read sqlite header: %w", err)
+	}
+	if string(hdr[:]) != sqliteFileHeader {
+		return errors.New("invalid sqlite file header")
+	}
+	return nil
+}
+
+func copyFileWithSync(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	if err := dst.Sync(); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	return dst.Close()
+}
+
+func applyPendingRestore(dataDir, backupsDir string) error {
+	pendingPath := filepath.Join(dataDir, PendingRestoreFilename)
+	if _, err := os.Stat(pendingPath); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := verifySQLiteHeaderFile(pendingPath); err != nil {
+		return fmt.Errorf("invalid pending restore file: %w", err)
+	}
+
+	dbPath := filepath.Join(dataDir, "feedweir.db")
+	if info, err := os.Stat(dbPath); err == nil && !info.IsDir() {
+		if err := os.MkdirAll(backupsDir, 0o755); err != nil {
+			return fmt.Errorf("ensure pre-restore backups dir: %w", err)
+		}
+		walPath := dbPath + "-wal"
+		walCheckpointed := false
+		if wInfo, wErr := os.Stat(walPath); wErr == nil && !wInfo.IsDir() && wInfo.Size() > 0 {
+			walCheckpointed = checkpointExistingWAL(dbPath)
+		}
+		stamp := time.Now().UTC().Format("20060102-150405")
+		prePath := filepath.Join(backupsDir, fmt.Sprintf("feedweir-pre-restore-%s.db", stamp))
+		for i := 1; i < 1000; i++ {
+			if _, statErr := os.Stat(prePath); errors.Is(statErr, os.ErrNotExist) {
+				break
+			}
+			prePath = filepath.Join(backupsDir, fmt.Sprintf("feedweir-pre-restore-%s-%d.db", stamp, i))
+		}
+		if err := copyFileWithSync(dbPath, prePath); err != nil {
+			return fmt.Errorf("backup existing db before restore: %w", err)
+		}
+		if !walCheckpointed {
+			if wInfo, wErr := os.Stat(walPath); wErr == nil && !wInfo.IsDir() && wInfo.Size() > 0 {
+				if copyErr := copyFileWithSync(walPath, prePath+"-wal"); copyErr != nil {
+					return fmt.Errorf("backup existing db wal before restore: %w", copyErr)
+				}
+			}
+		}
+	}
+
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if rmErr := os.Remove(dbPath + suffix); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove stale sqlite sidecar %s: %w", suffix, rmErr)
+		}
+	}
+	if err := os.Rename(pendingPath, dbPath); err != nil {
+		return fmt.Errorf("swap pending restore into place: %w", err)
+	}
+	applog.L("db").Info("applied pending SQLite database restore", "db_path", dbPath)
+	return nil
+}
+
+func checkpointExistingWAL(dbPath string) bool {
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: "_pragma=busy_timeout(5000)",
+	}
+	tmpDB, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return false
+	}
+	defer tmpDB.Close()
+	_, err = tmpDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	return err == nil
 }

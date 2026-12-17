@@ -1538,3 +1538,98 @@ func TestDefaultCacheWatermarkAndShrinkMemory(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+func TestExportSnapshotAndStagedBootRestore(t *testing.T) {
+	ctx := context.Background()
+	srcStore := openTestStore(t)
+	seedTestUser(t, srcStore)
+	fRes, err := srcStore.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'SnapFeed', 'https://example.com/snap.xml')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, _ := fRes.LastInsertId()
+	if _, err := srcStore.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, is_read_later) VALUES (1, ?, 'snap-g1', 'Snapshot Article', 1)`, fid); err != nil {
+		t.Fatal(err)
+	}
+
+	snapPath := filepath.Join(t.TempDir(), "snap.db")
+	if err := srcStore.ExportSnapshotTo(ctx, snapPath); err != nil {
+		t.Fatalf("ExportSnapshotTo: %v", err)
+	}
+
+	// Target instance in separate dirs (simulating split SSD DataDir + HDD BackupsDir)
+	dstRoot := t.TempDir()
+	dstData := filepath.Join(dstRoot, "data")
+	dstAssets := filepath.Join(dstRoot, "assets")
+	dstBackups := filepath.Join(dstRoot, "backups")
+	dstExports := filepath.Join(dstRoot, "exports")
+	dstStore, err := OpenWithOptions(Options{
+		DataDir:    dstData,
+		AssetsDir:  dstAssets,
+		BackupsDir: dstBackups,
+		ExportsDir: dstExports,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = dstStore.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'olduser', 'h', 'admin')`)
+
+	// Reject bogus file before staging
+	badFile := filepath.Join(t.TempDir(), "bad.db")
+	_ = os.WriteFile(badFile, []byte("not a sqlite database at all"), 0o644)
+	if _, err := dstStore.StagePendingDBRestore(ctx, badFile); err == nil {
+		t.Fatalf("expected StagePendingDBRestore to reject corrupt file")
+	}
+
+	stagedName, err := dstStore.StagePendingDBRestore(ctx, snapPath)
+	if err != nil {
+		t.Fatalf("StagePendingDBRestore: %v", err)
+	}
+	if stagedName != PendingRestoreFilename {
+		t.Fatalf("unexpected stagedName: %s", stagedName)
+	}
+	if _, err := os.Stat(filepath.Join(dstData, PendingRestoreFilename)); err != nil {
+		t.Fatalf("expected pending restore file on disk: %v", err)
+	}
+	_ = dstStore.Close()
+
+	// Re-open applies pending restore atomically and creates pre-restore backup
+	reopened, err := OpenWithOptions(Options{
+		DataDir:    dstData,
+		AssetsDir:  dstAssets,
+		BackupsDir: dstBackups,
+		ExportsDir: dstExports,
+	})
+	if err != nil {
+		t.Fatalf("reopen after staged restore: %v", err)
+	}
+	defer reopened.Close()
+
+	if _, err := os.Stat(filepath.Join(dstData, PendingRestoreFilename)); !os.IsNotExist(err) {
+		t.Fatalf("expected pending restore file consumed after reopen")
+	}
+	var gotTitle string
+	if err := reopened.DB.QueryRowContext(ctx, `SELECT title FROM entries WHERE guid = 'snap-g1'`).Scan(&gotTitle); err != nil || gotTitle != "Snapshot Article" {
+		t.Fatalf("expected restored entry from snapshot, got %q err=%v", gotTitle, err)
+	}
+	preFiles, _ := filepath.Glob(filepath.Join(dstBackups, "feedweir-pre-restore-*.db"))
+	if len(preFiles) != 1 {
+		t.Fatalf("expected 1 pre-restore backup in BackupsDir, got %d", len(preFiles))
+	}
+
+	// Verify DB proxy_url normalization and webdav_mode=db RBAC
+	if err := reopened.UpdateSettingsForUser(ctx, 1, false, map[string]string{"webdav_mode": "db"}); !errors.Is(err, ErrForbiddenSetting) {
+		t.Fatalf("expected non-admin webdav_mode=db rejected with ErrForbiddenSetting, got %v", err)
+	}
+	if err := reopened.UpdateSettingsForUser(ctx, 1, true, map[string]string{
+		"proxy_url":          "192.168.1.9:7890",
+		"webdav_mode":        "db",
+		"webdav_asset_scope": "none",
+	}); err != nil {
+		t.Fatalf("admin UpdateSettingsForUser failed: %v", err)
+	}
+	eff, _ := reopened.GetEffectiveSettings(ctx, 1, true)
+	if eff["proxy_url"] != "http://192.168.1.9:7890" || eff["webdav_mode"] != "db" || eff["webdav_asset_scope"] != "none" {
+		t.Fatalf("unexpected effective settings: proxy=%q mode=%q scope=%q", eff["proxy_url"], eff["webdav_mode"], eff["webdav_asset_scope"])
+	}
+}

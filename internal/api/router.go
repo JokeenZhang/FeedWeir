@@ -156,6 +156,7 @@ func (s *Server) Handler() http.Handler {
 	adminMux.HandleFunc("POST /api/admin/users", s.handleAdminCreateUser)
 	adminMux.HandleFunc("PATCH /api/admin/users/{id}", s.handleAdminUpdateUser)
 	adminMux.HandleFunc("DELETE /api/admin/users/{id}", s.handleAdminDeleteUser)
+	adminMux.HandleFunc("POST /api/admin/proxy/test", s.handleAdminTestProxy)
 	adminMux.HandleFunc("GET /api/backups", s.handleListBackups)
 	adminMux.HandleFunc("POST /api/backups", s.handleCreateBackup)
 	adminMux.HandleFunc("GET /api/backups/{filename}/download", s.handleDownloadBackup)

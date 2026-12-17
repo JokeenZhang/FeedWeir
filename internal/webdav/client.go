@@ -9,12 +9,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/httputil"
 )
 
@@ -75,7 +77,15 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if rawURL == "" {
 		return nil, errors.New("请先填写 WebDAV 地址")
 	}
-	parsed, err := httputil.ValidateURL(rawURL, cfg.AllowPrivate)
+	var (
+		parsed *url.URL
+		err    error
+	)
+	if strings.TrimSpace(cfg.ProxyURL) != "" {
+		parsed, err = httputil.ValidateURLForProxy(rawURL, cfg.AllowPrivate)
+	} else {
+		parsed, err = httputil.ValidateURL(rawURL, cfg.AllowPrivate)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("WebDAV 地址无效或被安全策略拦截: %w", err)
 	}
@@ -91,7 +101,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	hc, err := httputil.NewClient(httputil.ClientOptions{
 		ProxyURL:       cfg.ProxyURL,
-		Timeout:        60 * time.Second,
+		Timeout:        15 * time.Minute,
 		AllowPrivateIP: cfg.AllowPrivate,
 	})
 	if err != nil {
@@ -153,7 +163,7 @@ func (c *Client) TestConnection(ctx context.Context) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("连接 WebDAV 失败: %w", err)
+		return fmt.Errorf("连接 WebDAV 失败: %s", applog.RedactError(err))
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
@@ -166,7 +176,7 @@ func (c *Client) TestConnection(ctx context.Context) error {
 		c.applyAuth(optReq)
 		optResp, optDoErr := c.httpClient.Do(optReq)
 		if optDoErr != nil {
-			return fmt.Errorf("连接 WebDAV 失败: %w", optDoErr)
+			return fmt.Errorf("连接 WebDAV 失败: %s", applog.RedactError(optDoErr))
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(optResp.Body, 4096))
 		optResp.Body.Close()
@@ -199,7 +209,7 @@ func (c *Client) EnsureDir(ctx context.Context) error {
 		c.applyAuth(req)
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return fmt.Errorf("创建 WebDAV 目录失败: %w", err)
+			return fmt.Errorf("创建 WebDAV 目录失败: %s", applog.RedactError(err))
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
 		resp.Body.Close()
@@ -250,7 +260,7 @@ func (c *Client) ListFiles(ctx context.Context) ([]RemoteFile, error) {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("读取 WebDAV 文件列表失败: %w", err)
+		return nil, fmt.Errorf("读取 WebDAV 文件列表失败: %s", applog.RedactError(err))
 	}
 	defer resp.Body.Close()
 
@@ -294,7 +304,7 @@ func (c *Client) Upload(ctx context.Context, filename, contentType string, body 
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("上传 WebDAV 备份失败: %w", err)
+		return fmt.Errorf("上传 WebDAV 备份失败: %s", applog.RedactError(err))
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
@@ -308,8 +318,7 @@ func (c *Client) Upload(ctx context.Context, filename, contentType string, body 
 	return nil
 }
 
-// Download downloads filename from the configured WebDAV directory up to maxBytes.
-func (c *Client) Download(ctx context.Context, filename string, maxBytes int64) ([]byte, error) {
+func (c *Client) openDownloadStream(ctx context.Context, filename string) (io.ReadCloser, error) {
 	fileURL, err := c.targetFileURL(filename)
 	if err != nil {
 		return nil, err
@@ -322,21 +331,33 @@ func (c *Client) Download(ctx context.Context, filename string, maxBytes int64) 
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("下载 WebDAV 备份失败: %w", err)
+		return nil, fmt.Errorf("下载 WebDAV 备份失败: %s", applog.RedactError(err))
 	}
-	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
+		resp.Body.Close()
 		return nil, errors.New("云端备份文件不存在")
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		resp.Body.Close()
 		return nil, fmt.Errorf("WebDAV 下载认证失败（HTTP %d）", resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
 		return nil, fmt.Errorf("下载 WebDAV 备份失败（HTTP %d）", resp.StatusCode)
 	}
+	return resp.Body, nil
+}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+// Download downloads filename from the configured WebDAV directory up to maxBytes.
+func (c *Client) Download(ctx context.Context, filename string, maxBytes int64) ([]byte, error) {
+	body, err := c.openDownloadStream(ctx, filename)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+
+	data, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
@@ -344,6 +365,30 @@ func (c *Client) Download(ctx context.Context, filename string, maxBytes int64) 
 		return nil, fmt.Errorf("备份文件超过最大限制 (%d MB)", maxBytes/(1024*1024))
 	}
 	return data, nil
+}
+
+// DownloadToFile streams filename from WebDAV directly into dst up to maxBytes and rewinds dst to offset 0.
+func (c *Client) DownloadToFile(ctx context.Context, filename string, dst *os.File, maxBytes int64) (int64, error) {
+	if dst == nil {
+		return 0, errors.New("destination file is nil")
+	}
+	body, err := c.openDownloadStream(ctx, filename)
+	if err != nil {
+		return 0, err
+	}
+	defer body.Close()
+
+	written, err := io.Copy(dst, io.LimitReader(body, maxBytes+1))
+	if err != nil {
+		return 0, err
+	}
+	if written > maxBytes {
+		return 0, fmt.Errorf("备份文件超过最大限制 (%d MB)", maxBytes/(1024*1024))
+	}
+	if _, err := dst.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+	return written, nil
 }
 
 // Delete removes filename from the configured WebDAV directory.
@@ -360,7 +405,7 @@ func (c *Client) Delete(ctx context.Context, filename string) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("删除 WebDAV 文件失败: %w", err)
+		return fmt.Errorf("删除 WebDAV 文件失败: %s", applog.RedactError(err))
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
 	resp.Body.Close()
@@ -483,7 +528,9 @@ func parsePropfindResponses(rawXML []byte) ([]RemoteFile, error) {
 
 		modTime := parseWebDAVTime(it.modifiedRaw)
 		mode := "profile"
-		if strings.HasSuffix(strings.ToLower(base), ".zip") {
+		if strings.HasPrefix(base, "feedweir-db-") {
+			mode = "db"
+		} else if strings.HasPrefix(base, "feedweir-full-") || strings.HasSuffix(strings.ToLower(base), ".zip") {
 			mode = "full"
 		}
 		out = append(out, RemoteFile{

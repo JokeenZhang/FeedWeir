@@ -28,9 +28,12 @@ import type {
   SyncChangesResponse,
   Tag,
   User,
+  WebDAVAssetScope,
   WebDAVBackupFile,
   WebDAVConfig,
+  WebDAVMode,
   WebDAVRestoreSummary,
+  ProxyTestResult,
 } from '../types'
 
 let onUnauthorized: (() => void) | null = null
@@ -332,7 +335,8 @@ export const api = {
     password?: string
     clear_password?: boolean
     path?: string
-    mode?: 'profile' | 'full'
+    mode?: WebDAVMode
+    asset_scope?: WebDAVAssetScope
     keep_count?: number
   }) => request<{ config: WebDAVConfig }>('/api/webdav/config', { method: 'PUT', body: JSON.stringify(payload) }),
   testWebDAV: (payload?: {
@@ -342,10 +346,16 @@ export const api = {
     clear_password?: boolean
     path?: string
   }) => request<{ ok: boolean }>('/api/webdav/test', { method: 'POST', body: JSON.stringify(payload ?? {}) }),
-  runWebDAVBackup: (mode?: 'profile' | 'full') =>
-    request<{ filename: string; mode: 'profile' | 'full'; size_bytes: number; uploaded_at: string; rotated: number }>(
+  runWebDAVBackup: (mode?: WebDAVMode, assetScope?: WebDAVAssetScope) =>
+    request<{ filename: string; mode: WebDAVMode; size_bytes: number; uploaded_at: string; rotated: number }>(
       '/api/webdav/backup',
-      { method: 'POST', body: JSON.stringify(mode ? { mode } : {}) },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(mode ? { mode } : {}),
+          ...(assetScope ? { asset_scope: assetScope } : {}),
+        }),
+      },
     ),
   listWebDAVBackups: () => request<{ files: WebDAVBackupFile[] }>('/api/webdav/backups'),
   restoreWebDAVBackup: (filename: string) =>
@@ -376,4 +386,9 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteUser: (id: number) => request<{ ok: boolean }>(`/api/admin/users/${id}`, { method: 'DELETE' }),
+  testAdminProxy: (payload?: { proxy_url?: string; test_url?: string }) =>
+    request<ProxyTestResult>('/api/admin/proxy/test', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
 }

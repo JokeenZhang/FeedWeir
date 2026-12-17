@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/feedweir/feedweir/internal/applog"
+	"github.com/feedweir/feedweir/internal/httputil"
 )
 
 var (
@@ -1208,6 +1209,7 @@ func userSettingDefaults() map[string]string {
 		"webdav_username":            "",
 		"webdav_path":                "/FeedWeir",
 		"webdav_mode":                "profile",
+		"webdav_asset_scope":         "protected",
 		"webdav_keep_count":          "10",
 		"custom_css":                 "",
 		"default_read_mode":      "feed",
@@ -1518,8 +1520,25 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 				}
 			}
 		}
-		if k == "webdav_mode" && v != "profile" && v != "full" {
-			return fmt.Errorf("%w: webdav_mode 须为 profile 或 full", ErrInvalidSetting)
+		if k == "proxy_url" {
+			if _, pErr := httputil.NormalizeProxyURL(v); pErr != nil {
+				return fmt.Errorf("%w: invalid proxy_url: %v", ErrInvalidSetting, pErr)
+			}
+		}
+		if k == "webdav_mode" {
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "profile" && trimmed != "full" && trimmed != "db" {
+				return fmt.Errorf("%w: webdav_mode 须为 profile、full 或 db", ErrInvalidSetting)
+			}
+			if trimmed == "db" && !isAdmin {
+				return fmt.Errorf("%w: 仅管理员可开启整库 SQLite 快照备份", ErrForbiddenSetting)
+			}
+		}
+		if k == "webdav_asset_scope" {
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "protected" && trimmed != "none" && trimmed != "all" {
+				return fmt.Errorf("%w: webdav_asset_scope 须为 protected、none 或 all", ErrInvalidSetting)
+			}
 		}
 		if k == "webdav_keep_count" {
 			cnt, err := strconv.Atoi(strings.TrimSpace(v))
@@ -1600,7 +1619,10 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 		switch k {
 		case "view_feed_overrides_patch":
 			continue
-		case "user_retention_days", "user_unread_retention_days", "retention_days", "unread_retention_days", "max_user_retention_days", "backup_hour", "backup_keep_count", "webdav_keep_count", "webdav_url", "webdav_path", "content_width", "annotations_panel_width", "initial_fetch_max_entries":
+		case "proxy_url":
+			normProxy, _ := httputil.NormalizeProxyURL(v)
+			effectiveUpdates[k] = normProxy
+		case "user_retention_days", "user_unread_retention_days", "retention_days", "unread_retention_days", "max_user_retention_days", "backup_hour", "backup_keep_count", "webdav_keep_count", "webdav_url", "webdav_path", "webdav_mode", "webdav_asset_scope", "content_width", "annotations_panel_width", "initial_fetch_max_entries":
 			effectiveUpdates[k] = strings.TrimSpace(v)
 		default:
 			effectiveUpdates[k] = v
@@ -1698,6 +1720,18 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 	return tx.Commit()
 }
 
+// SyncEntryFTSTx updates the FTS5 index row for an entry inside an existing transaction.
+func SyncEntryFTSTx(ctx context.Context, tx *sql.Tx, entryID int64, title, summary, contentText, fulltextText string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = ?`, entryID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO entries_fts(rowid, title, summary, content_text, fulltext_text) VALUES (?, ?, ?, ?, ?)`,
+		entryID, title, summary, contentText, fulltextText,
+	)
+	return err
+}
+
 // SyncEntryFTS updates the FTS5 index row for an entry atomically.
 func (s *Store) SyncEntryFTS(ctx context.Context, entryID int64, title, summary, contentText, fulltextText string) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -1706,13 +1740,7 @@ func (s *Store) SyncEntryFTS(ctx context.Context, entryID int64, title, summary,
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = ?`, entryID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO entries_fts(rowid, title, summary, content_text, fulltext_text) VALUES (?, ?, ?, ?, ?)`,
-		entryID, title, summary, contentText, fulltextText,
-	); err != nil {
+	if err := SyncEntryFTSTx(ctx, tx, entryID, title, summary, contentText, fulltextText); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,11 +20,13 @@ import (
 	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/exporter"
+	"github.com/feedweir/feedweir/internal/httputil"
 	"github.com/feedweir/feedweir/internal/opml"
+	"github.com/feedweir/feedweir/internal/readability"
 )
 
 var (
-	validBackupFilename = regexp.MustCompile(`^feedweir-(profile|full)-[a-zA-Z0-9._-]+\.(json|zip)$`)
+	validBackupFilename = regexp.MustCompile(`^feedweir-(profile|full|db)-[a-zA-Z0-9._-]+\.(json|zip)$`)
 	safeUserSlugChars   = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
 	stampInFilenameRe   = regexp.MustCompile(`(\d{8}-\d{6})\.(?:json|zip)$`)
 )
@@ -36,10 +39,13 @@ func extractBackupTimestamp(name string) string {
 }
 
 const (
-	maxProfileRestoreBytes = 32 * 1024 * 1024
-	maxFullZipRestoreBytes = 256 * 1024 * 1024
-	maxZIPInnerMetaBytes   = 64 * 1024 * 1024
-	maxZIPInnerOPMLBytes   = 16 * 1024 * 1024
+	maxProfileRestoreBytes     = 32 * 1024 * 1024
+	maxFullZipRestoreBytes     = 256 * 1024 * 1024
+	maxDBZipRestoreBytes       = 512 * 1024 * 1024
+	maxZIPInnerMetaBytes       = 64 * 1024 * 1024
+	maxZIPInnerOPMLBytes       = 16 * 1024 * 1024
+	maxSingleAssetRestoreBytes = 20 * 1024 * 1024
+	maxRestoreAssetFiles       = 10000
 )
 
 // IsValidBackupFilename verifies name matches the strict FeedWeir WebDAV backup naming convention.
@@ -70,6 +76,7 @@ type ConfigView struct {
 	HasPassword  bool   `json:"has_password"`
 	Path         string `json:"path"`
 	Mode         string `json:"mode"`
+	AssetScope   string `json:"asset_scope"`
 	KeepCount    int    `json:"keep_count"`
 	LastBackupAt string `json:"last_backup_at,omitempty"`
 	LastError    string `json:"last_error,omitempty"`
@@ -90,16 +97,28 @@ type BackupResult struct {
 	Rotated    int    `json:"rotated"`
 }
 
+// BackupOptions controls optional overrides and role checks for a WebDAV backup run.
+type BackupOptions struct {
+	ModeOverride       string
+	AssetScopeOverride string
+	IsAdmin            bool
+}
+
 // RestoreSummary describes what was restored from a WebDAV backup file.
 type RestoreSummary struct {
-	Filename         string `json:"filename"`
-	Mode             string `json:"mode"`
-	RestoredSettings int    `json:"restored_settings"`
-	ImportedFeeds    int    `json:"imported_feeds"`
-	RestoredFeeds    int    `json:"restored_feeds"`
-	SkippedFeeds     int    `json:"skipped_feeds"`
-	CreatedFolders   int    `json:"created_folders"`
-	RestoredTags     int    `json:"restored_tags"`
+	Filename            string `json:"filename"`
+	Mode                string `json:"mode"`
+	RestoredSettings    int    `json:"restored_settings"`
+	ImportedFeeds       int    `json:"imported_feeds"`
+	RestoredFeeds       int    `json:"restored_feeds"`
+	SkippedFeeds        int    `json:"skipped_feeds"`
+	CreatedFolders      int    `json:"created_folders"`
+	RestoredTags        int    `json:"restored_tags"`
+	RestoredEntries     int    `json:"restored_entries"`
+	RestoredAnnotations int    `json:"restored_annotations"`
+	RestoredAssets      int    `json:"restored_assets"`
+	RestartRequired     bool   `json:"restart_required,omitempty"`
+	StagedPath          string `json:"staged_path,omitempty"`
 }
 
 // ProfileSnapshot defines the lightweight JSON backup payload.
@@ -133,10 +152,11 @@ func LoadUserConfig(ctx context.Context, store *db.Store, userID int64, proxyURL
 	if keepCount < 1 || keepCount > 100 {
 		keepCount = 10
 	}
-	mode := settings["webdav_mode"]
-	if mode != "full" {
+	mode := strings.TrimSpace(settings["webdav_mode"])
+	if mode != "full" && mode != "db" {
 		mode = "profile"
 	}
+	assetScope := string(exporter.NormalizeAssetScope(settings["webdav_asset_scope"]))
 	view := ConfigView{
 		Enabled:      settings["webdav_enabled"] == "true",
 		URL:          strings.TrimSpace(settings["webdav_url"]),
@@ -144,6 +164,7 @@ func LoadUserConfig(ctx context.Context, store *db.Store, userID int64, proxyURL
 		HasPassword:  pwd != "",
 		Path:         strings.TrimSpace(settings["webdav_path"]),
 		Mode:         mode,
+		AssetScope:   assetScope,
 		KeepCount:    keepCount,
 		LastBackupAt: lastAt,
 		LastError:    lastErr,
@@ -166,19 +187,33 @@ func LoadUserConfig(ctx context.Context, store *db.Store, userID int64, proxyURL
 
 // RunBackupForUser executes a lightweight or full WebDAV backup and rotates old snapshots for userID.
 func RunBackupForUser(ctx context.Context, store *db.Store, userID int64, username, modeOverride, proxyURL string, allowPrivate bool) (*BackupResult, error) {
+	return RunBackupForUserWithOptions(ctx, store, userID, username, BackupOptions{ModeOverride: modeOverride}, proxyURL, allowPrivate)
+}
+
+// RunBackupForUserWithOptions executes a profile, full-archive, or admin-only db snapshot backup to WebDAV.
+func RunBackupForUserWithOptions(ctx context.Context, store *db.Store, userID int64, username string, opts BackupOptions, proxyURL string, allowPrivate bool) (*BackupResult, error) {
 	cfg, err := LoadUserConfig(ctx, store, userID, proxyURL, allowPrivate)
 	if err != nil {
 		return nil, err
 	}
 	mode := cfg.View.Mode
-	if modeOverride == "profile" || modeOverride == "full" {
-		mode = modeOverride
+	if opts.ModeOverride == "profile" || opts.ModeOverride == "full" || opts.ModeOverride == "db" {
+		mode = opts.ModeOverride
+	}
+	if mode == "db" && !opts.IsAdmin {
+		return nil, errors.New("仅管理员可执行整库 SQLite 快照备份")
+	}
+
+	recordFailure := func(e error) error {
+		if e != nil {
+			_ = store.RecordWebDAVBackupStatus(ctx, userID, "", applog.RedactError(e))
+		}
+		return e
 	}
 
 	client, err := NewClient(cfg.ClientCfg)
 	if err != nil {
-		_ = store.RecordWebDAVBackupStatus(ctx, userID, "", err.Error())
-		return nil, err
+		return nil, recordFailure(err)
 	}
 
 	stamp := time.Now().UTC().Format("20060102-150405")
@@ -186,17 +221,55 @@ func RunBackupForUser(ctx context.Context, store *db.Store, userID int64, userna
 
 	var filename string
 	var sizeBytes int64
-	if mode == "full" {
+	switch mode {
+	case "db":
+		filename = fmt.Sprintf("feedweir-db-%s-%s.zip", slug, stamp)
+		snapTmp, sErr := os.CreateTemp("", "feedweir-dbsnap-*.db")
+		if sErr != nil {
+			return nil, recordFailure(sErr)
+		}
+		snapPath := snapTmp.Name()
+		_ = snapTmp.Close()
+		defer os.Remove(snapPath)
+
+		if expErr := store.ExportSnapshotTo(ctx, snapPath); expErr != nil {
+			return nil, recordFailure(expErr)
+		}
+
+		zipTmp, zErr := os.CreateTemp("", "feedweir-webdav-db-*.zip")
+		if zErr != nil {
+			return nil, recordFailure(zErr)
+		}
+		zipPath := zipTmp.Name()
+		defer func() {
+			_ = zipTmp.Close()
+			_ = os.Remove(zipPath)
+		}()
+
+		if packErr := writeDBSnapshotZIP(zipTmp, snapPath); packErr != nil {
+			return nil, recordFailure(packErr)
+		}
+		if _, seekErr := zipTmp.Seek(0, io.SeekStart); seekErr != nil {
+			return nil, seekErr
+		}
+		info, statErr := zipTmp.Stat()
+		if statErr != nil {
+			return nil, statErr
+		}
+		sizeBytes = info.Size()
+		if upErr := client.Upload(ctx, filename, "application/zip", zipTmp, sizeBytes); upErr != nil {
+			return nil, recordFailure(upErr)
+		}
+	case "full":
 		filename = fmt.Sprintf("feedweir-full-%s-%s.zip", slug, stamp)
-		prep, prepErr := exporter.PrepareArchive(ctx, store, userID)
+		scope := exporter.NormalizeAssetScope(firstNonEmpty(opts.AssetScopeOverride, cfg.View.AssetScope))
+		prep, prepErr := exporter.PrepareArchiveWithOptions(ctx, store, userID, exporter.ArchiveOptions{AssetScope: scope})
 		if prepErr != nil {
-			_ = store.RecordWebDAVBackupStatus(ctx, userID, "", prepErr.Error())
-			return nil, prepErr
+			return nil, recordFailure(prepErr)
 		}
 		tmpFile, tmpErr := os.CreateTemp("", "feedweir-webdav-*.zip")
 		if tmpErr != nil {
-			_ = store.RecordWebDAVBackupStatus(ctx, userID, "", tmpErr.Error())
-			return nil, tmpErr
+			return nil, recordFailure(tmpErr)
 		}
 		tmpPath := tmpFile.Name()
 		defer func() {
@@ -204,8 +277,7 @@ func RunBackupForUser(ctx context.Context, store *db.Store, userID int64, userna
 			_ = os.Remove(tmpPath)
 		}()
 		if writeErr := prep.WriteZIP(tmpFile); writeErr != nil {
-			_ = store.RecordWebDAVBackupStatus(ctx, userID, "", writeErr.Error())
-			return nil, writeErr
+			return nil, recordFailure(writeErr)
 		}
 		if _, seekErr := tmpFile.Seek(0, io.SeekStart); seekErr != nil {
 			return nil, seekErr
@@ -216,21 +288,18 @@ func RunBackupForUser(ctx context.Context, store *db.Store, userID int64, userna
 		}
 		sizeBytes = info.Size()
 		if upErr := client.Upload(ctx, filename, "application/zip", tmpFile, sizeBytes); upErr != nil {
-			_ = store.RecordWebDAVBackupStatus(ctx, userID, "", upErr.Error())
-			return nil, upErr
+			return nil, recordFailure(upErr)
 		}
-	} else {
+	default:
 		mode = "profile"
 		filename = fmt.Sprintf("feedweir-profile-%s-%s.json", slug, stamp)
 		payload, buildErr := buildProfileSnapshotBytes(ctx, store, userID, username)
 		if buildErr != nil {
-			_ = store.RecordWebDAVBackupStatus(ctx, userID, "", buildErr.Error())
-			return nil, buildErr
+			return nil, recordFailure(buildErr)
 		}
 		sizeBytes = int64(len(payload))
 		if upErr := client.Upload(ctx, filename, "application/json; charset=utf-8", bytes.NewReader(payload), sizeBytes); upErr != nil {
-			_ = store.RecordWebDAVBackupStatus(ctx, userID, "", upErr.Error())
-			return nil, upErr
+			return nil, recordFailure(upErr)
 		}
 	}
 
@@ -238,9 +307,10 @@ func RunBackupForUser(ctx context.Context, store *db.Store, userID int64, userna
 	if files, listErr := client.ListFiles(ctx); listErr == nil {
 		profilePrefix := "feedweir-profile-" + slug + "-"
 		fullPrefix := "feedweir-full-" + slug + "-"
+		dbPrefix := "feedweir-db-" + slug + "-"
 		var userFiles []RemoteFile
 		for _, f := range files {
-			if strings.HasPrefix(f.Name, profilePrefix) || strings.HasPrefix(f.Name, fullPrefix) {
+			if strings.HasPrefix(f.Name, profilePrefix) || strings.HasPrefix(f.Name, fullPrefix) || (opts.IsAdmin && strings.HasPrefix(f.Name, dbPrefix)) {
 				userFiles = append(userFiles, f)
 			}
 		}
@@ -312,8 +382,13 @@ func buildProfileSnapshotBytes(ctx context.Context, store *db.Store, userID int6
 	return json.MarshalIndent(snap, "", "  ")
 }
 
-// ListBackupsForUser lists remote WebDAV backup files owned by userID.
+// ListBackupsForUser lists non-admin remote WebDAV backup files owned by userID.
 func ListBackupsForUser(ctx context.Context, store *db.Store, userID int64, username, proxyURL string, allowPrivate bool) ([]RemoteFile, error) {
+	return ListBackupsForUserWithRole(ctx, store, userID, username, false, proxyURL, allowPrivate)
+}
+
+// ListBackupsForUserWithRole lists remote WebDAV backup files owned by userID, including admin DB snapshots when isAdmin is true.
+func ListBackupsForUserWithRole(ctx context.Context, store *db.Store, userID int64, username string, isAdmin bool, proxyURL string, allowPrivate bool) ([]RemoteFile, error) {
 	cfg, err := LoadUserConfig(ctx, store, userID, proxyURL, allowPrivate)
 	if err != nil {
 		return nil, err
@@ -329,24 +404,36 @@ func ListBackupsForUser(ctx context.Context, store *db.Store, userID int64, user
 	slug := userFileSlug(username, userID)
 	profilePrefix := "feedweir-profile-" + slug + "-"
 	fullPrefix := "feedweir-full-" + slug + "-"
+	dbPrefix := "feedweir-db-" + slug + "-"
 	out := []RemoteFile{}
 	for _, f := range files {
-		// Scope to this user's own backups (plus legacy archives created without u-suffix if matching filename pattern).
-		if strings.HasPrefix(f.Name, profilePrefix) || strings.HasPrefix(f.Name, fullPrefix) {
+		if strings.HasPrefix(f.Name, profilePrefix) || strings.HasPrefix(f.Name, fullPrefix) || (isAdmin && strings.HasPrefix(f.Name, dbPrefix)) {
 			out = append(out, f)
 		}
 	}
 	return out, nil
 }
 
-// RestoreBackupForUser downloads filename from WebDAV and restores personal settings, OPML subscriptions/folders, and tags.
+// RestoreBackupForUser downloads filename from WebDAV and restores personal data for a standard user.
 func RestoreBackupForUser(ctx context.Context, store *db.Store, userID int64, username, filename, proxyURL string, allowPrivate bool) (*RestoreSummary, error) {
+	return RestoreBackupForUserWithRole(ctx, store, userID, username, filename, false, proxyURL, allowPrivate)
+}
+
+// RestoreBackupForUserWithRole downloads filename from WebDAV and performs Track A (full/profile user restore)
+// or Track B (admin-only SQLite DB staged snapshot restore).
+func RestoreBackupForUserWithRole(ctx context.Context, store *db.Store, userID int64, username, filename string, isAdmin bool, proxyURL string, allowPrivate bool) (*RestoreSummary, error) {
 	if !IsValidBackupFilename(filename) {
 		return nil, fmt.Errorf("非法的备份文件名")
 	}
 	slug := userFileSlug(username, userID)
-	if !strings.HasPrefix(filename, "feedweir-profile-"+slug+"-") && !strings.HasPrefix(filename, "feedweir-full-"+slug+"-") {
+	isDB := strings.HasPrefix(filename, "feedweir-db-"+slug+"-")
+	isFull := strings.HasPrefix(filename, "feedweir-full-"+slug+"-")
+	isProfile := strings.HasPrefix(filename, "feedweir-profile-"+slug+"-")
+	if !isDB && !isFull && !isProfile {
 		return nil, errors.New("只能恢复当前账号名下的云端备份文件")
+	}
+	if isDB && !isAdmin {
+		return nil, errors.New("仅管理员可恢复整库 SQLite 快照")
 	}
 
 	cfg, err := LoadUserConfig(ctx, store, userID, proxyURL, allowPrivate)
@@ -358,68 +445,200 @@ func RestoreBackupForUser(ctx context.Context, store *db.Store, userID int64, us
 		return nil, err
 	}
 
-	isZip := strings.HasSuffix(strings.ToLower(filename), ".zip")
-	maxBytes := int64(maxProfileRestoreBytes)
-	if isZip {
-		maxBytes = maxFullZipRestoreBytes
+	if isDB {
+		return restoreDBSnapshotZIP(ctx, store, client, filename)
 	}
-	raw, err := client.Download(ctx, filename, maxBytes)
+	if isFull || strings.HasSuffix(strings.ToLower(filename), ".zip") {
+		return restoreFullZIPArchive(ctx, store, userID, client, filename)
+	}
+
+	raw, err := client.Download(ctx, filename, maxProfileRestoreBytes)
 	if err != nil {
 		return nil, err
 	}
-
-	var restoredSettingsMap map[string]string
-	var opmlBytes []byte
-	var restoredTagList []db.Tag
-	mode := "profile"
-
-	if isZip {
-		mode = "full"
-		settings, xmlBytes, tags, parseErr := extractFromFullZIP(raw)
-		if parseErr != nil {
-			return nil, parseErr
-		}
-		restoredSettingsMap = settings
-		opmlBytes = xmlBytes
-		restoredTagList = tags
-	} else {
-		var snap ProfileSnapshot
-		if uErr := json.Unmarshal(raw, &snap); uErr != nil {
-			return nil, fmt.Errorf("解析轻量备份 JSON 失败: %w", uErr)
-		}
-		restoredSettingsMap = snap.Settings
-		opmlBytes = []byte(snap.OPML)
-		restoredTagList = snap.Tags
+	var snap ProfileSnapshot
+	if uErr := json.Unmarshal(raw, &snap); uErr != nil {
+		return nil, fmt.Errorf("解析轻量备份 JSON 失败: %w", uErr)
 	}
 
 	summary := &RestoreSummary{
 		Filename: filename,
-		Mode:     mode,
+		Mode:     "profile",
+	}
+	if err := restoreUserSettings(ctx, store, userID, snap.Settings, summary); err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace([]byte(snap.OPML))) > 0 {
+		impRes, impErr := opml.Import(ctx, store, userID, strings.NewReader(snap.OPML))
+		if impErr != nil {
+			return nil, fmt.Errorf("恢复订阅 OPML 失败: %w", impErr)
+		}
+		summary.ImportedFeeds = impRes.ImportedFeeds
+		summary.RestoredFeeds = impRes.RestoredFeeds
+		summary.SkippedFeeds = impRes.SkippedFeeds
+		summary.CreatedFolders = impRes.CreatedFolders
+	}
+	if err := restoreUserTags(ctx, store, userID, snap.Tags, summary); err != nil {
+		return nil, err
+	}
+	return summary, nil
+}
+
+type fullArchiveMeta struct {
+	Settings    map[string]string    `json:"settings"`
+	Folders     []db.Folder          `json:"folders"`
+	Feeds       []db.Feed            `json:"feeds"`
+	Tags        []db.Tag             `json:"tags"`
+	Entries     []db.Entry           `json:"entries"`
+	Annotations []db.EntryAnnotation `json:"annotations"`
+}
+
+func writeDBSnapshotZIP(dst io.Writer, snapPath string) error {
+	zw := zip.NewWriter(dst)
+	if err := copyFileToZip(zw, "feedweir.db", snapPath); err != nil {
+		return err
+	}
+	manifest, err := json.MarshalIndent(map[string]any{
+		"version":     1,
+		"app":         "FeedWeir (讯堰)",
+		"kind":        "sqlite_full_db",
+		"exported_at": time.Now().UTC().Format(time.RFC3339),
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := writeZipFile(zw, "manifest.json", manifest); err != nil {
+		return err
+	}
+	return zw.Close()
+}
+
+func copyFileToZip(zw *zip.Writer, zipPath, diskPath string) error {
+	f, err := os.Open(diskPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	wEntry, err := zw.Create(zipPath)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(wEntry, f)
+	return err
+}
+
+func writeZipFile(zw *zip.Writer, name string, data []byte) error {
+	f, err := zw.Create(name)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return err
+}
+
+func restoreDBSnapshotZIP(ctx context.Context, store *db.Store, client *Client, filename string) (*RestoreSummary, error) {
+	tmpZip, err := os.CreateTemp("", "feedweir-db-restore-*.zip")
+	if err != nil {
+		return nil, err
+	}
+	tmpZipPath := tmpZip.Name()
+	defer func() {
+		_ = tmpZip.Close()
+		_ = os.Remove(tmpZipPath)
+	}()
+
+	size, err := client.DownloadToFile(ctx, filename, tmpZip, maxDBZipRestoreBytes)
+	if err != nil {
+		return nil, err
+	}
+	zr, err := zip.NewReader(tmpZip, size)
+	if err != nil {
+		return nil, fmt.Errorf("解析整库快照 ZIP 失败: %w", err)
 	}
 
-	_, hasThemeMode := restoredSettingsMap["theme_mode"]
-	restoreKeys := make([]string, 0, len(restoredSettingsMap))
-	for k := range restoredSettingsMap {
-		if !db.IsUserSettingKey(k) || strings.HasPrefix(k, "webdav_") {
-			continue
+	var dbFile *zip.File
+	for _, f := range zr.File {
+		if f.Name == "feedweir.db" {
+			dbFile = f
+			break
 		}
-		if k == "theme" && hasThemeMode {
-			continue
-		}
-		restoreKeys = append(restoreKeys, k)
 	}
-	sort.Strings(restoreKeys)
-	for _, k := range restoreKeys {
-		v := restoredSettingsMap[k]
-		if err := store.UpdateSettingsForUser(ctx, userID, false, map[string]string{k: v}); err != nil {
-			if errors.Is(err, db.ErrInvalidSetting) {
-				continue
-			}
-			return nil, err
-		}
-		summary.RestoredSettings++
+	if dbFile == nil {
+		return nil, errors.New("整库快照 ZIP 缺少 feedweir.db")
+	}
+	if dbFile.FileInfo().IsDir() || dbFile.Mode()&os.ModeSymlink != 0 || !dbFile.Mode().IsRegular() {
+		return nil, errors.New("整库快照 ZIP 内 feedweir.db 文件类型非法")
 	}
 
+	rc, err := dbFile.Open()
+	if err != nil {
+		return nil, err
+	}
+	tmpDB, err := os.CreateTemp("", "feedweir-db-extract-*.db")
+	if err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+	tmpDBPath := tmpDB.Name()
+	defer os.Remove(tmpDBPath)
+
+	written, copyErr := io.Copy(tmpDB, io.LimitReader(rc, maxDBZipRestoreBytes+1))
+	_ = rc.Close()
+	if closeErr := tmpDB.Close(); copyErr == nil && closeErr != nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil {
+		return nil, copyErr
+	}
+	if written > maxDBZipRestoreBytes {
+		return nil, fmt.Errorf("解压后的数据库超过最大限制 (%d MB)", maxDBZipRestoreBytes/(1024*1024))
+	}
+
+	stagedName, err := store.StagePendingDBRestore(ctx, tmpDBPath)
+	if err != nil {
+		return nil, err
+	}
+	return &RestoreSummary{
+		Filename:        filename,
+		Mode:            "db",
+		RestartRequired: true,
+		StagedPath:      stagedName,
+	}, nil
+}
+
+func restoreFullZIPArchive(ctx context.Context, store *db.Store, userID int64, client *Client, filename string) (*RestoreSummary, error) {
+	tmpZip, err := os.CreateTemp("", "feedweir-full-restore-*.zip")
+	if err != nil {
+		return nil, err
+	}
+	tmpZipPath := tmpZip.Name()
+	defer func() {
+		_ = tmpZip.Close()
+		_ = os.Remove(tmpZipPath)
+	}()
+
+	size, err := client.DownloadToFile(ctx, filename, tmpZip, maxFullZipRestoreBytes)
+	if err != nil {
+		return nil, err
+	}
+	zr, err := zip.NewReader(tmpZip, size)
+	if err != nil {
+		return nil, fmt.Errorf("解析全量归档 ZIP 失败: %w", err)
+	}
+
+	opmlBytes, meta, err := extractMetadataFromZIPReader(zr)
+	if err != nil {
+		return nil, err
+	}
+
+	summary := &RestoreSummary{
+		Filename: filename,
+		Mode:     "full",
+	}
+
+	if err := restoreUserSettings(ctx, store, userID, meta.Settings, summary); err != nil {
+		return nil, err
+	}
 	if len(bytes.TrimSpace(opmlBytes)) > 0 {
 		impRes, impErr := opml.Import(ctx, store, userID, bytes.NewReader(opmlBytes))
 		if impErr != nil {
@@ -430,8 +649,107 @@ func RestoreBackupForUser(ctx context.Context, store *db.Store, userID int64, us
 		summary.SkippedFeeds = impRes.SkippedFeeds
 		summary.CreatedFolders = impRes.CreatedFolders
 	}
+	if err := restoreUserTags(ctx, store, userID, meta.Tags, summary); err != nil {
+		return nil, err
+	}
 
-	for _, tg := range restoredTagList {
+	feedIDMap, err := restoreFeedsFromArchive(ctx, store, userID, meta.Folders, meta.Feeds, summary)
+	if err != nil {
+		return nil, err
+	}
+	entryIDMap, allowedAssetRels, err := restoreEntriesFromArchive(ctx, store, userID, meta.Entries, feedIDMap, summary)
+	if err != nil {
+		return nil, err
+	}
+	if err := restoreAnnotationsFromArchive(ctx, store, userID, meta.Annotations, entryIDMap, summary); err != nil {
+		return nil, err
+	}
+	if err := restoreAssetsFromZIP(ctx, store.AssetsDir, zr, allowedAssetRels, summary); err != nil {
+		return nil, err
+	}
+	return summary, nil
+}
+
+func extractMetadataFromZIPReader(zr *zip.Reader) ([]byte, *fullArchiveMeta, error) {
+	var opmlBytes []byte
+	var foundOPML, foundMeta bool
+	meta := &fullArchiveMeta{}
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || f.Mode()&os.ModeSymlink != 0 || !f.Mode().IsRegular() {
+			continue
+		}
+		switch f.Name {
+		case "subscriptions.opml":
+			rc, oErr := f.Open()
+			if oErr != nil {
+				return nil, nil, oErr
+			}
+			b, rErr := io.ReadAll(io.LimitReader(rc, maxZIPInnerOPMLBytes+1))
+			_ = rc.Close()
+			if rErr != nil {
+				return nil, nil, rErr
+			}
+			if int64(len(b)) > maxZIPInnerOPMLBytes {
+				return nil, nil, errors.New("ZIP 内 subscriptions.opml 超出大小限制")
+			}
+			opmlBytes = b
+			foundOPML = true
+		case "metadata.json":
+			rc, oErr := f.Open()
+			if oErr != nil {
+				return nil, nil, oErr
+			}
+			b, rErr := io.ReadAll(io.LimitReader(rc, maxZIPInnerMetaBytes+1))
+			_ = rc.Close()
+			if rErr != nil {
+				return nil, nil, rErr
+			}
+			if int64(len(b)) > maxZIPInnerMetaBytes {
+				return nil, nil, errors.New("ZIP 内 metadata.json 超出大小限制")
+			}
+			if jErr := json.Unmarshal(b, meta); jErr != nil {
+				return nil, nil, fmt.Errorf("解析 metadata.json 失败: %w", jErr)
+			}
+			foundMeta = true
+		}
+	}
+	if !foundOPML && !foundMeta {
+		return nil, nil, errors.New("全量归档 ZIP 缺少 metadata.json 或 subscriptions.opml")
+	}
+	return opmlBytes, meta, nil
+}
+
+func restoreUserSettings(ctx context.Context, store *db.Store, userID int64, settingsMap map[string]string, summary *RestoreSummary) error {
+	if len(settingsMap) == 0 {
+		return nil
+	}
+	_, hasThemeMode := settingsMap["theme_mode"]
+	restoreKeys := make([]string, 0, len(settingsMap))
+	for k := range settingsMap {
+		if !db.IsUserSettingKey(k) || strings.HasPrefix(k, "webdav_") {
+			continue
+		}
+		if k == "theme" && hasThemeMode {
+			continue
+		}
+		restoreKeys = append(restoreKeys, k)
+	}
+	sort.Strings(restoreKeys)
+	for _, k := range restoreKeys {
+		v := settingsMap[k]
+		if err := store.UpdateSettingsForUser(ctx, userID, false, map[string]string{k: v}); err != nil {
+			if errors.Is(err, db.ErrInvalidSetting) {
+				continue
+			}
+			return err
+		}
+		summary.RestoredSettings++
+	}
+	return nil
+}
+
+func restoreUserTags(ctx context.Context, store *db.Store, userID int64, tags []db.Tag, summary *RestoreSummary) error {
+	for _, tg := range tags {
 		name := strings.TrimSpace(tg.Name)
 		if name == "" {
 			continue
@@ -445,72 +763,698 @@ func RestoreBackupForUser(ctx context.Context, store *db.Store, userID int64, us
 			userID, name, color,
 		)
 		if tagErr != nil {
-			return nil, tagErr
+			return tagErr
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			summary.RestoredTags++
 		}
 	}
-
-	return summary, nil
+	return nil
 }
 
-func extractFromFullZIP(raw []byte) (map[string]string, []byte, []db.Tag, error) {
-	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("解析全量归档 ZIP 失败: %w", err)
+func sanitizeFeedDefaultView(v string) string {
+	switch strings.TrimSpace(v) {
+	case "feed", "fulltext", "embed":
+		return strings.TrimSpace(v)
+	default:
+		return "global"
 	}
-	var opmlBytes []byte
-	var metaSettings map[string]string
-	var metaTags []db.Tag
+}
 
-	for _, f := range zr.File {
-		switch f.Name {
-		case "subscriptions.opml":
-			rc, oErr := f.Open()
-			if oErr != nil {
-				return nil, nil, nil, oErr
-			}
-			b, rErr := io.ReadAll(io.LimitReader(rc, maxZIPInnerOPMLBytes+1))
-			rc.Close()
-			if rErr != nil {
-				return nil, nil, nil, rErr
-			}
-			if int64(len(b)) > maxZIPInnerOPMLBytes {
-				return nil, nil, nil, errors.New("ZIP 内 subscriptions.opml 超出大小限制")
-			}
-			opmlBytes = b
-		case "metadata.json":
-			rc, oErr := f.Open()
-			if oErr != nil {
-				return nil, nil, nil, oErr
-			}
-			b, rErr := io.ReadAll(io.LimitReader(rc, maxZIPInnerMetaBytes+1))
-			rc.Close()
-			if rErr != nil {
-				return nil, nil, nil, rErr
-			}
-			if int64(len(b)) > maxZIPInnerMetaBytes {
-				return nil, nil, nil, errors.New("ZIP 内 metadata.json 超出大小限制")
-			}
-			var meta struct {
-				Settings map[string]string `json:"settings"`
-				Tags     []db.Tag          `json:"tags"`
-			}
-			if jErr := json.Unmarshal(b, &meta); jErr != nil {
-				return nil, nil, nil, fmt.Errorf("解析 metadata.json 失败: %w", jErr)
-			}
-			metaSettings = meta.Settings
-			metaTags = meta.Tags
+func sanitizeFeedMarginNotesMode(v string) string {
+	switch strings.TrimSpace(v) {
+	case "on", "off":
+		return strings.TrimSpace(v)
+	default:
+		return "global"
+	}
+}
+
+func restoreFeedsFromArchive(
+	ctx context.Context,
+	store *db.Store,
+	userID int64,
+	archiveFolders []db.Folder,
+	archiveFeeds []db.Feed,
+	summary *RestoreSummary,
+) (map[int64]int64, error) {
+	feedIDMap := make(map[int64]int64, len(archiveFeeds))
+	if len(archiveFeeds) == 0 {
+		return feedIDMap, nil
+	}
+
+	archiveFolderNameByID := make(map[int64]string, len(archiveFolders))
+	for _, f := range archiveFolders {
+		if name := strings.TrimSpace(f.Name); f.ID > 0 && name != "" {
+			archiveFolderNameByID[f.ID] = name
 		}
 	}
-	return metaSettings, opmlBytes, metaTags, nil
+
+	localFolders, err := loadUserFolders(ctx, store, userID)
+	if err != nil {
+		return nil, err
+	}
+	folderIDByName := make(map[string]int64, len(localFolders))
+	for _, f := range localFolders {
+		folderIDByName[f.Name] = f.ID
+	}
+
+	type localFeedRow struct {
+		id           int64
+		folderID     sql.NullInt64
+		unsubscribed bool
+	}
+	existingByCanon := make(map[string]localFeedRow)
+	rows, err := store.DB.QueryContext(ctx,
+		`SELECT id, folder_id, feed_url, unsubscribed_at IS NOT NULL FROM feeds WHERE user_id = ? ORDER BY id ASC`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var r localFeedRow
+		var fURL string
+		if scanErr := rows.Scan(&r.id, &r.folderID, &fURL, &r.unsubscribed); scanErr == nil {
+			if canon := db.CanonicalFeedURLKey(fURL); canon != "" {
+				existingByCanon[canon] = r
+			}
+		}
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, mf := range archiveFeeds {
+		rawFeedURL := strings.TrimSpace(mf.FeedURL)
+		safeFeedURL := httputil.SafeExternalURL(rawFeedURL)
+		if safeFeedURL == "" {
+			continue
+		}
+		canon := db.CanonicalFeedURLKey(safeFeedURL)
+		if canon == "" {
+			continue
+		}
+
+		var targetFolderID sql.NullInt64
+		if mf.FolderID != nil {
+			if fname := archiveFolderNameByID[*mf.FolderID]; fname != "" {
+				if localFID, ok := folderIDByName[fname]; ok {
+					targetFolderID = sql.NullInt64{Int64: localFID, Valid: true}
+				} else {
+					res, fErr := store.DB.ExecContext(ctx, `INSERT OR IGNORE INTO folders(user_id, name) VALUES (?, ?)`, userID, fname)
+					if fErr != nil {
+						return nil, fErr
+					}
+					if n, _ := res.RowsAffected(); n > 0 {
+						summary.CreatedFolders++
+					}
+					var createdID int64
+					if qErr := store.DB.QueryRowContext(ctx, `SELECT id FROM folders WHERE user_id = ? AND name = ?`, userID, fname).Scan(&createdID); qErr == nil && createdID > 0 {
+						folderIDByName[fname] = createdID
+						targetFolderID = sql.NullInt64{Int64: createdID, Valid: true}
+					}
+				}
+			}
+		}
+
+		title := strings.TrimSpace(mf.Title)
+		if title == "" {
+			title = safeFeedURL
+		}
+		siteURL := httputil.SafeExternalURL(mf.SiteURL)
+		iconURL := httputil.SafeExternalURL(mf.IconURL)
+		defaultView := sanitizeFeedDefaultView(mf.DefaultView)
+		marginMode := sanitizeFeedMarginNotesMode(mf.MarginNotesMode)
+		refreshMin := mf.RefreshIntervalMin
+		if refreshMin < 5 || refreshMin > 1440 {
+			refreshMin = 30
+		}
+		selector := strings.TrimSpace(mf.ScraperSelector)
+		if readability.ValidateSelector(selector) != nil {
+			selector = ""
+		}
+		userAgent := strings.TrimSpace(mf.UserAgent)
+		if readability.ValidateHeaderValue(userAgent, 512) != nil {
+			userAgent = ""
+		}
+
+		if cur, ok := existingByCanon[canon]; ok {
+			nextFolder := cur.folderID
+			if !nextFolder.Valid && targetFolderID.Valid {
+				nextFolder = targetFolderID
+			}
+			if _, uErr := store.DB.ExecContext(ctx, `
+				UPDATE feeds
+				SET folder_id = ?,
+				    site_url = CASE WHEN site_url = '' THEN ? ELSE site_url END,
+				    description = CASE WHEN description = '' THEN ? ELSE description END,
+				    icon_url = CASE WHEN icon_url = '' THEN ? ELSE icon_url END,
+				    auto_fulltext = ?,
+				    use_proxy = ?,
+				    default_view = ?,
+				    margin_notes_mode = ?,
+				    is_pinned = ?,
+				    refresh_interval_min = ?,
+				    scraper_selector = ?,
+				    user_agent = ?,
+				    unsubscribed_at = NULL,
+				    updated_at = CURRENT_TIMESTAMP
+				WHERE id = ? AND user_id = ?
+			`, nextFolder, siteURL, mf.Description, iconURL,
+				boolToInt(mf.AutoFulltext), boolToInt(mf.UseProxy), defaultView, marginMode,
+				boolToInt(mf.IsPinned), refreshMin, selector, userAgent, cur.id, userID,
+			); uErr != nil {
+				return nil, uErr
+			}
+			if cur.unsubscribed {
+				summary.RestoredFeeds++
+			}
+			_ = store.ClearUnsubscribedFeedHistory(ctx, userID, safeFeedURL)
+			if mf.ID > 0 {
+				feedIDMap[mf.ID] = cur.id
+			}
+			continue
+		}
+
+		res, iErr := store.DB.ExecContext(ctx, `
+			INSERT INTO feeds(
+				user_id, folder_id, title, feed_url, site_url, description, icon_url,
+				auto_fulltext, use_proxy, default_view, margin_notes_mode, is_pinned,
+				refresh_interval_min, scraper_selector, user_agent
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, userID, targetFolderID, title, safeFeedURL, siteURL, mf.Description, iconURL,
+			boolToInt(mf.AutoFulltext), boolToInt(mf.UseProxy), defaultView, marginMode,
+			boolToInt(mf.IsPinned), refreshMin, selector, userAgent,
+		)
+		if iErr != nil {
+			return nil, iErr
+		}
+		newID, _ := res.LastInsertId()
+		_ = store.ClearUnsubscribedFeedHistory(ctx, userID, safeFeedURL)
+		existingByCanon[canon] = localFeedRow{id: newID, folderID: targetFolderID}
+		summary.ImportedFeeds++
+		if mf.ID > 0 {
+			feedIDMap[mf.ID] = newID
+		}
+	}
+	return feedIDMap, nil
+}
+
+func sanitizeArchiveThumbURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "/api/media/asset/") {
+		rel := strings.TrimPrefix(trimmed, "/api/media/asset/")
+		if db.IsValidAssetRelPath(rel) {
+			return trimmed
+		}
+		return ""
+	}
+	return httputil.SafeExternalURL(trimmed)
+}
+
+func restoreEntriesFromArchive(
+	ctx context.Context,
+	store *db.Store,
+	userID int64,
+	entries []db.Entry,
+	feedIDMap map[int64]int64,
+	summary *RestoreSummary,
+) (map[int64]int64, map[string]struct{}, error) {
+	entryIDMap := make(map[int64]int64, len(entries))
+	allowedAssetRels := make(map[string]struct{})
+	if len(entries) == 0 {
+		return entryIDMap, allowedAssetRels, nil
+	}
+
+	tagCache := make(map[string]int64)
+	if existingTags, tErr := loadUserTags(ctx, store, userID); tErr == nil {
+		for _, tg := range existingTags {
+			tagCache[tg.Name] = tg.ID
+		}
+	}
+
+	const batchSize = 100
+	for start := 0; start < len(entries); start += batchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		end := start + batchSize
+		if end > len(entries) {
+			end = len(entries)
+		}
+		tx, err := store.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		for _, me := range entries[start:end] {
+			newFeedID := feedIDMap[me.FeedID]
+			feedIDArg := sql.NullInt64{Int64: newFeedID, Valid: newFeedID > 0}
+			entryURL := httputil.SafeExternalURL(me.URL)
+			enclosureURL := httputil.SafeExternalURL(me.EnclosureURL)
+			thumbURL := sanitizeArchiveThumbURL(me.ThumbnailURL)
+			contentHTML := readability.SanitizeHTML(me.ContentHTML)
+			fulltextHTML := readability.SanitizeHTML(me.FulltextHTML)
+			hasFulltext := me.HasFulltext && strings.TrimSpace(fulltextHTML) != ""
+			for _, rel := range db.ExtractAssetRelPaths(contentHTML, fulltextHTML, thumbURL) {
+				allowedAssetRels[rel] = struct{}{}
+			}
+
+			guid := strings.TrimSpace(me.GUID)
+			if guid == "" {
+				guid = fmt.Sprintf("restored:%s:%d", firstNonEmpty(entryURL, me.Title), me.PublishedAt.Unix())
+			}
+			publishedAt := me.PublishedAt
+			if publishedAt.IsZero() {
+				publishedAt = time.Now().UTC()
+			}
+			createdAt := me.CreatedAt
+			if createdAt.IsZero() {
+				createdAt = publishedAt
+			}
+			updatedAt := me.UpdatedAt
+			if updatedAt.IsZero() {
+				updatedAt = time.Now().UTC()
+			}
+
+			var localEntryID int64
+			var curRL, curArch, curPin, curHasFT int
+			var lookupErr error
+			if newFeedID > 0 {
+				lookupErr = tx.QueryRowContext(ctx, `
+					SELECT id, is_read_later, is_media_archived, is_media_pinned, has_fulltext
+					FROM entries
+					WHERE user_id = ? AND feed_id = ? AND guid = ?
+					LIMIT 1
+				`, userID, newFeedID, guid).Scan(&localEntryID, &curRL, &curArch, &curPin, &curHasFT)
+			} else {
+				lookupErr = tx.QueryRowContext(ctx, `
+					SELECT id, is_read_later, is_media_archived, is_media_pinned, has_fulltext
+					FROM entries
+					WHERE user_id = ? AND feed_id IS NULL AND guid = ? AND url = ? AND title = ?
+					LIMIT 1
+				`, userID, guid, entryURL, me.Title).Scan(&localEntryID, &curRL, &curArch, &curPin, &curHasFT)
+			}
+
+			if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+				_ = tx.Rollback()
+				return nil, nil, lookupErr
+			}
+
+			if errors.Is(lookupErr, sql.ErrNoRows) {
+				seq, seqErr := db.NextSyncSeqTx(ctx, tx, 1)
+				if seqErr != nil {
+					_ = tx.Rollback()
+					return nil, nil, seqErr
+				}
+				res, insErr := tx.ExecContext(ctx, `
+					INSERT INTO entries(
+						user_id, feed_id, feed_title_snapshot, guid, title, url, author, summary,
+						content_html, fulltext_html, has_fulltext, thumbnail_url,
+						enclosure_url, enclosure_type, enclosure_length,
+						published_at, is_read, is_read_later, is_media_archived, is_media_pinned,
+						sync_seq, updated_at, created_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				`, userID, feedIDArg, strings.TrimSpace(me.FeedTitle), guid, me.Title, entryURL, me.Author, me.Summary,
+					contentHTML, fulltextHTML, boolToInt(hasFulltext), thumbURL,
+					enclosureURL, me.EnclosureType, me.EnclosureLength,
+					publishedAt.UTC(), boolToInt(me.IsRead), boolToInt(me.IsReadLater),
+					boolToInt(me.IsMediaArchived), boolToInt(me.IsMediaPinned),
+					seq, updatedAt.UTC(), createdAt.UTC(),
+				)
+				if insErr != nil {
+					_ = tx.Rollback()
+					return nil, nil, insErr
+				}
+				localEntryID, _ = res.LastInsertId()
+				if ftsErr := db.SyncEntryFTSTx(ctx, tx, localEntryID, me.Title, me.Summary,
+					readability.ExtractPlainText(contentHTML), readability.ExtractPlainText(fulltextHTML),
+				); ftsErr != nil {
+					_ = tx.Rollback()
+					return nil, nil, ftsErr
+				}
+				summary.RestoredEntries++
+			} else {
+				newRL := curRL != 0 || me.IsReadLater
+				newPin := curPin != 0 || me.IsMediaPinned
+				newArch := curArch != 0 || me.IsMediaArchived
+				fillFT := curHasFT == 0 && hasFulltext
+				if newRL != (curRL != 0) || newPin != (curPin != 0) || newArch != (curArch != 0) || fillFT {
+					seq, seqErr := db.NextSyncSeqTx(ctx, tx, 1)
+					if seqErr != nil {
+						_ = tx.Rollback()
+						return nil, nil, seqErr
+					}
+					if fillFT {
+						if _, uErr := tx.ExecContext(ctx, `
+							UPDATE entries
+							SET is_read_later = ?, is_media_pinned = ?, is_media_archived = ?,
+							    fulltext_html = ?, has_fulltext = 1, sync_seq = ?, updated_at = CURRENT_TIMESTAMP
+							WHERE id = ? AND user_id = ?
+						`, boolToInt(newRL), boolToInt(newPin), boolToInt(newArch), fulltextHTML, seq, localEntryID, userID); uErr != nil {
+							_ = tx.Rollback()
+							return nil, nil, uErr
+						}
+						if ftsErr := db.SyncEntryFTSTx(ctx, tx, localEntryID, me.Title, me.Summary,
+							readability.ExtractPlainText(contentHTML), readability.ExtractPlainText(fulltextHTML),
+						); ftsErr != nil {
+							_ = tx.Rollback()
+							return nil, nil, ftsErr
+						}
+					} else {
+						if _, uErr := tx.ExecContext(ctx, `
+							UPDATE entries
+							SET is_read_later = ?, is_media_pinned = ?, is_media_archived = ?,
+							    sync_seq = ?, updated_at = CURRENT_TIMESTAMP
+							WHERE id = ? AND user_id = ?
+						`, boolToInt(newRL), boolToInt(newPin), boolToInt(newArch), seq, localEntryID, userID); uErr != nil {
+							_ = tx.Rollback()
+							return nil, nil, uErr
+						}
+					}
+				}
+			}
+
+			for _, tg := range me.Tags {
+				tName := strings.TrimSpace(tg.Name)
+				if tName == "" {
+					continue
+				}
+				tagID, known := tagCache[tName]
+				if !known {
+					tColor := strings.TrimSpace(tg.Color)
+					if tColor == "" {
+						tColor = "#0ea5e9"
+					}
+					tRes, tErr := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tags(user_id, name, color) VALUES (?, ?, ?)`, userID, tName, tColor)
+					if tErr != nil {
+						_ = tx.Rollback()
+						return nil, nil, tErr
+					}
+					if n, _ := tRes.RowsAffected(); n > 0 {
+						summary.RestoredTags++
+					}
+					if qErr := tx.QueryRowContext(ctx, `SELECT id FROM tags WHERE user_id = ? AND name = ?`, userID, tName).Scan(&tagID); qErr != nil {
+						_ = tx.Rollback()
+						return nil, nil, qErr
+					}
+					tagCache[tName] = tagID
+				}
+				if _, etErr := tx.ExecContext(ctx, `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, localEntryID, tagID); etErr != nil {
+					_ = tx.Rollback()
+					return nil, nil, etErr
+				}
+			}
+
+			entryIDMap[me.ID] = localEntryID
+		}
+
+		if err := tx.Commit(); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	return entryIDMap, allowedAssetRels, nil
+}
+
+func restoreAnnotationsFromArchive(
+	ctx context.Context,
+	store *db.Store,
+	userID int64,
+	annotations []db.EntryAnnotation,
+	entryIDMap map[int64]int64,
+	summary *RestoreSummary,
+) error {
+	if len(annotations) == 0 {
+		return nil
+	}
+	tx, err := store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	touchedEntries := make(map[int64]struct{})
+	for _, ann := range annotations {
+		newEntryID := entryIDMap[ann.EntryID]
+		if newEntryID <= 0 {
+			continue
+		}
+		quote := strings.TrimSpace(ann.QuoteText)
+		if quote == "" {
+			continue
+		}
+		viewMode := strings.TrimSpace(ann.ViewMode)
+		if !db.IsValidAnnotationViewMode(viewMode) {
+			viewMode = "feed"
+		}
+		color := strings.TrimSpace(ann.Color)
+		if !db.IsValidAnnotationColor(color) {
+			color = "yellow"
+		}
+		prefix := truncateRunes(ann.PrefixContext, 200)
+		suffix := truncateRunes(ann.SuffixContext, 200)
+		note := strings.TrimSpace(ann.Note)
+
+		var localAnnID int64
+		var currentNote string
+		err := tx.QueryRowContext(ctx, `
+			SELECT id, note FROM entry_annotations
+			WHERE user_id = ? AND entry_id = ? AND view_mode = ? AND quote_text = ? AND prefix_context = ? AND suffix_context = ?
+			LIMIT 1
+		`, userID, newEntryID, viewMode, quote, prefix, suffix).Scan(&localAnnID, &currentNote)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			annSeq, seqErr := db.NextSyncSeqTx(ctx, tx, 1)
+			if seqErr != nil {
+				return seqErr
+			}
+			createdAt := ann.CreatedAt
+			if createdAt.IsZero() {
+				createdAt = time.Now().UTC()
+			}
+			updatedAt := ann.UpdatedAt
+			if updatedAt.IsZero() {
+				updatedAt = createdAt
+			}
+			res, insErr := tx.ExecContext(ctx, `
+				INSERT INTO entry_annotations(user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`, userID, newEntryID, viewMode, quote, prefix, suffix, color, note, annSeq, createdAt.UTC(), updatedAt.UTC())
+			if insErr != nil {
+				return insErr
+			}
+			localAnnID, _ = res.LastInsertId()
+			summary.RestoredAnnotations++
+			touchedEntries[newEntryID] = struct{}{}
+		}
+
+		// Load existing comments on this annotation to restore timeline idempotently
+		existingComments := make(map[string]bool)
+		cRows, cErr := tx.QueryContext(ctx, `SELECT content FROM entry_annotation_comments WHERE annotation_id = ? ORDER BY id ASC`, localAnnID)
+		if cErr != nil {
+			return cErr
+		}
+		existingCount := 0
+		for cRows.Next() {
+			var cTxt string
+			if scanErr := cRows.Scan(&cTxt); scanErr == nil {
+				existingComments[strings.TrimSpace(cTxt)] = true
+				existingCount++
+			}
+		}
+		_ = cRows.Close()
+		if err := cRows.Err(); err != nil {
+			return err
+		}
+
+		latestComment := currentNote
+		commentsChanged := false
+		for _, c := range ann.Comments {
+			cTxt := strings.TrimSpace(c.Content)
+			if cTxt == "" || existingComments[cTxt] {
+				continue
+			}
+			cCreated := c.CreatedAt
+			if cCreated.IsZero() {
+				cCreated = time.Now().UTC()
+			}
+			cUpdated := c.UpdatedAt
+			if cUpdated.IsZero() {
+				cUpdated = cCreated
+			}
+			if _, insErr := tx.ExecContext(ctx, `
+				INSERT INTO entry_annotation_comments(user_id, annotation_id, content, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?)
+			`, userID, localAnnID, cTxt, cCreated.UTC(), cUpdated.UTC()); insErr != nil {
+				return insErr
+			}
+			existingComments[cTxt] = true
+			existingCount++
+			latestComment = cTxt
+			commentsChanged = true
+		}
+		if len(ann.Comments) == 0 && note != "" && existingCount == 0 {
+			if _, insErr := tx.ExecContext(ctx, `
+				INSERT INTO entry_annotation_comments(user_id, annotation_id, content)
+				VALUES (?, ?, ?)
+			`, userID, localAnnID, note); insErr != nil {
+				return insErr
+			}
+			latestComment = note
+			commentsChanged = true
+		}
+		if commentsChanged && latestComment != currentNote {
+			annSeq, seqErr := db.NextSyncSeqTx(ctx, tx, 1)
+			if seqErr != nil {
+				return seqErr
+			}
+			if _, uErr := tx.ExecContext(ctx, `
+				UPDATE entry_annotations SET note = ?, sync_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?
+			`, latestComment, annSeq, localAnnID, userID); uErr != nil {
+				return uErr
+			}
+			touchedEntries[newEntryID] = struct{}{}
+		}
+	}
+
+	if len(touchedEntries) > 0 {
+		ids := make([]int64, 0, len(touchedEntries))
+		for id := range touchedEntries {
+			ids = append(ids, id)
+		}
+		if _, err := db.TouchEntriesSyncSeqTx(ctx, tx, ids); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func restoreAssetsFromZIP(ctx context.Context, assetsDir string, zr *zip.Reader, allowedAssetRels map[string]struct{}, summary *RestoreSummary) error {
+	if strings.TrimSpace(assetsDir) == "" || zr == nil || len(allowedAssetRels) == 0 {
+		return nil
+	}
+	absAssetsDir, err := filepath.Abs(assetsDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(absAssetsDir, 0o755); err != nil {
+		return err
+	}
+
+	copyBuf := make([]byte, 32*1024)
+	var totalBytes int64
+	var processedFiles int
+	for _, f := range zr.File {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !strings.HasPrefix(f.Name, "assets/") || f.FileInfo().IsDir() {
+			continue
+		}
+		if f.Mode()&os.ModeSymlink != 0 || !f.Mode().IsRegular() {
+			continue
+		}
+		rel := strings.TrimPrefix(f.Name, "assets/")
+		if !db.IsValidAssetRelPath(rel) {
+			continue
+		}
+		if _, referenced := allowedAssetRels[rel]; !referenced {
+			continue
+		}
+		dstPath := filepath.Join(absAssetsDir, filepath.FromSlash(rel))
+		relCheck, relErr := filepath.Rel(absAssetsDir, dstPath)
+		if relErr != nil || strings.HasPrefix(relCheck, "..") {
+			continue
+		}
+		if _, statErr := os.Stat(dstPath); statErr == nil {
+			continue
+		}
+
+		processedFiles++
+		if processedFiles > maxRestoreAssetFiles {
+			return fmt.Errorf("归档资产文件数量超过上限 (%d)", maxRestoreAssetFiles)
+		}
+
+		parentDir := filepath.Dir(dstPath)
+		if err := os.MkdirAll(parentDir, 0o755); err != nil {
+			return err
+		}
+		tmpAsset, err := os.CreateTemp(parentDir, ".restore-asset-*")
+		if err != nil {
+			return err
+		}
+		tmpAssetPath := tmpAsset.Name()
+		cleanupTmp := func() {
+			_ = tmpAsset.Close()
+			_ = os.Remove(tmpAssetPath)
+		}
+
+		rc, oErr := f.Open()
+		if oErr != nil {
+			cleanupTmp()
+			return oErr
+		}
+		written, copyErr := io.CopyBuffer(tmpAsset, io.LimitReader(rc, maxSingleAssetRestoreBytes+1), copyBuf)
+		_ = rc.Close()
+		totalBytes += written
+		if copyErr != nil {
+			cleanupTmp()
+			return copyErr
+		}
+		if totalBytes > maxFullZipRestoreBytes {
+			cleanupTmp()
+			return fmt.Errorf("归档资产解压总大小超过上限 (%d MB)", maxFullZipRestoreBytes/(1024*1024))
+		}
+		if written == 0 || written > maxSingleAssetRestoreBytes {
+			cleanupTmp()
+			continue
+		}
+		if cErr := tmpAsset.Close(); cErr != nil {
+			_ = os.Remove(tmpAssetPath)
+			return cErr
+		}
+		if rnErr := os.Rename(tmpAssetPath, dstPath); rnErr != nil {
+			_ = os.Remove(tmpAssetPath)
+			return rnErr
+		}
+		summary.RestoredAssets++
+	}
+	return nil
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // RunScheduledBackups runs automatic WebDAV backups for every active user with webdav_enabled=true.
 func RunScheduledBackups(ctx context.Context, store *db.Store, defaultProxy string, allowPrivate bool) {
 	rows, err := store.DB.QueryContext(ctx, `
-		SELECT u.id, u.username
+		SELECT u.id, u.username, u.role
 		FROM users u
 		JOIN user_settings us ON us.user_id = u.id AND us.key = 'webdav_enabled' AND us.value = 'true'
 		WHERE u.disabled = 0
@@ -523,21 +1467,30 @@ func RunScheduledBackups(ctx context.Context, store *db.Store, defaultProxy stri
 	type targetUser struct {
 		id       int64
 		username string
+		role     string
 	}
 	var users []targetUser
 	for rows.Next() {
 		var u targetUser
-		if scanErr := rows.Scan(&u.id, &u.username); scanErr == nil {
+		if scanErr := rows.Scan(&u.id, &u.username, &u.role); scanErr == nil {
 			users = append(users, u)
 		}
 	}
 	rows.Close()
 
+	effectiveProxy := strings.TrimSpace(store.GetSetting(ctx, "proxy_url"))
+	if effectiveProxy == "" {
+		effectiveProxy = defaultProxy
+	}
+
 	for _, u := range users {
 		if ctx.Err() != nil {
 			return
 		}
-		if res, bErr := RunBackupForUser(ctx, store, u.id, u.username, "", defaultProxy, allowPrivate); bErr != nil {
+		res, bErr := RunBackupForUserWithOptions(ctx, store, u.id, u.username, BackupOptions{
+			IsAdmin: u.role == "admin",
+		}, effectiveProxy, allowPrivate)
+		if bErr != nil {
 			applog.L("webdav").Error("webdav auto backup failed", "user_id", u.id, "error", applog.RedactError(bErr))
 		} else if res != nil {
 			applog.L("webdav").Info("webdav auto backup completed", "user_id", u.id, "mode", res.Mode, "size_bytes", res.SizeBytes, "rotated", res.Rotated)

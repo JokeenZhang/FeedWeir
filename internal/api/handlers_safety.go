@@ -206,7 +206,14 @@ func (s *Server) handleExportArchive(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	prep, err := exporter.PrepareArchive(r.Context(), s.store, user.ID)
+	rawScope := strings.TrimSpace(r.URL.Query().Get("assets"))
+	if rawScope != "" && rawScope != "protected" && rawScope != "none" && rawScope != "all" {
+		writeErr(w, http.StatusBadRequest, "assets 参数须为 protected、none 或 all")
+		return
+	}
+	prep, err := exporter.PrepareArchiveWithOptions(r.Context(), s.store, user.ID, exporter.ArchiveOptions{
+		AssetScope: exporter.NormalizeAssetScope(rawScope),
+	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "准备导出归档失败: "+err.Error())
 		return

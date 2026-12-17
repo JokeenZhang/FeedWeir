@@ -2,9 +2,12 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -99,6 +102,116 @@ func (s *Store) CreateBackup(ctx context.Context, triggerType string, keepCount 
 		return nil, err
 	}
 	return &rec, nil
+}
+
+// ExportSnapshotTo runs SQLite VACUUM INTO to write a clean standalone snapshot at targetPath.
+func (s *Store) ExportSnapshotTo(ctx context.Context, targetPath string) error {
+	if s == nil || s.DB == nil {
+		return errors.New("database store is not initialized")
+	}
+	absPath, err := filepath.Abs(targetPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		return err
+	}
+
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
+
+	if err := os.Remove(absPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	escaped := strings.ReplaceAll(absPath, "'", "''")
+	if _, err := s.DB.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+		return fmt.Errorf("vacuum into: %w", err)
+	}
+	return nil
+}
+
+// StagePendingDBRestore verifies srcPath as a healthy FeedWeir SQLite database and stages it for next-boot replacement.
+func (s *Store) StagePendingDBRestore(ctx context.Context, srcPath string) (string, error) {
+	if s == nil || s.DataDir == "" {
+		return "", errors.New("database store is not initialized")
+	}
+	absSrc, err := filepath.Abs(srcPath)
+	if err != nil {
+		return "", err
+	}
+	if err := verifySQLiteHeaderFile(absSrc); err != nil {
+		return "", fmt.Errorf("快照文件不是有效的 SQLite 数据库: %w", err)
+	}
+
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absSrc),
+		RawQuery: "mode=ro&_pragma=busy_timeout(5000)",
+	}
+	probeDB, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return "", fmt.Errorf("打开快照数据库失败: %w", err)
+	}
+	var integrity string
+	if qErr := probeDB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity); qErr != nil {
+		_ = probeDB.Close()
+		return "", fmt.Errorf("快照完整性校验失败: %w", qErr)
+	}
+	if !strings.EqualFold(strings.TrimSpace(integrity), "ok") {
+		_ = probeDB.Close()
+		return "", fmt.Errorf("快照数据库完整性检查未通过: %s", integrity)
+	}
+	var tableCount int
+	if qErr := probeDB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('users','feeds','entries')`,
+	).Scan(&tableCount); qErr != nil {
+		_ = probeDB.Close()
+		return "", fmt.Errorf("检查快照表结构失败: %w", qErr)
+	}
+	_ = probeDB.Close()
+	if tableCount != 3 {
+		return "", errors.New("快照文件缺少 FeedWeir 核心数据表（users/feeds/entries）")
+	}
+
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
+
+	if err := os.MkdirAll(s.DataDir, 0o755); err != nil {
+		return "", err
+	}
+	srcFile, err := os.Open(absSrc)
+	if err != nil {
+		return "", err
+	}
+	defer srcFile.Close()
+
+	tmpFile, err := os.CreateTemp(s.DataDir, "feedweir.db.restore-staging-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if _, err := io.Copy(tmpFile, srcFile); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("暂存整库恢复文件失败: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("同步整库恢复文件失败: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	pendingPath := filepath.Join(s.DataDir, PendingRestoreFilename)
+	if err := os.Rename(tmpPath, pendingPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("提交整库恢复暂存文件失败: %w", err)
+	}
+	return PendingRestoreFilename, nil
 }
 
 func (s *Store) rotateBackups(ctx context.Context, keepCount int) error {

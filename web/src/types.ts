@@ -182,13 +182,17 @@ export interface EntryAnnotationItem extends EntryAnnotation {
   feed_title: string
 }
 
+export type WebDAVMode = 'profile' | 'full' | 'db'
+export type WebDAVAssetScope = 'protected' | 'none' | 'all'
+
 export interface WebDAVConfig {
   enabled: boolean
   url: string
   username: string
   has_password: boolean
   path: string
-  mode: 'profile' | 'full'
+  mode: WebDAVMode
+  asset_scope: WebDAVAssetScope
   keep_count: number
   last_backup_at?: string
   last_error?: string
@@ -196,20 +200,33 @@ export interface WebDAVConfig {
 
 export interface WebDAVBackupFile {
   name: string
-  mode: 'profile' | 'full'
+  mode: WebDAVMode
   size: number
   modified_at: string
 }
 
 export interface WebDAVRestoreSummary {
   filename: string
-  mode: 'profile' | 'full'
+  mode: WebDAVMode
   restored_settings: number
   imported_feeds: number
   restored_feeds: number
   skipped_feeds: number
   created_folders: number
   restored_tags: number
+  restored_entries?: number
+  restored_annotations?: number
+  restored_assets?: number
+  restart_required?: boolean
+  staged_path?: string
+}
+
+export interface ProxyTestResult {
+  ok: boolean
+  status_code: number
+  latency_ms: number
+  test_url: string
+  proxy_url: string
 }
 
 export interface SyncBootstrapResponse {

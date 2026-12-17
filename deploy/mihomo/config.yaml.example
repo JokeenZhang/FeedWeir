@@ -1,0 +1,37 @@
+# Mihomo (Clash Meta) sidecar 最小参考配置
+# 复制至宿主机配置目录（默认 ./mihomo/config.yaml），并填入你的订阅地址与高强度 secret 后使用
+
+mixed-port: 7890
+allow-lan: true
+bind-address: "*"
+mode: rule
+log-level: warning
+ipv6: false
+
+# 仅需面板控制时取消或保留；建议设置高强度 secret，并保持 Compose 中 127.0.0.1 端口映射
+external-controller: 0.0.0.0:9090
+secret: "replace-with-strong-secret"
+
+proxy-providers:
+  sub:
+    type: http
+    url: "https://example.com/your-clash-subscription"
+    interval: 43200
+    path: ./proxy_providers/sub.yaml
+    health-check:
+      enable: true
+      url: https://cp.cloudflare.com/generate_204
+      interval: 300
+
+proxy-groups:
+  - name: PROXY
+    type: url-test
+    use:
+      - sub
+    url: https://cp.cloudflare.com/generate_204
+    interval: 300
+
+rules:
+  - GEOIP,LAN,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT
+  - MATCH,PROXY

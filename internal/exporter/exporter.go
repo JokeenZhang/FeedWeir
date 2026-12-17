@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -25,6 +26,32 @@ const (
 
 var unsafeFilenameChars = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]+`)
 
+// AssetScope controls which archived images are bundled into an exported ZIP archive.
+type AssetScope string
+
+const (
+	AssetScopeProtected AssetScope = "protected"
+	AssetScopeAll       AssetScope = "all"
+	AssetScopeNone      AssetScope = "none"
+)
+
+// ArchiveOptions customizes archive packaging behavior.
+type ArchiveOptions struct {
+	AssetScope AssetScope
+}
+
+// NormalizeAssetScope returns a valid AssetScope, defaulting to AssetScopeProtected.
+func NormalizeAssetScope(raw string) AssetScope {
+	switch AssetScope(strings.ToLower(strings.TrimSpace(raw))) {
+	case AssetScopeNone:
+		return AssetScopeNone
+	case AssetScopeAll:
+		return AssetScopeAll
+	default:
+		return AssetScopeProtected
+	}
+}
+
 // PreparedArchive holds lightweight metadata and entry IDs ready to stream into a ZIP writer.
 type PreparedArchive struct {
 	ctx         context.Context
@@ -39,10 +66,16 @@ type PreparedArchive struct {
 	Annotations []db.EntryAnnotation
 	entryIDs    []int64
 	AssetsDir   string
+	assetScope  AssetScope
 }
 
-// PrepareArchive queries and validates lightweight export metadata owned by userID before any HTTP headers are written.
+// PrepareArchive queries and validates lightweight export metadata owned by userID with protected-only assets.
 func PrepareArchive(ctx context.Context, store *db.Store, userID int64) (*PreparedArchive, error) {
+	return PrepareArchiveWithOptions(ctx, store, userID, ArchiveOptions{AssetScope: AssetScopeProtected})
+}
+
+// PrepareArchiveWithOptions queries export metadata owned by userID using opts.
+func PrepareArchiveWithOptions(ctx context.Context, store *db.Store, userID int64, opts ArchiveOptions) (*PreparedArchive, error) {
 	opmlBytes, err := opml.Export(ctx, store, userID)
 	if err != nil {
 		return nil, fmt.Errorf("export opml: %w", err)
@@ -92,6 +125,7 @@ func PrepareArchive(ctx context.Context, store *db.Store, userID int64) (*Prepar
 		Annotations: annotations,
 		entryIDs:    entryIDs,
 		AssetsDir:   store.AssetsDir,
+		assetScope:  NormalizeAssetScope(string(opts.AssetScope)),
 	}, nil
 }
 
@@ -181,12 +215,16 @@ func (p *PreparedArchive) WriteZIP(w io.Writer) error {
 	if _, err := io.WriteString(metaFile, `  "entries": [`); err != nil {
 		return err
 	}
+	scope := NormalizeAssetScope(string(p.assetScope))
 	var savedEntryIDs []int64
 	totalEntries := 0
 	if err := p.forEachEntryBatch(ctx, p.entryIDs, exportEntryBatchSize, func(batch []db.Entry) error {
 		for _, e := range batch {
-			collectAssets(e)
-			if e.IsReadLater || e.IsMediaPinned || len(e.Tags) > 0 || len(annByEntry[e.ID]) > 0 {
+			isProtected := e.IsReadLater || e.IsMediaPinned || len(e.Tags) > 0 || len(annByEntry[e.ID]) > 0
+			if scope == AssetScopeAll || (scope == AssetScopeProtected && isProtected) {
+				collectAssets(e)
+			}
+			if isProtected {
 				savedEntryIDs = append(savedEntryIDs, e.ID)
 			}
 			b, err := json.MarshalIndent(e, "    ", "  ")
@@ -259,8 +297,8 @@ func (p *PreparedArchive) WriteZIP(w io.Writer) error {
 	}
 
 	readme := fmt.Sprintf(
-		"讯堰 (FeedWeir) 个人全量便携归档\n导出时间 (UTC): %s\n订阅源数量: %d\n文章总数: %d\n已保存 Markdown 篇数 (稍后阅读/带标签/永久离线归档): %d\n离线图片文件数: %d\n\n文件说明:\n- subscriptions.opml: 标准 OPML 2.0 订阅文件，可导入任何 RSS 阅读器\n- metadata.json: 个人订阅、文件夹、标签、配置与文章结构化 JSON 数据\n- saved/*.md: 珍藏文章的独立 Markdown 副本（含 YAML Frontmatter），可直接由 Obsidian / 思源笔记打开\n- assets/*: 本地离线归档的图片附件，与 saved/*.md 相对路径自动关联\n",
-		p.ExportedAt, len(p.Feeds), totalEntries, exportedMarkdownCount, len(assetList),
+		"讯堰 (FeedWeir) 个人全量便携归档\n导出时间 (UTC): %s\n订阅源数量: %d\n文章总数: %d\n已保存 Markdown 篇数 (稍后阅读/带标签/永久离线归档): %d\n离线图片文件数 (策略: %s): %d\n\n文件说明:\n- subscriptions.opml: 标准 OPML 2.0 订阅文件，可导入任何 RSS 阅读器\n- metadata.json: 个人订阅、文件夹、标签、配置与文章结构化 JSON 数据\n- saved/*.md: 珍藏文章的独立 Markdown 副本（含 YAML Frontmatter），可直接由 Obsidian / 思源笔记打开\n- assets/*: 本地离线归档的图片附件，与 saved/*.md 相对路径自动关联\n",
+		p.ExportedAt, len(p.Feeds), totalEntries, exportedMarkdownCount, string(scope), len(assetList),
 	)
 	if err := writeZipFile(zw, "README.txt", []byte(readme)); err != nil {
 		return err
@@ -301,6 +339,9 @@ func BuildArchiveZIP(ctx context.Context, store *db.Store, userID int64, w io.Wr
 func copyFileToZip(zw *zip.Writer, zipPath, diskPath string) error {
 	f, err := os.Open(diskPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
 	defer f.Close()

@@ -36,8 +36,46 @@ type ClientOptions struct {
 	AllowPrivateIP bool
 }
 
+// NormalizeProxyURL validates and normalizes a proxy URL string (prepending http:// if scheme is omitted).
+func NormalizeProxyURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > 512 || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return "", errors.New("proxy url format invalid or too long")
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "http://" + trimmed
+	}
+	pu, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid proxy url: %w", err)
+	}
+	scheme := strings.ToLower(pu.Scheme)
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return "", fmt.Errorf("unsupported proxy scheme %q", pu.Scheme)
+	}
+	if pu.Host == "" || pu.Hostname() == "" {
+		return "", errors.New("proxy url missing host")
+	}
+	if portStr := pu.Port(); portStr != "" {
+		port, pErr := strconv.Atoi(portStr)
+		if pErr != nil || port < 1 || port > 65535 {
+			return "", fmt.Errorf("invalid proxy port %q", portStr)
+		}
+	}
+	pu.Scheme = scheme
+	return pu.String(), nil
+}
+
 func getOrCreateTransport(opts ClientOptions) (*http.Transport, error) {
-	rawProxy := strings.TrimSpace(opts.ProxyURL)
+	rawProxy, err := NormalizeProxyURL(opts.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
 	key := transportKey{proxyURL: rawProxy, allowPrivateIP: opts.AllowPrivateIP}
 
 	transportMu.Lock()

@@ -3,9 +3,15 @@ package api
 import (
 	"database/sql"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"strings"
+	"time"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/auth"
+	"github.com/feedweir/feedweir/internal/httputil"
 )
 
 func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
@@ -96,4 +102,79 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAdminTestProxy(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ProxyURL string `json:"proxy_url"`
+		TestURL  string `json:"test_url"`
+	}
+	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+
+	rawProxy := strings.TrimSpace(body.ProxyURL)
+	if rawProxy == "" {
+		rawProxy = s.effectiveProxy(r.Context())
+	}
+	if rawProxy == "" {
+		writeErr(w, http.StatusBadRequest, "请先填写全局代理地址")
+		return
+	}
+	normProxy, err := httputil.NormalizeProxyURL(rawProxy)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("代理地址格式无效: %v", err))
+		return
+	}
+
+	testURL := strings.TrimSpace(body.TestURL)
+	if testURL == "" {
+		testURL = "https://cp.cloudflare.com/generate_204"
+	}
+	parsedTarget, err := httputil.ValidateURLForProxy(testURL, s.cfg.AllowPrivateFeeds)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("测试目标地址无效: %v", err))
+		return
+	}
+
+	client, err := httputil.NewClient(httputil.ClientOptions{
+		ProxyURL:       normProxy,
+		Timeout:        10 * time.Second,
+		AllowPrivateIP: s.cfg.AllowPrivateFeeds,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("构造代理客户端失败: %v", err))
+		return
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, parsedTarget.String(), nil)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Header.Set("User-Agent", "FeedWeir-Proxy-Test/1.0")
+
+	start := time.Now()
+	resp, err := client.Do(req)
+	latencyMs := time.Since(start).Milliseconds()
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, fmt.Sprintf("代理连接失败: %s", applog.RedactError(err)))
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+
+	if resp.StatusCode == http.StatusProxyAuthRequired || resp.StatusCode >= 500 {
+		writeErr(w, http.StatusBadGateway, fmt.Sprintf("代理返回异常状态 HTTP %d", resp.StatusCode))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"status_code": resp.StatusCode,
+		"latency_ms":  latencyMs,
+		"test_url":    parsedTarget.String(),
+		"proxy_url":   applog.RedactURL(normProxy),
+	})
 }

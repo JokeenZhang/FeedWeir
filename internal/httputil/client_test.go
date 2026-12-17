@@ -205,3 +205,39 @@ func TestSafeDialContextPreservesErrorAndBlocksLoopback(t *testing.T) {
 		t.Fatalf("expected wrapped underlying dial error, got %v", err)
 	}
 }
+
+func TestNormalizeProxyURL(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{in: "", want: ""},
+		{in: "   ", want: ""},
+		{in: "192.168.1.2:7890", want: "http://192.168.1.2:7890"},
+		{in: "http://127.0.0.1:7890", want: "http://127.0.0.1:7890"},
+		{in: "HTTPS://proxy.example.com:8443", want: "https://proxy.example.com:8443"},
+		{in: "socks5://user:pass@127.0.0.1:1080", want: "socks5://user:pass@127.0.0.1:1080"},
+		{in: "socks5h://mihomo:7891", want: "socks5h://mihomo:7891"},
+		{in: "ftp://127.0.0.1:21", wantErr: true},
+		{in: "http://127.0.0.1:99999", wantErr: true},
+		{in: "http://:7890", wantErr: true},
+		{in: "http://127.0.0.1:7890\r\nX-Inject: 1", wantErr: true},
+		{in: strings.Repeat("a", 520), wantErr: true},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeProxyURL(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("expected error for %q, got %q", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("NormalizeProxyURL(%q) unexpected err: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("NormalizeProxyURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

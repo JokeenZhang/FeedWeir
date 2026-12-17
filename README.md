@@ -58,6 +58,22 @@
 - 讯堰每天会自动把 SQLite 热备份写入你所配置的 `backups` 目录（默认 `./data/backups/` 或分离后的机械硬盘备份目录）。
 - 使用 NAS 的同步备份功能（或 rsync / rclone 等工具），将 `backups` 与 `assets` 目录定期单向备份到云盘（OneDrive / WebDAV 等）或外接移动硬盘，即可实现**本地 RAID + 本地热备 + 异地备份**三重保险。
 
+### 第 5 步：WebDAV 云备份瘦身与跨容器双轨恢复
+在「设置 → 数据安全中心 → WebDAV 个人云备份与恢复」中支持三种模式：
+1. **轻量快照（`profile`，`.json`）**：仅包含个人阅读/主题设置、OPML 订阅结构、文件夹、标签与划线笔记文本，体积最小。
+2. **全量便携归档（`full`，`.zip`）**：包含上述全部内容 + 历史文章正文、评论时间线与可迁移文章数据；**图片打包策略**默认只打包**受保护文章图片**（`protected`：稍后阅读 / 标签 / 笔记 / 永久离线归档），也可按需切换为 `none`（不打包图片）或 `all`（全部缓存图片）。在新容器从该 `.zip` 恢复时，会无损合并个人配置、订阅偏好、历史文章、全文索引、标签、划线评论时间线与归档图片。
+3. **整库 SQLite 快照（`db`，仅管理员，`.zip`）**：通过 `VACUUM INTO` 打包全实例 `feedweir.db` 进行灾备；恢复时会先校验 SQLite 文件头、`PRAGMA integrity_check` 与核心表结构并暂存为 `feedweir.db.pending-restore`，下次重启容器时自动提前备份原库并原子切换生效。
+
+### 第 6 步：海外 RSS 订阅代理与可选 Mihomo Sidecar
+1. **已有局域网代理（如 Clash Verge）**：在管理后台「抓取与代理」直接填写混合端口（如 `http://192.168.1.2:7890` 或 `socks5://192.168.1.2:7891`），并可点击「测试代理连通性」实时诊断延迟与状态码。
+2. **NAS 同栈可选 Mihomo Sidecar（保持主镜像纯洁轻量）**：
+   - 将 `deploy/mihomo/config.yaml.example` 复制为 `./mihomo/config.yaml` 并填入你的订阅地址与控制面板 `secret`。
+   - 使用叠加编排启动：
+     ```bash
+     docker compose -f docker-compose.yml -f docker-compose.mihomo.yml up -d
+     ```
+   - 编排会自动为 `feedweir` 注入 `FEEDWEIR_PROXY_URL=http://mihomo:7890`（若管理后台配置了 `proxy_url` 则以管理后台设置优先）。
+
 ---
 
 ## 环境变量配置说明
