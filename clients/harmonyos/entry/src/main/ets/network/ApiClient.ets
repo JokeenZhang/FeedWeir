@@ -1,17 +1,26 @@
 import { http } from '@kit.NetworkKit';
 import {
+  ArchiveEntryMediaResponse,
   AuthStatusResponse,
+  BackfillFulltextResponse,
   BootstrapResponse,
+  CreateAnnotationPayload,
   Entry,
+  EntryAnnotation,
+  EntryAnnotationsResponse,
   ErrorResponse,
   Feed,
   LoginResponse,
   MediaSignResponse,
   OkResponse,
+  RefreshStatus,
+  SettingsResponse,
   SyncChangesResponse,
   SyncMutationsRequest,
   SyncMutationsResponse,
-  TokenListResponse
+  TokenListResponse,
+  UpdateAnnotationPayload,
+  UpdateFeedPayload
 } from '../model/Types';
 import { normalizeServerUrl } from './ServerProbe';
 
@@ -38,6 +47,14 @@ interface MediaSignRequestPayload {
 
 interface RefreshAllResponse {
   queued: number;
+}
+
+interface UpdateSettingsPayload {
+  settings: Record<string, string>;
+}
+
+interface CommentContentPayload {
+  content: string;
 }
 
 export class HttpStatusError extends Error {
@@ -193,6 +210,120 @@ export class ApiClient {
 
   async refreshAllFeeds(): Promise<RefreshAllResponse> {
     return this.request<RefreshAllResponse>(http.RequestMethod.POST, '/api/feeds/refresh-all', '{}');
+  }
+
+  async getRefreshStatus(): Promise<RefreshStatus> {
+    return this.request<RefreshStatus>(http.RequestMethod.GET, '/api/feeds/refresh-status');
+  }
+
+  async refreshFeed(feedId: number): Promise<OkResponse> {
+    return this.request<OkResponse>(http.RequestMethod.POST, `/api/feeds/${feedId}/refresh`, '{}');
+  }
+
+  async updateFeed(feedId: number, patch: UpdateFeedPayload): Promise<Feed> {
+    return this.request<Feed>(http.RequestMethod.PATCH, `/api/feeds/${feedId}`, JSON.stringify(patch));
+  }
+
+  async deleteFeed(feedId: number, cleanup: string = 'unprotected'): Promise<OkResponse> {
+    return this.request<OkResponse>(
+      http.RequestMethod.DELETE,
+      `/api/feeds/${feedId}?cleanup=${encodeURIComponent(cleanup)}`
+    );
+  }
+
+  async backfillFeedFulltext(feedId: number, limit: number = 30): Promise<BackfillFulltextResponse> {
+    return this.request<BackfillFulltextResponse>(
+      http.RequestMethod.POST,
+      `/api/feeds/${feedId}/backfill-fulltext?limit=${limit}`,
+      '{}'
+    );
+  }
+
+  async archiveEntryMedia(entryId: number): Promise<ArchiveEntryMediaResponse> {
+    return this.request<ArchiveEntryMediaResponse>(
+      http.RequestMethod.POST,
+      `/api/entries/${entryId}/archive-media`,
+      '{}'
+    );
+  }
+
+  async unarchiveEntryMedia(entryId: number): Promise<ArchiveEntryMediaResponse> {
+    return this.request<ArchiveEntryMediaResponse>(
+      http.RequestMethod.DELETE,
+      `/api/entries/${entryId}/archive-media`
+    );
+  }
+
+  async getSettings(): Promise<Record<string, string>> {
+    const res = await this.request<SettingsResponse>(http.RequestMethod.GET, '/api/settings');
+    return res.settings ?? {};
+  }
+
+  async updateSettings(settings: Record<string, string>): Promise<Record<string, string>> {
+    const body: UpdateSettingsPayload = { settings };
+    const res = await this.request<SettingsResponse>(
+      http.RequestMethod.PUT,
+      '/api/settings',
+      JSON.stringify(body)
+    );
+    return res.settings ?? {};
+  }
+
+  async listEntryAnnotations(entryId: number): Promise<EntryAnnotation[]> {
+    const res = await this.request<EntryAnnotationsResponse>(
+      http.RequestMethod.GET,
+      `/api/entries/${entryId}/annotations`
+    );
+    return res.annotations ?? [];
+  }
+
+  async createEntryAnnotation(entryId: number, payload: CreateAnnotationPayload): Promise<EntryAnnotation> {
+    return this.request<EntryAnnotation>(
+      http.RequestMethod.POST,
+      `/api/entries/${entryId}/annotations`,
+      JSON.stringify(payload)
+    );
+  }
+
+  async updateAnnotation(annotationId: number, payload: UpdateAnnotationPayload): Promise<EntryAnnotation> {
+    return this.request<EntryAnnotation>(
+      http.RequestMethod.PATCH,
+      `/api/annotations/${annotationId}`,
+      JSON.stringify(payload)
+    );
+  }
+
+  async deleteAnnotation(annotationId: number): Promise<OkResponse> {
+    return this.request<OkResponse>(http.RequestMethod.DELETE, `/api/annotations/${annotationId}`);
+  }
+
+  async createAnnotationComment(annotationId: number, content: string): Promise<EntryAnnotation> {
+    const body: CommentContentPayload = { content };
+    return this.request<EntryAnnotation>(
+      http.RequestMethod.POST,
+      `/api/annotations/${annotationId}/comments`,
+      JSON.stringify(body)
+    );
+  }
+
+  async updateAnnotationComment(
+    annotationId: number,
+    commentId: number,
+    content: string
+  ): Promise<EntryAnnotation> {
+    const body: CommentContentPayload = { content };
+    return this.request<EntryAnnotation>(
+      http.RequestMethod.PATCH,
+      `/api/annotations/${annotationId}/comments/${commentId}`,
+      JSON.stringify(body)
+    );
+  }
+
+  async deleteAnnotationComment(annotationId: number, commentId: number): Promise<EntryAnnotation> {
+    return this.request<EntryAnnotation>(
+      http.RequestMethod.DELETE,
+      `/api/annotations/${annotationId}/comments/${commentId}`
+    );
   }
 
   async signMediaPath(relPath: string): Promise<string> {

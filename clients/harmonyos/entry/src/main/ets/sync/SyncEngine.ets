@@ -6,6 +6,7 @@ export class SyncEngine {
   private db: AccountDatabase;
   private api: ApiClient;
   private inFlight: Promise<void> | null = null;
+  private pendingForceBootstrap: boolean = false;
   private pushInFlight: Promise<void> | null = null;
   private pushDirty: boolean = false;
 
@@ -16,13 +17,34 @@ export class SyncEngine {
 
   async sync(forceBootstrap: boolean = false): Promise<void> {
     if (this.inFlight) {
+      if (forceBootstrap) {
+        this.pendingForceBootstrap = true;
+      }
       return this.inFlight;
     }
-    const run = this.executeSync(forceBootstrap).finally(() => {
+    const run = this.runSyncLoop(forceBootstrap).finally(() => {
       this.inFlight = null;
     });
     this.inFlight = run;
     return run;
+  }
+
+  private async runSyncLoop(initialForceBootstrap: boolean): Promise<void> {
+    let runBootstrap = initialForceBootstrap;
+    while (true) {
+      try {
+        await this.executeSync(runBootstrap);
+      } catch (err) {
+        if (!this.pendingForceBootstrap) {
+          throw err as Error;
+        }
+      }
+      if (!this.pendingForceBootstrap) {
+        return;
+      }
+      this.pendingForceBootstrap = false;
+      runBootstrap = true;
+    }
   }
 
   private async executeSync(forceBootstrap: boolean): Promise<void> {
@@ -35,9 +57,11 @@ export class SyncEngine {
     }
 
     const mediaBackfilled = await this.db.getMeta('media_cols_backfilled');
-    if (mediaBackfilled !== '1') {
+    const phase5Backfilled = await this.db.getMeta('phase5_sync_backfilled');
+    if (mediaBackfilled !== '1' || phase5Backfilled !== '1') {
       await this.pullChangesFrom(0, false);
       await this.db.setMeta('media_cols_backfilled', '1');
+      await this.db.setMeta('phase5_sync_backfilled', '1');
       return;
     }
 
@@ -80,7 +104,9 @@ export class SyncEngine {
           const permanentReject =
             res.error === 'entry not found' ||
             res.error === 'unsupported op' ||
-            res.error === 'unsupported scope';
+            res.error === 'unsupported scope' ||
+            res.error === 'entry_id and value are required' ||
+            res.error === 'client_mutation_id exceeds maximum length of 128';
           if (res.ok || permanentReject) {
             doneIds.push(res.client_mutation_id);
           }
@@ -95,6 +121,7 @@ export class SyncEngine {
     await this.db.applyBootstrapMetadata(boot);
     await this.pullChangesFrom(0, false);
     await this.db.setMeta('media_cols_backfilled', '1');
+    await this.db.setMeta('phase5_sync_backfilled', '1');
   }
 
   private async pullChangesFrom(startSeq: number, allowResetRetry: boolean): Promise<void> {

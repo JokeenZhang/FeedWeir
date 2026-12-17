@@ -3,21 +3,37 @@ import { DividerMode, hdsMaterial, HdsTabs, HdsTabsFloatingStyle } from '@kit.UI
 import { CircleIconButton, IconButtonMetrics } from '../components/CircleIconButton';
 import { HeaderGradientBlurOverlay } from '../components/HeaderGradientBlurOverlay';
 import { PageHeader } from '../components/PageHeader';
-import { Entry, ReadMode, ReaderTheme } from '../model/Types';
+import { AnnotationColor, AnnotationComment, Entry, EntryAnnotation, ReadMode, ReaderTheme } from '../model/Types';
 import { AppController } from '../state/AppController';
 
 const READER_VIRTUAL_URL = 'https://feedweir.local/reader.html';
 
+interface InjectedAnnotationItem {
+  id: number;
+  view_mode: string;
+  quote_text: string;
+  color: string;
+  note: string;
+  comments_count: number;
+  latest_comment: string;
+}
+
 class ReaderJsBridge {
   private onImages: (idx: number, rawUrlsJson: string) => void;
   private onLink: (url: string) => void;
+  private onFeed: (feedId: number) => void;
+  private onSelectAnnotation: (annotationId: number) => void;
 
   constructor(
     onImages: (idx: number, rawUrlsJson: string) => void,
-    onLink: (url: string) => void
+    onLink: (url: string) => void,
+    onFeed: (feedId: number) => void,
+    onSelectAnnotation: (annotationId: number) => void
   ) {
     this.onImages = onImages;
     this.onLink = onLink;
+    this.onFeed = onFeed;
+    this.onSelectAnnotation = onSelectAnnotation;
   }
 
   openImage(idx: number, rawUrlsJson: string): void {
@@ -26,6 +42,14 @@ class ReaderJsBridge {
 
   openExternal(url: string): void {
     this.onLink(url);
+  }
+
+  openFeed(feedId: number): void {
+    this.onFeed(feedId);
+  }
+
+  selectAnnotation(annotationId: number): void {
+    this.onSelectAnnotation(annotationId);
   }
 }
 
@@ -37,9 +61,25 @@ export struct ArticleReaderView {
   @Param nativeHeaderHeightVp: number = 0;
   @Event onBack: () => void = () => {};
   @Event onOpenPodcastSheet: () => void = () => {};
+  @Event onJumpToFeed: (feedId: number) => void = () => {};
 
   @Local private typoSheetOpen: boolean = false;
+  @Local private notesSheetOpen: boolean = false;
   @Local private showLoadingPill: boolean = false;
+
+  @Local private newQuoteText: string = '';
+  @Local private newNoteText: string = '';
+  @Local private newColor: AnnotationColor = 'yellow';
+  @Local private savingNote: boolean = false;
+
+  @Local private activeCommentAnnId: number = 0;
+  @Local private commentDraft: string = '';
+  @Local private savingComment: boolean = false;
+  @Local private editingCommentAnnId: number = 0;
+  @Local private editingCommentId: number = 0;
+  @Local private editCommentDraft: string = '';
+  @Local private selectedAnnotationId: number = 0;
+  private lastLoadedEntryId: number = 0;
 
   private webController: webview.WebviewController = new webview.WebviewController();
   private embedWebController: webview.WebviewController = new webview.WebviewController();
@@ -63,6 +103,20 @@ export struct ArticleReaderView {
     },
     (href: string) => {
       this.controller.openExternalUrl(href);
+    },
+    (feedId: number) => {
+      if (feedId > 0) {
+        this.onJumpToFeed(feedId);
+      }
+    },
+    (annotationId: number) => {
+      this.selectedAnnotationId = annotationId;
+      this.activeCommentAnnId = annotationId;
+      if (this.controller.breakpoint === 'lg') {
+        this.controller.notesPanelPinned = true;
+      } else {
+        this.notesSheetOpen = true;
+      }
     }
   );
 
@@ -107,9 +161,25 @@ export struct ArticleReaderView {
     'controller.readerTheme',
     'controller.fontSize',
     'controller.lineHeight',
+    'controller.readerWidthPx',
+    'controller.annotationMarginNotes',
+    'controller.entryAnnotations',
+    'controller.feeds',
     'controller.isDarkMode'
   )
   onReaderStateChanged(): void {
+    const curId = this.controller.selectedEntry?.id ?? 0;
+    if (curId !== this.lastLoadedEntryId) {
+      this.lastLoadedEntryId = curId;
+      this.newQuoteText = '';
+      this.newNoteText = '';
+      this.activeCommentAnnId = 0;
+      this.commentDraft = '';
+      this.editingCommentAnnId = 0;
+      this.editingCommentId = 0;
+      this.editCommentDraft = '';
+      this.selectedAnnotationId = 0;
+    }
     this.rebuildAndLoad();
   }
 
@@ -122,8 +192,8 @@ export struct ArticleReaderView {
 
   private buildReaderBottomTabsStyle(): HdsTabsFloatingStyle {
     return {
-      barWidth: { smallWidth: 328, mediumWidth: 344, largeWidth: 344 },
-      barSideMargin: 16,
+      barWidth: { smallWidth: 340, mediumWidth: 360, largeWidth: 360 },
+      barSideMargin: 12,
       barBottomMargin: Math.max(8, this.controller.bottomAvoidVp),
       gradientMask: { maskColor: $r('app.color.page_background') },
       systemMaterialEffect: {
@@ -188,6 +258,7 @@ export struct ArticleReaderView {
       .replace(/<(script|iframe|object|embed|style|form|noscript|svg|math)\b[\s\S]*?<\/\1>/gi, '')
       .replace(/<(meta|base|link|input|button|textarea|select|iframe|object|embed|script)\b[^>]*\/?>/gi, '')
       .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/\s+data-feed-id\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
       .replace(/(href|src|poster)\s*=\s*(["'])\s*(?:javascript|vbscript|data\s*:\s*text\/html):[\s\S]*?\2/gi, '$1=$2#$2');
 
     // Route external images through virtual local proxy -> MediaCache + Bearer auth
@@ -234,6 +305,26 @@ export struct ArticleReaderView {
     const nonce = `fw_${this.renderSeq}_${Date.now()}`;
     const topPad = Math.max(68, Math.round(this.controller.topAvoidVp + 66));
     const bottomPad = Math.max(96, Math.round(this.controller.bottomAvoidVp + 92));
+    const maxWidthCss = this.controller.readerWidthPx === 0 ? '100%' : `${this.controller.readerWidthPx}px`;
+    const marginNotesEnabled = this.controller.effectiveMarginNotesForEntry(entry);
+    const activeViewMode = this.controller.readMode === 'fulltext' ? 'fulltext' : 'feed';
+
+    const injectedAnns: InjectedAnnotationItem[] = [];
+    for (let i = 0; i < this.controller.entryAnnotations.length; i++) {
+      const a = this.controller.entryAnnotations[i];
+      const cmts = a.comments ?? [];
+      const latest = cmts.length > 0 ? cmts[cmts.length - 1].content : '';
+      injectedAnns.push({
+        id: a.id,
+        view_mode: a.view_mode,
+        quote_text: a.quote_text,
+        color: a.color,
+        note: a.note,
+        comments_count: cmts.length,
+        latest_comment: latest
+      });
+    }
+    const safeAnnsJson = JSON.stringify(injectedAnns).replace(/</g, '\\u003c');
 
     const autoDarkCss =
       this.controller.readerTheme === 'auto'
@@ -264,7 +355,7 @@ export struct ArticleReaderView {
       word-break: break-word;
       -webkit-tap-highlight-color: transparent;
     }
-    article { max-width: 720px; margin: 0 auto; }
+    article { max-width: ${maxWidthCss}; margin: 0 auto; position: relative; }
     h1.fw-title { font-size: 1.44em; line-height: 1.34; font-weight: 700; margin: 0 0 12px 0; }
     .meta {
       font-size: 0.78em;
@@ -272,6 +363,25 @@ export struct ArticleReaderView {
       padding-bottom: 14px;
       margin-bottom: 20px;
       border-bottom: 1px solid rgba(128,128,128,0.22);
+    }
+    .fw-feed-link { color: ${accent}; font-weight: 600; cursor: pointer; }
+    mark.fw-hl { padding: 1px 3px; border-radius: 4px; color: inherit; cursor: pointer; }
+    mark.fw-hl-yellow { background: rgba(250,204,21,0.34); }
+    mark.fw-hl-green { background: rgba(74,222,128,0.30); }
+    mark.fw-hl-blue { background: rgba(96,165,250,0.30); }
+    mark.fw-hl-pink { background: rgba(244,114,182,0.30); }
+    .fw-margin-chip {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 2px 8px;
+      border-radius: 8px;
+      font-size: 0.78em;
+      line-height: 1.4;
+      background: ${surface};
+      color: ${muted};
+      border: 1px solid rgba(128,128,128,0.28);
+      vertical-align: middle;
+      cursor: pointer;
     }
     a { color: ${accent}; text-decoration: none; }
     img, video { max-width: 100%; height: auto; border-radius: 10px; margin: 10px 0; display: block; }
@@ -301,7 +411,7 @@ export struct ArticleReaderView {
   <article>
     <h1 class="fw-title">${this.escapeHtml(entry.title || '(无标题)')}</h1>
     <div class="meta">
-      ${this.escapeHtml(entry.feed_title || '')}${entry.author ? ` · ${this.escapeHtml(entry.author)}` : ''}${entry.published_at ? ` · ${this.escapeHtml(entry.published_at.substring(0, 16).replace('T', ' '))}` : ''}
+      <a href="#feed" class="fw-feed-link" data-feed-id="${entry.feed_id}">${this.escapeHtml(entry.feed_title || '')}</a>${entry.author ? ` · ${this.escapeHtml(entry.author)}` : ''}${entry.published_at ? ` · ${this.escapeHtml(entry.published_at.substring(0, 16).replace('T', ' '))}` : ''}
     </div>
     <div id="fw-content">${bodyHtml}</div>
   </article>
@@ -320,12 +430,89 @@ export struct ArticleReaderView {
           }
         });
       });
+
+      var anns = ${safeAnnsJson};
+      var marginEnabled = ${marginNotesEnabled ? 'true' : 'false'};
+      var activeMode = '${activeViewMode}';
+      var contentRoot = document.getElementById('fw-content');
+      if (contentRoot && Array.isArray(anns)) {
+        anns.forEach(function(ann) {
+          if (!ann || !ann.quote_text) {
+            return;
+          }
+          if (ann.view_mode && ann.view_mode !== activeMode) {
+            return;
+          }
+          var walker = document.createTreeWalker(contentRoot, NodeFilter.SHOW_TEXT, {
+            acceptNode: function(n) {
+              var pe = n.parentElement;
+              if (pe && pe.closest && pe.closest('mark.fw-hl, .fw-margin-chip')) {
+                return NodeFilter.FILTER_REJECT;
+              }
+              return NodeFilter.FILTER_ACCEPT;
+            }
+          });
+          var node;
+          while ((node = walker.nextNode())) {
+            var txt = node.nodeValue || '';
+            var idx = txt.indexOf(ann.quote_text);
+            if (idx >= 0 && node.parentNode) {
+              var before = document.createTextNode(txt.slice(0, idx));
+              var mark = document.createElement('mark');
+              mark.className = 'fw-hl fw-hl-' + (ann.color || 'yellow');
+              mark.setAttribute('data-ann-id', String(ann.id));
+              mark.textContent = ann.quote_text;
+              mark.addEventListener('click', function(ev) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (window.feedweirBridge && window.feedweirBridge.selectAnnotation) {
+                  window.feedweirBridge.selectAnnotation(ann.id);
+                }
+              });
+              var after = document.createTextNode(txt.slice(idx + ann.quote_text.length));
+              var parent = node.parentNode;
+              parent.insertBefore(before, node);
+              parent.insertBefore(mark, node);
+              if (marginEnabled && (ann.note || ann.comments_count > 0)) {
+                var chip = document.createElement('span');
+                chip.className = 'fw-margin-chip';
+                var summaryText = ann.note || ann.latest_comment || '';
+                if (summaryText.length > 36) {
+                  summaryText = summaryText.slice(0, 36) + '…';
+                }
+                if (ann.comments_count > 0) {
+                  summaryText = summaryText + (summaryText ? ' · ' : '') + String(ann.comments_count) + '条评论';
+                }
+                chip.textContent = summaryText;
+                chip.addEventListener('click', function(ev) {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  if (window.feedweirBridge && window.feedweirBridge.selectAnnotation) {
+                    window.feedweirBridge.selectAnnotation(ann.id);
+                  }
+                });
+                parent.insertBefore(chip, node);
+              }
+              parent.insertBefore(after, node);
+              parent.removeChild(node);
+              break;
+            }
+          }
+        });
+      }
+
       document.addEventListener('click', function(ev) {
         var el = ev.target;
         while (el && el.tagName !== 'A' && el.tagName !== 'IMG') {
           el = el.parentElement;
         }
         if (el && el.tagName === 'A' && el.getAttribute) {
+          var feedIdAttr = el.getAttribute('data-feed-id');
+          if (feedIdAttr && window.feedweirBridge && window.feedweirBridge.openFeed) {
+            ev.preventDefault();
+            window.feedweirBridge.openFeed(parseInt(feedIdAttr, 10) || 0);
+            return;
+          }
           var href = el.getAttribute('href') || '';
           if (href && /^https?:\\/\\//i.test(href) && window.feedweirBridge) {
             ev.preventDefault();
@@ -339,15 +526,27 @@ export struct ArticleReaderView {
 </html>`;
   }
 
+  private annotationsStamp(): string {
+    const anns = this.controller.entryAnnotations;
+    let out = `${anns.length}`;
+    for (let i = 0; i < anns.length; i++) {
+      const a = anns[i];
+      out += `_${a.id}:${a.color}:${a.updated_at}:${a.comments?.length ?? 0}`;
+    }
+    return out;
+  }
+
   private rebuildAndLoad(force: boolean = false): void {
     const entry = this.controller.selectedEntry;
     if (!entry) {
       this.lastRenderedKey = '';
       return;
     }
+    const marginOn = this.controller.effectiveMarginNotesForEntry(entry);
     const renderKey =
       `${entry.id}|${this.controller.readMode}|${this.controller.readerTheme}|` +
       `${this.controller.isDarkMode}|${this.controller.fontSize}|${this.controller.lineHeight}|` +
+      `${this.controller.readerWidthPx}|${marginOn ? 1 : 0}|${this.annotationsStamp()}|` +
       `${entry.content_html.length}|${entry.fulltext_html.length}|${entry.has_fulltext}`;
     if (!force && renderKey === this.lastRenderedKey) {
       return;
@@ -377,8 +576,9 @@ export struct ArticleReaderView {
   }
 
   private switchReadMode(mode: ReadMode): void {
-    if (mode === 'fulltext' && this.controller.selectedEntry && !this.controller.selectedEntry.has_fulltext) {
-      void this.controller.fetchFulltextForSelected();
+    const cur = this.controller.selectedEntry;
+    if (mode === 'fulltext' && cur && !(cur.has_fulltext && cur.fulltext_html)) {
+      void this.controller.fetchFulltextForSelected(false);
       return;
     }
     this.controller.readMode = mode;
@@ -460,7 +660,23 @@ export struct ArticleReaderView {
 
         MenuItem({ content: '重新提取网页全文' })
           .onClick(() => {
-            void this.controller.fetchFulltextForSelected();
+            void this.controller.fetchFulltextForSelected(true);
+          })
+
+        MenuItem({
+          content: this.controller.selectedEntry.is_media_pinned ? '取消永久离线归档' : '永久离线归档'
+        })
+          .onClick(() => {
+            if (this.controller.selectedEntry) {
+              void this.controller.toggleEntryMediaPin(this.controller.selectedEntry);
+            }
+          })
+
+        MenuItem({ content: '定位所属订阅源' })
+          .onClick(() => {
+            if (this.controller.selectedEntry) {
+              this.onJumpToFeed(this.controller.selectedEntry.feed_id);
+            }
           })
 
         MenuItem({ content: this.controller.ttsController.isSpeaking ? '停止语音朗读' : '语音朗读正文' })
@@ -618,8 +834,34 @@ export struct ArticleReaderView {
         })
 
         CircleIconButton({
+          symbol: $r('sys.symbol.doc_plaintext'),
+          iconSize: 23,
+          btnSize: 44,
+          bgColor:
+            this.notesSheetOpen ||
+            (this.controller.breakpoint === 'lg' && this.controller.notesPanelPinned) ||
+            this.controller.entryAnnotations.length > 0
+              ? $r('app.color.accent_soft_bg')
+              : Color.Transparent,
+          iconColor:
+            this.notesSheetOpen ||
+            (this.controller.breakpoint === 'lg' && this.controller.notesPanelPinned) ||
+            this.controller.entryAnnotations.length > 0
+              ? $r('app.color.accent_soft_text')
+              : $r('sys.color.icon_primary'),
+          label: '划线与笔记',
+          onTap: () => {
+            if (this.controller.breakpoint === 'lg') {
+              this.controller.setNotesPanelPinned(!this.controller.notesPanelPinned);
+            } else {
+              this.notesSheetOpen = true;
+            }
+          }
+        })
+
+        CircleIconButton({
           symbol: $r('sys.symbol.character'),
-          iconSize: 25,
+          iconSize: 24,
           btnSize: 44,
           bgColor: this.typoSheetOpen ? $r('app.color.accent_soft_bg') : Color.Transparent,
           iconColor: this.typoSheetOpen ? $r('app.color.accent_soft_text') : $r('sys.color.icon_primary'),
@@ -659,117 +901,640 @@ export struct ArticleReaderView {
     })
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
     .onClick(() => {
-      this.controller.readerTheme = theme;
+      this.controller.setReaderTypography(theme);
     })
   }
 
   @Builder
   private typographySheetBuilder() {
-    Column({ space: 18 }) {
-      PageHeader({
-        title: '阅读排版与主题',
-        subtitle: `当前模式：${this.readModeLabel()}`,
-        titleSize: 18
-      })
+    Scroll() {
+      Column({ space: 18 }) {
+        PageHeader({
+          title: '阅读排版与主题',
+          subtitle: `当前模式：${this.readModeLabel()}`,
+          titleSize: 18
+        })
 
-      // Content mode selector
-      Row({ space: 8 }) {
-        ForEach(['feed', 'fulltext', 'embed'] as ReadMode[], (m: ReadMode) => {
-          Button(m === 'feed' ? '订阅源正文' : m === 'fulltext' ? '网页全文' : '内嵌原网页')
-            .type(ButtonType.Normal)
+        // Content mode selector
+        Row({ space: 8 }) {
+          ForEach(['feed', 'fulltext', 'embed'] as ReadMode[], (m: ReadMode) => {
+            Button(m === 'feed' ? '订阅源正文' : m === 'fulltext' ? '网页全文' : '内嵌原网页', {
+              type: ButtonType.Normal
+            })
+              .layoutWeight(1)
+              .height(40)
+              .fontSize(12)
+              .borderRadius(10)
+              .backgroundColor(
+                this.controller.readMode === m ? $r('app.color.accent_primary') : $r('app.color.surface_subtle')
+              )
+              .fontColor(
+                this.controller.readMode === m ? $r('app.color.on_accent_text') : $r('app.color.text_secondary')
+              )
+              .stateStyles({
+                pressed: { .opacity(0.75) },
+                normal: { .opacity(1) }
+              })
+              .onClick(() => {
+                this.switchReadMode(m);
+              })
+          }, (m: ReadMode) => m)
+        }
+        .width('100%')
+
+        // Theme preview cards
+        Row({ space: 10 }) {
+          this.themeCardBuilder(
+            'auto',
+            '跟随系统',
+            this.controller.isDarkMode ? $r('app.color.preview_dark_bg') : $r('app.color.preview_light_bg'),
+            this.controller.isDarkMode ? $r('app.color.preview_dark_fg') : $r('app.color.preview_light_fg')
+          )
+          this.themeCardBuilder('light', '纯白', $r('app.color.preview_light_bg'), $r('app.color.preview_light_fg'))
+          this.themeCardBuilder('sepia', '羊皮纸', $r('app.color.preview_sepia_bg'), $r('app.color.preview_sepia_fg'))
+          this.themeCardBuilder('dark', '夜间', $r('app.color.preview_dark_bg'), $r('app.color.preview_dark_fg'))
+        }
+        .width('100%')
+
+        // Font size
+        Row({ space: 10 }) {
+          Text('字号')
+            .fontSize(13)
+            .fontColor($r('app.color.text_secondary'))
+            .width(42)
+          CircleIconButton({
+            symbol: $r('sys.symbol.chevron_left'),
+            iconSize: 16,
+            btnSize: 40,
+            bgColor: $r('app.color.surface_subtle'),
+            label: '减小字号',
+            onTap: () => {
+              this.controller.setReaderTypography(undefined, this.controller.fontSize - 1, undefined);
+            }
+          })
+          Slider({ value: this.controller.fontSize, min: 14, max: 24, step: 1 })
             .layoutWeight(1)
+            .trackColor($r('app.color.surface_subtle'))
+            .selectedColor($r('app.color.accent_primary'))
+            .blockColor($r('app.color.accent_primary'))
+            .onChange((val: number) => {
+              this.controller.setReaderTypography(undefined, val, undefined);
+            })
+          Text(`${this.controller.fontSize}`)
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_main'))
+            .width(28)
+            .textAlign(TextAlign.End)
+        }
+        .width('100%')
+
+        // Line height
+        Row({ space: 10 }) {
+          Text('行距')
+            .fontSize(13)
+            .fontColor($r('app.color.text_secondary'))
+            .width(42)
+          Slider({ value: this.controller.lineHeight * 100, min: 130, max: 240, step: 5 })
+            .layoutWeight(1)
+            .trackColor($r('app.color.surface_subtle'))
+            .selectedColor($r('app.color.accent_primary'))
+            .blockColor($r('app.color.accent_primary'))
+            .onChange((val: number) => {
+              this.controller.setReaderTypography(undefined, undefined, val / 100);
+            })
+          Text(this.controller.lineHeight.toFixed(2))
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_main'))
+            .width(38)
+            .textAlign(TextAlign.End)
+        }
+        .width('100%')
+
+        // Reader content width presets (#9)
+        Row({ space: 8 }) {
+          Text('宽度')
+            .fontSize(13)
+            .fontColor($r('app.color.text_secondary'))
+            .width(42)
+          ForEach([640, 720, 860, 0], (w: number) => {
+            Button(w === 0 ? '自适应' : `${w}`, { type: ButtonType.Normal })
+              .layoutWeight(1)
+              .height(40)
+              .fontSize(12)
+              .borderRadius(10)
+              .backgroundColor(
+                this.controller.readerWidthPx === w ? $r('app.color.accent_primary') : $r('app.color.surface_subtle')
+              )
+              .fontColor(
+                this.controller.readerWidthPx === w ? $r('app.color.on_accent_text') : $r('app.color.text_secondary')
+              )
+              .stateStyles({
+                pressed: { .opacity(0.75) },
+                normal: { .opacity(1) }
+              })
+              .onClick(() => {
+                this.controller.setReaderWidthPx(w);
+              })
+          }, (w: number) => `reader_w_${w}`)
+        }
+        .width('100%')
+
+        // Margin notes toggle (#2)
+        Row() {
+          Text('文中显示侧边备注')
+            .fontSize(13)
+            .fontColor($r('app.color.text_main'))
+            .layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.controller.annotationMarginNotes })
+            .selectedColor($r('app.color.accent_primary'))
+            .switchPointColor($r('app.color.on_accent_text'))
+            .switchStyle({ unselectedColor: $r('app.color.input_border') })
+            .accessibilityText('切换文中侧边备注显示')
+            .onChange((isOn: boolean) => {
+              this.controller.setAnnotationMarginNotes(isOn);
+            })
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 12, bottom: this.controller.bottomAvoidVp + 24 })
+    }
+    .width('100%')
+    .constraintSize({ maxHeight: 480 })
+    .scrollBar(BarState.Off)
+  }
+
+  private annotationBarColor(color: AnnotationColor): Resource {
+    if (color === 'green') {
+      return $r('app.color.hl_green_bar');
+    }
+    if (color === 'blue') {
+      return $r('app.color.hl_blue_bar');
+    }
+    if (color === 'pink') {
+      return $r('app.color.hl_pink_bar');
+    }
+    return $r('app.color.hl_yellow_bar');
+  }
+
+  private formatAnnotationTime(iso: string): string {
+    if (!iso) {
+      return '';
+    }
+    return iso.substring(0, 16).replace('T', ' ');
+  }
+
+  private async submitNewAnnotation(): Promise<void> {
+    const entry = this.controller.selectedEntry;
+    if (!entry) {
+      return;
+    }
+    const cleanQuote = this.newQuoteText.trim();
+    const cleanNote = this.newNoteText.trim();
+    if (!cleanQuote && !cleanNote) {
+      this.controller.showToast('请输入摘录原文或笔记内容');
+      return;
+    }
+    this.savingNote = true;
+    try {
+      const quoteFallback = (entry.title || '正文摘录').substring(0, 80);
+      const created = await this.controller.createAnnotation(entry.id, {
+        view_mode: this.controller.readMode === 'fulltext' ? 'fulltext' : 'feed',
+        quote_text: cleanQuote || quoteFallback,
+        prefix_context: '',
+        suffix_context: '',
+        color: this.newColor,
+        note: cleanNote
+      });
+      if (created) {
+        this.newQuoteText = '';
+        this.newNoteText = '';
+      }
+    } finally {
+      this.savingNote = false;
+    }
+  }
+
+  private async submitAnnotationComment(annotationId: number): Promise<void> {
+    const clean = this.commentDraft.trim();
+    if (!clean) {
+      this.controller.showToast('请输入评论内容');
+      return;
+    }
+    this.savingComment = true;
+    try {
+      const updated = await this.controller.addAnnotationComment(annotationId, clean);
+      if (updated) {
+        this.commentDraft = '';
+        this.activeCommentAnnId = 0;
+      }
+    } finally {
+      this.savingComment = false;
+    }
+  }
+
+  private async submitEditAnnotationComment(annotationId: number, commentId: number): Promise<void> {
+    const clean = this.editCommentDraft.trim();
+    if (!clean) {
+      this.controller.showToast('请输入评论内容');
+      return;
+    }
+    this.savingComment = true;
+    try {
+      const updated = await this.controller.updateAnnotationComment(annotationId, commentId, clean);
+      if (updated) {
+        this.editingCommentAnnId = 0;
+        this.editingCommentId = 0;
+        this.editCommentDraft = '';
+      }
+    } finally {
+      this.savingComment = false;
+    }
+  }
+
+  @Builder
+  private notesPanelContentBuilder(inSheet: boolean) {
+    Column({ space: 12 }) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text(`划线与笔记 (${this.controller.entryAnnotations.length})`)
+            .fontSize(16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_main'))
+          if (this.controller.selectedEntry) {
+            Text(this.controller.selectedEntry.title)
+              .fontSize(11)
+              .fontColor($r('app.color.text_muted'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        if (!inSheet) {
+          CircleIconButton({
+            symbol: $r('sys.symbol.xmark'),
+            iconSize: IconButtonMetrics.INLINE_GLYPH_SIZE,
+            bgColor: $r('app.color.surface_subtle'),
+            iconColor: $r('app.color.text_secondary'),
+            label: '收起固定笔记栏',
+            onTap: () => {
+              this.controller.setNotesPanelPinned(false);
+            }
+          })
+        }
+      }
+      .width('100%')
+
+      // Quick create highlight/note form
+      Column({ space: 8 }) {
+        TextInput({ placeholder: '摘录原文片段（可选）', text: this.newQuoteText })
+          .width('100%')
+          .height(40)
+          .fontSize(13)
+          .fontColor($r('app.color.text_main'))
+          .placeholderColor($r('app.color.text_muted'))
+          .caretColor($r('app.color.accent_border'))
+          .selectedBackgroundColor($r('app.color.accent_soft_bg'))
+          .backgroundColor($r('app.color.input_background'))
+          .borderRadius(10)
+          .border({ width: 1, color: $r('app.color.input_border') })
+          .stateStyles({
+            focused: { .border({ width: 1.5, color: $r('app.color.accent_border') }) },
+            normal: { .border({ width: 1, color: $r('app.color.input_border') }) }
+          })
+          .onChange((v: string) => {
+            this.newQuoteText = v;
+          })
+
+        TextInput({ placeholder: '添加笔记或想法...', text: this.newNoteText })
+          .width('100%')
+          .height(40)
+          .fontSize(13)
+          .fontColor($r('app.color.text_main'))
+          .placeholderColor($r('app.color.text_muted'))
+          .caretColor($r('app.color.accent_border'))
+          .selectedBackgroundColor($r('app.color.accent_soft_bg'))
+          .backgroundColor($r('app.color.input_background'))
+          .borderRadius(10)
+          .border({ width: 1, color: $r('app.color.input_border') })
+          .stateStyles({
+            focused: { .border({ width: 1.5, color: $r('app.color.accent_border') }) },
+            normal: { .border({ width: 1, color: $r('app.color.input_border') }) }
+          })
+          .onChange((v: string) => {
+            this.newNoteText = v;
+          })
+
+        Row({ space: 8 }) {
+          ForEach(['yellow', 'green', 'blue', 'pink'] as AnnotationColor[], (c: AnnotationColor) => {
+            Button({ type: ButtonType.Circle }) {
+              Stack({ alignContent: Alignment.Center }) {
+                Column()
+                  .width(22)
+                  .height(22)
+                  .borderRadius(11)
+                  .backgroundColor(this.annotationBarColor(c))
+                  .border(
+                    this.newColor === c
+                      ? { width: 2, color: $r('app.color.text_main') }
+                      : { width: 0 }
+                  )
+              }
+              .width(40)
+              .height(40)
+            }
+            .width(40)
             .height(40)
-            .fontSize(12)
-            .borderRadius(10)
-            .backgroundColor(
-              this.controller.readMode === m ? $r('app.color.accent_primary') : $r('app.color.surface_subtle')
-            )
-            .fontColor(
-              this.controller.readMode === m ? $r('app.color.on_accent_text') : $r('app.color.text_secondary')
-            )
+            .backgroundColor(Color.Transparent)
+            .accessibilityText(`选择高亮颜色 ${c}`)
             .stateStyles({
               pressed: { .opacity(0.75) },
               normal: { .opacity(1) }
             })
             .onClick(() => {
-              this.switchReadMode(m);
+              this.newColor = c;
             })
-        }, (m: ReadMode) => m)
+          }, (c: AnnotationColor) => `hl_color_${c}`)
+
+          Blank()
+
+          Button(this.savingNote ? '保存中...' : '保存笔记')
+            .type(ButtonType.Normal)
+            .height(40)
+            .padding({ left: 14, right: 14 })
+            .fontSize(13)
+            .borderRadius(10)
+            .backgroundColor($r('app.color.accent_primary'))
+            .fontColor($r('app.color.on_accent_text'))
+            .enabled(!this.savingNote && (this.newQuoteText.trim().length > 0 || this.newNoteText.trim().length > 0))
+            .stateStyles({
+              pressed: { .opacity(0.75) },
+              disabled: { .opacity(0.45) },
+              normal: { .opacity(1) }
+            })
+            .onClick(() => {
+              void this.submitNewAnnotation();
+            })
+        }
+        .width('100%')
       }
       .width('100%')
+      .padding(12)
+      .borderRadius(12)
+      .backgroundColor($r('app.color.surface_background'))
+      .border({ width: 0.5, color: $r('app.color.card_border') })
 
-      // Theme preview cards
-      Row({ space: 10 }) {
-        this.themeCardBuilder(
-          'auto',
-          '跟随系统',
-          this.controller.isDarkMode ? $r('app.color.preview_dark_bg') : $r('app.color.preview_light_bg'),
-          this.controller.isDarkMode ? $r('app.color.preview_dark_fg') : $r('app.color.preview_light_fg')
-        )
-        this.themeCardBuilder('light', '纯白', $r('app.color.preview_light_bg'), $r('app.color.preview_light_fg'))
-        this.themeCardBuilder('sepia', '羊皮纸', $r('app.color.preview_sepia_bg'), $r('app.color.preview_sepia_fg'))
-        this.themeCardBuilder('dark', '夜间', $r('app.color.preview_dark_bg'), $r('app.color.preview_dark_fg'))
-      }
-      .width('100%')
+      Scroll() {
+        Column({ space: 10 }) {
+          if (this.controller.entryAnnotations.length === 0) {
+            Column({ space: 6 }) {
+              Text(this.controller.loadingAnnotations ? '正在同步笔记...' : '暂无划线与笔记')
+                .fontSize(13)
+                .fontColor($r('app.color.text_muted'))
+              Text('支持跨设备同步划线颜色、笔记与多条追评历史')
+                .fontSize(11)
+                .fontColor($r('app.color.text_subtle'))
+            }
+            .width('100%')
+            .padding({ top: 24, bottom: 24 })
+            .alignItems(HorizontalAlign.Center)
+          } else {
+            ForEach(this.controller.entryAnnotations, (ann: EntryAnnotation) => {
+              Column({ space: 8 }) {
+                Row({ space: 8 }) {
+                  Column()
+                    .width(3)
+                    .height(28)
+                    .borderRadius(2)
+                    .backgroundColor(this.annotationBarColor(ann.color))
 
-      // Font size
-      Row({ space: 10 }) {
-        Text('字号')
-          .fontSize(13)
-          .fontColor($r('app.color.text_secondary'))
-          .width(42)
-        CircleIconButton({
-          symbol: $r('sys.symbol.chevron_left'),
-          iconSize: 16,
-          btnSize: 40,
-          bgColor: $r('app.color.surface_subtle'),
-          label: '减小字号',
-          onTap: () => {
-            this.controller.fontSize = Math.max(14, this.controller.fontSize - 1);
+                  Text(ann.quote_text)
+                    .fontSize(12)
+                    .fontColor($r('app.color.text_secondary'))
+                    .layoutWeight(1)
+                    .maxLines(3)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+                  CircleIconButton({
+                    symbol: $r('sys.symbol.trash'),
+                    iconSize: 16,
+                    btnSize: 40,
+                    bgColor: Color.Transparent,
+                    iconColor: $r('app.color.danger_text'),
+                    label: '删除笔记',
+                    onTap: () => {
+                      void this.controller.deleteAnnotation(ann.id);
+                    }
+                  })
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Top)
+
+                if (ann.note) {
+                  Text(ann.note)
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.text_main'))
+                    .width('100%')
+                }
+
+                // Chronological comments timeline (#3)
+                if (ann.comments && ann.comments.length > 0) {
+                  Column({ space: 6 }) {
+                    ForEach(ann.comments, (cmt: AnnotationComment) => {
+                      if (this.editingCommentId === cmt.id && this.editingCommentAnnId === ann.id) {
+                        Row({ space: 6 }) {
+                          TextInput({ placeholder: '编辑评论...', text: this.editCommentDraft })
+                            .layoutWeight(1)
+                            .height(40)
+                            .fontSize(12)
+                            .fontColor($r('app.color.text_main'))
+                            .placeholderColor($r('app.color.text_muted'))
+                            .caretColor($r('app.color.accent_border'))
+                            .selectedBackgroundColor($r('app.color.accent_soft_bg'))
+                            .backgroundColor($r('app.color.input_background'))
+                            .borderRadius(10)
+                            .border({ width: 1, color: $r('app.color.input_border') })
+                            .stateStyles({
+                              focused: { .border({ width: 1.5, color: $r('app.color.accent_border') }) },
+                              normal: { .border({ width: 1, color: $r('app.color.input_border') }) }
+                            })
+                            .onChange((val: string) => {
+                              this.editCommentDraft = val;
+                            })
+
+                          CircleIconButton({
+                            symbol: $r('sys.symbol.checkmark'),
+                            iconSize: 16,
+                            btnSize: 40,
+                            bgColor: $r('app.color.accent_primary'),
+                            iconColor: $r('app.color.on_accent_text'),
+                            enabledBtn: !this.savingComment && this.editCommentDraft.trim().length > 0,
+                            label: '保存修改评论',
+                            onTap: () => {
+                              void this.submitEditAnnotationComment(ann.id, cmt.id);
+                            }
+                          })
+
+                          CircleIconButton({
+                            symbol: $r('sys.symbol.xmark'),
+                            iconSize: 14,
+                            btnSize: 40,
+                            bgColor: Color.Transparent,
+                            iconColor: $r('app.color.text_subtle'),
+                            label: '取消编辑',
+                            onTap: () => {
+                              this.editingCommentAnnId = 0;
+                              this.editingCommentId = 0;
+                              this.editCommentDraft = '';
+                            }
+                          })
+                        }
+                        .width('100%')
+                      } else {
+                        Row({ space: 4 }) {
+                          Column({ space: 2 }) {
+                            Text(cmt.content)
+                              .fontSize(12)
+                              .fontColor($r('app.color.text_main'))
+                            Text(this.formatAnnotationTime(cmt.created_at))
+                              .fontSize(10)
+                              .fontColor($r('app.color.text_subtle'))
+                          }
+                          .layoutWeight(1)
+                          .alignItems(HorizontalAlign.Start)
+
+                          CircleIconButton({
+                            symbol: $r('sys.symbol.square_and_pencil'),
+                            iconSize: 14,
+                            btnSize: 40,
+                            bgColor: Color.Transparent,
+                            iconColor: $r('app.color.text_subtle'),
+                            label: '编辑评论',
+                            onTap: () => {
+                              this.editingCommentAnnId = ann.id;
+                              this.editingCommentId = cmt.id;
+                              this.editCommentDraft = cmt.content;
+                            }
+                          })
+
+                          CircleIconButton({
+                            symbol: $r('sys.symbol.xmark'),
+                            iconSize: 14,
+                            btnSize: 40,
+                            bgColor: Color.Transparent,
+                            iconColor: $r('app.color.text_subtle'),
+                            label: '删除评论',
+                            onTap: () => {
+                              void this.controller.deleteAnnotationComment(ann.id, cmt.id);
+                            }
+                          })
+                        }
+                        .width('100%')
+                        .padding({ left: 8, right: 2, top: 4, bottom: 4 })
+                        .borderRadius(8)
+                        .backgroundColor($r('app.color.surface_subtle'))
+                      }
+                    }, (cmt: AnnotationComment) => `cmt_${cmt.id}_${cmt.updated_at}`)
+                  }
+                  .width('100%')
+                }
+
+                if (this.activeCommentAnnId === ann.id) {
+                  Row({ space: 6 }) {
+                    TextInput({ placeholder: '输入追加评论...', text: this.commentDraft })
+                      .layoutWeight(1)
+                      .height(40)
+                      .fontSize(12)
+                      .fontColor($r('app.color.text_main'))
+                      .placeholderColor($r('app.color.text_muted'))
+                      .caretColor($r('app.color.accent_border'))
+                      .selectedBackgroundColor($r('app.color.accent_soft_bg'))
+                      .backgroundColor($r('app.color.input_background'))
+                      .borderRadius(10)
+                      .border({ width: 1, color: $r('app.color.input_border') })
+                      .stateStyles({
+                        focused: { .border({ width: 1.5, color: $r('app.color.accent_border') }) },
+                        normal: { .border({ width: 1, color: $r('app.color.input_border') }) }
+                      })
+                      .onChange((val: string) => {
+                        this.commentDraft = val;
+                      })
+
+                    CircleIconButton({
+                      symbol: $r('sys.symbol.paperplane_fill'),
+                      iconSize: 17,
+                      btnSize: 40,
+                      bgColor: $r('app.color.accent_primary'),
+                      iconColor: $r('app.color.on_accent_text'),
+                      enabledBtn: !this.savingComment && this.commentDraft.trim().length > 0,
+                      label: '发送评论',
+                      onTap: () => {
+                        void this.submitAnnotationComment(ann.id);
+                      }
+                    })
+                  }
+                  .width('100%')
+                } else {
+                  Row() {
+                    Text(this.formatAnnotationTime(ann.updated_at || ann.created_at))
+                      .fontSize(10)
+                      .fontColor($r('app.color.text_subtle'))
+                    Blank()
+                    Button('追加评论')
+                      .type(ButtonType.Normal)
+                      .height(40)
+                      .padding({ left: 10, right: 10 })
+                      .fontSize(11)
+                      .borderRadius(8)
+                      .backgroundColor($r('app.color.surface_subtle'))
+                      .fontColor($r('app.color.accent_soft_text'))
+                      .stateStyles({
+                        pressed: { .opacity(0.75) },
+                        normal: { .opacity(1) }
+                      })
+                      .onClick(() => {
+                        this.activeCommentAnnId = ann.id;
+                        this.commentDraft = '';
+                      })
+                  }
+                  .width('100%')
+                }
+              }
+              .width('100%')
+              .padding(12)
+              .borderRadius(12)
+              .backgroundColor($r('app.color.surface_background'))
+              .border({
+                width: this.selectedAnnotationId === ann.id ? 1.5 : 0.5,
+                color: this.selectedAnnotationId === ann.id ? $r('app.color.accent_border') : $r('app.color.card_border')
+              })
+            }, (ann: EntryAnnotation) => `ann_${ann.id}_${ann.color}_${ann.updated_at}_${ann.comments?.length ?? 0}`)
           }
-        })
-        Slider({ value: this.controller.fontSize, min: 14, max: 24, step: 1 })
-          .layoutWeight(1)
-          .trackColor($r('app.color.surface_subtle'))
-          .selectedColor($r('app.color.accent_primary'))
-          .blockColor($r('app.color.accent_primary'))
-          .onChange((val: number) => {
-            this.controller.fontSize = Math.round(val);
-          })
-        Text(`${this.controller.fontSize}`)
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.text_main'))
-          .width(28)
-          .textAlign(TextAlign.End)
+        }
+        .width('100%')
       }
       .width('100%')
-
-      // Line height
-      Row({ space: 10 }) {
-        Text('行距')
-          .fontSize(13)
-          .fontColor($r('app.color.text_secondary'))
-          .width(42)
-        Slider({ value: this.controller.lineHeight * 100, min: 140, max: 210, step: 5 })
-          .layoutWeight(1)
-          .trackColor($r('app.color.surface_subtle'))
-          .selectedColor($r('app.color.accent_primary'))
-          .blockColor($r('app.color.accent_primary'))
-          .onChange((val: number) => {
-            this.controller.lineHeight = Math.round(val) / 100;
-          })
-        Text(this.controller.lineHeight.toFixed(2))
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.text_main'))
-          .width(38)
-          .textAlign(TextAlign.End)
-      }
-      .width('100%')
+      .layoutWeight(inSheet ? 0 : 1)
+      .constraintSize(inSheet ? { maxHeight: 360 } : {})
+      .scrollBar(BarState.Off)
     }
     .width('100%')
-    .padding({ left: 20, right: 20, top: 12, bottom: this.controller.bottomAvoidVp + 24 })
+    .height(inSheet ? undefined : '100%')
+    .padding(
+      inSheet
+        ? { left: 20, right: 20, top: 12, bottom: this.controller.bottomAvoidVp + 24 }
+        : { left: 12, right: 12, top: this.controller.topAvoidVp + 10, bottom: this.controller.bottomAvoidVp + 12 }
+    )
+  }
+
+  @Builder
+  private notesSheetBuilder() {
+    this.notesPanelContentBuilder(true);
   }
 
   build() {
@@ -792,12 +1557,13 @@ export struct ArticleReaderView {
       .backgroundColor($r('app.color.surface_background'))
     } else {
       Stack({ alignContent: Alignment.Top }) {
-        HdsTabs({ barPosition: BarPosition.End }) {
-          TabContent() {
-            Stack({ alignContent: Alignment.Top }) {
-              // Content layer (full-bleed edge-to-edge)
-              Column() {
-                if (this.controller.readMode === 'embed' && this.isSafeHttpUrl(this.controller.selectedEntry.url)) {
+        Row() {
+          HdsTabs({ barPosition: BarPosition.End }) {
+            TabContent() {
+              Stack({ alignContent: Alignment.Top }) {
+                // Content layer (full-bleed edge-to-edge)
+                Column() {
+                  if (this.controller.readMode === 'embed' && this.isSafeHttpUrl(this.controller.selectedEntry.url)) {
                   Column()
                     .width('100%')
                     .height(this.headerHeight())
@@ -837,7 +1603,7 @@ export struct ArticleReaderView {
                     .javaScriptProxy({
                       object: this.jsBridge,
                       name: 'feedweirBridge',
-                      methodList: ['openImage', 'openExternal'],
+                      methodList: ['openImage', 'openExternal', 'openFeed', 'selectAnnotation'],
                       controller: this.webController
                     })
                     .onControllerAttached(() => {
@@ -907,7 +1673,7 @@ export struct ArticleReaderView {
               if (this.showLoadingPill) {
                 Row({ space: 6 }) {
                   LoadingProgress().width(14).height(14).color($r('app.color.text_secondary'))
-                  Text('正在加载正文...')
+                  Text(this.controller.loadingStatusText || '正在加载正文...')
                     .fontSize(12)
                     .fontColor($r('app.color.text_secondary'))
                 }
@@ -929,8 +1695,21 @@ export struct ArticleReaderView {
         .divider({ mode: DividerMode.NONE })
         .barFloatingStyle(this.buildReaderBottomTabsStyle())
         .scrollable(false)
-        .width('100%')
+        .layoutWeight(1)
         .height('100%')
+
+        if (this.controller.breakpoint === 'lg' && this.controller.notesPanelPinned) {
+          Column() {
+            this.notesPanelContentBuilder(false);
+          }
+          .width(320)
+          .height('100%')
+          .backgroundColor($r('app.color.surface_secondary'))
+          .border({ width: { left: 0.5 }, color: $r('app.color.divider') })
+        }
+      }
+      .width('100%')
+      .height('100%')
 
         // Zero-size non-intercepting anchor for Aa typography bindSheet
         Column()
@@ -944,6 +1723,21 @@ export struct ArticleReaderView {
             backgroundColor: $r('app.color.page_background'),
             onDisappear: () => {
               this.typoSheetOpen = false;
+            }
+          })
+
+        // Zero-size non-intercepting anchor for Annotations/Notes bindSheet
+        Column()
+          .width(0)
+          .height(0)
+          .hitTestBehavior(HitTestMode.None)
+          .bindSheet(this.notesSheetOpen, this.notesSheetBuilder(), {
+            detents: [SheetSize.LARGE, SheetSize.MEDIUM],
+            dragBar: true,
+            showClose: true,
+            backgroundColor: $r('app.color.page_background'),
+            onDisappear: () => {
+              this.notesSheetOpen = false;
             }
           })
       }

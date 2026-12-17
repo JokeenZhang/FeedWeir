@@ -1,23 +1,33 @@
 import { common, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
+  AnnotationColor,
   BreakpointType,
+  CreateAnnotationPayload,
   Entry,
+  EntryAnnotation,
   EntryDataSource,
   Feed,
+  FeedDefaultView,
+  FeedMarginNotesMode,
   Folder,
   ProbeResult,
   ReaderTheme,
   ReadingListSource,
   ReadMode,
+  RefreshStatus,
   ScopeFilter,
+  ScopeType,
   ServerProfile,
   SyncMutationOp,
   Tag,
   TokenSession,
   UndoAction,
+  UpdateAnnotationPayload,
+  UpdateFeedPayload,
   UserInfo,
-  VaultPayload
+  VaultPayload,
+  WorkspaceStateSnapshot
 } from '../model/Types';
 import { ApiClient } from '../network/ApiClient';
 import { normalizeServerUrl, probeServerEndpoints } from '../network/ServerProbe';
@@ -88,6 +98,7 @@ export class AppController {
 
   @Trace selectedEntry: Entry | null = null;
   @Trace loadingEntryDetail: boolean = false;
+  @Trace loadingStatusText: string = '';
   @Trace syncing: boolean = false;
   @Trace lastSyncError: string = '';
 
@@ -95,6 +106,22 @@ export class AppController {
   @Trace fontSize: number = 17;
   @Trace lineHeight: number = 1.75;
   @Trace readMode: ReadMode = 'feed';
+  @Trace defaultReadMode: ReadMode = 'feed';
+  @Trace readerWidthPx: number = 720;
+  @Trace annotationMarginNotes: boolean = true;
+  @Trace notesPanelPinned: boolean = false;
+
+  @Trace entryAnnotations: EntryAnnotation[] = [];
+  @Trace loadingAnnotations: boolean = false;
+
+  @Trace collapsedFolderIds: number[] = [];
+  @Trace highlightFeedId: number = 0;
+  @Trace scrollToFeedSeq: number = 0;
+
+  @Trace refreshRunning: boolean = false;
+  @Trace refreshCompleted: number = 0;
+  @Trace refreshTotal: number = 0;
+  @Trace refreshLabel: string = '';
 
   @Trace lightboxImages: string[] = [];
   @Trace lightboxIndex: number = 0;
@@ -120,10 +147,56 @@ export class AppController {
 
   private connectSeq: number = 0;
   private entryDetailSeq: number = 0;
+  private annotationsSeq: number = 0;
   private subScopeSeq: number = 0;
   private mutationSeq: number = 0;
   private toastTimerId: number = -1;
   private deferredReloadTimerId: number = -1;
+  private refreshPollTimerId: number = -1;
+  private settingsSyncTimerId: number = -1;
+  private pendingSettingsPatch: Record<string, string> = {};
+  private workspaceRestoredLocalForAccount: string = '';
+  private workspaceRestoredRemoteForAccount: string = '';
+  private hasUserNavigatedThisSession: boolean = false;
+
+  private stopRefreshStatusPolling(resetState: boolean = true): void {
+    if (this.refreshPollTimerId >= 0) {
+      clearTimeout(this.refreshPollTimerId);
+      this.refreshPollTimerId = -1;
+    }
+    if (resetState) {
+      this.refreshRunning = false;
+      this.refreshCompleted = 0;
+      this.refreshTotal = 0;
+      this.refreshLabel = '';
+    }
+  }
+
+  private cancelPendingSettingsSync(): void {
+    if (this.settingsSyncTimerId >= 0) {
+      clearTimeout(this.settingsSyncTimerId);
+      this.settingsSyncTimerId = -1;
+    }
+    this.pendingSettingsPatch = {};
+  }
+
+  private resetTransientSessionState(): void {
+    this.entryDetailSeq += 1;
+    this.annotationsSeq += 1;
+    this.cancelDeferredReload();
+    this.stopRefreshStatusPolling(true);
+    this.cancelPendingSettingsSync();
+    this.workspaceRestoredLocalForAccount = '';
+    this.workspaceRestoredRemoteForAccount = '';
+    this.hasUserNavigatedThisSession = false;
+    this.entryAnnotations = [];
+    this.loadingAnnotations = false;
+    this.collapsedFolderIds = [];
+    this.highlightFeedId = 0;
+    this.loadingEntryDetail = false;
+    this.loadingStatusText = '';
+    this.lastUndoAction = null;
+  }
 
   private cancelDeferredReload(): void {
     if (this.deferredReloadTimerId >= 0) {
@@ -248,6 +321,7 @@ export class AppController {
       await this.persistVault();
     }
     this.api.setConnection(this.connectedUrl, '');
+    this.resetTransientSessionState();
     this.user = null;
     this.selectedEntry = null;
     await this.podcastPlayer.stop();
@@ -294,6 +368,7 @@ export class AppController {
     this.imageUriCache.clear();
     if (!nextId) {
       this.connectSeq += 1;
+      this.resetTransientSessionState();
       this.connectedUrl = '';
       this.user = null;
       this.selectedEntry = null;
@@ -317,6 +392,7 @@ export class AppController {
     const seq = ++this.connectSeq;
     const profile = this.profiles.find((p) => p.id === profileId);
     this.activeProfileId = profileId;
+    this.resetTransientSessionState();
     this.authError = '';
     this.connectedUrl = '';
     this.user = null;
@@ -390,8 +466,11 @@ export class AppController {
         if (profile.token && profile.username && this.appContext) {
           try {
             await this.db.openForAccount(this.appContext, profile.id, profile.username);
-            await this.reloadFromLocalDb();
+            if (seq !== this.connectSeq) {
+              return;
+            }
             this.user = { id: 0, username: profile.username, role: profile.role || 'user' };
+            await this.reloadFromLocalDb(false);
             this.lastSyncError = (err as Error).message || '离线模式（服务器暂不可达）';
             return;
           } catch {
@@ -446,6 +525,7 @@ export class AppController {
       await this.persistVault();
     }
     this.api.setConnection(this.connectedUrl, '');
+    this.resetTransientSessionState();
     this.user = null;
     this.selectedEntry = null;
     this.readingQueue = [];
@@ -470,41 +550,362 @@ export class AppController {
     await this.db.openForAccount(this.appContext, profileId, u.username);
     await this.reloadFromLocalDb();
     await this.syncNow(false);
+    void this.checkInitialRefreshStatus();
+  }
+
+  private async checkInitialRefreshStatus(): Promise<void> {
+    if (!this.user || !this.connectedUrl || !this.api.getToken()) {
+      return;
+    }
+    try {
+      const status = await this.api.getRefreshStatus();
+      if (status.running) {
+        this.applyRefreshStatus(status);
+        this.scheduleNextRefreshPoll();
+      }
+    } catch {
+      // ignore offline or unsupported server error
+    }
+  }
+
+  private applyRefreshStatus(status: RefreshStatus): void {
+    this.refreshRunning = status.running;
+    this.refreshCompleted = status.completed;
+    this.refreshTotal = status.total;
+    if (status.running) {
+      this.refreshLabel = status.total > 0
+        ? `正在刷新订阅 (${status.completed}/${status.total})`
+        : '正在刷新订阅...';
+    } else {
+      this.refreshLabel = '';
+    }
+  }
+
+  private scheduleNextRefreshPoll(): void {
+    if (this.refreshPollTimerId >= 0) {
+      clearTimeout(this.refreshPollTimerId);
+      this.refreshPollTimerId = -1;
+    }
+    this.refreshPollTimerId = setTimeout(() => {
+      this.refreshPollTimerId = -1;
+      void this.pollRefreshStatusTick();
+    }, 1200);
+  }
+
+  private async pollRefreshStatusTick(): Promise<void> {
+    if (!this.user || !this.connectedUrl || !this.api.getToken()) {
+      this.stopRefreshStatusPolling(true);
+      return;
+    }
+    try {
+      const status = await this.api.getRefreshStatus();
+      if (status.running) {
+        this.applyRefreshStatus(status);
+        this.scheduleNextRefreshPoll();
+        return;
+      }
+      this.stopRefreshStatusPolling(true);
+      if (status.new_entries > 0) {
+        this.showToast(`刷新完成，新增 ${status.new_entries} 篇文章`);
+      }
+      await this.syncNow(false);
+    } catch {
+      this.stopRefreshStatusPolling(true);
+    }
   }
 
   async syncNow(forceBootstrap: boolean = false): Promise<void> {
     if (!this.user || !this.connectedUrl || !this.api.getToken()) {
       return;
     }
+    const epoch = this.connectSeq;
     this.syncing = true;
     this.lastSyncError = '';
     try {
       await this.syncEngine.sync(forceBootstrap);
-      await this.reloadFromLocalDb();
+      if (epoch !== this.connectSeq || !this.user) {
+        return;
+      }
+      await this.reloadFromLocalDb(true);
     } catch (err) {
-      this.lastSyncError = (err as Error).message || '同步失败';
-      hilog.warn(DOMAIN, TAG, 'Sync failed: %{public}s', this.lastSyncError);
+      if (epoch === this.connectSeq) {
+        this.lastSyncError = (err as Error).message || '同步失败';
+      }
+      hilog.warn(DOMAIN, TAG, 'Sync failed: %{public}s', (err as Error).message || String(err));
     } finally {
-      this.syncing = false;
+      if (epoch === this.connectSeq) {
+        this.syncing = false;
+      }
     }
   }
 
   async refreshAllFeedsAndSync(): Promise<void> {
     try {
       await this.api.refreshAllFeeds();
-      this.showToast('已触发服务端全量抓取');
+      this.refreshRunning = true;
+      this.refreshCompleted = 0;
+      this.refreshTotal = this.feeds.length;
+      this.refreshLabel = this.feeds.length > 0 ? `正在刷新订阅 (0/${this.feeds.length})` : '正在刷新订阅...';
+      this.scheduleNextRefreshPoll();
     } catch (err) {
       this.showToast((err as Error).message || '触发刷新失败');
     }
-    await this.syncNow(false);
   }
 
-  async reloadFromLocalDb(): Promise<void> {
+  private async applyRemoteSettingsFromDb(
+    folders: Folder[],
+    feeds: Feed[],
+    tags: Tag[],
+    fromRemoteSync: boolean
+  ): Promise<void> {
+    const settings = await this.db.getRemoteSettings();
+    const keys = Object.keys(settings);
+    if (keys.length === 0) {
+      return;
+    }
+    if (settings['collapsed_folder_ids'] !== undefined) {
+      try {
+        const parsed = JSON.parse(settings['collapsed_folder_ids']) as number[];
+        if (Array.isArray(parsed)) {
+          const validIds: number[] = [];
+          for (let i = 0; i < parsed.length; i++) {
+            const id = parsed[i];
+            if (typeof id === 'number' && Number.isFinite(id) && id > 0) {
+              validIds.push(Math.floor(id));
+            }
+          }
+          this.collapsedFolderIds = validIds;
+        }
+      } catch {
+        // ignore invalid collapsed_folder_ids JSON
+      }
+    }
+    if (settings['annotation_margin_notes'] !== undefined) {
+      this.annotationMarginNotes = settings['annotation_margin_notes'] !== 'false';
+    }
+    if (settings['annotations_panel_pinned'] !== undefined) {
+      this.notesPanelPinned = settings['annotations_panel_pinned'] === 'true';
+    }
+    if (settings['content_width'] !== undefined) {
+      const rw = parseInt(settings['content_width'], 10);
+      if (!Number.isNaN(rw) && (rw === 0 || (rw >= 560 && rw <= 1200))) {
+        this.readerWidthPx = rw;
+      }
+    }
+    const mode = settings['default_read_mode'];
+    if (mode === 'feed' || mode === 'fulltext' || mode === 'embed') {
+      this.defaultReadMode = mode;
+    }
+    if (settings['font_size'] !== undefined) {
+      const fs = parseInt(settings['font_size'], 10);
+      if (!Number.isNaN(fs) && fs >= 14 && fs <= 24) {
+        this.fontSize = fs;
+      }
+    }
+    if (settings['line_height'] !== undefined) {
+      const lh = parseFloat(settings['line_height']);
+      if (!Number.isNaN(lh) && lh >= 1.3 && lh <= 2.4) {
+        this.lineHeight = lh;
+      }
+    }
+
+    const accountKey = `${this.activeProfileId}:${this.user?.username ?? ''}`;
+    const alreadyRestored = fromRemoteSync
+      ? this.workspaceRestoredRemoteForAccount === accountKey
+      : this.workspaceRestoredLocalForAccount === accountKey;
+    if (!alreadyRestored && !this.hasUserNavigatedThisSession && this.user) {
+      if (fromRemoteSync) {
+        this.workspaceRestoredRemoteForAccount = accountKey;
+      } else {
+        this.workspaceRestoredLocalForAccount = accountKey;
+      }
+      const startPage = settings['start_page'] ?? '';
+      if (startPage === 'last' && settings['last_workspace_state']) {
+        try {
+          const snap = JSON.parse(settings['last_workspace_state']) as WorkspaceStateSnapshot;
+          const restored = this.resolveRestoredScope(snap, folders, feeds, tags);
+          if (restored) {
+            this.scope = restored;
+          }
+          if (snap.entry_id > 0 && this.breakpoint !== 'sm') {
+            const cachedEntry = await this.db.getEntryById(snap.entry_id);
+            if (cachedEntry) {
+              void this.loadSelectedEntry(cachedEntry);
+            }
+          }
+        } catch {
+          // ignore malformed last_workspace_state
+        }
+      }
+    }
+  }
+
+  private resolveRestoredScope(
+    snap: WorkspaceStateSnapshot,
+    folders: Folder[],
+    feeds: Feed[],
+    tags: Tag[]
+  ): ScopeFilter | null {
+    if (!snap || !snap.scope) {
+      return null;
+    }
+    if (snap.scope === 'all') {
+      return { scope: 'all', targetId: 0, label: '全部文章' };
+    }
+    if (snap.scope === 'read_later' || snap.scope === 'readlater') {
+      return { scope: 'readlater', targetId: 0, label: '稍后阅读' };
+    }
+    if (snap.scope === 'feed' && snap.target_id > 0) {
+      const foundFeed = feeds.find((f) => f.id === snap.target_id);
+      if (foundFeed) {
+        return { scope: 'feed', targetId: foundFeed.id, label: foundFeed.title || foundFeed.feed_url };
+      }
+    }
+    if (snap.scope === 'folder' && snap.target_id > 0) {
+      const foundFolder = folders.find((f) => f.id === snap.target_id);
+      if (foundFolder) {
+        return { scope: 'folder', targetId: foundFolder.id, label: foundFolder.name };
+      }
+    }
+    if (snap.scope === 'tag' && snap.target_id > 0) {
+      const foundTag = tags.find((t) => t.id === snap.target_id);
+      if (foundTag) {
+        return { scope: 'tag', targetId: foundTag.id, label: `# ${foundTag.name}` };
+      }
+    }
+    return null;
+  }
+
+  private queueRemoteSettingPatch(key: string, value: string): void {
+    this.pendingSettingsPatch[key] = value;
+    const singlePatch: Record<string, string> = {};
+    singlePatch[key] = value;
+    void this.db.mergeRemoteSettings(singlePatch).catch(() => {
+      // ignore local settings cache failure when DB is closed
+    });
+
+    if (!this.user || !this.connectedUrl || !this.api.getToken()) {
+      return;
+    }
+    const epoch = this.connectSeq;
+    if (this.settingsSyncTimerId >= 0) {
+      clearTimeout(this.settingsSyncTimerId);
+    }
+    this.settingsSyncTimerId = setTimeout(() => {
+      this.settingsSyncTimerId = -1;
+      if (epoch !== this.connectSeq || !this.user) {
+        return;
+      }
+      const batch: Record<string, string> = {};
+      const keys = Object.keys(this.pendingSettingsPatch);
+      if (keys.length === 0) {
+        return;
+      }
+      for (let i = 0; i < keys.length; i++) {
+        batch[keys[i]] = this.pendingSettingsPatch[keys[i]];
+      }
+      this.pendingSettingsPatch = {};
+      void this.api.updateSettings(batch)
+        .then((effective) => {
+          if (epoch === this.connectSeq) {
+            return this.db.setRemoteSettings(effective);
+          }
+          return Promise.resolve();
+        })
+        .catch(() => {
+          // keep local copy if offline
+        });
+    }, 500);
+  }
+
+  private persistWorkspaceState(scope: ScopeFilter, entryId: number): void {
+    let remoteScope: string = scope.scope;
+    let targetId: number = scope.targetId;
+    if (scope.scope === 'unread') {
+      remoteScope = 'all';
+      targetId = 0;
+    } else if (scope.scope === 'readlater') {
+      remoteScope = 'read_later';
+      targetId = 0;
+    }
+    const snap: WorkspaceStateSnapshot = {
+      scope: remoteScope,
+      target_id: targetId,
+      entry_id: entryId,
+      updated_at: Date.now()
+    };
+    this.queueRemoteSettingPatch('last_workspace_state', JSON.stringify(snap));
+  }
+
+  toggleFolderCollapsed(folderId: number): void {
+    if (this.collapsedFolderIds.indexOf(folderId) >= 0) {
+      this.collapsedFolderIds = this.collapsedFolderIds.filter((id) => id !== folderId);
+    } else {
+      this.collapsedFolderIds = [...this.collapsedFolderIds, folderId];
+    }
+    this.queueRemoteSettingPatch('collapsed_folder_ids', JSON.stringify(this.collapsedFolderIds));
+  }
+
+  setAnnotationMarginNotes(enabled: boolean): void {
+    this.annotationMarginNotes = enabled;
+    this.queueRemoteSettingPatch('annotation_margin_notes', enabled ? 'true' : 'false');
+  }
+
+  setNotesPanelPinned(pinned: boolean): void {
+    this.notesPanelPinned = pinned;
+    this.queueRemoteSettingPatch('annotations_panel_pinned', pinned ? 'true' : 'false');
+  }
+
+  setReaderWidthPx(widthPx: number): void {
+    const normalized = widthPx === 0 ? 0 : Math.min(1200, Math.max(560, Math.round(widthPx)));
+    this.readerWidthPx = normalized;
+    this.queueRemoteSettingPatch('content_width', String(normalized));
+  }
+
+  setReaderTypography(theme?: ReaderTheme, fontSize?: number, lineHeight?: number): void {
+    if (theme !== undefined) {
+      this.readerTheme = theme;
+    }
+    if (fontSize !== undefined) {
+      const clampedSize = Math.min(24, Math.max(14, Math.round(fontSize)));
+      this.fontSize = clampedSize;
+      this.queueRemoteSettingPatch('font_size', String(clampedSize));
+    }
+    if (lineHeight !== undefined) {
+      const clampedLh = Math.round(Math.min(2.4, Math.max(1.3, lineHeight)) * 100) / 100;
+      this.lineHeight = clampedLh;
+      this.queueRemoteSettingPatch('line_height', clampedLh.toFixed(2));
+    }
+  }
+
+  effectiveReadModeForEntry(entry: Entry): ReadMode {
+    const feed = this.feeds.find((f) => f.id === entry.feed_id);
+    if (feed && (feed.default_view === 'feed' || feed.default_view === 'fulltext' || feed.default_view === 'embed')) {
+      return feed.default_view as ReadMode;
+    }
+    return this.defaultReadMode;
+  }
+
+  effectiveMarginNotesForEntry(entry: Entry): boolean {
+    const feed = this.feeds.find((f) => f.id === entry.feed_id);
+    if (feed) {
+      if (feed.margin_notes_mode === 'on') {
+        return true;
+      }
+      if (feed.margin_notes_mode === 'off') {
+        return false;
+      }
+    }
+    return this.annotationMarginNotes;
+  }
+
+  async reloadFromLocalDb(fromRemoteSync: boolean = false): Promise<void> {
     this.cancelDeferredReload();
     try {
       const folders = await this.db.listFolders();
       const feeds = await this.db.listFeeds();
       const tags = await this.db.listTags();
+      await this.applyRemoteSettingsFromDb(folders, feeds, tags, fromRemoteSync);
       const counts = await this.db.getCounts();
       const entries = await this.db.queryEntries(this.scope, this.searchQuery, this.onlyUnread);
       const readLaterEntries = await this.db.queryEntries(
@@ -515,6 +916,17 @@ export class AppController {
       const scopeEntries = this.subScopeActive
         ? await this.db.queryEntries(this.subScope, this.subScopeSearchQuery, this.subScopeOnlyUnread)
         : [];
+      if (this.selectedEntry) {
+        const curId = this.selectedEntry.id;
+        const latestSel = await this.db.getEntryById(curId);
+        const latestAnns = await this.db.listEntryAnnotations(curId);
+        if (this.selectedEntry?.id === curId) {
+          if (latestSel) {
+            this.selectedEntry = latestSel;
+          }
+          this.entryAnnotations = latestAnns;
+        }
+      }
       this.folders = folders;
       this.feeds = feeds;
       this.tags = tags;
@@ -535,7 +947,9 @@ export class AppController {
   }
 
   async setScopeFilter(next: ScopeFilter): Promise<void> {
+    this.hasUserNavigatedThisSession = true;
     this.scope = next;
+    this.persistWorkspaceState(next, this.selectedEntry?.id ?? 0);
     await this.reloadFromLocalDb();
   }
 
@@ -555,6 +969,7 @@ export class AppController {
   }
 
   async setSubScopeFilter(next: ScopeFilter): Promise<void> {
+    this.hasUserNavigatedThisSession = true;
     const seq = ++this.subScopeSeq;
     this.subScope = next;
     this.subScopeActive = true;
@@ -614,8 +1029,11 @@ export class AppController {
     if (targetIdx < 0 || targetIdx >= this.readingQueue.length) {
       return false;
     }
+    this.hasUserNavigatedThisSession = true;
     this.readingQueueIndex = targetIdx;
-    await this.loadSelectedEntry(this.readingQueue[targetIdx]);
+    const nextEntry = this.readingQueue[targetIdx];
+    await this.loadSelectedEntry(nextEntry);
+    this.persistWorkspaceState(this.scope, nextEntry.id);
     return true;
   }
 
@@ -630,6 +1048,7 @@ export class AppController {
   }
 
   async openEntry(entry: Entry, source: ReadingListSource = 'main'): Promise<void> {
+    this.hasUserNavigatedThisSession = true;
     this.activeReadingSource = source;
     const snapshot = this.getDataSourceFor(source).getAll().slice();
     const idx = snapshot.findIndex((item) => item.id === entry.id);
@@ -643,6 +1062,7 @@ export class AppController {
       this.readingQueueLength = 1;
     }
     await this.loadSelectedEntry(entry);
+    this.persistWorkspaceState(this.scope, entry.id);
   }
 
   private mergeEntryContent(base: Entry, remote: Entry): Entry {
@@ -663,6 +1083,8 @@ export class AppController {
       enclosure_type: base.enclosure_type || remote.enclosure_type,
       is_read: base.is_read,
       is_read_later: base.is_read_later,
+      is_media_archived: remote.is_media_archived !== undefined ? remote.is_media_archived : base.is_media_archived,
+      is_media_pinned: remote.is_media_pinned !== undefined ? remote.is_media_pinned : base.is_media_pinned,
       published_at: base.published_at || remote.published_at,
       created_at: base.created_at || remote.created_at,
       updated_at: remote.updated_at || base.updated_at,
@@ -673,13 +1095,26 @@ export class AppController {
 
   private async loadSelectedEntry(entry: Entry): Promise<void> {
     const seq = ++this.entryDetailSeq;
+    this.loadingEntryDetail = false;
+    this.loadingStatusText = '';
     this.selectedEntry = entry;
+    this.readMode = this.effectiveReadModeForEntry(entry);
+    this.entryAnnotations = [];
+
     const localCached = await this.db.getEntryById(entry.id);
     if (seq !== this.entryDetailSeq) {
       return;
     }
     const active = localCached ?? entry;
     this.selectedEntry = active;
+    this.readMode = this.effectiveReadModeForEntry(active);
+
+    const cachedAnns = await this.db.listEntryAnnotations(active.id);
+    if (seq !== this.entryDetailSeq) {
+      return;
+    }
+    this.entryAnnotations = cachedAnns;
+    void this.refreshEntryAnnotations(active.id);
 
     if (!active.is_read) {
       const deferMs = this.breakpoint === 'sm' ? 340 : 0;
@@ -690,45 +1125,323 @@ export class AppController {
     if (seq !== this.entryDetailSeq) {
       return;
     }
-    const current = latestLocal ?? this.selectedEntry ?? active;
-    if (!current.content_html && this.connectedUrl && this.api.getToken()) {
+    let current = latestLocal ?? this.selectedEntry ?? active;
+    const targetMode = this.effectiveReadModeForEntry(current);
+    const needsDetail = !current.content_html;
+    const needsFulltext = targetMode === 'fulltext' && !(current.has_fulltext && current.fulltext_html);
+
+    if ((needsDetail || needsFulltext) && this.connectedUrl && this.api.getToken()) {
       this.loadingEntryDetail = true;
+      this.loadingStatusText = needsDetail && needsFulltext
+        ? '正在加载并提取全文...'
+        : needsFulltext
+          ? '正在提取网页全文...'
+          : '正在加载正文...';
       try {
-        const remote = await this.api.getEntry(current.id);
-        await this.db.saveEntryContent(remote);
-        const merged = (await this.db.getEntryById(current.id)) ?? this.mergeEntryContent(current, remote);
-        if (seq === this.entryDetailSeq) {
+        if (needsDetail) {
+          const remote = await this.api.getEntry(current.id);
+          await this.db.saveEntryContent(remote);
+          const merged = (await this.db.getEntryById(current.id)) ?? this.mergeEntryContent(current, remote);
+          if (seq !== this.entryDetailSeq) {
+            return;
+          }
+          current = merged;
           this.selectedEntry = merged;
           this.updateEntryAcrossSources(merged);
+        }
+        if (targetMode === 'fulltext' && !(current.has_fulltext && current.fulltext_html)) {
+          const ftUpdated = await this.api.fetchFulltext(current.id, false);
+          await this.db.saveEntryContent(ftUpdated);
+          const ftMerged = (await this.db.getEntryById(current.id)) ?? this.mergeEntryContent(current, ftUpdated);
+          if (seq !== this.entryDetailSeq) {
+            return;
+          }
+          this.selectedEntry = ftMerged;
+          this.updateEntryAcrossSources(ftMerged);
         }
       } catch (err) {
         hilog.warn(DOMAIN, TAG, 'Load entry content failed: %{public}s', String(err));
       } finally {
         if (seq === this.entryDetailSeq) {
           this.loadingEntryDetail = false;
+          this.loadingStatusText = '';
         }
       }
     }
   }
 
-  async fetchFulltextForSelected(): Promise<void> {
+  async fetchFulltextForSelected(force: boolean = false): Promise<void> {
     const cur = this.selectedEntry;
     if (!cur) {
       return;
     }
+    const seq = this.entryDetailSeq;
+    const targetId = cur.id;
     this.loadingEntryDetail = true;
+    this.loadingStatusText = '正在提取网页全文...';
     try {
-      const updated = await this.api.fetchFulltext(cur.id, false);
+      const updated = await this.api.fetchFulltext(targetId, force);
       await this.db.saveEntryContent(updated);
-      const merged = (await this.db.getEntryById(cur.id)) ?? this.mergeEntryContent(cur, updated);
+      const merged = (await this.db.getEntryById(targetId)) ?? this.mergeEntryContent(cur, updated);
+      if (seq !== this.entryDetailSeq || this.selectedEntry?.id !== targetId) {
+        return;
+      }
       this.selectedEntry = merged;
       this.readMode = 'fulltext';
       this.updateEntryAcrossSources(merged);
     } catch (err) {
       this.showToast((err as Error).message || '提取网页全文失败');
     } finally {
-      this.loadingEntryDetail = false;
+      if (seq === this.entryDetailSeq) {
+        this.loadingEntryDetail = false;
+        this.loadingStatusText = '';
+      }
     }
+  }
+
+  async toggleEntryMediaPin(entry: Entry): Promise<void> {
+    if (!this.connectedUrl || !this.api.getToken()) {
+      this.showToast('当前处于离线模式，无法调整永久归档');
+      return;
+    }
+    const targetId = entry.id;
+    const currentlyPinned = Boolean(entry.is_media_pinned);
+    try {
+      const res = currentlyPinned
+        ? await this.api.unarchiveEntryMedia(targetId)
+        : await this.api.archiveEntryMedia(targetId);
+      const updatedEntry = res.entry;
+      await this.db.saveEntryContent(updatedEntry);
+      await this.db.updateEntryMediaPin(
+        targetId,
+        Boolean(updatedEntry.is_media_pinned),
+        Boolean(updatedEntry.is_media_archived)
+      );
+      const reloaded = (await this.db.getEntryById(targetId)) ?? this.mergeEntryContent(entry, updatedEntry);
+      if (this.selectedEntry && this.selectedEntry.id === targetId) {
+        this.selectedEntry = reloaded;
+      }
+      this.updateEntryAcrossSources(reloaded);
+      this.showToast(
+        reloaded.is_media_pinned
+          ? `已永久离线归档（缓存 ${res.archived_count ?? 0} 个媒体）`
+          : '已取消永久离线归档'
+      );
+    } catch (err) {
+      this.showToast((err as Error).message || '操作离线归档失败');
+    }
+  }
+
+  async refreshEntryAnnotations(entryId: number): Promise<void> {
+    if (!this.user || !this.connectedUrl || !this.api.getToken()) {
+      return;
+    }
+    const seq = ++this.annotationsSeq;
+    this.loadingAnnotations = true;
+    try {
+      const list = await this.api.listEntryAnnotations(entryId);
+      await this.db.replaceEntryAnnotations(entryId, list);
+      if (seq === this.annotationsSeq && this.selectedEntry?.id === entryId) {
+        this.entryAnnotations = list;
+      }
+    } catch {
+      // keep local cached annotations on network failure
+    } finally {
+      if (seq === this.annotationsSeq) {
+        this.loadingAnnotations = false;
+      }
+    }
+  }
+
+  async createAnnotation(entryId: number, payload: CreateAnnotationPayload): Promise<EntryAnnotation | null> {
+    try {
+      const created = await this.api.createEntryAnnotation(entryId, payload);
+      await this.db.upsertAnnotation(created);
+      if (this.selectedEntry?.id === entryId) {
+        this.entryAnnotations = await this.db.listEntryAnnotations(entryId);
+      }
+      return created;
+    } catch (err) {
+      this.showToast((err as Error).message || '创建笔记失败');
+      return null;
+    }
+  }
+
+  async updateAnnotation(annotationId: number, payload: UpdateAnnotationPayload): Promise<EntryAnnotation | null> {
+    try {
+      const updated = await this.api.updateAnnotation(annotationId, payload);
+      await this.db.upsertAnnotation(updated);
+      if (this.selectedEntry?.id === updated.entry_id) {
+        this.entryAnnotations = await this.db.listEntryAnnotations(updated.entry_id);
+      }
+      return updated;
+    } catch (err) {
+      this.showToast((err as Error).message || '更新笔记失败');
+      return null;
+    }
+  }
+
+  async deleteAnnotation(annotationId: number): Promise<boolean> {
+    const entryId = this.selectedEntry?.id ?? 0;
+    try {
+      await this.api.deleteAnnotation(annotationId);
+      await this.db.deleteAnnotation(annotationId);
+      if (entryId > 0) {
+        this.entryAnnotations = await this.db.listEntryAnnotations(entryId);
+      }
+      return true;
+    } catch (err) {
+      this.showToast((err as Error).message || '删除笔记失败');
+      return false;
+    }
+  }
+
+  async addAnnotationComment(annotationId: number, content: string): Promise<EntryAnnotation | null> {
+    const clean = content.trim();
+    if (!clean) {
+      return null;
+    }
+    try {
+      const updated = await this.api.createAnnotationComment(annotationId, clean);
+      await this.db.upsertAnnotation(updated);
+      if (this.selectedEntry?.id === updated.entry_id) {
+        this.entryAnnotations = await this.db.listEntryAnnotations(updated.entry_id);
+      }
+      return updated;
+    } catch (err) {
+      this.showToast((err as Error).message || '追加评论失败');
+      return null;
+    }
+  }
+
+  async updateAnnotationComment(
+    annotationId: number,
+    commentId: number,
+    content: string
+  ): Promise<EntryAnnotation | null> {
+    const clean = content.trim();
+    if (!clean) {
+      return null;
+    }
+    try {
+      const updated = await this.api.updateAnnotationComment(annotationId, commentId, clean);
+      await this.db.upsertAnnotation(updated);
+      if (this.selectedEntry?.id === updated.entry_id) {
+        this.entryAnnotations = await this.db.listEntryAnnotations(updated.entry_id);
+      }
+      return updated;
+    } catch (err) {
+      this.showToast((err as Error).message || '修改评论失败');
+      return null;
+    }
+  }
+
+  async deleteAnnotationComment(annotationId: number, commentId: number): Promise<EntryAnnotation | null> {
+    try {
+      const updated = await this.api.deleteAnnotationComment(annotationId, commentId);
+      await this.db.upsertAnnotation(updated);
+      if (this.selectedEntry?.id === updated.entry_id) {
+        this.entryAnnotations = await this.db.listEntryAnnotations(updated.entry_id);
+      }
+      return updated;
+    } catch (err) {
+      this.showToast((err as Error).message || '删除评论失败');
+      return null;
+    }
+  }
+
+  async refreshSingleFeed(feed: Feed): Promise<void> {
+    try {
+      await this.api.refreshFeed(feed.id);
+      this.showToast(`已刷新「${feed.title}」`);
+      await this.syncNow(false);
+    } catch (err) {
+      this.showToast((err as Error).message || '刷新订阅失败');
+    }
+  }
+
+  async toggleFeedPin(feed: Feed): Promise<void> {
+    const patch: UpdateFeedPayload = { is_pinned: !feed.is_pinned };
+    try {
+      const updated = await this.api.updateFeed(feed.id, patch);
+      await this.db.upsertFeed(updated);
+      await this.reloadFromLocalDb();
+      this.showToast(updated.is_pinned ? `已置顶「${updated.title}」` : `已取消置顶「${updated.title}」`);
+    } catch (err) {
+      this.showToast((err as Error).message || '更新置顶状态失败');
+    }
+  }
+
+  async updateFeedDefaultView(feed: Feed, view: FeedDefaultView): Promise<Feed | null> {
+    const patch: UpdateFeedPayload = {
+      default_view: view,
+      auto_fulltext: view === 'fulltext'
+    };
+    try {
+      const updated = await this.api.updateFeed(feed.id, patch);
+      await this.db.upsertFeed(updated);
+      await this.reloadFromLocalDb();
+      return updated;
+    } catch (err) {
+      this.showToast((err as Error).message || '更新阅读模式失败');
+      return null;
+    }
+  }
+
+  async updateFeedMarginNotesMode(feed: Feed, mode: FeedMarginNotesMode): Promise<void> {
+    const patch: UpdateFeedPayload = { margin_notes_mode: mode };
+    try {
+      const updated = await this.api.updateFeed(feed.id, patch);
+      await this.db.upsertFeed(updated);
+      await this.reloadFromLocalDb();
+      const label = mode === 'on' ? '开启' : mode === 'off' ? '关闭' : '跟随全局';
+      this.showToast(`已设置「${updated.title}」侧边备注：${label}`);
+    } catch (err) {
+      this.showToast((err as Error).message || '更新侧边备注设置失败');
+    }
+  }
+
+  async backfillFeedFulltext(feed: Feed, limit: number = 30): Promise<void> {
+    try {
+      const res = await this.api.backfillFeedFulltext(feed.id, limit);
+      if (res.already_running) {
+        this.showToast(`「${feed.title}」正在补抓全文，请稍候`);
+      } else if (res.queued > 0) {
+        this.showToast(`已排队为「${feed.title}」补抓 ${res.queued} 篇全文`);
+      } else {
+        this.showToast(`「${feed.title}」暂无待补抓的历史文章`);
+      }
+    } catch (err) {
+      this.showToast((err as Error).message || '触发补抓全文失败');
+    }
+  }
+
+  async unsubscribeFeed(feed: Feed): Promise<void> {
+    try {
+      await this.api.deleteFeed(feed.id, 'unprotected');
+      await this.db.deleteFeedLocal(feed.id);
+      if (this.scope.scope === 'feed' && this.scope.targetId === feed.id) {
+        this.scope = { scope: 'unread', targetId: 0, label: '阅读' };
+      }
+      if (this.selectedEntry && this.selectedEntry.feed_id === feed.id) {
+        this.selectedEntry = null;
+        this.entryAnnotations = [];
+      }
+      await this.reloadFromLocalDb();
+      this.showToast(`已退订「${feed.title}」`);
+    } catch (err) {
+      this.showToast((err as Error).message || '退订失败');
+    }
+  }
+
+  jumpToFeed(feedId: number): void {
+    const feed = this.feeds.find((f) => f.id === feedId);
+    if (feed && feed.folder_id !== null && this.collapsedFolderIds.indexOf(feed.folder_id) >= 0) {
+      this.collapsedFolderIds = this.collapsedFolderIds.filter((id) => id !== feed.folder_id);
+      this.queueRemoteSettingPatch('collapsed_folder_ids', JSON.stringify(this.collapsedFolderIds));
+    }
+    this.highlightFeedId = feedId;
+    this.scrollToFeedSeq += 1;
   }
 
   private async mutateEntryFlag(
@@ -840,6 +1553,8 @@ export class AppController {
       enclosure_type: src.enclosure_type,
       is_read: isRead,
       is_read_later: isReadLater,
+      is_media_archived: src.is_media_archived,
+      is_media_pinned: src.is_media_pinned,
       published_at: src.published_at,
       created_at: src.created_at,
       updated_at: src.updated_at,
@@ -1042,6 +1757,8 @@ export class AppController {
 
   async destroy(): Promise<void> {
     this.cancelDeferredReload();
+    this.stopRefreshStatusPolling(false);
+    this.cancelPendingSettingsSync();
     if (this.toastTimerId >= 0) {
       clearTimeout(this.toastTimerId);
       this.toastTimerId = -1;

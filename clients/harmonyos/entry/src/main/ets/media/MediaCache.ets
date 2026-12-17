@@ -39,6 +39,12 @@ export function isValidMediaRelativePath(relPath: string): boolean {
   return false;
 }
 
+interface CacheEntryStat {
+  key: string;
+  mtime: number;
+  size: number;
+}
+
 export class MediaCache {
   private cacheDir: string = '';
   private encoder = new util.TextEncoder();
@@ -49,6 +55,21 @@ export class MediaCache {
     this.cacheDir = `${context.cacheDir}/media_cache`;
     if (!fs.accessSync(this.cacheDir)) {
       fs.mkdirSync(this.cacheDir, true);
+      return;
+    }
+    try {
+      const files = fs.listFileSync(this.cacheDir);
+      for (let i = 0; i < files.length; i++) {
+        if (files[i].endsWith('.tmp')) {
+          try {
+            fs.unlinkSync(`${this.cacheDir}/${files[i]}`);
+          } catch {
+            // ignore individual temp cleanup failure
+          }
+        }
+      }
+    } catch {
+      // ignore directory listing failure
     }
   }
 
@@ -168,6 +189,9 @@ export class MediaCache {
       const ct = (headerMap['content-type'] ?? headerMap['Content-Type'] ?? 'image/png').split(';')[0].trim();
       if (this.cacheDir && resp.result.byteLength > 0) {
         this.writeAtomic(paths, resp.result, ct || 'application/octet-stream');
+        if (this.writeSeq % 25 === 0) {
+          this.pruneIfOverLimit();
+        }
       }
       return {
         data: resp.result,
@@ -192,6 +216,64 @@ export class MediaCache {
       }
     }
     return fileUri.getUriFromPath(paths.binPath);
+  }
+
+  pruneIfOverLimit(maxBytes: number = 200 * 1024 * 1024): void {
+    if (!this.cacheDir || !fs.accessSync(this.cacheDir)) {
+      return;
+    }
+    try {
+      const files = fs.listFileSync(this.cacheDir);
+      const entries: CacheEntryStat[] = [];
+      let total = 0;
+      for (let i = 0; i < files.length; i++) {
+        const name = files[i];
+        const fullPath = `${this.cacheDir}/${name}`;
+        if (name.endsWith('.tmp')) {
+          try {
+            fs.unlinkSync(fullPath);
+          } catch {
+            // ignore stale tmp cleanup error
+          }
+          continue;
+        }
+        const stat = fs.statSync(fullPath);
+        total += stat.size;
+        if (name.endsWith('.bin')) {
+          entries.push({
+            key: name.substring(0, name.length - 4),
+            mtime: stat.mtime,
+            size: stat.size
+          });
+        }
+      }
+      if (total <= maxBytes) {
+        return;
+      }
+      const targetBytes = Math.floor(maxBytes * 0.8);
+      entries.sort((a, b) => a.mtime - b.mtime);
+      for (let i = 0; i < entries.length && total > targetBytes; i++) {
+        const item = entries[i];
+        try {
+          fs.unlinkSync(`${this.cacheDir}/${item.key}.bin`);
+          total -= item.size;
+        } catch {
+          // ignore
+        }
+        try {
+          const ctPath = `${this.cacheDir}/${item.key}.ct`;
+          if (fs.accessSync(ctPath)) {
+            const ctStat = fs.statSync(ctPath);
+            fs.unlinkSync(ctPath);
+            total -= ctStat.size;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore prune errors
+    }
   }
 
   getCacheSizeBytes(): number {

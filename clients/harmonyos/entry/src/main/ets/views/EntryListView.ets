@@ -8,6 +8,7 @@ import { CachedRemoteImage } from '../components/CachedRemoteImage';
 import { CircleIconButton, IconButtonMetrics } from '../components/CircleIconButton';
 import { HeaderGradientBlurOverlay } from '../components/HeaderGradientBlurOverlay';
 import { PageHeader } from '../components/PageHeader';
+import { RefreshProgressBar } from '../components/RefreshProgressBar';
 import { formatRelativeTime } from '../components/RelativeTime';
 import { Entry, ReadingListSource, ScopeFilter } from '../model/Types';
 import { AppController } from '../state/AppController';
@@ -565,6 +566,11 @@ export struct EntryListView {
         headerHeight: this.headerHeight(),
         active: this.scrolledDown,
         suppressed: this.refreshing || this.pullDownOffset > 2
+      })
+
+      RefreshProgressBar({
+        controller: this.controller,
+        topOffsetVp: this.headerHeight()
       })
 
       if (this.refreshing || this.pullDownOffset > 6) {

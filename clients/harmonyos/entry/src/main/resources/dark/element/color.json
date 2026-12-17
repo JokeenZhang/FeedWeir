@@ -167,6 +167,38 @@
     {
       "name": "titlebar_glass",
       "value": "#4009090B"
+    },
+    {
+      "name": "hl_yellow_bg",
+      "value": "#422006"
+    },
+    {
+      "name": "hl_yellow_bar",
+      "value": "#FACC15"
+    },
+    {
+      "name": "hl_green_bg",
+      "value": "#052E16"
+    },
+    {
+      "name": "hl_green_bar",
+      "value": "#4ADE80"
+    },
+    {
+      "name": "hl_blue_bg",
+      "value": "#172554"
+    },
+    {
+      "name": "hl_blue_bar",
+      "value": "#60A5FA"
+    },
+    {
+      "name": "hl_pink_bg",
+      "value": "#500724"
+    },
+    {
+      "name": "hl_pink_bar",
+      "value": "#F472B6"
     }
   ]
 }

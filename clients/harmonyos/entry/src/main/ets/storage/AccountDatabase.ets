@@ -3,10 +3,14 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
 import {
+  AnnotationColor,
+  AnnotationComment,
   BootstrapResponse,
   DbCounts,
   Entry,
+  EntryAnnotation,
   Feed,
+  FeedMarginNotesMode,
   Folder,
   PendingMutationRow,
   ScopeFilter,
@@ -122,7 +126,10 @@ export class AccountDatabase {
         description TEXT NOT NULL DEFAULT '',
         icon_url TEXT NOT NULL DEFAULT '',
         default_view TEXT NOT NULL DEFAULT 'feed',
+        margin_notes_mode TEXT NOT NULL DEFAULT 'global',
         auto_fulltext INTEGER NOT NULL DEFAULT 0,
+        use_proxy INTEGER NOT NULL DEFAULT 0,
+        refresh_interval_min INTEGER NOT NULL DEFAULT 0,
         unread_count INTEGER NOT NULL DEFAULT 0,
         is_pinned INTEGER NOT NULL DEFAULT 0,
         last_error TEXT NOT NULL DEFAULT ''
@@ -146,6 +153,8 @@ export class AccountDatabase {
         enclosure_type TEXT NOT NULL DEFAULT '',
         is_read INTEGER NOT NULL DEFAULT 0,
         is_read_later INTEGER NOT NULL DEFAULT 0,
+        is_media_archived INTEGER NOT NULL DEFAULT 0,
+        is_media_pinned INTEGER NOT NULL DEFAULT 0,
         published_at TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL DEFAULT '',
@@ -153,15 +162,22 @@ export class AccountDatabase {
       )
     `);
     await this.ensureColumn(rdb, 'feeds', 'icon_url', "icon_url TEXT NOT NULL DEFAULT ''");
+    await this.ensureColumn(rdb, 'feeds', 'margin_notes_mode', "margin_notes_mode TEXT NOT NULL DEFAULT 'global'");
+    await this.ensureColumn(rdb, 'feeds', 'use_proxy', 'use_proxy INTEGER NOT NULL DEFAULT 0');
+    await this.ensureColumn(rdb, 'feeds', 'refresh_interval_min', 'refresh_interval_min INTEGER NOT NULL DEFAULT 0');
     await this.ensureColumn(rdb, 'entries', 'feed_icon_url', "feed_icon_url TEXT NOT NULL DEFAULT ''");
     await this.ensureColumn(rdb, 'entries', 'thumbnail_url', "thumbnail_url TEXT NOT NULL DEFAULT ''");
+    await this.ensureColumn(rdb, 'entries', 'is_media_archived', 'is_media_archived INTEGER NOT NULL DEFAULT 0');
+    await this.ensureColumn(rdb, 'entries', 'is_media_pinned', 'is_media_pinned INTEGER NOT NULL DEFAULT 0');
     await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_entries_feed ON entries(feed_id)');
     await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_entries_pub ON entries(published_at DESC, id DESC)');
+    await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_entries_unread ON entries(is_read, published_at DESC, id DESC)');
+    await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_entries_read_later ON entries(is_read_later, published_at DESC, id DESC)');
     await rdb.executeSql(`
       CREATE TABLE IF NOT EXISTS tags (
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL,
-        color TEXT NOT NULL DEFAULT '#0ea5e9'
+        color TEXT NOT NULL DEFAULT ''
       )
     `);
     await rdb.executeSql(`
@@ -171,6 +187,25 @@ export class AccountDatabase {
         PRIMARY KEY (entry_id, tag_id)
       )
     `);
+    await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags(tag_id, entry_id)');
+    await rdb.executeSql(`
+      CREATE TABLE IF NOT EXISTS annotations (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL DEFAULT 0,
+        entry_id INTEGER NOT NULL,
+        view_mode TEXT NOT NULL DEFAULT 'feed',
+        quote_text TEXT NOT NULL DEFAULT '',
+        prefix_context TEXT NOT NULL DEFAULT '',
+        suffix_context TEXT NOT NULL DEFAULT '',
+        color TEXT NOT NULL DEFAULT 'yellow',
+        note TEXT NOT NULL DEFAULT '',
+        comments_json TEXT NOT NULL DEFAULT '[]',
+        sync_seq INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT ''
+      )
+    `);
+    await rdb.executeSql('CREATE INDEX IF NOT EXISTS idx_annotations_entry ON annotations(entry_id, updated_at DESC)');
     await rdb.executeSql(`
       CREATE TABLE IF NOT EXISTS pending_mutations (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -236,6 +271,7 @@ export class AccountDatabase {
       const rdb = this.requireStore();
       rdb.beginTransaction();
       try {
+        await rdb.executeSql('DELETE FROM annotations');
         await rdb.executeSql('DELETE FROM entry_tags');
         await rdb.executeSql('DELETE FROM entries');
         await rdb.executeSql('DELETE FROM feeds');
@@ -245,6 +281,12 @@ export class AccountDatabase {
         await this.upsertFolders(rdb, resp.folders ?? []);
         await this.upsertFeeds(rdb, resp.feeds ?? []);
         await this.upsertTags(rdb, resp.tags ?? []);
+        if (resp.settings !== undefined) {
+          await rdb.executeSql(
+            'INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)',
+            ['remote_settings_json', JSON.stringify(resp.settings)]
+          );
+        }
         await rdb.executeSql(
           'INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)',
           ['last_sync_seq', '0']
@@ -262,14 +304,23 @@ export class AccountDatabase {
       const rdb = this.requireStore();
       rdb.beginTransaction();
       try {
-        if (resp.folders && resp.folders.length > 0) {
-          await this.upsertFolders(rdb, resp.folders);
+        if (resp.folders !== undefined) {
+          await rdb.executeSql('DELETE FROM folders');
+          if (resp.folders.length > 0) {
+            await this.upsertFolders(rdb, resp.folders);
+          }
         }
-        if (resp.feeds && resp.feeds.length > 0) {
-          await this.upsertFeeds(rdb, resp.feeds);
+        if (resp.feeds !== undefined) {
+          await rdb.executeSql('DELETE FROM feeds');
+          if (resp.feeds.length > 0) {
+            await this.upsertFeeds(rdb, resp.feeds);
+          }
         }
-        if (resp.tags && resp.tags.length > 0) {
-          await this.upsertTags(rdb, resp.tags);
+        if (resp.tags !== undefined) {
+          await rdb.executeSql('DELETE FROM tags');
+          if (resp.tags.length > 0) {
+            await this.upsertTags(rdb, resp.tags);
+          }
         }
         if (resp.entries && resp.entries.length > 0) {
           await this.upsertEntries(rdb, resp.entries);
@@ -277,9 +328,24 @@ export class AccountDatabase {
         if (resp.deleted_entry_ids && resp.deleted_entry_ids.length > 0) {
           for (let i = 0; i < resp.deleted_entry_ids.length; i++) {
             const id = resp.deleted_entry_ids[i];
+            await rdb.executeSql('DELETE FROM annotations WHERE entry_id = ?', [id]);
             await rdb.executeSql('DELETE FROM entry_tags WHERE entry_id = ?', [id]);
             await rdb.executeSql('DELETE FROM entries WHERE id = ?', [id]);
           }
+        }
+        if (resp.annotations && resp.annotations.length > 0) {
+          await this.upsertAnnotationsTx(rdb, resp.annotations);
+        }
+        if (resp.deleted_annotation_ids && resp.deleted_annotation_ids.length > 0) {
+          for (let i = 0; i < resp.deleted_annotation_ids.length; i++) {
+            await rdb.executeSql('DELETE FROM annotations WHERE id = ?', [resp.deleted_annotation_ids[i]]);
+          }
+        }
+        if (resp.settings !== undefined) {
+          await rdb.executeSql(
+            'INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)',
+            ['remote_settings_json', JSON.stringify(resp.settings)]
+          );
         }
         const savedSeq = Math.max(0, resp.has_more ? resp.next_seq : resp.latest_seq);
         await rdb.executeSql(
@@ -304,14 +370,29 @@ export class AccountDatabase {
     }
   }
 
+  private normalizeMarginNotesMode(raw: string | undefined): FeedMarginNotesMode {
+    if (raw === 'on' || raw === 'off' || raw === 'global') {
+      return raw;
+    }
+    return 'global';
+  }
+
+  private normalizeAnnotationColor(raw: string | undefined): AnnotationColor {
+    if (raw === 'green' || raw === 'blue' || raw === 'pink' || raw === 'yellow') {
+      return raw;
+    }
+    return 'yellow';
+  }
+
   private async upsertFeeds(rdb: relationalStore.RdbStore, feeds: Feed[]): Promise<void> {
     for (let i = 0; i < feeds.length; i++) {
       const f = feeds[i];
       await rdb.executeSql(
         `INSERT OR REPLACE INTO feeds(
           id, folder_id, title, feed_url, site_url, description, icon_url, default_view,
-          auto_fulltext, unread_count, is_pinned, last_error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          margin_notes_mode, auto_fulltext, use_proxy, refresh_interval_min,
+          unread_count, is_pinned, last_error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           f.id,
           f.folder_id ?? null,
@@ -321,7 +402,10 @@ export class AccountDatabase {
           f.description ?? '',
           f.icon_url ?? '',
           f.default_view ?? 'feed',
+          this.normalizeMarginNotesMode(f.margin_notes_mode),
           f.auto_fulltext ? 1 : 0,
+          f.use_proxy ? 1 : 0,
+          f.refresh_interval_min ?? 0,
           f.unread_count ?? 0,
           f.is_pinned ? 1 : 0,
           f.last_error ?? ''
@@ -335,7 +419,35 @@ export class AccountDatabase {
       const t = tags[i];
       await rdb.executeSql(
         'INSERT OR REPLACE INTO tags(id, name, color) VALUES (?, ?, ?)',
-        [t.id, t.name ?? '', t.color ?? '#0ea5e9']
+        [t.id, t.name ?? '', t.color ?? '']
+      );
+    }
+  }
+
+  private async upsertAnnotationsTx(rdb: relationalStore.RdbStore, items: EntryAnnotation[]): Promise<void> {
+    for (let i = 0; i < items.length; i++) {
+      const ann = items[i];
+      const commentsJson = JSON.stringify(ann.comments ?? []);
+      await rdb.executeSql(
+        `INSERT OR REPLACE INTO annotations(
+          id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context,
+          color, note, comments_json, sync_seq, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          ann.id,
+          ann.user_id ?? 0,
+          ann.entry_id,
+          ann.view_mode === 'fulltext' ? 'fulltext' : 'feed',
+          ann.quote_text ?? '',
+          ann.prefix_context ?? '',
+          ann.suffix_context ?? '',
+          this.normalizeAnnotationColor(ann.color),
+          ann.note ?? '',
+          commentsJson,
+          ann.sync_seq ?? 0,
+          ann.created_at ?? '',
+          ann.updated_at ?? ''
+        ]
       );
     }
   }
@@ -375,8 +487,8 @@ export class AccountDatabase {
         `INSERT OR REPLACE INTO entries(
           id, feed_id, feed_title, feed_icon_url, title, url, author, summary,
           content_html, fulltext_html, has_fulltext, thumbnail_url, enclosure_url, enclosure_type,
-          is_read, is_read_later, published_at, created_at, updated_at, sync_seq
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          is_read, is_read_later, is_media_archived, is_media_pinned, published_at, created_at, updated_at, sync_seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           e.id,
           e.feed_id,
@@ -394,6 +506,8 @@ export class AccountDatabase {
           e.enclosure_type ?? '',
           e.is_read ? 1 : 0,
           e.is_read_later ? 1 : 0,
+          e.is_media_archived ? 1 : 0,
+          e.is_media_pinned ? 1 : 0,
           e.published_at ?? '',
           e.created_at ?? '',
           e.updated_at ?? '',
@@ -416,8 +530,206 @@ export class AccountDatabase {
     return this.runSerialized(async () => {
       const rdb = this.requireStore();
       await rdb.executeSql(
-        'UPDATE entries SET content_html = ?, fulltext_html = ?, has_fulltext = ? WHERE id = ?',
-        [entry.content_html ?? '', entry.fulltext_html ?? '', entry.has_fulltext ? 1 : 0, entry.id]
+        `UPDATE entries
+         SET content_html = ?, fulltext_html = ?, has_fulltext = ?, is_media_archived = ?, is_media_pinned = ?
+         WHERE id = ?`,
+        [
+          entry.content_html ?? '',
+          entry.fulltext_html ?? '',
+          entry.has_fulltext ? 1 : 0,
+          entry.is_media_archived ? 1 : 0,
+          entry.is_media_pinned ? 1 : 0,
+          entry.id
+        ]
+      );
+    });
+  }
+
+  updateEntryMediaPin(entryId: number, pinned: boolean, archived: boolean): Promise<void> {
+    return this.runSerialized(async () => {
+      const rdb = this.requireStore();
+      await rdb.executeSql(
+        'UPDATE entries SET is_media_pinned = ?, is_media_archived = ? WHERE id = ?',
+        [pinned ? 1 : 0, archived ? 1 : 0, entryId]
+      );
+    });
+  }
+
+  upsertFeed(feed: Feed): Promise<void> {
+    return this.runSerialized(async () => {
+      const rdb = this.requireStore();
+      await this.upsertFeeds(rdb, [feed]);
+    });
+  }
+
+  deleteFeedLocal(feedId: number): Promise<void> {
+    return this.runSerialized(async () => {
+      const rdb = this.requireStore();
+      rdb.beginTransaction();
+      try {
+        await rdb.executeSql(
+          'DELETE FROM annotations WHERE entry_id IN (SELECT id FROM entries WHERE feed_id = ?)',
+          [feedId]
+        );
+        await rdb.executeSql(
+          'DELETE FROM entry_tags WHERE entry_id IN (SELECT id FROM entries WHERE feed_id = ?)',
+          [feedId]
+        );
+        await rdb.executeSql('DELETE FROM entries WHERE feed_id = ?', [feedId]);
+        await rdb.executeSql('DELETE FROM feeds WHERE id = ?', [feedId]);
+        rdb.commit();
+      } catch (err) {
+        rdb.rollBack();
+        throw err as Error;
+      }
+    });
+  }
+
+  listEntryAnnotations(entryId: number): Promise<EntryAnnotation[]> {
+    return this.runSerialized(async () => {
+      const rdb = this.requireStore();
+      const rs = await rdb.querySql(
+        `SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context,
+                color, note, comments_json, sync_seq, created_at, updated_at
+         FROM annotations
+         WHERE entry_id = ?
+         ORDER BY created_at ASC, id ASC`,
+        [entryId]
+      );
+      const out: EntryAnnotation[] = [];
+      try {
+        while (rs.goToNextRow()) {
+          let comments: AnnotationComment[] = [];
+          const rawComments = rs.getString(9);
+          if (rawComments) {
+            try {
+              const parsed = JSON.parse(rawComments) as AnnotationComment[];
+              if (Array.isArray(parsed)) {
+                comments = parsed;
+              }
+            } catch {
+              comments = [];
+            }
+          }
+          out.push({
+            id: rs.getLong(0),
+            user_id: rs.getLong(1),
+            entry_id: rs.getLong(2),
+            view_mode: rs.getString(3) === 'fulltext' ? 'fulltext' : 'feed',
+            quote_text: rs.getString(4),
+            prefix_context: rs.getString(5),
+            suffix_context: rs.getString(6),
+            color: this.normalizeAnnotationColor(rs.getString(7)),
+            note: rs.getString(8),
+            comments,
+            sync_seq: rs.getLong(10),
+            created_at: rs.getString(11),
+            updated_at: rs.getString(12)
+          });
+        }
+        return out;
+      } finally {
+        rs.close();
+      }
+    });
+  }
+
+  replaceEntryAnnotations(entryId: number, items: EntryAnnotation[]): Promise<void> {
+    return this.runSerialized(async () => {
+      const rdb = this.requireStore();
+      rdb.beginTransaction();
+      try {
+        await rdb.executeSql('DELETE FROM annotations WHERE entry_id = ?', [entryId]);
+        if (items.length > 0) {
+          await this.upsertAnnotationsTx(rdb, items);
+        }
+        rdb.commit();
+      } catch (err) {
+        rdb.rollBack();
+        throw err as Error;
+      }
+    });
+  }
+
+  upsertAnnotation(ann: EntryAnnotation): Promise<void> {
+    return this.runSerialized(async () => {
+      const rdb = this.requireStore();
+      await this.upsertAnnotationsTx(rdb, [ann]);
+    });
+  }
+
+  deleteAnnotation(id: number): Promise<void> {
+    return this.runSerialized(async () => {
+      const rdb = this.requireStore();
+      await rdb.executeSql('DELETE FROM annotations WHERE id = ?', [id]);
+    });
+  }
+
+  getRemoteSettings(): Promise<Record<string, string>> {
+    return this.runSerialized(async () => {
+      const rdb = this.requireStore();
+      const rs = await rdb.querySql('SELECT value FROM sync_meta WHERE key = ?', ['remote_settings_json']);
+      try {
+        if (!rs.goToFirstRow()) {
+          return {};
+        }
+        const raw = rs.getString(0);
+        if (!raw) {
+          return {};
+        }
+        const parsed = JSON.parse(raw) as Record<string, string>;
+        return parsed ?? {};
+      } catch {
+        return {};
+      } finally {
+        rs.close();
+      }
+    });
+  }
+
+  setRemoteSettings(settings: Record<string, string>): Promise<void> {
+    return this.runSerialized(async () => {
+      const rdb = this.requireStore();
+      await rdb.executeSql(
+        'INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)',
+        ['remote_settings_json', JSON.stringify(settings)]
+      );
+    });
+  }
+
+  mergeRemoteSettings(patch: Record<string, string>): Promise<void> {
+    const patchKeys = Object.keys(patch);
+    if (patchKeys.length === 0) {
+      return Promise.resolve();
+    }
+    return this.runSerialized(async () => {
+      const rdb = this.requireStore();
+      const merged: Record<string, string> = {};
+      const rs = await rdb.querySql('SELECT value FROM sync_meta WHERE key = ?', ['remote_settings_json']);
+      try {
+        if (rs.goToFirstRow()) {
+          const raw = rs.getString(0);
+          if (raw) {
+            const parsed = JSON.parse(raw) as Record<string, string>;
+            if (parsed) {
+              const curKeys = Object.keys(parsed);
+              for (let i = 0; i < curKeys.length; i++) {
+                merged[curKeys[i]] = parsed[curKeys[i]];
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore invalid cached JSON and rewrite merged keys
+      } finally {
+        rs.close();
+      }
+      for (let i = 0; i < patchKeys.length; i++) {
+        merged[patchKeys[i]] = patch[patchKeys[i]];
+      }
+      await rdb.executeSql(
+        'INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)',
+        ['remote_settings_json', JSON.stringify(merged)]
       );
     });
   }
@@ -517,10 +829,10 @@ export class AccountDatabase {
       const rdb = this.requireStore();
       const rs = await rdb.querySql(
         `SELECT f.id, f.folder_id, f.title, f.feed_url, f.site_url, f.description, f.icon_url,
-                f.default_view, f.auto_fulltext,
+                f.default_view, f.margin_notes_mode, f.auto_fulltext, f.use_proxy, f.refresh_interval_min,
                 (SELECT COUNT(1) FROM entries e WHERE e.feed_id = f.id AND e.is_read = 0) AS local_unread,
                 f.is_pinned, f.last_error
-         FROM feeds f ORDER BY f.is_pinned DESC, f.id ASC`
+         FROM feeds f ORDER BY f.is_pinned DESC, f.title COLLATE NOCASE ASC, f.id ASC`
       );
       const out: Feed[] = [];
       try {
@@ -534,10 +846,13 @@ export class AccountDatabase {
             description: rs.getString(5),
             icon_url: rs.getString(6),
             default_view: rs.getString(7),
-            auto_fulltext: rs.getLong(8) === 1,
-            unread_count: rs.getLong(9),
-            is_pinned: rs.getLong(10) === 1,
-            last_error: rs.getString(11)
+            margin_notes_mode: this.normalizeMarginNotesMode(rs.getString(8)),
+            auto_fulltext: rs.getLong(9) === 1,
+            use_proxy: rs.getLong(10) === 1,
+            refresh_interval_min: rs.getLong(11),
+            unread_count: rs.getLong(12),
+            is_pinned: rs.getLong(13) === 1,
+            last_error: rs.getString(14)
           });
         }
         return out;
@@ -612,10 +927,12 @@ export class AccountDatabase {
       enclosure_type: rs.getString(13),
       is_read: rs.getLong(14) === 1,
       is_read_later: rs.getLong(15) === 1,
-      published_at: rs.getString(16),
-      created_at: rs.getString(17),
-      updated_at: rs.getString(18),
-      sync_seq: rs.getLong(19),
+      is_media_archived: rs.getLong(16) === 1,
+      is_media_pinned: rs.getLong(17) === 1,
+      published_at: rs.getString(18),
+      created_at: rs.getString(19),
+      updated_at: rs.getString(20),
+      sync_seq: rs.getLong(21),
       tags: []
     };
   }
@@ -659,7 +976,7 @@ export class AccountDatabase {
                e.title, e.url,
                e.author, e.summary, e.content_html, e.fulltext_html, e.has_fulltext,
                e.thumbnail_url, e.enclosure_url, e.enclosure_type, e.is_read, e.is_read_later,
-               e.published_at, e.created_at, e.updated_at, e.sync_seq
+               e.is_media_archived, e.is_media_pinned, e.published_at, e.created_at, e.updated_at, e.sync_seq
         FROM entries e
         LEFT JOIN feeds f ON f.id = e.feed_id
         ${whereClause}
@@ -688,7 +1005,7 @@ export class AccountDatabase {
                 e.title, e.url,
                 e.author, e.summary, e.content_html, e.fulltext_html, e.has_fulltext,
                 e.thumbnail_url, e.enclosure_url, e.enclosure_type, e.is_read, e.is_read_later,
-                e.published_at, e.created_at, e.updated_at, e.sync_seq
+                e.is_media_archived, e.is_media_pinned, e.published_at, e.created_at, e.updated_at, e.sync_seq
          FROM entries e
          LEFT JOIN feeds f ON f.id = e.feed_id
          WHERE e.id = ?`,

@@ -100,15 +100,48 @@ struct Index {
   private openEntry(entry: Entry, source: ReadingListSource = 'main'): void {
     void this.controller.openEntry(entry, source);
     if (this.controller.breakpoint === 'sm') {
-      this.navStack.pushPathByName('reader', null);
+      const pathNames = this.navStack.getAllPathName();
+      if (pathNames.length === 0 || pathNames[pathNames.length - 1] !== 'reader') {
+        this.navStack.pushPathByName('reader', null);
+      }
     }
   }
 
   private openScopeList(next: ScopeFilter): void {
     void this.controller.setSubScopeFilter(next);
     if (this.controller.breakpoint === 'sm') {
-      this.navStack.pushPathByName('scope_list', null);
+      const pathNames = this.navStack.getAllPathName();
+      if (pathNames.length > 0 && pathNames[pathNames.length - 1] === 'reader') {
+        this.navStack.pop(false);
+      }
+      const nextNames = this.navStack.getAllPathName();
+      if (nextNames.length === 0 || nextNames[nextNames.length - 1] !== 'scope_list') {
+        this.navStack.pushPathByName('scope_list', null);
+      }
     }
+  }
+
+  private jumpToFeedFromArticle(feedId: number): void {
+    if (feedId <= 0) {
+      return;
+    }
+    const feed = this.controller.feeds.find((f) => f.id === feedId);
+    const label = feed ? (feed.title || feed.feed_url) : '所属订阅源';
+    this.controller.jumpToFeed(feedId);
+    if (this.controller.breakpoint === 'sm') {
+      this.navStack.clear();
+      this.currentTabIndex = 1;
+      this.hdsTabsController.changeIndex(1);
+      this.controller.showToast(`已定位到「${label}」`);
+      return;
+    }
+    if (feed) {
+      void this.controller.setScopeFilter({ scope: 'feed', targetId: feed.id, label });
+    }
+    if (this.controller.breakpoint === 'md') {
+      this.showSidebarDrawer = true;
+    }
+    this.controller.showToast(`已定位到「${label}」`);
   }
 
   private openSettings(): void {
@@ -362,7 +395,7 @@ struct Index {
           () => {
             void this.controller.refreshAllFeedsAndSync();
           },
-          !this.controller.syncing
+          !this.controller.syncing && !this.controller.refreshRunning
         )
       ];
       return buildImmersiveTitleBarOptions(
@@ -526,81 +559,18 @@ struct Index {
 
   @Builder
   private readerMoreSheetBuilder() {
-    Column({ space: 10 }) {
-      PageHeader({
-        title: '文章操作',
-        subtitle: this.controller.selectedEntry?.title || '',
-        titleSize: 18,
-        showBack: false,
-        hasTrailing: false
-      })
+    Scroll() {
+      Column({ space: 10 }) {
+        PageHeader({
+          title: '文章操作',
+          subtitle: this.controller.selectedEntry?.title || '',
+          titleSize: 18,
+          showBack: false,
+          hasTrailing: false
+        })
 
-      if (this.controller.selectedEntry) {
-        Button(this.controller.selectedEntry.is_read ? '标为未读' : '标为已读')
-          .type(ButtonType.Normal)
-          .width('100%')
-          .height(44)
-          .fontSize(14)
-          .borderRadius(12)
-          .backgroundColor($r('app.color.surface_background'))
-          .fontColor($r('app.color.text_main'))
-          .stateStyles({
-            pressed: { .opacity(0.75) },
-            normal: { .opacity(1) }
-          })
-          .onClick(() => {
-            this.readerMoreSheetOpen = false;
-            if (this.controller.selectedEntry) {
-              void this.controller.toggleEntryRead(this.controller.selectedEntry);
-            }
-          })
-
-        Button('重新提取网页全文')
-          .type(ButtonType.Normal)
-          .width('100%')
-          .height(44)
-          .fontSize(14)
-          .borderRadius(12)
-          .backgroundColor($r('app.color.surface_background'))
-          .fontColor($r('app.color.text_main'))
-          .stateStyles({
-            pressed: { .opacity(0.75) },
-            normal: { .opacity(1) }
-          })
-          .onClick(() => {
-            this.readerMoreSheetOpen = false;
-            void this.controller.fetchFulltextForSelected();
-          })
-
-        Button(this.controller.ttsController.isSpeaking ? '停止语音朗读' : '语音朗读正文')
-          .type(ButtonType.Normal)
-          .width('100%')
-          .height(44)
-          .fontSize(14)
-          .borderRadius(12)
-          .backgroundColor($r('app.color.surface_background'))
-          .fontColor($r('app.color.text_main'))
-          .stateStyles({
-            pressed: { .opacity(0.75) },
-            normal: { .opacity(1) }
-          })
-          .onClick(() => {
-            this.readerMoreSheetOpen = false;
-            const cur = this.controller.selectedEntry;
-            if (cur) {
-              if (this.controller.ttsController.isSpeaking) {
-                this.controller.ttsController.stop();
-              } else {
-                const text = `${cur.title}。${cur.fulltext_html || cur.content_html || cur.summary}`;
-                void this.controller.ttsController.speak(cur.id, text).catch((err: Error) => {
-                  this.controller.showToast(err.message || '语音朗读初始化失败');
-                });
-              }
-            }
-          })
-
-        if (this.isAudioEnclosure(this.controller.selectedEntry)) {
-          Button('收听播客音频')
+        if (this.controller.selectedEntry) {
+          Button(this.controller.selectedEntry.is_read ? '标为未读' : '标为已读')
             .type(ButtonType.Normal)
             .width('100%')
             .height(44)
@@ -615,21 +585,43 @@ struct Index {
             .onClick(() => {
               this.readerMoreSheetOpen = false;
               if (this.controller.selectedEntry) {
-                void this.controller.playPodcastForEntry(this.controller.selectedEntry);
-                this.showPodcastSheet = true;
+                void this.controller.toggleEntryRead(this.controller.selectedEntry);
               }
             })
-        }
 
-        if (this.controller.selectedEntry.url) {
-          Button('系统浏览器打开原文')
+          Button('重新提取网页全文')
             .type(ButtonType.Normal)
             .width('100%')
             .height(44)
             .fontSize(14)
             .borderRadius(12)
             .backgroundColor($r('app.color.surface_background'))
-            .fontColor($r('app.color.accent_soft_text'))
+            .fontColor($r('app.color.text_main'))
+            .stateStyles({
+              pressed: { .opacity(0.75) },
+              normal: { .opacity(1) }
+            })
+            .onClick(() => {
+              this.readerMoreSheetOpen = false;
+              void this.controller.fetchFulltextForSelected(true);
+            })
+
+          Button(this.controller.selectedEntry.is_media_pinned ? '取消永久离线归档' : '永久离线归档')
+            .type(ButtonType.Normal)
+            .width('100%')
+            .height(44)
+            .fontSize(14)
+            .borderRadius(12)
+            .backgroundColor(
+              this.controller.selectedEntry.is_media_pinned
+                ? $r('app.color.accent_soft_bg')
+                : $r('app.color.surface_background')
+            )
+            .fontColor(
+              this.controller.selectedEntry.is_media_pinned
+                ? $r('app.color.accent_soft_text')
+                : $r('app.color.text_main')
+            )
             .stateStyles({
               pressed: { .opacity(0.75) },
               normal: { .opacity(1) }
@@ -637,14 +629,106 @@ struct Index {
             .onClick(() => {
               this.readerMoreSheetOpen = false;
               if (this.controller.selectedEntry) {
-                this.controller.openExternalUrl(this.controller.selectedEntry.url);
+                void this.controller.toggleEntryMediaPin(this.controller.selectedEntry);
               }
             })
+
+          Button('定位所属订阅源')
+            .type(ButtonType.Normal)
+            .width('100%')
+            .height(44)
+            .fontSize(14)
+            .borderRadius(12)
+            .backgroundColor($r('app.color.surface_background'))
+            .fontColor($r('app.color.text_main'))
+            .stateStyles({
+              pressed: { .opacity(0.75) },
+              normal: { .opacity(1) }
+            })
+            .onClick(() => {
+              this.readerMoreSheetOpen = false;
+              if (this.controller.selectedEntry) {
+                this.jumpToFeedFromArticle(this.controller.selectedEntry.feed_id);
+              }
+            })
+
+          Button(this.controller.ttsController.isSpeaking ? '停止语音朗读' : '语音朗读正文')
+            .type(ButtonType.Normal)
+            .width('100%')
+            .height(44)
+            .fontSize(14)
+            .borderRadius(12)
+            .backgroundColor($r('app.color.surface_background'))
+            .fontColor($r('app.color.text_main'))
+            .stateStyles({
+              pressed: { .opacity(0.75) },
+              normal: { .opacity(1) }
+            })
+            .onClick(() => {
+              this.readerMoreSheetOpen = false;
+              const cur = this.controller.selectedEntry;
+              if (cur) {
+                if (this.controller.ttsController.isSpeaking) {
+                  this.controller.ttsController.stop();
+                } else {
+                  const text = `${cur.title}。${cur.fulltext_html || cur.content_html || cur.summary}`;
+                  void this.controller.ttsController.speak(cur.id, text).catch((err: Error) => {
+                    this.controller.showToast(err.message || '语音朗读初始化失败');
+                  });
+                }
+              }
+            })
+
+          if (this.isAudioEnclosure(this.controller.selectedEntry)) {
+            Button('收听播客音频')
+              .type(ButtonType.Normal)
+              .width('100%')
+              .height(44)
+              .fontSize(14)
+              .borderRadius(12)
+              .backgroundColor($r('app.color.surface_background'))
+              .fontColor($r('app.color.text_main'))
+              .stateStyles({
+                pressed: { .opacity(0.75) },
+                normal: { .opacity(1) }
+              })
+              .onClick(() => {
+                this.readerMoreSheetOpen = false;
+                if (this.controller.selectedEntry) {
+                  void this.controller.playPodcastForEntry(this.controller.selectedEntry);
+                  this.showPodcastSheet = true;
+                }
+              })
+          }
+
+          if (this.controller.selectedEntry.url) {
+            Button('系统浏览器打开原文')
+              .type(ButtonType.Normal)
+              .width('100%')
+              .height(44)
+              .fontSize(14)
+              .borderRadius(12)
+              .backgroundColor($r('app.color.surface_background'))
+              .fontColor($r('app.color.accent_soft_text'))
+              .stateStyles({
+                pressed: { .opacity(0.75) },
+                normal: { .opacity(1) }
+              })
+              .onClick(() => {
+                this.readerMoreSheetOpen = false;
+                if (this.controller.selectedEntry) {
+                  this.controller.openExternalUrl(this.controller.selectedEntry.url);
+                }
+              })
+          }
         }
       }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 12, bottom: this.controller.bottomAvoidVp + 24 })
     }
     .width('100%')
-    .padding({ left: 20, right: 20, top: 12, bottom: this.controller.bottomAvoidVp + 24 })
+    .constraintSize({ maxHeight: 460 })
+    .scrollBar(BarState.Off)
   }
 
   @Builder
@@ -741,6 +825,9 @@ struct Index {
             },
             onOpenPodcastSheet: () => {
               this.showPodcastSheet = true;
+            },
+            onJumpToFeed: (feedId: number) => {
+              this.jumpToFeedFromArticle(feedId);
             }
           })
         }
@@ -872,6 +959,9 @@ struct Index {
                       onBack: () => {},
                       onOpenPodcastSheet: () => {
                         this.showPodcastSheet = true;
+                      },
+                      onJumpToFeed: (feedId: number) => {
+                        this.jumpToFeedFromArticle(feedId);
                       }
                     })
                   }
@@ -923,6 +1013,9 @@ struct Index {
                         onBack: () => {},
                         onOpenPodcastSheet: () => {
                           this.showPodcastSheet = true;
+                        },
+                        onJumpToFeed: (feedId: number) => {
+                          this.jumpToFeedFromArticle(feedId);
                         }
                       })
                     }

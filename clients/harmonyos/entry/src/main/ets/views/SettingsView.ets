@@ -335,8 +335,9 @@ export struct SettingsView {
 
             Row({ space: 8 }) {
               ForEach(['auto', 'light', 'sepia', 'dark'] as ReaderTheme[], (theme: ReaderTheme) => {
-                Button(theme === 'auto' ? '跟随系统' : theme === 'light' ? '纯白' : theme === 'sepia' ? '羊皮纸' : '夜间')
-                  .type(ButtonType.Normal)
+                Button(theme === 'auto' ? '跟随系统' : theme === 'light' ? '纯白' : theme === 'sepia' ? '羊皮纸' : '夜间', {
+                  type: ButtonType.Normal
+                })
                   .layoutWeight(1)
                   .height(40)
                   .padding({ left: 4, right: 4 })
@@ -357,7 +358,7 @@ export struct SettingsView {
                     normal: { .opacity(1) }
                   })
                   .onClick(() => {
-                    this.controller.readerTheme = theme;
+                    this.controller.setReaderTypography(theme);
                   })
               }, (theme: ReaderTheme) => theme)
             }
@@ -374,7 +375,7 @@ export struct SettingsView {
                 .selectedColor($r('app.color.accent_primary'))
                 .blockColor($r('app.color.accent_primary'))
                 .onChange((v: number) => {
-                  this.controller.fontSize = Math.round(v);
+                  this.controller.setReaderTypography(undefined, v, undefined);
                 })
             }
             .width('100%')
@@ -384,13 +385,70 @@ export struct SettingsView {
                 .fontSize(13)
                 .fontColor($r('app.color.text_secondary'))
                 .width(84)
-              Slider({ value: this.controller.lineHeight * 100, min: 140, max: 210, step: 5 })
+              Slider({ value: this.controller.lineHeight * 100, min: 130, max: 240, step: 5 })
                 .layoutWeight(1)
                 .trackColor($r('app.color.surface_subtle'))
                 .selectedColor($r('app.color.accent_primary'))
                 .blockColor($r('app.color.accent_primary'))
                 .onChange((v: number) => {
-                  this.controller.lineHeight = Math.round(v) / 100;
+                  this.controller.setReaderTypography(undefined, undefined, v / 100);
+                })
+            }
+            .width('100%')
+
+            Row({ space: 8 }) {
+              Text('正文宽度')
+                .fontSize(13)
+                .fontColor($r('app.color.text_secondary'))
+                .width(64)
+              ForEach([640, 720, 860, 0], (w: number) => {
+                Button(w === 0 ? '自适应' : `${w}px`, { type: ButtonType.Normal })
+                  .layoutWeight(1)
+                  .height(40)
+                  .padding({ left: 4, right: 4 })
+                  .fontSize(12)
+                  .borderRadius(10)
+                  .backgroundColor(
+                    this.controller.readerWidthPx === w
+                      ? $r('app.color.accent_primary')
+                      : $r('app.color.surface_subtle')
+                  )
+                  .fontColor(
+                    this.controller.readerWidthPx === w
+                      ? $r('app.color.on_accent_text')
+                      : $r('app.color.text_secondary')
+                  )
+                  .stateStyles({
+                    pressed: { .opacity(0.75) },
+                    normal: { .opacity(1) }
+                  })
+                  .onClick(() => {
+                    this.controller.setReaderWidthPx(w);
+                  })
+              }, (w: number) => `rw_${w}`)
+            }
+            .width('100%')
+
+            Row() {
+              Column({ space: 2 }) {
+                Text('侧边备注展示')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_main'))
+                Text('跨设备同步文章划线与评论展示偏好')
+                  .fontSize(11)
+                  .fontColor($r('app.color.text_muted'))
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.controller.annotationMarginNotes })
+                .selectedColor($r('app.color.accent_primary'))
+                .switchPointColor($r('app.color.on_accent_text'))
+                .switchStyle({ unselectedColor: $r('app.color.input_border') })
+                .accessibilityText('切换侧边备注展示')
+                .onChange((isOn: boolean) => {
+                  this.controller.setAnnotationMarginNotes(isOn);
                 })
             }
             .width('100%')

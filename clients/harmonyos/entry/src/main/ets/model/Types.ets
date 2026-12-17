@@ -8,6 +8,12 @@ export type ReaderTheme = 'auto' | 'light' | 'sepia' | 'dark';
 
 export type ReadMode = 'feed' | 'fulltext' | 'embed';
 
+export type FeedDefaultView = 'global' | 'feed' | 'fulltext' | 'embed';
+
+export type FeedMarginNotesMode = 'global' | 'on' | 'off';
+
+export type AnnotationColor = 'yellow' | 'green' | 'blue' | 'pink';
+
 export type BreakpointType = 'sm' | 'md' | 'lg';
 
 export interface ServerProfile {
@@ -94,7 +100,10 @@ export interface Feed {
   description: string;
   icon_url?: string;
   default_view: string;
+  margin_notes_mode?: FeedMarginNotesMode;
   auto_fulltext: boolean;
+  use_proxy?: boolean;
+  refresh_interval_min?: number;
   unread_count: number;
   is_pinned: boolean;
   last_error: string;
@@ -123,11 +132,96 @@ export interface Entry {
   enclosure_type: string;
   is_read: boolean;
   is_read_later: boolean;
+  is_media_archived?: boolean;
+  is_media_pinned?: boolean;
   published_at: string;
   created_at: string;
   updated_at: string;
   sync_seq: number;
   tags: Tag[];
+}
+
+export interface AnnotationComment {
+  id: number;
+  user_id: number;
+  annotation_id: number;
+  content: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EntryAnnotation {
+  id: number;
+  user_id: number;
+  entry_id: number;
+  view_mode: 'feed' | 'fulltext';
+  quote_text: string;
+  prefix_context: string;
+  suffix_context: string;
+  color: AnnotationColor;
+  note: string;
+  comments?: AnnotationComment[];
+  sync_seq?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RefreshStatus {
+  running: boolean;
+  total: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  new_entries: number;
+  started_at?: string;
+  finished_at?: string;
+}
+
+export interface BackfillFulltextResponse {
+  queued: number;
+  already_running?: boolean;
+}
+
+export interface ArchiveEntryMediaResponse {
+  archived_count?: number;
+  entry: Entry;
+}
+
+export interface SettingsResponse {
+  settings: Record<string, string>;
+}
+
+export interface EntryAnnotationsResponse {
+  annotations: EntryAnnotation[];
+}
+
+export interface WorkspaceStateSnapshot {
+  scope: string;
+  target_id: number;
+  entry_id: number;
+  updated_at: number;
+}
+
+export interface UpdateFeedPayload {
+  title?: string;
+  is_pinned?: boolean;
+  default_view?: FeedDefaultView;
+  margin_notes_mode?: FeedMarginNotesMode;
+  auto_fulltext?: boolean;
+}
+
+export interface CreateAnnotationPayload {
+  view_mode: 'feed' | 'fulltext';
+  quote_text: string;
+  prefix_context: string;
+  suffix_context: string;
+  color: AnnotationColor;
+  note: string;
+}
+
+export interface UpdateAnnotationPayload {
+  color?: AnnotationColor;
+  note?: string;
 }
 
 export interface UndoAction {
@@ -144,23 +238,29 @@ export interface BootstrapResponse {
   sync_seq: number;
   total_unread: number;
   read_later_count: number;
+  annotations_count?: number;
   folders: Folder[];
   feeds: Feed[];
   tags: Tag[];
+  settings?: Record<string, string>;
 }
 
 export interface SyncChangesResponse {
   entries: Entry[];
   deleted_entry_ids: number[];
+  annotations?: EntryAnnotation[];
+  deleted_annotation_ids?: number[];
   has_more: boolean;
   next_seq: number;
   latest_seq: number;
   reset_required: boolean;
   total_unread?: number;
   read_later_count?: number;
+  annotations_count?: number;
   folders?: Folder[];
   feeds?: Feed[];
   tags?: Tag[];
+  settings?: Record<string, string>;
 }
 
 export interface SyncMutationItem {
@@ -191,6 +291,7 @@ export interface SyncMutationResult {
   ok: boolean;
   error?: string;
   sync_seq?: number;
+  conflict_skipped?: boolean;
 }
 
 export interface SyncMutationsResponse {
