@@ -1768,3 +1768,77 @@ func TestPhase4DBIndexesTombstonesFTSRepairSessionsAndTempSweep(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrateLegacyV2EntryAnnotationsWithoutSyncSeq(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "feedweir.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	legacySQL := `
+		PRAGMA user_version = 2;
+		CREATE TABLE users (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			username TEXT NOT NULL UNIQUE,
+			password_hash TEXT NOT NULL,
+			role TEXT NOT NULL DEFAULT 'user',
+			disabled INTEGER NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE TABLE entry_annotations (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL,
+			entry_id INTEGER NOT NULL,
+			view_mode TEXT NOT NULL DEFAULT 'feed',
+			quote_text TEXT NOT NULL,
+			prefix_context TEXT NOT NULL DEFAULT '',
+			suffix_context TEXT NOT NULL DEFAULT '',
+			color TEXT NOT NULL DEFAULT 'yellow',
+			note TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+	`
+	if _, err := rawDB.Exec(legacySQL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	_ = rawDB.Close()
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open on legacy V2 db without entry_annotations.sync_seq failed: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	rows, err := store.DB.QueryContext(ctx, `PRAGMA table_info(entry_annotations)`)
+	if err != nil {
+		t.Fatalf("PRAGMA table_info(entry_annotations): %v", err)
+	}
+	defer rows.Close()
+	hasSyncSeq := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "sync_seq" {
+			hasSyncSeq = true
+		}
+	}
+	if !hasSyncSeq {
+		t.Fatalf("expected entry_annotations.sync_seq column after migration")
+	}
+
+	var idxCount int
+	if err := store.DB.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_entry_annotations_user_seq'`,
+	).Scan(&idxCount); err != nil || idxCount != 1 {
+		t.Fatalf("expected idx_entry_annotations_user_seq index to exist, got count=%d err=%v", idxCount, err)
+	}
+}

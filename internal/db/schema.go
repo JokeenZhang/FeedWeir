@@ -276,7 +276,6 @@ CREATE TABLE IF NOT EXISTS entry_annotations (
 );
 CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_entry ON entry_annotations(user_id, entry_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_updated ON entry_annotations(user_id, updated_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_seq ON entry_annotations(user_id, sync_seq);
 
 CREATE TABLE IF NOT EXISTS deleted_annotations (
 	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
