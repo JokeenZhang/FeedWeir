@@ -391,3 +391,33 @@ func TestFetchFeedAtomicFTSAndMaintenanceRecovery(t *testing.T) {
 		t.Fatalf("expected daily maintenance tick to advance all completion markers, got %+v", mState)
 	}
 }
+
+func TestDiscoverFeedDynamicRouteAll(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>RoutedFeed</title><link>https://routed.example.com</link></channel></rss>`)
+	}))
+	defer proxySrv.Close()
+
+	svc := NewService(store, "", false)
+	svc.SetDynamicProxy(func() string { return proxySrv.URL })
+	svc.SetDynamicRouteAll(func() bool { return true })
+
+	// Even with useProxy=false, dynamic routeAll routes straight through the proxy without hitting direct failure.
+	feeds, err := svc.DiscoverFeed(ctx, "http://routed.example.invalid/rss.xml", false)
+	if err != nil {
+		t.Fatalf("DiscoverFeed with dynamic routeAll failed: %v", err)
+	}
+	if len(feeds) != 1 || feeds[0].Title != "RoutedFeed" || proxyHits.Load() != 1 {
+		t.Fatalf("expected direct route via proxy once, got feeds=%+v hits=%d", feeds, proxyHits.Load())
+	}
+}

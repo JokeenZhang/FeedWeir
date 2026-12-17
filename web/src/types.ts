@@ -303,6 +303,8 @@ export interface BackfillFulltextResult {
   already_running?: boolean
 }
 
+export type ClashMode = 'rule' | 'global' | 'direct'
+
 export interface ClashNode {
   name: string
   type: string
@@ -317,6 +319,11 @@ export interface ClashStatus {
   version?: string
   subscription_url: string
   update_interval_hours: number
+  mode: ClashMode
+  route_all: boolean
+  direct_rules: string
+  proxy_rules: string
+  cn_rules_ready: boolean
   proxy_url?: string
   selected_node: string
   active_node?: string

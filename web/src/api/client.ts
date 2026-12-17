@@ -11,6 +11,7 @@ import type {
   AnnotationColor,
   BackfillFulltextResult,
   BackupRecord,
+  ClashMode,
   ClashStatus,
   Entry,
   EntryAnnotation,
@@ -398,6 +399,10 @@ export const api = {
     subscription_url?: string
     update_interval_hours?: number
     selected_node?: string
+    mode?: ClashMode
+    route_all?: boolean
+    direct_rules?: string
+    proxy_rules?: string
   }) =>
     request<ClashStatus>('/api/admin/clash/config', {
       method: 'PUT',

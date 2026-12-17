@@ -41,6 +41,7 @@ import {
 import type {
   AdminUser,
   BackupRecord,
+  ClashMode,
   ClashStatus,
   Feed,
   ProxyTestResult,
@@ -226,9 +227,22 @@ export function SettingsPage({
   const [clashEnabled, setClashEnabled] = useState(false)
   const [clashSubURL, setClashSubURL] = useState('')
   const [clashIntervalText, setClashIntervalText] = useState('12')
+  const [clashMode, setClashMode] = useState<ClashMode>('rule')
+  const [clashRouteAll, setClashRouteAll] = useState(true)
+  const [clashDirectRules, setClashDirectRules] = useState('')
+  const [clashProxyRules, setClashProxyRules] = useState('')
+  const [clashRulesExpanded, setClashRulesExpanded] = useState(false)
   const [clashError, setClashError] = useState('')
   const clashDirtyRef = useRef(false)
-  const clashSavedRef = useRef<{ enabled: boolean; subscription_url: string; interval_text: string } | null>(null)
+  const clashSavedRef = useRef<{
+    enabled: boolean
+    subscription_url: string
+    interval_text: string
+    mode: ClashMode
+    route_all: boolean
+    direct_rules: string
+    proxy_rules: string
+  } | null>(null)
 
   // Admin proxy diagnostics state
   const [proxyTestUrl, setProxyTestUrl] = useState('https://cp.cloudflare.com/generate_204')
@@ -279,6 +293,10 @@ export function SettingsPage({
       setClashEnabled(savedClash.enabled)
       setClashSubURL(savedClash.subscription_url)
       setClashIntervalText(savedClash.interval_text)
+      setClashMode(savedClash.mode)
+      setClashRouteAll(savedClash.route_all)
+      setClashDirectRules(savedClash.direct_rules)
+      setClashProxyRules(savedClash.proxy_rules)
     }
   }, [])
 
@@ -404,12 +422,23 @@ export function SettingsPage({
         enabled: st.enabled,
         subscription_url: st.subscription_url || '',
         interval_text: String(st.update_interval_hours || 12),
+        mode: (st.mode || 'rule') as ClashMode,
+        route_all: st.route_all ?? true,
+        direct_rules: st.direct_rules || '',
+        proxy_rules: st.proxy_rules || '',
       }
       clashSavedRef.current = nextSaved
       if (syncMode === 'force' || (syncMode === 'ifClean' && !clashDirtyRef.current)) {
         setClashEnabled(nextSaved.enabled)
         setClashSubURL(nextSaved.subscription_url)
         setClashIntervalText(nextSaved.interval_text)
+        setClashMode(nextSaved.mode)
+        setClashRouteAll(nextSaved.route_all)
+        setClashDirectRules(nextSaved.direct_rules)
+        setClashProxyRules(nextSaved.proxy_rules)
+        if (nextSaved.direct_rules || nextSaved.proxy_rules) {
+          setClashRulesExpanded(true)
+        }
       }
     },
     [],
@@ -769,9 +798,15 @@ export function SettingsPage({
     }
   }
 
-  const handleSaveClashConfig = async (overrideEnabled?: boolean) => {
+  const handleSaveClashConfig = async (overrides?: {
+    enabled?: boolean
+    mode?: ClashMode
+    route_all?: boolean
+  }) => {
     if (clashSaving) return
-    const nextEnabled = overrideEnabled ?? clashEnabled
+    const nextEnabled = overrides?.enabled ?? clashEnabled
+    const nextMode = overrides?.mode ?? clashMode
+    const nextRouteAll = overrides?.route_all ?? clashRouteAll
     const parsedInterval = Number.parseInt(clashIntervalText.trim() || '12', 10)
     if (!Number.isFinite(parsedInterval) || parsedInterval < 1 || parsedInterval > 168) {
       const msg = '自动更新周期须为 1~168 小时之间的整数'
@@ -787,13 +822,18 @@ export function SettingsPage({
         enabled: nextEnabled,
         subscription_url: clashSubURL.trim(),
         update_interval_hours: parsedInterval,
+        mode: nextMode,
+        route_all: nextRouteAll,
+        direct_rules: clashDirectRules,
+        proxy_rules: clashProxyRules,
       })
       clashDirtyRef.current = false
       applyClashStatus(st, 'force')
+      const modeLabel = st.mode === 'global' ? '全局代理' : st.mode === 'direct' ? '全局直连' : '规则模式'
       showInfo(
         st.enabled
           ? st.running
-            ? `内置 Clash 已保存并启动（${st.active_node || st.selected_node || '默认节点'}）`
+            ? `内置 Clash 已应用（${modeLabel} · ${st.active_node || st.selected_node || '默认节点'}）`
             : '内置 Clash 配置已保存'
           : '内置 Clash 已停用并保存',
       )
@@ -812,7 +852,24 @@ export function SettingsPage({
     setClashEnabled(nextEnabled)
     // Immediately apply when disabling, or when enabling with a URL already filled.
     if (!nextEnabled || clashSubURL.trim() !== '') {
-      void handleSaveClashConfig(nextEnabled)
+      void handleSaveClashConfig({ enabled: nextEnabled })
+    }
+  }
+
+  const handleChangeClashMode = (nextMode: ClashMode) => {
+    if (clashSaving || nextMode === clashMode) return
+    clashDirtyRef.current = true
+    setClashMode(nextMode)
+    if (clashStatus?.running) {
+      void handleSaveClashConfig({ mode: nextMode })
+    }
+  }
+
+  const handleToggleClashRouteAll = (nextRouteAll: boolean) => {
+    clashDirtyRef.current = true
+    setClashRouteAll(nextRouteAll)
+    if (clashStatus?.running) {
+      void handleSaveClashConfig({ route_all: nextRouteAll })
     }
   }
 
@@ -2436,6 +2493,15 @@ export function SettingsPage({
                     <span>
                       内核：<span className="font-mono text-stone-700 dark:text-zinc-200">{clashStatus.version || '已就绪'}</span>
                     </span>
+                    <span
+                      className={
+                        clashStatus.cn_rules_ready
+                          ? 'text-teal-600 dark:text-teal-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                      }
+                    >
+                      {clashStatus.cn_rules_ready ? 'CN 直连规则已就绪' : 'CN 规则集未缓存（启用后自动拉取）'}
+                    </span>
                     {clashStatus.proxy_url && (
                       <span>
                         本地代理通道：<span className="font-mono text-stone-700 dark:text-zinc-200">{clashStatus.proxy_url}</span>
@@ -2447,16 +2513,58 @@ export function SettingsPage({
                   </div>
                 )}
 
-                <label className="flex items-center gap-2.5 text-sm font-medium text-stone-800 dark:text-zinc-100">
-                  <input
-                    type="checkbox"
-                    checked={clashEnabled}
-                    disabled={clashSaving}
-                    onChange={(e) => handleToggleClashEnabled(e.target.checked)}
-                    className="h-4 w-4 rounded border-stone-300 text-teal-600 focus:ring-teal-500"
-                  />
-                  启用内置 Clash 代理（开启后 RSS 抓取、全文提取、图片离线与 WebDAV 备份将优先走内置代理）
-                </label>
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2.5 text-sm font-medium text-stone-800 dark:text-zinc-100">
+                    <input
+                      type="checkbox"
+                      checked={clashEnabled}
+                      disabled={clashSaving}
+                      onChange={(e) => handleToggleClashEnabled(e.target.checked)}
+                      className="h-4 w-4 rounded border-stone-300 text-teal-600 focus:ring-teal-500"
+                    />
+                    启用内置 Clash 代理（绕过中国大陆规则分流 / 节点测速 / 自动故障转移）
+                  </label>
+                  <label className="flex items-center gap-2.5 pl-6 text-xs text-stone-600 dark:text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={clashRouteAll}
+                      disabled={clashSaving}
+                      onChange={(e) => handleToggleClashRouteAll(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-stone-300 text-teal-600 focus:ring-teal-500"
+                    />
+                    全站抓取与离线图片默认交由内置 Clash 规则分流（免逐个订阅源勾选「优先走代理」，海外源不再先等直连超时）
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200/80 bg-stone-50/70 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-800/40">
+                  <span className="text-xs font-medium text-stone-600 dark:text-zinc-300">出站工作模式</span>
+                  <div className="inline-flex rounded-lg border border-stone-200 bg-white p-0.5 dark:border-zinc-700 dark:bg-zinc-900">
+                    {(
+                      [
+                        { id: 'rule', label: '规则模式（国内直连）' },
+                        { id: 'global', label: '全局代理' },
+                        { id: 'direct', label: '全局直连' },
+                      ] as const
+                    ).map((opt) => {
+                      const active = clashMode === opt.id
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={clashSaving}
+                          onClick={() => handleChangeClashMode(opt.id)}
+                          className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                            active
+                              ? 'bg-teal-600 text-white shadow-sm'
+                              : 'text-stone-600 hover:text-stone-900 dark:text-zinc-300 dark:hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
 
                 <div className="grid gap-3 sm:grid-cols-[1fr_140px]">
                   <div>
@@ -2486,6 +2594,50 @@ export function SettingsPage({
                       className="w-full rounded-lg border border-stone-300 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-800"
                     />
                   </div>
+                </div>
+
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setClashRulesExpanded((v) => !v)}
+                    className="text-xs font-medium text-teal-700 hover:underline dark:text-teal-400"
+                  >
+                    {clashRulesExpanded ? '▾ 收起自定义分流规则' : '▸ 自定义分流规则（可选 · 优先于 CN 默认规则）'}
+                  </button>
+                  {clashRulesExpanded && (
+                    <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-xs text-stone-500">
+                          强制直连域名 / 网段（每行一条）
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={clashDirectRules}
+                          onChange={(e) => {
+                            clashDirtyRef.current = true
+                            setClashDirectRules(e.target.value)
+                          }}
+                          placeholder={'example.cn\n192.168.50.0/24'}
+                          className="w-full rounded-lg border border-stone-300 p-2 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs text-stone-500">
+                          强制走代理域名 / 网段（每行一条）
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={clashProxyRules}
+                          onChange={(e) => {
+                            clashDirtyRef.current = true
+                            setClashProxyRules(e.target.value)
+                          }}
+                          placeholder={'rsshub.app\nsubstack.com'}
+                          className="w-full rounded-lg border border-stone-300 p-2 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -2556,7 +2708,13 @@ export function SettingsPage({
                               }`}
                             >
                               <div className="min-w-0 flex-1">
-                                <div className="truncate font-medium">{node.name}</div>
+                                <div className="truncate font-medium">
+                                  {node.name === 'AUTO'
+                                    ? '自动测速 (AUTO)'
+                                    : node.name === 'FALLBACK'
+                                      ? '故障转移 (FALLBACK)'
+                                      : node.name}
+                                </div>
                                 <div className="mt-0.5 text-[10px] text-stone-400 dark:text-zinc-400">
                                   {node.type || 'Proxy'}
                                 </div>

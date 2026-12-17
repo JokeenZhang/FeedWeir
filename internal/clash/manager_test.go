@@ -52,21 +52,91 @@ func TestValidateSubscriptionURL(t *testing.T) {
 func TestRenderConfigYAMLEscaping(t *testing.T) {
 	subURL := `https://sub.example.com/api/v1/client/subscribe?token=abc&flag=clash#my"sub`
 	secret := `s3cr3t"key`
-	yamlOut, err := renderConfigYAML(17890, 19090, secret, subURL, 24)
+	yamlOut, err := renderConfigYAML(
+		17890, 19090, secret, subURL, 24,
+		ModeRule,
+		[]string{"cn.example.com", "1.2.3.0/24"},
+		[]string{"blog.example.org"},
+		true,
+	)
 	if err != nil {
 		t.Fatalf("renderConfigYAML error: %v", err)
 	}
 	if !strings.Contains(yamlOut, "mixed-port: 17890") || !strings.Contains(yamlOut, "external-controller: 127.0.0.1:19090") {
 		t.Fatalf("missing expected ports in rendered yaml:\n%s", yamlOut)
 	}
-	if strings.Contains(yamlOut, "GEOIP") {
-		t.Fatalf("rendered yaml must not depend on GeoIP MMDB:\n%s", yamlOut)
+	if !strings.Contains(yamlOut, "mode: rule\n") || !strings.Contains(yamlOut, "name: FALLBACK\n") || !strings.Contains(yamlOut, "- FALLBACK\n") {
+		t.Fatalf("expected rule mode and FALLBACK group in rendered yaml:\n%s", yamlOut)
+	}
+	if !strings.Contains(yamlOut, "cn_domain:\n") || !strings.Contains(yamlOut, "cn_ip:\n") || !strings.Contains(yamlOut, "format: mrs\n") {
+		t.Fatalf("expected CN mrs rule-providers in rendered yaml:\n%s", yamlOut)
+	}
+	if strings.Contains(yamlOut, "GEOIP,") {
+		t.Fatalf("rendered yaml must not depend on legacy MMDB GEOIP rules:\n%s", yamlOut)
 	}
 	if !strings.Contains(yamlOut, `interval: 86400`) {
 		t.Fatalf("expected interval 86400, got:\n%s", yamlOut)
 	}
 	if !strings.Contains(yamlOut, `token=abc\u0026flag=clash#my\"sub`) && !strings.Contains(yamlOut, `token=abc&flag=clash#my\"sub`) {
 		t.Fatalf("expected properly quoted url in yaml:\n%s", yamlOut)
+	}
+	// Verify rule precedence: custom direct -> custom proxy -> private CIDR -> CN ruleset -> MATCH,PROXY.
+	idxDirect := strings.Index(yamlOut, "DOMAIN-SUFFIX,cn.example.com,DIRECT")
+	idxProxy := strings.Index(yamlOut, "DOMAIN-SUFFIX,blog.example.org,PROXY")
+	idxPrivate := strings.Index(yamlOut, "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve")
+	idxCNDom := strings.Index(yamlOut, "RULE-SET,cn_domain,DIRECT")
+	idxCNIP := strings.Index(yamlOut, "RULE-SET,cn_ip,DIRECT")
+	idxMatch := strings.Index(yamlOut, "MATCH,PROXY")
+	if idxDirect < 0 || idxProxy <= idxDirect || idxPrivate <= idxProxy || idxCNDom <= idxPrivate || idxCNIP <= idxCNDom || idxMatch <= idxCNIP {
+		t.Fatalf("unexpected rule precedence order:\n%s", yamlOut)
+	}
+}
+
+func TestNormalizeModeAndCustomRules(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"", ModeRule, false},
+		{"RULE", ModeRule, false},
+		{"global", ModeGlobal, false},
+		{"Direct", ModeDirect, false},
+		{"script", "", true},
+	} {
+		got, err := NormalizeMode(tc.in)
+		if (err != nil) != tc.wantErr || got != tc.want {
+			t.Fatalf("NormalizeMode(%q) = (%q, %v), want (%q, err=%v)", tc.in, got, err, tc.want, tc.wantErr)
+		}
+	}
+
+	norm, tokens, err := NormalizeCustomRules("# comment\n  .SubStack.COM \n1.2.3.4\n10.20.0.0/16\n2001:db8::/32\nsubstack.com\n")
+	if err != nil {
+		t.Fatalf("NormalizeCustomRules valid failed: %v", err)
+	}
+	wantTokens := []string{"substack.com", "1.2.3.4/32", "10.20.0.0/16", "2001:db8::/32"}
+	if strings.Join(tokens, ",") != strings.Join(wantTokens, ",") {
+		t.Fatalf("got tokens %v, want %v (norm=%q)", tokens, wantTokens, norm)
+	}
+
+	for _, bad := range []string{
+		"bad domain",
+		"example.com,DIRECT",
+		"example.com:443",
+		"localhost",
+		"-bad.com",
+		"foo\n\"injected",
+	} {
+		if bad == "foo\n\"injected" {
+			// Ensure quote injection fails line validation.
+			if _, _, err := NormalizeCustomRules(bad); err == nil {
+				t.Fatalf("expected error for invalid rule %q", bad)
+			}
+			continue
+		}
+		if _, _, err := NormalizeCustomRules(bad); err == nil {
+			t.Fatalf("expected error for invalid rule %q", bad)
+		}
 	}
 }
 
@@ -85,6 +155,12 @@ func TestInternalClashKeysIsolatedFromSettings(t *testing.T) {
 	if err := store.SetInternalSetting(ctx, SettingClashSubURL, "https://secret-sub.example.com/token"); err != nil {
 		t.Fatalf("SetInternalSetting sub url: %v", err)
 	}
+	if err := store.SetInternalSetting(ctx, SettingClashMode, ModeRule); err != nil {
+		t.Fatalf("SetInternalSetting mode: %v", err)
+	}
+	if err := store.SetInternalSetting(ctx, SettingClashDirectRules, "example.cn"); err != nil {
+		t.Fatalf("SetInternalSetting direct rules: %v", err)
+	}
 
 	userSettings, err := store.GetEffectiveSettings(ctx, 1, false)
 	if err != nil {
@@ -95,8 +171,10 @@ func TestInternalClashKeysIsolatedFromSettings(t *testing.T) {
 		t.Fatalf("GetEffectiveSettings admin: %v", err)
 	}
 	for _, m := range []map[string]string{userSettings, adminSettings} {
-		if _, ok := m[SettingClashSubURL]; ok {
-			t.Fatalf("internal clash key leaked into GetEffectiveSettings")
+		for _, k := range []string{SettingClashSubURL, SettingClashEnabled, SettingClashMode, SettingClashDirectRules} {
+			if _, ok := m[k]; ok {
+				t.Fatalf("internal clash key %q leaked into GetEffectiveSettings", k)
+			}
 		}
 		if _, ok := m[SettingClashEnabled]; ok {
 			t.Fatalf("internal clash_enabled leaked into GetEffectiveSettings")
@@ -209,7 +287,7 @@ while true; do sleep 1; done
 	svc.running = true
 	svc.apiPort = ctrlPort
 	svc.mixedPort = 17890
-	svc.setActiveProxyURL("http://127.0.0.1:17890")
+	svc.setActiveProxyState("http://127.0.0.1:17890", true)
 	svc.mu.Unlock()
 
 	if svc.ActiveProxyURL() != "http://127.0.0.1:17890" {
@@ -285,6 +363,8 @@ func TestHelperMihomoProcess(t *testing.T) {
 			}
 			var mu sync.Mutex
 			selected := "AUTO"
+			globalSelected := "DIRECT"
+			curMode := ModeRule
 			mux := http.NewServeMux()
 			authWrap := func(next http.HandlerFunc) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
@@ -298,8 +378,36 @@ func TestHelperMihomoProcess(t *testing.T) {
 			mux.HandleFunc("/version", authWrap(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write([]byte(`{"version":"v1.19.35"}`))
 			}))
+			mux.HandleFunc("/configs", authWrap(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.Method == http.MethodPatch {
+					var body struct {
+						Mode string `json:"mode"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					curMode = body.Mode
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"mode": curMode})
+			}))
 			mux.HandleFunc("/providers/proxies/sub", authWrap(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusNoContent)
+			}))
+			mux.HandleFunc("/proxies/GLOBAL", authWrap(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.Method == http.MethodPut {
+					var body struct {
+						Name string `json:"name"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					globalSelected = body.Name
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"name": "GLOBAL", "now": globalSelected})
 			}))
 			mux.HandleFunc("/proxies/PROXY", authWrap(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
@@ -361,6 +469,18 @@ func TestRealSubprocessLifecycle(t *testing.T) {
 	}
 	t.Setenv("FEEDWEIR_MIHOMO_BIN", wrapperBin)
 
+	// Pre-seed dummy CN ruleset files so TestRealSubprocessLifecycle runs deterministically offline.
+	rulesDir := filepath.Join(dataDir, "mihomo", "rules")
+	if err := os.MkdirAll(rulesDir, 0o700); err != nil {
+		t.Fatalf("mkdir rules dir: %v", err)
+	}
+	dummyMRS := []byte(strings.Repeat("M", 256))
+	for _, fn := range []string{"geosite-cn.mrs", "geoip-cn.mrs"} {
+		if err := os.WriteFile(filepath.Join(rulesDir, fn), dummyMRS, 0o600); err != nil {
+			t.Fatalf("seed dummy rule %s: %v", fn, err)
+		}
+	}
+
 	svc := NewService(store, dataDir)
 	defer func() { _ = svc.Close() }()
 
@@ -379,8 +499,39 @@ func TestRealSubprocessLifecycle(t *testing.T) {
 	if !st.Running || svc.ActiveProxyURL() == "" || !strings.HasPrefix(st.ProxyURL, "http://127.0.0.1:") {
 		t.Fatalf("expected running clash with proxy_url, got %+v active=%q", st, svc.ActiveProxyURL())
 	}
+	if st.Mode != ModeRule || !st.RouteAll || !st.CNRulesReady || !svc.ShouldRouteAll() {
+		t.Fatalf("expected default rule mode & ShouldRouteAll=true & CNRulesReady=true, got %+v routeAll=%v", st, svc.ShouldRouteAll())
+	}
 	if len(st.Nodes) != 3 || st.LastUpdatedAt == "" {
 		t.Fatalf("expected populated nodes and LastUpdatedAt, got %+v", st)
+	}
+
+	// Capture child PID to assert mode hot-switching does NOT restart the subprocess.
+	svc.mu.Lock()
+	initialPID := svc.cmd.Process.Pid
+	svc.mu.Unlock()
+
+	globalMode := ModeGlobal
+	st, err = svc.UpdateConfig(ctx, ConfigPatch{Mode: &globalMode})
+	if err != nil || st.Mode != ModeGlobal || !svc.ShouldRouteAll() {
+		t.Fatalf("hot switch to global failed: %v %+v", err, st)
+	}
+	svc.mu.Lock()
+	if svc.cmd == nil || svc.cmd.Process.Pid != initialPID {
+		svc.mu.Unlock()
+		t.Fatalf("expected mode hot-switch to keep child PID %d without restart", initialPID)
+	}
+	svc.mu.Unlock()
+
+	directMode := ModeDirect
+	st, err = svc.UpdateConfig(ctx, ConfigPatch{Mode: &directMode})
+	if err != nil || st.Mode != ModeDirect || svc.ShouldRouteAll() {
+		t.Fatalf("hot switch to direct failed (ShouldRouteAll should be false): %v %+v routeAll=%v", err, st, svc.ShouldRouteAll())
+	}
+	ruleMode := ModeRule
+	st, err = svc.UpdateConfig(ctx, ConfigPatch{Mode: &ruleMode})
+	if err != nil || st.Mode != ModeRule || !svc.ShouldRouteAll() {
+		t.Fatalf("hot switch back to rule failed: %v %+v", err, st)
 	}
 
 	st, err = svc.SelectNode(ctx, "HK-01")

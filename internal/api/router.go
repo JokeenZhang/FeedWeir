@@ -934,6 +934,10 @@ func (s *Server) effectiveProxy(ctx context.Context) string {
 	return s.cfg.ProxyURL
 }
 
+func (s *Server) shouldRouteAllProxy() bool {
+	return s.clash != nil && s.clash.ShouldRouteAll()
+}
+
 func (s *Server) effectiveRenderer(ctx context.Context) (string, string) {
 	rURL := strings.TrimSpace(s.store.GetSetting(ctx, "renderer_url"))
 	if rURL == "" {

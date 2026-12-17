@@ -22,7 +22,10 @@ FROM metacubex/mihomo:latest AS mihomo-bin
 
 # Stage 3: Minimal runtime image
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata wget
+RUN apk add --no-cache ca-certificates tzdata wget \
+  && mkdir -p /usr/local/share/feedweir/rules \
+  && (wget -qT 15 -O /usr/local/share/feedweir/rules/geosite-cn.mrs https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs || rm -f /usr/local/share/feedweir/rules/geosite-cn.mrs) \
+  && (wget -qT 15 -O /usr/local/share/feedweir/rules/geoip-cn.mrs https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs || rm -f /usr/local/share/feedweir/rules/geoip-cn.mrs)
 WORKDIR /app
 COPY --from=go-builder /feedweir /usr/local/bin/feedweir
 COPY --from=mihomo-bin /mihomo /usr/local/bin/mihomo

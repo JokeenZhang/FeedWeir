@@ -37,12 +37,27 @@ const (
 	SettingClashSubURL        = "clash_subscription_url"
 	SettingClashIntervalHours = "clash_update_interval_hours"
 	SettingClashSelectedNode  = "clash_selected_node"
+	SettingClashMode          = "clash_mode"
+	SettingClashRouteAll      = "clash_route_all"
+	SettingClashDirectRules   = "clash_direct_rules"
+	SettingClashProxyRules    = "clash_proxy_rules"
+
+	ModeRule   = "rule"
+	ModeGlobal = "global"
+	ModeDirect = "direct"
 
 	defaultIntervalHours = 12
 	minIntervalHours     = 1
 	maxIntervalHours     = 168
+	maxCustomRules       = 200
 	defaultDelayTestURL  = "https://cp.cloudflare.com/generate_204"
 	maxUnexpectedRetries = 3
+
+	cnRulesSeedDir         = "/usr/local/share/feedweir/rules"
+	cnDomainRulePrimaryURL = "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs"
+	cnDomainRuleBackupURL  = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs"
+	cnIPRulePrimaryURL     = "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs"
+	cnIPRuleBackupURL      = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs"
 )
 
 // Config represents persisted built-in Clash settings.
@@ -51,6 +66,10 @@ type Config struct {
 	SubscriptionURL     string
 	UpdateIntervalHours int
 	SelectedNode        string
+	Mode                string
+	RouteAll            bool
+	DirectRules         string
+	ProxyRules          string
 }
 
 // ConfigPatch holds partial configuration updates from the admin API.
@@ -59,6 +78,10 @@ type ConfigPatch struct {
 	SubscriptionURL     *string `json:"subscription_url"`
 	UpdateIntervalHours *int    `json:"update_interval_hours"`
 	SelectedNode        *string `json:"selected_node"`
+	Mode                *string `json:"mode"`
+	RouteAll            *bool   `json:"route_all"`
+	DirectRules         *string `json:"direct_rules"`
+	ProxyRules          *string `json:"proxy_rules"`
 }
 
 // NodeInfo describes a proxy node reported by the Mihomo controller API.
@@ -77,6 +100,11 @@ type Status struct {
 	Version             string     `json:"version,omitempty"`
 	SubscriptionURL     string     `json:"subscription_url"`
 	UpdateIntervalHours int        `json:"update_interval_hours"`
+	Mode                string     `json:"mode"`
+	RouteAll            bool       `json:"route_all"`
+	DirectRules         string     `json:"direct_rules"`
+	ProxyRules          string     `json:"proxy_rules"`
+	CNRulesReady        bool       `json:"cn_rules_ready"`
 	ProxyURL            string     `json:"proxy_url,omitempty"`
 	SelectedNode        string     `json:"selected_node"`
 	ActiveNode          string     `json:"active_node,omitempty"`
@@ -177,6 +205,7 @@ type Service struct {
 
 	activeMu       sync.RWMutex
 	activeProxyURL string
+	activeRouteAll bool
 }
 
 // NewService constructs a Clash/Mihomo lifecycle service backed by store and dataDir.
@@ -242,17 +271,114 @@ func clampIntervalHours(h int) int {
 	return h
 }
 
+// NormalizeMode validates and normalizes built-in Clash routing mode (`rule`, `global`, or `direct`).
+func NormalizeMode(raw string) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return ModeRule, nil
+	}
+	switch trimmed {
+	case ModeRule, ModeGlobal, ModeDirect:
+		return trimmed, nil
+	default:
+		return "", wrapSentinel(ErrInvalidConfig, "代理模式仅支持 rule / global / direct")
+	}
+}
+
+func isValidRuleDomain(d string) bool {
+	if len(d) == 0 || len(d) > 253 || !strings.Contains(d, ".") {
+		return false
+	}
+	labels := strings.Split(d, ".")
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return false
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// NormalizeCustomRules validates and normalizes newline-separated domains, IPs, or CIDRs.
+func NormalizeCustomRules(raw string) (string, []string, error) {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	tokens := make([]string, 0, len(lines))
+	seen := make(map[string]bool)
+	for _, line := range lines {
+		entry := strings.TrimSpace(line)
+		if entry == "" || strings.HasPrefix(entry, "#") {
+			continue
+		}
+		if len(tokens) >= maxCustomRules {
+			return "", nil, wrapSentinel(ErrInvalidConfig, fmt.Sprintf("自定义分流规则最多支持 %d 条", maxCustomRules))
+		}
+		if strings.ContainsAny(entry, " \t\r\n\x00'\",\\;") {
+			return "", nil, wrapSentinel(ErrInvalidConfig, fmt.Sprintf("自定义分流规则格式无效: %s", entry))
+		}
+		var norm string
+		if _, ipNet, err := net.ParseCIDR(entry); err == nil && ipNet != nil {
+			norm = ipNet.String()
+		} else if ip := net.ParseIP(entry); ip != nil {
+			if v4 := ip.To4(); v4 != nil {
+				norm = v4.String() + "/32"
+			} else {
+				norm = ip.String() + "/128"
+			}
+		} else {
+			if strings.Contains(entry, ":") {
+				return "", nil, wrapSentinel(ErrInvalidConfig, fmt.Sprintf("自定义分流规则格式无效: %s", entry))
+			}
+			dom := strings.ToLower(strings.TrimPrefix(entry, "."))
+			if !isValidRuleDomain(dom) {
+				return "", nil, wrapSentinel(ErrInvalidConfig, fmt.Sprintf("自定义分流规则格式无效: %s", entry))
+			}
+			norm = dom
+		}
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		tokens = append(tokens, norm)
+	}
+	return strings.Join(tokens, "\n"), tokens, nil
+}
+
 // LoadConfig reads persisted Clash settings from the internal settings store.
 func (s *Service) LoadConfig(ctx context.Context) Config {
 	enabled := strings.EqualFold(strings.TrimSpace(s.store.GetSetting(ctx, SettingClashEnabled)), "true")
 	subURL := strings.TrimSpace(s.store.GetSetting(ctx, SettingClashSubURL))
 	intervalHours, _ := strconv.Atoi(strings.TrimSpace(s.store.GetSetting(ctx, SettingClashIntervalHours)))
 	selectedNode := strings.TrimSpace(s.store.GetSetting(ctx, SettingClashSelectedNode))
+	mode, err := NormalizeMode(s.store.GetSetting(ctx, SettingClashMode))
+	if err != nil {
+		mode = ModeRule
+	}
+	routeAll := !strings.EqualFold(strings.TrimSpace(s.store.GetSetting(ctx, SettingClashRouteAll)), "false")
+	directNorm, _, dErr := NormalizeCustomRules(s.store.GetSetting(ctx, SettingClashDirectRules))
+	if dErr != nil {
+		directNorm = ""
+	}
+	proxyNorm, _, pErr := NormalizeCustomRules(s.store.GetSetting(ctx, SettingClashProxyRules))
+	if pErr != nil {
+		proxyNorm = ""
+	}
 	return Config{
 		Enabled:             enabled,
 		SubscriptionURL:     subURL,
 		UpdateIntervalHours: clampIntervalHours(intervalHours),
 		SelectedNode:        selectedNode,
+		Mode:                mode,
+		RouteAll:            routeAll,
+		DirectRules:         directNorm,
+		ProxyRules:          proxyNorm,
 	}
 }
 
@@ -263,9 +389,17 @@ func (s *Service) ActiveProxyURL() string {
 	return s.activeProxyURL
 }
 
-func (s *Service) setActiveProxyURL(u string) {
+// ShouldRouteAll reports whether FeedWeir should route requests directly through built-in Clash rules.
+func (s *Service) ShouldRouteAll() bool {
+	s.activeMu.RLock()
+	defer s.activeMu.RUnlock()
+	return s.activeProxyURL != "" && s.activeRouteAll
+}
+
+func (s *Service) setActiveProxyState(u string, routeAll bool) {
 	s.activeMu.Lock()
 	s.activeProxyURL = u
+	s.activeRouteAll = u != "" && routeAll
 	s.activeMu.Unlock()
 }
 
@@ -344,8 +478,148 @@ func randomHexSecret() string {
 	return hex.EncodeToString(buf)
 }
 
-func renderConfigYAML(mixedPort, apiPort int, secret, subURL string, intervalHours int) (string, error) {
+func formatCustomRuleLine(tok, target string) string {
+	if _, ipNet, err := net.ParseCIDR(tok); err == nil && ipNet != nil {
+		if ipNet.IP.To4() != nil {
+			return fmt.Sprintf("  - IP-CIDR,%s,%s,no-resolve\n", ipNet.String(), target)
+		}
+		return fmt.Sprintf("  - IP-CIDR6,%s,%s,no-resolve\n", ipNet.String(), target)
+	}
+	return fmt.Sprintf("  - DOMAIN-SUFFIX,%s,%s\n", tok, target)
+}
+
+func (s *Service) rulesDir() string {
+	return filepath.Join(s.workDir, "rules")
+}
+
+func (s *Service) hasCNRulesetsOnDisk() bool {
+	for _, name := range []string{"geosite-cn.mrs", "geoip-cn.mrs"} {
+		info, err := os.Stat(filepath.Join(s.rulesDir(), name))
+		if err != nil || info.IsDir() || info.Size() <= 100 {
+			return false
+		}
+	}
+	return true
+}
+
+func copySeededFile(srcPath, dstDir, dstName string) bool {
+	info, err := os.Stat(srcPath)
+	if err != nil || info.IsDir() || info.Size() <= 100 || info.Size() > 32*1024*1024 {
+		return false
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return false
+	}
+	defer src.Close()
+	tmp, err := os.CreateTemp(dstDir, dstName+".*.tmp")
+	if err != nil {
+		return false
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	n, err := io.Copy(tmp, io.LimitReader(src, 32*1024*1024))
+	closeErr := tmp.Close()
+	if err != nil || closeErr != nil || n <= 100 {
+		return false
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return false
+	}
+	return os.Rename(tmpPath, filepath.Join(dstDir, dstName)) == nil
+}
+
+func (s *Service) ensureCNRulesets(ctx context.Context) bool {
+	rulesDir := s.rulesDir()
+	if err := os.MkdirAll(rulesDir, 0o700); err != nil {
+		return false
+	}
+
+	type ruleAsset struct {
+		fileName string
+		urls     []string
+	}
+	assets := []ruleAsset{
+		{fileName: "geosite-cn.mrs", urls: []string{cnDomainRulePrimaryURL, cnDomainRuleBackupURL}},
+		{fileName: "geoip-cn.mrs", urls: []string{cnIPRulePrimaryURL, cnIPRuleBackupURL}},
+	}
+
+	fallbackProxy := strings.TrimSpace(s.store.GetSetting(ctx, "proxy_url"))
+	var dlClient *http.Client
+	getClient := func() *http.Client {
+		if dlClient != nil {
+			return dlClient
+		}
+		c, err := httputil.NewClient(httputil.ClientOptions{
+			ProxyURL: fallbackProxy,
+			Timeout:  8 * time.Second,
+		})
+		if err == nil {
+			dlClient = c
+		}
+		return dlClient
+	}
+
+	for _, asset := range assets {
+		dstPath := filepath.Join(rulesDir, asset.fileName)
+		if info, err := os.Stat(dstPath); err == nil && !info.IsDir() && info.Size() > 100 {
+			continue
+		}
+		if copySeededFile(filepath.Join(cnRulesSeedDir, asset.fileName), rulesDir, asset.fileName) {
+			continue
+		}
+		client := getClient()
+		if client == nil {
+			continue
+		}
+		for _, dlURL := range asset.urls {
+			reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, dlURL, nil)
+			if err != nil {
+				cancel()
+				continue
+			}
+			req.Header.Set("User-Agent", "FeedWeir-Ruleset-Sync/1.0")
+			resp, err := client.Do(req)
+			if err != nil {
+				cancel()
+				continue
+			}
+			if resp.StatusCode != http.StatusOK {
+				resp.Body.Close()
+				cancel()
+				continue
+			}
+			tmp, tErr := os.CreateTemp(rulesDir, asset.fileName+".*.tmp")
+			if tErr != nil {
+				resp.Body.Close()
+				cancel()
+				continue
+			}
+			tmpPath := tmp.Name()
+			const maxRuleBytes = 16 * 1024 * 1024
+			n, copyErr := io.Copy(tmp, io.LimitReader(resp.Body, maxRuleBytes+1))
+			closeErr := tmp.Close()
+			resp.Body.Close()
+			cancel()
+			if copyErr == nil && closeErr == nil && n > 100 && n <= maxRuleBytes {
+				_ = os.Chmod(tmpPath, 0o600)
+				if os.Rename(tmpPath, dstPath) == nil {
+					break
+				}
+			}
+			_ = os.Remove(tmpPath)
+		}
+	}
+	return s.hasCNRulesetsOnDisk()
+}
+
+func renderConfigYAML(mixedPort, apiPort int, secret, subURL string, intervalHours int, mode string, directRules, proxyRules []string, includeCNRules bool) (string, error) {
 	cleanURL, err := ValidateSubscriptionURL(subURL)
+	if err != nil {
+		return "", err
+	}
+	normMode, err := NormalizeMode(mode)
 	if err != nil {
 		return "", err
 	}
@@ -363,7 +637,7 @@ func renderConfigYAML(mixedPort, apiPort int, secret, subURL string, intervalHou
 	fmt.Fprintf(&b, "mixed-port: %d\n", mixedPort)
 	b.WriteString("allow-lan: false\n")
 	b.WriteString("bind-address: 127.0.0.1\n")
-	b.WriteString("mode: rule\n")
+	fmt.Fprintf(&b, "mode: %s\n", normMode)
 	b.WriteString("log-level: warning\n")
 	b.WriteString("ipv6: false\n")
 	fmt.Fprintf(&b, "external-controller: 127.0.0.1:%d\n", apiPort)
@@ -389,18 +663,52 @@ func renderConfigYAML(mixedPort, apiPort int, secret, subURL string, intervalHou
 	fmt.Fprintf(&b, "    url: %q\n", defaultDelayTestURL)
 	b.WriteString("    interval: 300\n")
 	b.WriteString("    tolerance: 50\n")
+	b.WriteString("  - name: FALLBACK\n")
+	b.WriteString("    type: fallback\n")
+	b.WriteString("    use:\n")
+	b.WriteString("      - sub\n")
+	fmt.Fprintf(&b, "    url: %q\n", defaultDelayTestURL)
+	b.WriteString("    interval: 300\n")
 	b.WriteString("  - name: PROXY\n")
 	b.WriteString("    type: select\n")
 	b.WriteString("    proxies:\n")
 	b.WriteString("      - AUTO\n")
+	b.WriteString("      - FALLBACK\n")
 	b.WriteString("      - DIRECT\n")
 	b.WriteString("    use:\n")
 	b.WriteString("      - sub\n")
+	if includeCNRules {
+		b.WriteString("rule-providers:\n")
+		b.WriteString("  cn_domain:\n")
+		b.WriteString("    type: http\n")
+		b.WriteString("    behavior: domain\n")
+		b.WriteString("    format: mrs\n")
+		fmt.Fprintf(&b, "    url: %q\n", cnDomainRulePrimaryURL)
+		b.WriteString("    path: ./rules/geosite-cn.mrs\n")
+		b.WriteString("    interval: 86400\n")
+		b.WriteString("  cn_ip:\n")
+		b.WriteString("    type: http\n")
+		b.WriteString("    behavior: ipcidr\n")
+		b.WriteString("    format: mrs\n")
+		fmt.Fprintf(&b, "    url: %q\n", cnIPRulePrimaryURL)
+		b.WriteString("    path: ./rules/geoip-cn.mrs\n")
+		b.WriteString("    interval: 86400\n")
+	}
 	b.WriteString("rules:\n")
+	for _, tok := range directRules {
+		b.WriteString(formatCustomRuleLine(tok, "DIRECT"))
+	}
+	for _, tok := range proxyRules {
+		b.WriteString(formatCustomRuleLine(tok, "PROXY"))
+	}
 	b.WriteString("  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n")
 	b.WriteString("  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n")
 	b.WriteString("  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve\n")
 	b.WriteString("  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve\n")
+	if includeCNRules {
+		b.WriteString("  - RULE-SET,cn_domain,DIRECT\n")
+		b.WriteString("  - RULE-SET,cn_ip,DIRECT\n")
+	}
 	b.WriteString("  - MATCH,PROXY\n")
 	return b.String(), nil
 }
@@ -451,7 +759,7 @@ func (s *Service) stopProcess() {
 	s.mixedPort = 0
 	s.apiPort = 0
 	s.secret = ""
-	s.setActiveProxyURL("")
+	s.setActiveProxyState("", false)
 	s.mu.Unlock()
 
 	if cmd == nil || cmd.Process == nil {
@@ -495,7 +803,16 @@ func (s *Service) startProcess(cfg Config) error {
 		return fmt.Errorf("分配控制端口失败: %w", err)
 	}
 	secret := randomHexSecret()
-	yamlStr, err := renderConfigYAML(mixedPort, apiPort, secret, cfg.SubscriptionURL, cfg.UpdateIntervalHours)
+	_, directTokens, err := NormalizeCustomRules(cfg.DirectRules)
+	if err != nil {
+		return err
+	}
+	_, proxyTokens, err := NormalizeCustomRules(cfg.ProxyRules)
+	if err != nil {
+		return err
+	}
+	includeCNRules := s.ensureCNRulesets(s.baseCtx)
+	yamlStr, err := renderConfigYAML(mixedPort, apiPort, secret, cfg.SubscriptionURL, cfg.UpdateIntervalHours, cfg.Mode, directTokens, proxyTokens, includeCNRules)
 	if err != nil {
 		return err
 	}
@@ -545,8 +862,12 @@ func (s *Service) startProcess(cfg Config) error {
 	}
 	s.running = true
 	s.retryCount = 0
-	s.setActiveProxyURL(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
+	s.setActiveProxyState(fmt.Sprintf("http://127.0.0.1:%d", mixedPort), cfg.RouteAll && cfg.Mode != ModeDirect)
 	s.mu.Unlock()
+
+	if cfg.Mode == ModeGlobal {
+		_ = s.callSelectGroup(s.baseCtx, apiPort, secret, "GLOBAL", "PROXY")
+	}
 
 	// Force immediate provider fetch; ignore non-fatal transient errors here if already cached,
 	// while recording any failure for UI inspection.
@@ -584,7 +905,7 @@ func (s *Service) watchProcess(cmd *exec.Cmd, doneCh chan struct{}, outBuf *limi
 	s.cmd = nil
 	s.doneCh = nil
 	s.running = false
-	s.setActiveProxyURL("")
+	s.setActiveProxyState("", false)
 	stderrHint := outBuf.String()
 	if waitErr != nil {
 		if stderrHint != "" {
@@ -725,10 +1046,20 @@ func (s *Service) callProviderRefresh(ctx context.Context, apiPort int, secret s
 	return s.doControllerJSON(rCtx, apiPort, secret, http.MethodPut, "/providers/proxies/sub", nil, nil)
 }
 
-func (s *Service) callSelectProxy(ctx context.Context, apiPort int, secret, node string) error {
+func (s *Service) callSelectGroup(ctx context.Context, apiPort int, secret, group, node string) error {
 	sCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return s.doControllerJSON(sCtx, apiPort, secret, http.MethodPut, "/proxies/PROXY", map[string]string{"name": node}, nil)
+	return s.doControllerJSON(sCtx, apiPort, secret, http.MethodPut, "/proxies/"+url.PathEscape(group), map[string]string{"name": node}, nil)
+}
+
+func (s *Service) callSelectProxy(ctx context.Context, apiPort int, secret, node string) error {
+	return s.callSelectGroup(ctx, apiPort, secret, "PROXY", node)
+}
+
+func (s *Service) callSetMode(ctx context.Context, apiPort int, secret, mode string) error {
+	mCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return s.doControllerJSON(mCtx, apiPort, secret, http.MethodPatch, "/configs", map[string]string{"mode": mode}, nil)
 }
 
 // GetStatus returns current Clash configuration, runtime state, and nodes (when running).
@@ -737,6 +1068,7 @@ func (s *Service) GetStatus(ctx context.Context) Status {
 	cfg := s.LoadConfig(ctx)
 	bin := s.ResolveBinaryPath()
 	ver := s.queryBinaryVersion(ctx, bin)
+	cnReady := s.hasCNRulesetsOnDisk()
 	status := Status{
 		Enabled:             cfg.Enabled,
 		Running:             s.running,
@@ -745,6 +1077,11 @@ func (s *Service) GetStatus(ctx context.Context) Status {
 		Version:             ver,
 		SubscriptionURL:     cfg.SubscriptionURL,
 		UpdateIntervalHours: cfg.UpdateIntervalHours,
+		Mode:                cfg.Mode,
+		RouteAll:            cfg.RouteAll,
+		DirectRules:         cfg.DirectRules,
+		ProxyRules:          cfg.ProxyRules,
+		CNRulesReady:        cnReady,
 		ProxyURL:            s.ActiveProxyURL(),
 		SelectedNode:        cfg.SelectedNode,
 		Nodes:               []NodeInfo{},
@@ -823,6 +1160,10 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (Status, 
 	cur := s.LoadConfig(ctx)
 	next := cur
 	subChanged := false
+	intervalChanged := false
+	modeChanged := false
+	directRulesChanged := false
+	proxyRulesChanged := false
 
 	if patch.Enabled != nil {
 		next.Enabled = *patch.Enabled
@@ -854,10 +1195,46 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (Status, 
 		if *patch.UpdateIntervalHours < minIntervalHours || *patch.UpdateIntervalHours > maxIntervalHours {
 			return Status{}, wrapSentinel(ErrInvalidConfig, fmt.Sprintf("更新间隔须在 %d~%d 小时之间", minIntervalHours, maxIntervalHours))
 		}
+		if *patch.UpdateIntervalHours != cur.UpdateIntervalHours {
+			intervalChanged = true
+		}
 		next.UpdateIntervalHours = *patch.UpdateIntervalHours
 	}
 	if patch.SelectedNode != nil {
 		next.SelectedNode = strings.TrimSpace(*patch.SelectedNode)
+	}
+	if patch.Mode != nil {
+		normMode, err := NormalizeMode(*patch.Mode)
+		if err != nil {
+			return Status{}, err
+		}
+		if normMode != cur.Mode {
+			modeChanged = true
+		}
+		next.Mode = normMode
+	}
+	if patch.RouteAll != nil {
+		next.RouteAll = *patch.RouteAll
+	}
+	if patch.DirectRules != nil {
+		normDirect, _, err := NormalizeCustomRules(*patch.DirectRules)
+		if err != nil {
+			return Status{}, err
+		}
+		if normDirect != cur.DirectRules {
+			directRulesChanged = true
+		}
+		next.DirectRules = normDirect
+	}
+	if patch.ProxyRules != nil {
+		normProxy, _, err := NormalizeCustomRules(*patch.ProxyRules)
+		if err != nil {
+			return Status{}, err
+		}
+		if normProxy != cur.ProxyRules {
+			proxyRulesChanged = true
+		}
+		next.ProxyRules = normProxy
 	}
 
 	if err := s.store.SetInternalSetting(ctx, SettingClashEnabled, strconv.FormatBool(next.Enabled)); err != nil {
@@ -867,6 +1244,18 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (Status, 
 		return Status{}, err
 	}
 	if err := s.store.SetInternalSetting(ctx, SettingClashIntervalHours, strconv.Itoa(next.UpdateIntervalHours)); err != nil {
+		return Status{}, err
+	}
+	if err := s.store.SetInternalSetting(ctx, SettingClashMode, next.Mode); err != nil {
+		return Status{}, err
+	}
+	if err := s.store.SetInternalSetting(ctx, SettingClashRouteAll, strconv.FormatBool(next.RouteAll)); err != nil {
+		return Status{}, err
+	}
+	if err := s.store.SetInternalSetting(ctx, SettingClashDirectRules, next.DirectRules); err != nil {
+		return Status{}, err
+	}
+	if err := s.store.SetInternalSetting(ctx, SettingClashProxyRules, next.ProxyRules); err != nil {
 		return Status{}, err
 	}
 	if subChanged {
@@ -883,6 +1272,36 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (Status, 
 		s.lastError = ""
 		s.mu.Unlock()
 		return s.GetStatus(s.baseCtx), nil
+	}
+
+	s.mu.Lock()
+	wasRunning := s.running && s.apiPort > 0
+	mixedPort := s.mixedPort
+	apiPort := s.apiPort
+	secret := s.secret
+	s.mu.Unlock()
+
+	needsRestart := !wasRunning || subChanged || intervalChanged || directRulesChanged || proxyRulesChanged
+	if !needsRestart {
+		if modeChanged {
+			if err := s.callSetMode(s.baseCtx, apiPort, secret, next.Mode); err != nil {
+				needsRestart = true
+			} else if next.Mode == ModeGlobal {
+				if err := s.callSelectGroup(s.baseCtx, apiPort, secret, "GLOBAL", "PROXY"); err != nil {
+					needsRestart = true
+				}
+			}
+		}
+		if !needsRestart {
+			s.mu.Lock()
+			if s.running && !s.closing && s.mixedPort == mixedPort {
+				s.setActiveProxyState(fmt.Sprintf("http://127.0.0.1:%d", mixedPort), next.RouteAll && next.Mode != ModeDirect)
+				s.lastError = ""
+				s.mu.Unlock()
+				return s.GetStatus(s.baseCtx), nil
+			}
+			s.mu.Unlock()
+		}
 	}
 
 	if err := s.startProcess(next); err != nil {
@@ -909,8 +1328,13 @@ func (s *Service) RefreshSubscription(ctx context.Context) (Status, error) {
 		return Status{}, wrapSentinel(ErrNotRunning, "请先开启内置 Clash 代理并填写订阅链接")
 	}
 
+	cnAdded := false
+	if !s.hasCNRulesetsOnDisk() {
+		cnAdded = s.ensureCNRulesets(ctx)
+	}
+
 	s.mu.Lock()
-	needStart := !s.running || s.apiPort == 0
+	needStart := !s.running || s.apiPort == 0 || cnAdded
 	s.mu.Unlock()
 	if needStart {
 		if err := s.startProcess(cfg); err != nil {

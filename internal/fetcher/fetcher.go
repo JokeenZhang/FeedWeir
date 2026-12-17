@@ -50,6 +50,7 @@ type Service struct {
 	media                *media.Service
 	defaultProxy         string
 	dynamicProxyFn       func() string
+	routeAllFn           func() bool
 	defaultRendererURL   string
 	defaultRendererToken string
 	allowPrivate         bool
@@ -86,6 +87,20 @@ func (s *Service) SetDynamicProxy(fn func() string) {
 	s.bgMu.Lock()
 	s.dynamicProxyFn = fn
 	s.bgMu.Unlock()
+}
+
+// SetDynamicRouteAll registers a callback reporting whether built-in Clash should route all fetcher traffic via rules.
+func (s *Service) SetDynamicRouteAll(fn func() bool) {
+	s.bgMu.Lock()
+	s.routeAllFn = fn
+	s.bgMu.Unlock()
+}
+
+func (s *Service) shouldRouteAll() bool {
+	s.bgMu.RLock()
+	fn := s.routeAllFn
+	s.bgMu.RUnlock()
+	return fn != nil && fn()
 }
 
 // SetDailyMaintenanceHook registers an optional daily maintenance callback (e.g., per-user WebDAV backups).
@@ -332,7 +347,7 @@ func (s *Service) globalProxy(ctx context.Context) string {
 func (s *Service) DiscoverFeed(ctx context.Context, rawURL string, useProxy bool) ([]DiscoveredFeed, error) {
 	globalProxy := s.globalProxy(ctx)
 	proxyURL := ""
-	if useProxy {
+	if useProxy || s.shouldRouteAll() {
 		proxyURL = globalProxy
 	}
 	var parsed *url.URL
@@ -486,7 +501,7 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 
 	globalProxy := s.globalProxy(ctx)
 	proxyURL := ""
-	if feed.UseProxy {
+	if feed.UseProxy || s.shouldRouteAll() {
 		proxyURL = globalProxy
 	}
 	var parsed *url.URL
@@ -875,7 +890,7 @@ func (s *Service) BackfillFeedEntriesFulltext(ctx context.Context, userID, feedI
 
 	globalProxy := s.globalProxy(ctx)
 	usedProxyURL := ""
-	if feed.UseProxy {
+	if feed.UseProxy || s.shouldRouteAll() {
 		usedProxyURL = globalProxy
 	}
 	allowedCookieHosts := BuildAllowedCookieHosts(feed.FeedURL, feed.SiteURL)

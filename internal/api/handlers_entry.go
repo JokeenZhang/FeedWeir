@@ -324,7 +324,7 @@ func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
 		`, entry.FeedID, user.ID).Scan(&useProxy, &scraperSelector, &customUA, &customCookie, &feedURL, &siteURL)
 	}
 	proxyURL := ""
-	if useProxy != 0 {
+	if useProxy != 0 || s.shouldRouteAllProxy() {
 		proxyURL = s.effectiveProxy(r.Context())
 	}
 	opts := readability.FetchOptions{
@@ -499,7 +499,7 @@ func (s *Server) handleArchiveEntryMedia(w http.ResponseWriter, r *http.Request)
 		_ = s.store.DB.QueryRowContext(r.Context(), `SELECT use_proxy FROM feeds WHERE id = ? AND user_id = ?`, entry.FeedID, user.ID).Scan(&useProxy)
 	}
 	proxyURL := ""
-	if useProxy != 0 {
+	if useProxy != 0 || s.shouldRouteAllProxy() {
 		proxyURL = s.effectiveProxy(r.Context())
 	}
 	count, err := s.media.ArchiveEntryMediaWithFallback(r.Context(), id, proxyURL, s.effectiveProxy(r.Context()), s.cfg.AllowPrivateFeeds)
@@ -962,7 +962,7 @@ func (s *Server) triggerArchiveMediaAsync(entryID int64, force bool) {
 					_ = s.store.DB.QueryRowContext(ctx, `SELECT use_proxy FROM feeds WHERE id = ?`, entry.FeedID).Scan(&useProxy)
 				}
 				proxyURL := ""
-				if useProxy != 0 {
+				if useProxy != 0 || s.shouldRouteAllProxy() {
 					proxyURL = s.effectiveProxy(ctx)
 				}
 				_, _ = s.media.ArchiveEntryMediaWithFallback(ctx, entryID, proxyURL, s.effectiveProxy(ctx), s.cfg.AllowPrivateFeeds)

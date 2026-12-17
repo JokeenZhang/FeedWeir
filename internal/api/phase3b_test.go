@@ -387,11 +387,27 @@ func TestAdminClashEndpoints(t *testing.T) {
 		t.Fatalf("expected 400 for invalid subscription URL, got %d", resp.StatusCode)
 	}
 
-	// Valid URL saved cleanly with enabled=false (without needing running binary).
+	// Invalid mode or custom rules rejected with 400.
+	for _, badPayload := range []map[string]any{
+		{"mode": "invalid-mode"},
+		{"direct_rules": "bad host with spaces"},
+	} {
+		r := doBearerJSON(t, http.MethodPut, srv.URL+"/api/admin/clash/config", adminLogin.Token, badPayload)
+		r.Body.Close()
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid clash config %+v, got %d", badPayload, r.StatusCode)
+		}
+	}
+
+	// Valid URL, mode, route_all, and custom rules saved cleanly with enabled=false (without needing running binary).
 	resp = doBearerJSON(t, http.MethodPut, srv.URL+"/api/admin/clash/config", adminLogin.Token, map[string]any{
 		"enabled":               false,
 		"subscription_url":      "https://sub.example.com/clash?token=abc",
 		"update_interval_hours": 6,
+		"mode":                  clash.ModeRule,
+		"route_all":             true,
+		"direct_rules":          "example.cn\n10.10.0.0/16",
+		"proxy_rules":           "substack.com",
 	})
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
@@ -400,7 +416,7 @@ func TestAdminClashEndpoints(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&st)
 	resp.Body.Close()
-	if st.SubscriptionURL != "https://sub.example.com/clash?token=abc" || st.UpdateIntervalHours != 6 {
+	if st.SubscriptionURL != "https://sub.example.com/clash?token=abc" || st.UpdateIntervalHours != 6 || st.Mode != clash.ModeRule || !st.RouteAll || st.ProxyRules != "substack.com" {
 		t.Fatalf("unexpected saved clash status: %+v", st)
 	}
 

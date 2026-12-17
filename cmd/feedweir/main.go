@@ -53,6 +53,7 @@ func main() {
 	fetcherSvc := fetcher.NewService(store, cfg.ProxyURL, cfg.AllowPrivateFeeds)
 	fetcherSvc.SetRendererDefaults(cfg.RendererURL, cfg.RendererToken)
 	fetcherSvc.SetDynamicProxy(clashSvc.ActiveProxyURL)
+	fetcherSvc.SetDynamicRouteAll(clashSvc.ShouldRouteAll)
 	mediaSvc := media.NewService(store)
 	mediaSvc.SetThumbCacheMaxMB(cfg.ThumbCacheMB)
 	fetcherSvc.SetMediaService(mediaSvc)
