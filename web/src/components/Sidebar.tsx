@@ -31,7 +31,8 @@ import {
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { downloadAuthenticatedFile, isDesktopApp, isMacDesktopApp } from '../platform/bridge'
-import type { Feed, FeedDefaultView, FeedMarginNotesMode, Folder, ReadMode, ScopeState, Tag, User } from '../types'
+import type { Feed, FeedDefaultView, FeedMarginNotesMode, Folder, ReadMode, RefreshBarState, ScopeState, Tag, User } from '../types'
+import { RefreshProgressLine, RefreshStatusBadge } from './RefreshProgressBar'
 import { FEED_DEFAULT_VIEW_LABELS, FEED_MARGIN_NOTES_LABELS, proxyImageURL, READ_MODE_LABELS } from '../utils/viewConfig'
 
 interface Props {
@@ -69,6 +70,7 @@ interface Props {
   onCollapsedFoldersChange?: (collapsedIds: number[]) => void
   globalDefaultReadMode?: ReadMode
   onRefreshAll: () => void
+  refreshBar?: RefreshBarState | null
   focusFeedSeq?: number
   onLogout: () => void
   desktopMode?: boolean
@@ -208,6 +210,7 @@ export const Sidebar = memo(function Sidebar({
   onCollapsedFoldersChange,
   globalDefaultReadMode = 'feed',
   onRefreshAll,
+  refreshBar,
   focusFeedSeq = 0,
   onLogout,
   desktopMode,
@@ -455,7 +458,7 @@ export const Sidebar = memo(function Sidebar({
       {/* Header */}
       <div
         data-tauri-drag-region={macDesktop ? '' : undefined}
-        className={`flex h-12 shrink-0 items-center justify-between px-3 ${macDesktop ? 'md:pl-[76px]' : ''}`}
+        className={`relative flex h-12 shrink-0 items-center justify-between px-3 ${macDesktop ? 'md:pl-[76px]' : ''}`}
       >
         <div
           data-tauri-drag-region={macDesktop ? '' : undefined}
@@ -463,13 +466,14 @@ export const Sidebar = memo(function Sidebar({
         >
           <img src="/icon.svg" alt="讯堰" className="h-6 w-6 shrink-0 rounded-md pointer-events-none" />
           <span className="truncate font-semibold tracking-tight text-stone-900 dark:text-zinc-100 pointer-events-none">讯堰</span>
-          {!macDesktop && (
+          {!macDesktop && !refreshBar && (
             <span className="rounded bg-teal-100 px-1.5 py-0.5 text-[10px] font-medium text-teal-800 dark:bg-teal-950 dark:text-teal-300">
               FeedWeir
             </span>
           )}
         </div>
-        <div className="flex items-center gap-0.5">
+        <div className="flex items-center gap-1">
+          <RefreshStatusBadge refreshBar={refreshBar} surface="muted" />
           <button
             type="button"
             onClick={onToggleCollapse}
@@ -479,6 +483,7 @@ export const Sidebar = memo(function Sidebar({
             <PanelLeftClose className="h-4 w-4" />
           </button>
         </div>
+        <RefreshProgressLine refreshBar={refreshBar} />
       </div>
 
       {/* Scrollable tree */}

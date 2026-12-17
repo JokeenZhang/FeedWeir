@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -441,12 +442,12 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 	err := s.store.DB.QueryRowContext(ctx, `
 		SELECT id, user_id, title, feed_url, site_url, icon_url, etag, last_modified,
 		       auto_fulltext, use_proxy, refresh_interval_min, error_count,
-		       scraper_selector, user_agent, request_cookie
+		       scraper_selector, user_agent, request_cookie, last_fetched_at
 		FROM feeds WHERE id = ?
 	`, feedID).Scan(
 		&feed.ID, &feed.UserID, &feed.Title, &feed.FeedURL, &feed.SiteURL, &feed.IconURL,
 		&feed.ETag, &feed.LastModified, &autoFT, &useProxy, &feed.RefreshIntervalMin, &feed.ErrorCount,
-		&feed.ScraperSelector, &feed.UserAgent, &feed.RequestCookie,
+		&feed.ScraperSelector, &feed.UserAgent, &feed.RequestCookie, &feed.LastFetchedAt,
 	)
 	if err != nil {
 		return 0, err
@@ -598,7 +599,33 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 		baseFallback = parsed.Scheme + "://" + parsed.Host
 	}
 
-	for _, item := range parsedFeed.Items {
+	// Only cap entries on the very first fetch (last_fetched_at == nil) so subsequent updates stay complete.
+	items := parsedFeed.Items
+	if feed.LastFetchedAt == nil && len(items) > 0 {
+		if maxInitial, convErr := strconv.Atoi(strings.TrimSpace(s.store.GetSetting(ctx, "initial_fetch_max_entries"))); convErr == nil && maxInitial > 0 && len(items) > maxInitial {
+			sorted := make([]*gofeed.Item, len(items))
+			copy(sorted, items)
+			itemTime := func(it *gofeed.Item) time.Time {
+				if it.PublishedParsed != nil {
+					return it.PublishedParsed.UTC()
+				}
+				if it.UpdatedParsed != nil {
+					return it.UpdatedParsed.UTC()
+				}
+				return time.Time{}
+			}
+			sort.SliceStable(sorted, func(i, j int) bool {
+				ti, tj := itemTime(sorted[i]), itemTime(sorted[j])
+				if ti.Equal(tj) {
+					return false
+				}
+				return ti.After(tj)
+			})
+			items = sorted[:maxInitial]
+		}
+	}
+
+	for _, item := range items {
 		if ctx.Err() != nil {
 			return insertedCount, ctx.Err()
 		}
@@ -699,64 +726,7 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 		if ctx.Err() != nil {
 			break
 		}
-		ftOpts := readability.FetchOptions{
-			ProxyURL:           usedProxyURL,
-			AllowPrivate:       s.allowPrivate,
-			UserAgent:          feed.UserAgent,
-			Cookie:             feed.RequestCookie,
-			AllowedCookieHosts: allowedCookieHosts,
-			ScraperSelector:    feed.ScraperSelector,
-		}
-		ft, ftErr := readability.FetchAndExtractWithOptions(ctx, job.url, ftOpts)
-		if ftErr != nil && ftOpts.ProxyURL == "" && globalProxy != "" && ShouldRetryWithProxy(ftErr, 0) {
-			applog.L("fetcher").Info("auto fulltext direct fetch failed, retrying via proxy",
-				"feed_id", feed.ID,
-				"entry_id", job.id,
-				"host", applog.RedactURL(job.url),
-				"proxy_host", applog.RedactURL(globalProxy),
-				"error", applog.RedactError(ftErr),
-			)
-			ftOpts.ProxyURL = globalProxy
-			ft, ftErr = readability.FetchAndExtractWithOptions(ctx, job.url, ftOpts)
-		}
-		if ftErr != nil && rendererURL != "" {
-			applog.L("fetcher").Info("auto fulltext http fetch failed, falling back to renderer",
-				"feed_id", feed.ID,
-				"entry_id", job.id,
-				"host", applog.RedactURL(job.url),
-				"renderer_host", applog.RedactURL(rendererURL),
-				"error", applog.RedactError(ftErr),
-			)
-			ft, ftErr = readability.FetchViaRenderer(ctx, rendererURL, rendererToken, job.url, ftOpts)
-		}
-		if ftErr != nil {
-			applog.L("fetcher").Warn("auto fulltext extraction failed",
-				"feed_id", feed.ID,
-				"entry_id", job.id,
-				"host", applog.RedactURL(job.url),
-				"error", applog.RedactError(ftErr),
-			)
-		}
-		if ftErr == nil && ft != nil {
-			ftTx, txErr := s.store.DB.BeginTx(ctx, nil)
-			if txErr == nil {
-				if _, upErr := ftTx.ExecContext(ctx, `
-					UPDATE entries SET fulltext_html = ?, has_fulltext = 1 WHERE id = ?
-				`, ft.ContentHTML, job.id); upErr == nil {
-					if _, seqErr := db.TouchEntriesSyncSeqTx(ctx, ftTx, []int64{job.id}); seqErr == nil {
-						if ftTx.Commit() == nil {
-							if e, err := s.store.GetEntry(ctx, job.id); err == nil && e != nil {
-								_ = s.store.SyncEntryFTS(ctx, e.ID, e.Title, e.Summary, readability.ExtractPlainText(e.ContentHTML), ft.PlainText)
-							}
-						}
-					} else {
-						_ = ftTx.Rollback()
-					}
-				} else {
-					_ = ftTx.Rollback()
-				}
-			}
-		}
+		_ = s.fetchAndSaveEntryFulltext(ctx, feed, allowedCookieHosts, usedProxyURL, globalProxy, rendererURL, rendererToken, job.id, job.url)
 	}
 
 	if s.media != nil && len(insertedIDs) > 0 && s.store.GetSetting(ctx, "archive_all_media") != "false" {
@@ -766,6 +736,166 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 	}
 
 	return insertedCount, nil
+}
+
+func (s *Service) fetchAndSaveEntryFulltext(
+	ctx context.Context,
+	feed db.Feed,
+	allowedCookieHosts []string,
+	usedProxyURL, globalProxy, rendererURL, rendererToken string,
+	entryID int64,
+	entryURL string,
+) bool {
+	if strings.TrimSpace(entryURL) == "" {
+		return false
+	}
+	ftOpts := readability.FetchOptions{
+		ProxyURL:           usedProxyURL,
+		AllowPrivate:       s.allowPrivate,
+		UserAgent:          feed.UserAgent,
+		Cookie:             feed.RequestCookie,
+		AllowedCookieHosts: allowedCookieHosts,
+		ScraperSelector:    feed.ScraperSelector,
+	}
+	ft, ftErr := readability.FetchAndExtractWithOptions(ctx, entryURL, ftOpts)
+	if ftErr != nil && ftOpts.ProxyURL == "" && globalProxy != "" && ShouldRetryWithProxy(ftErr, 0) {
+		applog.L("fetcher").Info("auto fulltext direct fetch failed, retrying via proxy",
+			"feed_id", feed.ID,
+			"entry_id", entryID,
+			"host", applog.RedactURL(entryURL),
+			"proxy_host", applog.RedactURL(globalProxy),
+			"error", applog.RedactError(ftErr),
+		)
+		ftOpts.ProxyURL = globalProxy
+		ft, ftErr = readability.FetchAndExtractWithOptions(ctx, entryURL, ftOpts)
+	}
+	if ftErr != nil && rendererURL != "" {
+		applog.L("fetcher").Info("auto fulltext http fetch failed, falling back to renderer",
+			"feed_id", feed.ID,
+			"entry_id", entryID,
+			"host", applog.RedactURL(entryURL),
+			"renderer_host", applog.RedactURL(rendererURL),
+			"error", applog.RedactError(ftErr),
+		)
+		ft, ftErr = readability.FetchViaRenderer(ctx, rendererURL, rendererToken, entryURL, ftOpts)
+	}
+	if ftErr != nil || ft == nil {
+		if ftErr != nil {
+			applog.L("fetcher").Warn("auto fulltext extraction failed",
+				"feed_id", feed.ID,
+				"entry_id", entryID,
+				"host", applog.RedactURL(entryURL),
+				"error", applog.RedactError(ftErr),
+			)
+		}
+		return false
+	}
+	ftTx, txErr := s.store.DB.BeginTx(ctx, nil)
+	if txErr != nil {
+		return false
+	}
+	if _, upErr := ftTx.ExecContext(ctx, `
+		UPDATE entries SET fulltext_html = ?, has_fulltext = 1 WHERE id = ? AND user_id = ?
+	`, ft.ContentHTML, entryID, feed.UserID); upErr != nil {
+		_ = ftTx.Rollback()
+		return false
+	}
+	if _, seqErr := db.TouchEntriesSyncSeqTx(ctx, ftTx, []int64{entryID}); seqErr != nil {
+		_ = ftTx.Rollback()
+		return false
+	}
+	if ftTx.Commit() != nil {
+		_ = ftTx.Rollback()
+		return false
+	}
+	if e, err := s.store.GetEntry(ctx, entryID); err == nil && e != nil {
+		_ = s.store.SyncEntryFTS(ctx, e.ID, e.Title, e.Summary, readability.ExtractPlainText(e.ContentHTML), ft.PlainText)
+	}
+	return true
+}
+
+// BackfillFeedEntriesFulltext extracts and persists readable fulltext for up to a list of entries belonging to feedID using bounded concurrency.
+func (s *Service) BackfillFeedEntriesFulltext(ctx context.Context, userID, feedID int64, entryIDs []int64) (succeeded, failed int) {
+	if len(entryIDs) == 0 {
+		return 0, 0
+	}
+	var feed db.Feed
+	var useProxy int
+	if err := s.store.DB.QueryRowContext(ctx, `
+		SELECT id, user_id, feed_url, site_url, use_proxy, scraper_selector, user_agent, request_cookie
+		FROM feeds WHERE id = ? AND user_id = ?
+	`, feedID, userID).Scan(
+		&feed.ID, &feed.UserID, &feed.FeedURL, &feed.SiteURL, &useProxy,
+		&feed.ScraperSelector, &feed.UserAgent, &feed.RequestCookie,
+	); err != nil {
+		return 0, len(entryIDs)
+	}
+	feed.UseProxy = useProxy != 0
+
+	globalProxy := s.globalProxy(ctx)
+	usedProxyURL := ""
+	if feed.UseProxy {
+		usedProxyURL = globalProxy
+	}
+	allowedCookieHosts := BuildAllowedCookieHosts(feed.FeedURL, feed.SiteURL)
+	rendererURL, rendererToken := s.effectiveRenderer(ctx)
+	archiveMedia := s.media != nil && s.store.GetSetting(ctx, "archive_all_media") != "false"
+
+	ch := make(chan int64, len(entryIDs))
+	for _, id := range entryIDs {
+		ch <- id
+	}
+	close(ch)
+
+	const workers = 2
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for entryID := range ch {
+				if ctx.Err() != nil {
+					return
+				}
+				var entryURL string
+				var hasFT int
+				qErr := s.store.DB.QueryRowContext(ctx, `
+					SELECT url, has_fulltext FROM entries WHERE id = ? AND user_id = ? AND feed_id = ?
+				`, entryID, userID, feedID).Scan(&entryURL, &hasFT)
+				if qErr != nil {
+					if ctx.Err() == nil {
+						applog.L("fetcher").Warn("backfill fulltext lookup failed", "feed_id", feedID, "entry_id", entryID, "error", applog.RedactError(qErr))
+						mu.Lock()
+						failed++
+						mu.Unlock()
+					}
+					continue
+				}
+				if hasFT != 0 || strings.TrimSpace(entryURL) == "" {
+					continue
+				}
+				ok := s.fetchAndSaveEntryFulltext(ctx, feed, allowedCookieHosts, usedProxyURL, globalProxy, rendererURL, rendererToken, entryID, entryURL)
+				mu.Lock()
+				if ok {
+					succeeded++
+				} else {
+					failed++
+				}
+				mu.Unlock()
+				if ok && archiveMedia {
+					s.enqueueMediaArchive(entryID, usedProxyURL, globalProxy)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(150 * time.Millisecond):
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return succeeded, failed
 }
 
 func (s *Service) recordFeedError(ctx context.Context, feedID int64, feedURL string, intervalMin, errorCount int, err error, retryAfter string, usedProxy bool) {

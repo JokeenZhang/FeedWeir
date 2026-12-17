@@ -242,3 +242,46 @@ export interface SyncChangesResponse {
   tags: Tag[]
   settings?: SettingsMap
 }
+
+export interface UnsubscribedCandidate {
+  feed_id?: number
+  feed_url: string
+  title: string
+  site_url: string
+  folder_name?: string
+  unsubscribed_at?: string
+  cleanup_mode?: string
+}
+
+export interface OPMLImportResult {
+  imported_feeds: number
+  restored_feeds?: number
+  skipped_feeds: number
+  created_folders: number
+  new_feed_ids?: number[]
+  unsubscribed_candidates?: UnsubscribedCandidate[]
+}
+
+export interface RefreshStatus {
+  running: boolean
+  total: number
+  completed: number
+  succeeded: number
+  failed: number
+  new_entries: number
+  started_at?: string
+  finished_at?: string
+}
+
+export interface RefreshBarState {
+  active: boolean
+  indeterminate?: boolean
+  completed: number
+  total: number
+  label: string
+}
+
+export interface BackfillFulltextResult {
+  queued: number
+  already_running?: boolean
+}

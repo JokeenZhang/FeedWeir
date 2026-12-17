@@ -28,16 +28,19 @@ import (
 
 // Server wires all REST API handlers, services, and static web UI fallback.
 type Server struct {
-	cfg             *config.Config
-	store           *db.Store
-	auth            *auth.Service
-	fetcher         *fetcher.Service
-	media           *media.Service
-	ui              http.Handler
-	baseCtx         context.Context
-	bgWG            sync.WaitGroup
-	refreshingUsers sync.Map
-	archiveSem      chan struct{}
+	cfg            *config.Config
+	store          *db.Store
+	auth           *auth.Service
+	fetcher        *fetcher.Service
+	media          *media.Service
+	ui             http.Handler
+	baseCtx        context.Context
+	bgWG           sync.WaitGroup
+	refreshMu      sync.Mutex
+	refreshJobs    map[int64]*userRefreshStatus
+	backfillMu     sync.Mutex
+	backfillActive map[int64]bool
+	archiveSem     chan struct{}
 	archiveMu       sync.Mutex
 	archiveActive   map[int64]bool
 	rateMu          sync.Mutex
@@ -51,16 +54,18 @@ func NewServer(cfg *config.Config, store *db.Store, authSvc *auth.Service, fetch
 		ctx = baseCtx[0]
 	}
 	return &Server{
-		cfg:           cfg,
-		store:         store,
-		auth:          authSvc,
-		fetcher:       fetcherSvc,
-		media:         mediaSvc,
-		ui:            uiHandler,
-		baseCtx:       ctx,
-		archiveSem:    make(chan struct{}, 3),
-		archiveActive: make(map[int64]bool),
-		rateAttempts:  make(map[string][]time.Time),
+		cfg:            cfg,
+		store:          store,
+		auth:           authSvc,
+		fetcher:        fetcherSvc,
+		media:          mediaSvc,
+		ui:             uiHandler,
+		baseCtx:        ctx,
+		refreshJobs:    make(map[int64]*userRefreshStatus),
+		backfillActive: make(map[int64]bool),
+		archiveSem:     make(chan struct{}, 3),
+		archiveActive:  make(map[int64]bool),
+		rateAttempts:   make(map[string][]time.Time),
 	}
 }
 
@@ -95,7 +100,10 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("DELETE /api/feeds/{id}", s.handleDeleteFeed)
 	priv.HandleFunc("POST /api/feeds/{id}/restore", s.handleRestoreFeed)
 	priv.HandleFunc("POST /api/feeds/{id}/refresh", s.handleRefreshFeed)
+	priv.HandleFunc("POST /api/feeds/{id}/backfill-fulltext", s.handleBackfillFeedFulltext)
+	priv.HandleFunc("GET /api/feeds/refresh-status", s.handleGetRefreshStatus)
 	priv.HandleFunc("POST /api/feeds/refresh-all", s.handleRefreshAllFeeds)
+	priv.HandleFunc("POST /api/feeds/resubscribe-batch", s.handleBatchResubscribeFeeds)
 
 	priv.HandleFunc("POST /api/opml/import", s.handleImportOPML)
 	priv.HandleFunc("GET /api/opml/export", s.handleExportOPML)

@@ -19,7 +19,8 @@ import {
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { isMacDesktopApp, openExternalURL } from '../platform/bridge'
-import type { Entry, Feed, FeedDefaultView, ReadMode, ScopeState, Tag, ViewConfig } from '../types'
+import type { Entry, Feed, FeedDefaultView, ReadMode, RefreshBarState, ScopeState, Tag, ViewConfig } from '../types'
+import { RefreshProgressLine, RefreshStatusBadge } from './RefreshProgressBar'
 import { formatRelativeTime, proxyImageURL, safeExternalURL } from '../utils/viewConfig'
 import { ViewOptionsPopover } from './ViewOptionsPopover'
 
@@ -46,6 +47,7 @@ interface Props {
   onBatchMarkRead: (entryIds: number[]) => Promise<void>
   onBatchAttachTag: (entryIds: number[], tagId: number) => Promise<void>
   onRefresh: () => void
+  refreshBar?: RefreshBarState | null
   onUpdateViewConfig: (next: ViewConfig, customForFeed: boolean) => void
   onResetFeedOverride: () => void
   isStartPage: boolean
@@ -100,6 +102,7 @@ export const EntryList = memo(function EntryList({
   onBatchMarkRead,
   onBatchAttachTag,
   onRefresh,
+  refreshBar,
   onUpdateViewConfig,
   onResetFeedOverride,
   isStartPage,
@@ -408,7 +411,7 @@ export const EntryList = memo(function EntryList({
       {/* Top Toolbar */}
       <div
         data-tauri-drag-region={macDesktop ? '' : undefined}
-        className={`flex h-12 shrink-0 items-center justify-between gap-2 border-b border-stone-200 px-3 dark:border-zinc-800 ${
+        className={`relative flex h-12 shrink-0 items-center justify-between gap-2 border-b border-stone-200 px-3 dark:border-zinc-800 ${
           macDesktop && sidebarCollapsed ? 'md:pl-[76px]' : ''
         }`}
       >
@@ -436,6 +439,7 @@ export const EntryList = memo(function EntryList({
           )}
           <h1 className="truncate text-sm font-semibold">{scope.label}</h1>
           <span className="shrink-0 text-xs text-stone-400">{total}</span>
+          <RefreshStatusBadge refreshBar={refreshBar} />
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
@@ -605,6 +609,7 @@ export const EntryList = memo(function EntryList({
             )}
           </div>
         </div>
+        <RefreshProgressLine refreshBar={refreshBar} />
       </div>
 
       {/* Active view filter chips */}

@@ -39,6 +39,8 @@ import type {
   Folder,
   PodcastTrack,
   ReadMode,
+  RefreshBarState,
+  RefreshStatus,
   ScopeState,
   SettingsMap,
   Tag,
@@ -269,7 +271,6 @@ export default function App() {
   )
 
   const entryReqSeqRef = useRef(0)
-  const bgRefreshTimersRef = useRef<number[]>([])
   const urlHydratedRef = useRef(false)
   const skipHistoryPushRef = useRef(false)
   const routeReqSeqRef = useRef(0)
@@ -314,6 +315,37 @@ export default function App() {
   const collapsedFoldersTimerRef = useRef<number | null>(null)
   const workspaceSaveTimerRef = useRef<number | null>(null)
   const lastSavedWorkspaceKeyRef = useRef('')
+  const [refreshStatus, setRefreshStatus] = useState<RefreshStatus | null>(null)
+  const [refreshSummary, setRefreshSummary] = useState<string | null>(null)
+  const [singleRefreshing, setSingleRefreshing] = useState(false)
+  const refreshPollTimerRef = useRef<number | null>(null)
+  const refreshSummaryTimerRef = useRef<number | null>(null)
+  const refreshLastSyncCompletedRef = useRef(0)
+  const refreshPollSeqRef = useRef(0)
+  const refreshBootCheckedRef = useRef(false)
+
+  const clearRefreshProgressTimers = useCallback(() => {
+    refreshPollSeqRef.current += 1
+    if (refreshPollTimerRef.current !== null) {
+      window.clearTimeout(refreshPollTimerRef.current)
+      refreshPollTimerRef.current = null
+    }
+    if (refreshSummaryTimerRef.current !== null) {
+      window.clearTimeout(refreshSummaryTimerRef.current)
+      refreshSummaryTimerRef.current = null
+    }
+  }, [])
+
+  const showRefreshSummary = useCallback((text: string) => {
+    if (refreshSummaryTimerRef.current !== null) {
+      window.clearTimeout(refreshSummaryTimerRef.current)
+    }
+    setRefreshSummary(text)
+    refreshSummaryTimerRef.current = window.setTimeout(() => {
+      refreshSummaryTimerRef.current = null
+      setRefreshSummary(null)
+    }, 3500)
+  }, [])
 
   const clearWorkspaceSyncTimers = useCallback(() => {
     if (collapsedFoldersTimerRef.current !== null) {
@@ -348,13 +380,6 @@ export default function App() {
     if (!old) return
     entryDetailCacheCharsRef.current = Math.max(0, entryDetailCacheCharsRef.current - entryContentSize(old))
     entryDetailCacheRef.current.delete(id)
-  }, [])
-
-  const clearBackgroundRefreshTimers = useCallback(() => {
-    for (const id of bgRefreshTimersRef.current) {
-      window.clearTimeout(id)
-    }
-    bgRefreshTimersRef.current = []
   }, [])
 
   const clearToastTimer = useCallback(() => {
@@ -407,9 +432,14 @@ export default function App() {
       manualToggleCountRef.current += 1
       urlHydratedRef.current = false
       skipHistoryPushRef.current = false
-      clearBackgroundRefreshTimers()
       clearScrollMarkQueue()
       clearWorkspaceSyncTimers()
+      clearRefreshProgressTimers()
+      setRefreshStatus(null)
+      setRefreshSummary(null)
+      setSingleRefreshing(false)
+      refreshLastSyncCompletedRef.current = 0
+      refreshBootCheckedRef.current = false
       lastSavedWorkspaceKeyRef.current = ''
       clearToastTimer()
       setToast(null)
@@ -467,17 +497,17 @@ export default function App() {
       }
       updateUnreadBadge(0)
     },
-    [clearBackgroundRefreshTimers, clearEntryDetailCache, clearScrollMarkQueue, clearToastTimer, clearWorkspaceSyncTimers],
+    [clearEntryDetailCache, clearRefreshProgressTimers, clearScrollMarkQueue, clearToastTimer, clearWorkspaceSyncTimers],
   )
 
   useEffect(() => {
     return () => {
-      clearBackgroundRefreshTimers()
       clearScrollMarkQueue()
       clearWorkspaceSyncTimers()
+      clearRefreshProgressTimers()
       clearToastTimer()
     }
-  }, [clearBackgroundRefreshTimers, clearScrollMarkQueue, clearToastTimer, clearWorkspaceSyncTimers])
+  }, [clearRefreshProgressTimers, clearScrollMarkQueue, clearToastTimer, clearWorkspaceSyncTimers])
 
   useEffect(() => {
     if (user) {
@@ -1065,16 +1095,71 @@ export default function App() {
     }
   }, [user, pollSyncChanges])
 
-  const scheduleBackgroundReload = useCallback(() => {
-    clearBackgroundRefreshTimers()
-    const delays = [2500, 6000, 12000, 22000, 38000, 60000]
-    bgRefreshTimersRef.current = delays.map((ms, idx) =>
-      window.setTimeout(() => {
-        const refreshMeta = idx === 1 || idx === 3 || idx === delays.length - 1
-        void pollSyncChanges(refreshMeta)
-      }, ms),
-    )
-  }, [clearBackgroundRefreshTimers, pollSyncChanges])
+  const startRefreshStatusPolling = useCallback(() => {
+    const epoch = sessionEpochRef.current
+    const pollSeq = ++refreshPollSeqRef.current
+    if (refreshPollTimerRef.current !== null) {
+      window.clearTimeout(refreshPollTimerRef.current)
+      refreshPollTimerRef.current = null
+    }
+    refreshLastSyncCompletedRef.current = 0
+    let consecutiveErrors = 0
+    const tick = async () => {
+      if (!userRef.current || sessionEpochRef.current !== epoch || pollSeq !== refreshPollSeqRef.current) return
+      try {
+        const st = await api.getRefreshStatus()
+        if (!userRef.current || sessionEpochRef.current !== epoch || pollSeq !== refreshPollSeqRef.current) return
+        consecutiveErrors = 0
+        setRefreshStatus(st)
+        if (st.running) {
+          if (st.completed - refreshLastSyncCompletedRef.current >= 4) {
+            refreshLastSyncCompletedRef.current = st.completed
+            void pollSyncChanges(false)
+          }
+          refreshPollTimerRef.current = window.setTimeout(() => {
+            void tick()
+          }, 1000)
+          return
+        }
+        refreshPollTimerRef.current = null
+        await Promise.all([loadEntries(0, false), loadMetadata()])
+        if (!userRef.current || sessionEpochRef.current !== epoch || pollSeq !== refreshPollSeqRef.current) return
+        const baseText = st.new_entries > 0 ? `已更新 ${st.new_entries} 篇` : '已是最新'
+        const failPart = st.failed > 0 ? ` · ${st.failed} 源失败` : ''
+        showRefreshSummary(`${baseText}${failPart}`)
+      } catch {
+        if (!userRef.current || sessionEpochRef.current !== epoch || pollSeq !== refreshPollSeqRef.current) return
+        consecutiveErrors += 1
+        if (consecutiveErrors < 2) {
+          refreshPollTimerRef.current = window.setTimeout(() => {
+            void tick()
+          }, 2000)
+          return
+        }
+        refreshPollTimerRef.current = null
+        setRefreshStatus((cur) => (cur?.running ? { ...cur, running: false } : cur))
+      }
+    }
+    void tick()
+  }, [loadEntries, loadMetadata, pollSyncChanges, showRefreshSummary])
+
+  const startRefreshPollingRef = useRef(startRefreshStatusPolling)
+  startRefreshPollingRef.current = startRefreshStatusPolling
+
+  useEffect(() => {
+    if (!user || !metadataReady || refreshBootCheckedRef.current) return
+    refreshBootCheckedRef.current = true
+    const epoch = sessionEpochRef.current
+    void api
+      .getRefreshStatus()
+      .then((st) => {
+        if (sessionEpochRef.current === epoch && st.running) {
+          setRefreshStatus(st)
+          startRefreshPollingRef.current()
+        }
+      })
+      .catch(() => {})
+  }, [user, metadataReady])
 
   const putEntryDetailCache = useCallback((entry: Entry) => {
     const cache = entryDetailCacheRef.current
@@ -1771,43 +1856,41 @@ export default function App() {
     try {
       const res = await api.refreshAllFeeds()
       if (sessionEpochRef.current !== epoch) return
-      if (res.already_running) {
-        notifyInfo('后台全量刷新正在进行中，稍后自动更新')
-      } else if (res.queued > 0) {
-        notifyInfo(`已开始后台刷新 ${res.queued} 个订阅源`)
-      } else {
-        notifyInfo('暂无可刷新的订阅源')
-      }
       if (res.already_running || res.queued > 0) {
-        scheduleBackgroundReload()
+        startRefreshStatusPolling()
+      } else {
+        showRefreshSummary('暂无可刷新的订阅源')
       }
     } catch (err) {
       if (sessionEpochRef.current === epoch) {
         notifyError(err)
       }
     }
-  }, [scheduleBackgroundReload, notifyInfo, notifyError])
+  }, [startRefreshStatusPolling, showRefreshSummary, notifyError])
 
   const handleRefresh = useCallback(async () => {
     const epoch = sessionEpochRef.current
-    try {
-      if (scope.scope === 'feed' && scope.targetId > 0) {
+    if (scope.scope === 'feed' && scope.targetId > 0) {
+      setSingleRefreshing(true)
+      try {
         const res = await api.refreshFeed(scope.targetId)
         if (sessionEpochRef.current !== epoch) return
-        notifyInfo(res.inserted > 0 ? `已更新 ${res.inserted} 篇新文章` : '当前已是最新')
+        showRefreshSummary(res.inserted > 0 ? `已更新 ${res.inserted} 篇` : '已是最新')
         await Promise.all([loadEntries(0, false), loadMetadata()])
-      } else {
-        await handleRefreshAll()
-      }
-    } catch (err) {
-      if (sessionEpochRef.current === epoch) {
-        notifyError(err)
-        if (scope.scope === 'feed' && scope.targetId > 0) {
+      } catch (err) {
+        if (sessionEpochRef.current === epoch) {
+          notifyError(err)
           void pollSyncChanges(true)
         }
+      } finally {
+        if (sessionEpochRef.current === epoch) {
+          setSingleRefreshing(false)
+        }
       }
+    } else {
+      await handleRefreshAll()
     }
-  }, [scope, handleRefreshAll, loadEntries, loadMetadata, pollSyncChanges, notifyInfo, notifyError])
+  }, [scope, handleRefreshAll, loadEntries, loadMetadata, pollSyncChanges, showRefreshSummary, notifyError])
 
   const selectedIndex = useMemo(
     () => (selectedEntry ? entries.findIndex((e) => e.id === selectedEntry.id) : -1),
@@ -2473,23 +2556,24 @@ export default function App() {
   const handleRefreshSingleFeed = useCallback(
     async (feed: Feed) => {
       const epoch = sessionEpochRef.current
+      setSingleRefreshing(true)
       try {
         const res = await api.refreshFeed(feed.id)
         if (sessionEpochRef.current !== epoch) return
-        notifyInfo(
-          res.inserted > 0
-            ? `「${feed.title}」已更新 ${res.inserted} 篇新文章`
-            : `「${feed.title}」当前已是最新`,
-        )
+        showRefreshSummary(res.inserted > 0 ? `已更新 ${res.inserted} 篇` : '已是最新')
         await Promise.all([loadEntries(0, false), loadMetadata()])
       } catch (err) {
         if (sessionEpochRef.current === epoch) {
           notifyError(err)
           void pollSyncChanges(true)
         }
+      } finally {
+        if (sessionEpochRef.current === epoch) {
+          setSingleRefreshing(false)
+        }
       }
     },
-    [loadEntries, loadMetadata, pollSyncChanges, notifyInfo, notifyError],
+    [loadEntries, loadMetadata, pollSyncChanges, showRefreshSummary, notifyError],
   )
 
   const syncCurrentEntryReadMode = useCallback(
@@ -2520,9 +2604,47 @@ export default function App() {
     [triggerFulltextFetch],
   )
 
+  const promptFulltextBackfill = useCallback(
+    (feed: Feed, trigger: 'mode' | 'auto_fulltext' = 'mode') => {
+      const lead =
+        trigger === 'auto_fulltext'
+          ? `已为「${feed.title}」开启新文章自动预存全文。`
+          : `已将「${feed.title}」设为提取全文模式。`
+      const suffix = trigger === 'mode' && !feed.auto_fulltext ? '（并开启新文章自动预存全文）' : ''
+      setActionDialog({
+        kind: 'confirm',
+        title: '是否补抓历史文章全文？',
+        description: `${lead}要顺便为最近 30 篇未读文章在后台抽取全文${suffix}吗？`,
+        confirmLabel: '后台补抓 30 篇',
+        onConfirm: async () => {
+          if (trigger === 'mode' && !feed.auto_fulltext) {
+            try {
+              const updatedFeed = await api.updateFeed(feed.id, { auto_fulltext: true })
+              const nextFeeds = feedsRef.current.map((f) => (f.id === feed.id ? updatedFeed : f))
+              feedsRef.current = nextFeeds
+              setFeeds(nextFeeds)
+            } catch {
+              // continue triggering backfill even if auto_fulltext toggle failed
+            }
+          }
+          const res = await api.backfillFeedFulltext(feed.id, 30)
+          if (res.already_running) {
+            notifyInfo(`「${feed.title}」已有全文补抓任务在后台运行`)
+          } else if (res.queued > 0) {
+            notifyInfo(`已为「${feed.title}」将最近 ${res.queued} 篇未读加入后台补抓队列`)
+          } else {
+            notifyInfo(`「${feed.title}」当前未读均已有全文`)
+          }
+        },
+      })
+    },
+    [notifyInfo],
+  )
+
   const handleQuickUpdateFeedDefaultView = useCallback(
     async (feed: Feed, defaultView: FeedDefaultView) => {
       const epoch = sessionEpochRef.current
+      const prevDefaultView = feed.default_view
       try {
         const updated = await api.updateFeed(feed.id, { default_view: defaultView })
         if (sessionEpochRef.current !== epoch) return
@@ -2531,13 +2653,16 @@ export default function App() {
         setFeeds(nextFeeds)
         notifyInfo(`已将「${updated.title}」默认阅读模式设为${FEED_DEFAULT_VIEW_LABELS[defaultView]}`)
         syncCurrentEntryReadMode(feed.id, nextFeeds)
+        if (defaultView === 'fulltext' && prevDefaultView !== 'fulltext') {
+          promptFulltextBackfill(updated)
+        }
       } catch (err) {
         if (sessionEpochRef.current === epoch) {
           notifyError(err)
         }
       }
     },
-    [notifyInfo, notifyError, syncCurrentEntryReadMode],
+    [notifyInfo, notifyError, syncCurrentEntryReadMode, promptFulltextBackfill],
   )
 
   const handleQuickUpdateFeedMarginNotes = useCallback(
@@ -2779,6 +2904,25 @@ export default function App() {
     () => (scope.scope === 'feed' && scope.targetId > 0 ? feeds.find((f) => f.id === scope.targetId) ?? null : null),
     [scope.scope, scope.targetId, feeds],
   )
+  const refreshBar = useMemo<RefreshBarState | null>(() => {
+    if (refreshStatus?.running) {
+      return {
+        active: true,
+        indeterminate: refreshStatus.total <= 0,
+        completed: refreshStatus.completed,
+        total: refreshStatus.total,
+        label: refreshStatus.total > 0 ? `刷新中 ${refreshStatus.completed}/${refreshStatus.total}` : '刷新中…',
+      }
+    }
+    if (singleRefreshing) {
+      return { active: true, indeterminate: true, completed: 0, total: 1, label: '刷新中…' }
+    }
+    if (refreshSummary) {
+      return { active: false, completed: 1, total: 1, label: refreshSummary }
+    }
+    return null
+  }, [refreshStatus, singleRefreshing, refreshSummary])
+
   const entryFeed = useMemo(
     () => (selectedEntry && selectedEntry.feed_id > 0 ? feeds.find((f) => f.id === selectedEntry.feed_id) ?? null : null),
     [selectedEntry, feeds],
@@ -2927,6 +3071,7 @@ export default function App() {
             onCollapsedFoldersChange={handleCollapsedFoldersChange}
             globalDefaultReadMode={globalDefaultReadMode}
             onRefreshAll={handleRefreshAll}
+            refreshBar={refreshBar}
             focusFeedSeq={focusFeedSeq}
             desktopMode={desktopMode}
             onSwitchServer={handleSwitchServer}
@@ -3003,6 +3148,7 @@ export default function App() {
               onBatchMarkRead={handleBatchMarkRead}
               onBatchAttachTag={handleBatchAttachTag}
               onRefresh={handleRefresh}
+              refreshBar={refreshBar}
               onUpdateViewConfig={handleUpdateViewConfig}
               onResetFeedOverride={handleResetFeedOverride}
               isStartPage={(settings.start_page || 'all') === startPageSerialized}
@@ -3176,8 +3322,8 @@ export default function App() {
             onAdded={(opts) => {
               void loadMetadata()
               void loadEntries(0, false)
-              if (opts?.isOpml) {
-                scheduleBackgroundReload()
+              if (opts?.isOpml && opts?.shouldPollRefresh) {
+                startRefreshStatusPolling()
               }
             }}
           />
@@ -3201,6 +3347,13 @@ export default function App() {
                 setFeeds(nextFeeds)
                 if (scopeRef.current.scope === 'feed' && scopeRef.current.targetId === updatedFeed.id && scopeRef.current.label !== updatedFeed.title) {
                   setScope((prev) => (prev.scope === 'feed' && prev.targetId === updatedFeed.id ? { ...prev, label: updatedFeed.title } : prev))
+                }
+                if (prevFeed) {
+                  if (updatedFeed.default_view === 'fulltext' && prevFeed.default_view !== 'fulltext') {
+                    promptFulltextBackfill(updatedFeed, 'mode')
+                  } else if (updatedFeed.auto_fulltext && !prevFeed.auto_fulltext) {
+                    promptFulltextBackfill(updatedFeed, 'auto_fulltext')
+                  }
                 }
               }
               const cur = selectedEntryRef.current

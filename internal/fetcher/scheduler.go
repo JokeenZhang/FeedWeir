@@ -139,6 +139,16 @@ func (s *Service) RefreshFeedsConcurrent(ctx context.Context, feedIDs []int64, w
 }
 
 func (s *Service) refreshFeedsConcurrentWithStats(ctx context.Context, feedIDs []int64, workers int) (succeeded, failed, newEntries int) {
+	return s.RefreshFeedsConcurrentWithProgress(ctx, feedIDs, workers, nil)
+}
+
+// RefreshFeedsConcurrentWithProgress fetches feedIDs concurrently and invokes onItemDone after each feed completes.
+func (s *Service) RefreshFeedsConcurrentWithProgress(
+	ctx context.Context,
+	feedIDs []int64,
+	workers int,
+	onItemDone func(feedID int64, inserted int, err error),
+) (succeeded, failed, newEntries int) {
 	if len(feedIDs) == 0 {
 		return 0, 0, 0
 	}
@@ -167,6 +177,9 @@ func (s *Service) refreshFeedsConcurrentWithStats(ctx context.Context, feedIDs [
 				} else {
 					okCount.Add(1)
 					insertedTotal.Add(int64(n))
+				}
+				if onItemDone != nil {
+					onItemDone(id, n, err)
 				}
 			}
 		}()

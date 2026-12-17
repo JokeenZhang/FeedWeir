@@ -1,7 +1,7 @@
 import { Loader2, Plus, Search, Upload, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api } from '../api/client'
-import type { FeedDefaultView, Folder, ReadMode } from '../types'
+import type { FeedDefaultView, Folder, ReadMode, UnsubscribedCandidate } from '../types'
 import { READ_MODE_LABELS } from '../utils/viewConfig'
 
 interface Props {
@@ -10,7 +10,7 @@ interface Props {
   folders: Folder[]
   globalDefaultReadMode?: ReadMode
   onClose: () => void
-  onAdded: (opts?: { isOpml?: boolean }) => void
+  onAdded: (opts?: { isOpml?: boolean; shouldPollRefresh?: boolean }) => void
 }
 
 export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefaultReadMode = 'feed', onClose, onAdded }: Props) {
@@ -22,6 +22,9 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
       setDefaultView('global')
       setError('')
       setOpmlResult('')
+      setUnsubCandidates([])
+      setSelectedUnsub({})
+      setResubscribing(false)
     }
   }, [open, initialTab])
   const [rawUrl, setRawUrl] = useState('')
@@ -37,11 +40,14 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [opmlResult, setOpmlResult] = useState('')
+  const [unsubCandidates, setUnsubCandidates] = useState<UnsubscribedCandidate[]>([])
+  const [selectedUnsub, setSelectedUnsub] = useState<Record<string, boolean>>({})
+  const [resubscribing, setResubscribing] = useState(false)
 
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing && !submitting) {
+      if (e.key === 'Escape' && !e.isComposing && !submitting && !resubscribing) {
         e.stopPropagation()
         e.stopImmediatePropagation()
         onClose()
@@ -49,7 +55,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [open, submitting, onClose])
+  }, [open, submitting, resubscribing, onClose])
 
   if (!open) return null
 
@@ -104,21 +110,66 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
   }
 
   const handleOPMLUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
+    const inputEl = e.target
+    const file = inputEl.files?.[0]
     if (!file) return
     setError('')
+    setOpmlResult('')
+    setUnsubCandidates([])
+    setSelectedUnsub({})
     setSubmitting(true)
     try {
-      const res = await api.importOPML(file)
+      const res = await api.importOPML(file, true)
+      const deferred = res.unsubscribed_candidates ?? []
       const restoredPart = res.restored_feeds && res.restored_feeds > 0 ? `、恢复已退订 ${res.restored_feeds} 个` : ''
+      const deferredPart = deferred.length > 0 ? `；另有 ${deferred.length} 个曾退订源待确认` : ''
       setOpmlResult(
-        `导入完成：新增 ${res.imported_feeds} 个订阅源${restoredPart}、${res.created_folders} 个文件夹（跳过重复 ${res.skipped_feeds} 个），后台已开始并发抓取。`,
+        `导入完成：新增 ${res.imported_feeds} 个订阅源${restoredPart}、${res.created_folders} 个文件夹（跳过重复 ${res.skipped_feeds} 个）${deferredPart}。`,
       )
-      onAdded({ isOpml: true })
+      if (deferred.length > 0) {
+        setUnsubCandidates(deferred)
+      }
+      onAdded({ isOpml: true, shouldPollRefresh: Boolean(res.new_feed_ids?.length) })
     } catch (err) {
       setError((err as Error).message)
     } finally {
+      inputEl.value = ''
       setSubmitting(false)
+    }
+  }
+
+  const selectedCandidateItems = unsubCandidates.filter((c) => Boolean(selectedUnsub[c.feed_url]))
+  const allCandidatesSelected =
+    unsubCandidates.length > 0 && unsubCandidates.every((c) => Boolean(selectedUnsub[c.feed_url]))
+
+  const handleToggleAllCandidates = () => {
+    if (allCandidatesSelected) {
+      setSelectedUnsub({})
+      return
+    }
+    const next: Record<string, boolean> = {}
+    for (const c of unsubCandidates) {
+      next[c.feed_url] = true
+    }
+    setSelectedUnsub(next)
+  }
+
+  const handleConfirmResubscribe = async () => {
+    if (selectedCandidateItems.length === 0) return
+    setError('')
+    setResubscribing(true)
+    try {
+      const res = await api.batchResubscribeFeeds(selectedCandidateItems)
+      setUnsubCandidates([])
+      setSelectedUnsub({})
+      setOpmlResult(
+        `已重新订阅 ${res.imported_feeds + res.restored_feeds} 个曾退订源（新建 ${res.imported_feeds}、恢复 ${res.restored_feeds}），后台已开始抓取。`,
+      )
+      onAdded({ isOpml: true, shouldPollRefresh: Boolean(res.feed_ids?.length) })
+    } catch (err) {
+      setError((err as Error).message)
+    } finally {
+      setResubscribing(false)
     }
   }
 
@@ -129,7 +180,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
       aria-label={tab === 'feed' ? '添加订阅源' : '导入 OPML'}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !submitting) onClose()
+        if (e.target === e.currentTarget && !submitting && !resubscribing) onClose()
       }}
     >
       <div
@@ -162,7 +213,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
           </div>
           <button
             type="button"
-            disabled={submitting}
+            disabled={submitting || resubscribing}
             onClick={onClose}
             className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:hover:bg-zinc-800"
           >
@@ -327,6 +378,78 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
             {opmlResult && (
               <div className="rounded-lg bg-teal-50 px-3 py-2 text-sm text-teal-800 dark:bg-teal-950/50 dark:text-teal-200">
                 {opmlResult}
+              </div>
+            )}
+            {unsubCandidates.length > 0 && (
+              <div className="space-y-2.5 rounded-xl border border-amber-200 bg-amber-50/70 p-3 text-xs dark:border-amber-900/60 dark:bg-amber-950/30">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-amber-900 dark:text-amber-200">
+                    发现 {unsubCandidates.length} 个曾退订过的订阅源，是否重新订阅？
+                  </span>
+                  <button
+                    type="button"
+                    disabled={resubscribing}
+                    onClick={handleToggleAllCandidates}
+                    className="shrink-0 font-medium text-teal-700 hover:underline dark:text-teal-300"
+                  >
+                    {allCandidatesSelected ? '取消全选' : '全选'}
+                  </button>
+                </div>
+                <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                  {unsubCandidates.map((c) => (
+                    <label
+                      key={c.feed_url}
+                      className="flex cursor-pointer items-start gap-2 rounded-lg bg-white/80 px-2.5 py-2 dark:bg-zinc-900/80"
+                    >
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 shrink-0"
+                        checked={Boolean(selectedUnsub[c.feed_url])}
+                        onChange={(ev) =>
+                          setSelectedUnsub((prev) => ({ ...prev, [c.feed_url]: ev.target.checked }))
+                        }
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate font-medium text-stone-800 dark:text-zinc-100">
+                            {c.title || c.feed_url}
+                          </span>
+                          {c.folder_name && (
+                            <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-600 dark:bg-zinc-800 dark:text-zinc-400">
+                              {c.folder_name}
+                            </span>
+                          )}
+                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-800 dark:bg-amber-900/60 dark:text-amber-300">
+                            {c.cleanup_mode === 'none' ? '保留历史文章' : '曾清理文章'}
+                          </span>
+                        </div>
+                        <div className="truncate text-[11px] text-stone-500 dark:text-zinc-400">{c.feed_url}</div>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={resubscribing}
+                    onClick={() => {
+                      setUnsubCandidates([])
+                      setSelectedUnsub({})
+                    }}
+                    className="rounded-lg border border-stone-300 bg-white px-3 py-1.5 font-medium text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  >
+                    跳过（保持退订）
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resubscribing || selectedCandidateItems.length === 0}
+                    onClick={() => void handleConfirmResubscribe()}
+                    className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-3 py-1.5 font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+                  >
+                    {resubscribing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    重新订阅已选 ({selectedCandidateItems.length})
+                  </button>
+                </div>
               </div>
             )}
           </div>

@@ -29,6 +29,8 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [backfilling, setBackfilling] = useState(false)
+  const [backfillMsg, setBackfillMsg] = useState('')
 
   useEffect(() => {
     if (feed) {
@@ -46,6 +48,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
       setClearCookie(false)
       setShowAdvanced(Boolean(feed.scraper_selector || feed.user_agent || feed.has_cookie))
       setError('')
+      setBackfillMsg('')
     }
   }, [feed])
 
@@ -210,6 +213,35 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
             <input type="checkbox" checked={autoFulltext} onChange={(e) => setAutoFulltext(e.target.checked)} />
             <span>抓取新文章时后台预存网页全文（离线归档推荐）</span>
           </label>
+          <div className="flex flex-wrap items-center gap-2 pl-5 text-xs">
+            <button
+              type="button"
+              disabled={saving || backfilling}
+              onClick={async () => {
+                setBackfilling(true)
+                setBackfillMsg('')
+                setError('')
+                try {
+                  const res = await api.backfillFeedFulltext(feed.id, 30)
+                  if (res.already_running) {
+                    setBackfillMsg('该订阅源已有全文补抓任务在后台运行')
+                  } else if (res.queued > 0) {
+                    setBackfillMsg(`已将最近 ${res.queued} 篇未读加入后台补抓队列`)
+                  } else {
+                    setBackfillMsg('当前未读文章均已有全文，无需补抓')
+                  }
+                } catch (err) {
+                  setError((err as Error).message || '发起全文补抓失败')
+                } finally {
+                  setBackfilling(false)
+                }
+              }}
+              className="rounded-lg border border-stone-300 px-2.5 py-1 font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+            >
+              {backfilling ? '正在排队…' : '为最近 30 篇未读补抓全文'}
+            </button>
+            {backfillMsg && <span className="text-teal-700 dark:text-teal-300">{backfillMsg}</span>}
+          </div>
           {autoFulltext && (defaultView === 'feed' || (defaultView === 'global' && globalDefaultReadMode === 'feed')) && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
               <span>提示：当前默认阅读模式仍为「RSS 原文」，打开文章不会自动切到已存全文。</span>

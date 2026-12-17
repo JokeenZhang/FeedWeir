@@ -78,6 +78,7 @@ const GLOBAL_SETTING_KEYS = [
   'renderer_url',
   'renderer_token',
   'default_refresh_min',
+  'initial_fetch_max_entries',
   'retention_days',
   'unread_retention_days',
   'max_user_retention_days',
@@ -2121,16 +2122,29 @@ export function SettingsPage({
                   />
                 </div>
               </div>
-              <div>
-                <label className="mb-1 block text-xs text-stone-500">默认刷新间隔（分钟）</label>
-                <input
-                  type="number"
-                  min={5}
-                  max={1440}
-                  value={form.default_refresh_min ?? '30'}
-                  onChange={(e) => setVal('default_refresh_min', e.target.value)}
-                  className="w-48 rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                />
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs text-stone-500">默认刷新间隔（分钟）</label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    value={form.default_refresh_min ?? '30'}
+                    onChange={(e) => setVal('default_refresh_min', e.target.value)}
+                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-stone-500">新订阅首次抓取条数上限（0 = 不限）</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={1000}
+                    value={form.initial_fetch_max_entries ?? '0'}
+                    onChange={(e) => setVal('initial_fetch_max_entries', e.target.value)}
+                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                  />
+                </div>
               </div>
               <button
                 type="submit"

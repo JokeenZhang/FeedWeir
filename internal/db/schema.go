@@ -23,6 +23,36 @@ var (
 	ErrProtectedAdmin   = errors.New("cannot delete admin user")
 )
 
+// CanonicalFeedURLKey normalizes a feed URL for deduplication across case, default ports, fragments, and trailing slashes.
+func CanonicalFeedURLKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return trimmed
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Host)
+	if scheme == "http" && strings.HasSuffix(host, ":80") {
+		host = strings.TrimSuffix(host, ":80")
+	} else if scheme == "https" && strings.HasSuffix(host, ":443") {
+		host = strings.TrimSuffix(host, ":443")
+	}
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	var b strings.Builder
+	b.WriteString(scheme)
+	b.WriteString("://")
+	b.WriteString(host)
+	b.WriteString(path)
+	if u.RawQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(u.RawQuery)
+	}
+	return b.String()
+}
+
 // IsValidFeedDefaultView reports whether v is a valid per-feed reading mode option.
 func IsValidFeedDefaultView(v string) bool {
 	switch v {
@@ -355,6 +385,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.ensureUserSecretsTable(ctx); err != nil {
 			return err
 		}
+		if err := s.ensureUnsubscribedHistoryTable(ctx); err != nil {
+			return err
+		}
 		return s.ensureDefaultSettings(ctx)
 	}
 
@@ -379,6 +412,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		if err := s.ensureUserSecretsTable(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureUnsubscribedHistoryTable(ctx); err != nil {
 			return err
 		}
 		return s.ensureDefaultSettings(ctx)
@@ -609,6 +645,9 @@ func (s *Store) migrateV1ToV2(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureUserSecretsTable(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureUnsubscribedHistoryTable(ctx); err != nil {
 		return err
 	}
 
@@ -1017,6 +1056,83 @@ func (s *Store) ensureUserSecretsTable(ctx context.Context) error {
 	return err
 }
 
+// UnsubscribedFeedRecord captures a previously unsubscribed feed URL for deferred OPML import prompts.
+type UnsubscribedFeedRecord struct {
+	CanonicalURL   string
+	FeedURL        string
+	Title          string
+	CleanupMode    string
+	UnsubscribedAt time.Time
+}
+
+func (s *Store) ensureUnsubscribedHistoryTable(ctx context.Context) error {
+	_, err := s.DB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS unsubscribed_feed_history (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			canonical_url TEXT NOT NULL,
+			feed_url TEXT NOT NULL,
+			title TEXT NOT NULL DEFAULT '',
+			cleanup_mode TEXT NOT NULL DEFAULT 'none',
+			unsubscribed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, canonical_url)
+		);
+		CREATE INDEX IF NOT EXISTS idx_unsub_history_user ON unsubscribed_feed_history(user_id, unsubscribed_at DESC);
+	`)
+	return err
+}
+
+func recordUnsubscribedFeedTx(ctx context.Context, tx *sql.Tx, userID int64, feedURL, title, cleanupMode string) error {
+	canon := CanonicalFeedURLKey(feedURL)
+	if userID <= 0 || canon == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO unsubscribed_feed_history(user_id, canonical_url, feed_url, title, cleanup_mode, unsubscribed_at)
+		VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(user_id, canonical_url) DO UPDATE SET
+			feed_url = excluded.feed_url,
+			title = CASE WHEN excluded.title != '' THEN excluded.title ELSE unsubscribed_feed_history.title END,
+			cleanup_mode = excluded.cleanup_mode,
+			unsubscribed_at = CURRENT_TIMESTAMP
+	`, userID, canon, feedURL, strings.TrimSpace(title), cleanupMode)
+	return err
+}
+
+// ClearUnsubscribedFeedHistory removes feedURL from a user's unsubscribed history once re-subscribed.
+func (s *Store) ClearUnsubscribedFeedHistory(ctx context.Context, userID int64, feedURL string) error {
+	canon := CanonicalFeedURLKey(feedURL)
+	if userID <= 0 || canon == "" {
+		return nil
+	}
+	_, err := s.DB.ExecContext(ctx, `DELETE FROM unsubscribed_feed_history WHERE user_id = ? AND canonical_url = ?`, userID, canon)
+	return err
+}
+
+// ListUnsubscribedFeedHistory returns a map keyed by canonical feed URL for userID.
+func (s *Store) ListUnsubscribedFeedHistory(ctx context.Context, userID int64) (map[string]UnsubscribedFeedRecord, error) {
+	out := make(map[string]UnsubscribedFeedRecord)
+	if userID <= 0 {
+		return out, nil
+	}
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT canonical_url, feed_url, title, cleanup_mode, unsubscribed_at
+		FROM unsubscribed_feed_history
+		WHERE user_id = ?
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rec UnsubscribedFeedRecord
+		if err := rows.Scan(&rec.CanonicalURL, &rec.FeedURL, &rec.Title, &rec.CleanupMode, &rec.UnsubscribedAt); err != nil {
+			return nil, err
+		}
+		out[rec.CanonicalURL] = rec
+	}
+	return out, rows.Err()
+}
+
 // CleanupOldProcessedMutations deletes expired idempotency keys older than maxAge.
 func (s *Store) CleanupOldProcessedMutations(ctx context.Context, maxAge time.Duration) (int64, error) {
 	if maxAge <= 0 {
@@ -1036,8 +1152,9 @@ func globalSettingDefaults() map[string]string {
 		"proxy_url":               "",
 		"renderer_url":            "",
 		"renderer_token":          "",
-		"default_refresh_min":     "30",
-		"retention_days":          "180",
+		"default_refresh_min":       "30",
+		"initial_fetch_max_entries": "0",
+		"retention_days":            "180",
 		"unread_retention_days":   "180",
 		"max_user_retention_days": "0",
 		"archive_all_media":       "true",
@@ -1446,6 +1563,12 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 				return fmt.Errorf("%w: invalid renderer_token", ErrInvalidSetting)
 			}
 		}
+		if k == "initial_fetch_max_entries" {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil || n < 0 || n > 1000 {
+				return fmt.Errorf("%w: initial_fetch_max_entries 须为 0~1000 之间的整数", ErrInvalidSetting)
+			}
+		}
 	}
 
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -1477,7 +1600,7 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 		switch k {
 		case "view_feed_overrides_patch":
 			continue
-		case "user_retention_days", "user_unread_retention_days", "retention_days", "unread_retention_days", "max_user_retention_days", "backup_hour", "backup_keep_count", "webdav_keep_count", "webdav_url", "webdav_path":
+		case "user_retention_days", "user_unread_retention_days", "retention_days", "unread_retention_days", "max_user_retention_days", "backup_hour", "backup_keep_count", "webdav_keep_count", "webdav_url", "webdav_path", "content_width", "annotations_panel_width", "initial_fetch_max_entries":
 			effectiveUpdates[k] = strings.TrimSpace(v)
 		default:
 			effectiveUpdates[k] = v
@@ -1742,8 +1865,8 @@ func (s *Store) DeleteFeedPreservingProtected(ctx context.Context, userID, feedI
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var feedTitle string
-	if err := tx.QueryRowContext(ctx, `SELECT title FROM feeds WHERE id = ? AND user_id = ?`, feedID, userID).Scan(&feedTitle); err != nil {
+	var feedTitle, feedURL string
+	if err := tx.QueryRowContext(ctx, `SELECT title, feed_url FROM feeds WHERE id = ? AND user_id = ?`, feedID, userID).Scan(&feedTitle, &feedURL); err != nil {
 		return err
 	}
 
@@ -1805,6 +1928,9 @@ func (s *Store) DeleteFeedPreservingProtected(ctx context.Context, userID, feedI
 		return err
 	}
 
+	if err := recordUnsubscribedFeedTx(ctx, tx, userID, feedURL, feedTitle, "unprotected"); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM feeds WHERE id = ? AND user_id = ?`, feedID, userID); err != nil {
 		return err
 	}
@@ -1858,39 +1984,59 @@ func deleteFeedEntriesTx(ctx context.Context, tx *sql.Tx, userID, feedID int64) 
 
 // UnsubscribeFeedKeepData marks a feed unsubscribed while preserving all historical entries and assets.
 func (s *Store) UnsubscribeFeedKeepData(ctx context.Context, userID, feedID int64) error {
-	res, err := s.DB.ExecContext(ctx, `
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var feedTitle, feedURL string
+	if err := tx.QueryRowContext(ctx, `SELECT title, feed_url FROM feeds WHERE id = ? AND user_id = ?`, feedID, userID).Scan(&feedTitle, &feedURL); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE feeds
 		SET unsubscribed_at = COALESCE(unsubscribed_at, CURRENT_TIMESTAMP),
 		    is_pinned = 0,
 		    next_fetch_at = NULL,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND user_id = ?
-	`, feedID, userID)
-	if err != nil {
+	`, feedID, userID); err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return sql.ErrNoRows
+	if err := recordUnsubscribedFeedTx(ctx, tx, userID, feedURL, feedTitle, "none"); err != nil {
+		return err
 	}
-	return nil
+	return tx.Commit()
 }
 
 // RestoreUnsubscribedFeed reactivates an unsubscribed feed with all preserved historical entries intact.
 func (s *Store) RestoreUnsubscribedFeed(ctx context.Context, userID, feedID int64) error {
-	res, err := s.DB.ExecContext(ctx, `
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var feedURL string
+	if err := tx.QueryRowContext(ctx, `SELECT feed_url FROM feeds WHERE id = ? AND user_id = ? AND unsubscribed_at IS NOT NULL`, feedID, userID).Scan(&feedURL); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE feeds
 		SET unsubscribed_at = NULL,
 		    next_fetch_at = NULL,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND user_id = ? AND unsubscribed_at IS NOT NULL
-	`, feedID, userID)
-	if err != nil {
+	`, feedID, userID); err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return sql.ErrNoRows
+	if canon := CanonicalFeedURLKey(feedURL); canon != "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM unsubscribed_feed_history WHERE user_id = ? AND canonical_url = ?`, userID, canon); err != nil {
+			return err
+		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // DeleteFeedAndAllEntries deletes a feed and every entry belonging to it (including protected ones), recording tombstones and reclaiming assets.
@@ -1901,8 +2047,8 @@ func (s *Store) DeleteFeedAndAllEntries(ctx context.Context, userID, feedID int6
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var exists int
-	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM feeds WHERE id = ? AND user_id = ?`, feedID, userID).Scan(&exists); err != nil {
+	var feedTitle, feedURL string
+	if err := tx.QueryRowContext(ctx, `SELECT title, feed_url FROM feeds WHERE id = ? AND user_id = ?`, feedID, userID).Scan(&feedTitle, &feedURL); err != nil {
 		return err
 	}
 
@@ -1938,6 +2084,9 @@ func (s *Store) DeleteFeedAndAllEntries(ctx context.Context, userID, feedID int6
 		return err
 	}
 
+	if err := recordUnsubscribedFeedTx(ctx, tx, userID, feedURL, feedTitle, "all"); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM feeds WHERE id = ? AND user_id = ?`, feedID, userID); err != nil {
 		return err
 	}

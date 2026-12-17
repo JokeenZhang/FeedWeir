@@ -6,11 +6,14 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
+	"github.com/feedweir/feedweir/internal/httputil"
 	"github.com/feedweir/feedweir/internal/opml"
 	"github.com/feedweir/feedweir/internal/readability"
 )
@@ -389,6 +392,9 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 		fetchCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		_, _ = s.fetcher.FetchFeed(fetchCtx, existingID)
 		cancel()
+		if cErr := s.store.ClearUnsubscribedFeedHistory(r.Context(), user.ID, feedURL); cErr != nil {
+			applog.L("feed").Warn("clear unsubscribed history failed on restore", "user_id", user.ID, "error", applog.RedactError(cErr))
+		}
 
 		feed, gErr := s.getFeedByID(r.Context(), user.ID, existingID)
 		if gErr != nil {
@@ -408,6 +414,9 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := res.LastInsertId()
+	if cErr := s.store.ClearUnsubscribedFeedHistory(r.Context(), user.ID, feedURL); cErr != nil {
+		applog.L("feed").Warn("clear unsubscribed history failed on create", "user_id", user.ID, "error", applog.RedactError(cErr))
+	}
 
 	fetchCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	_, _ = s.fetcher.FetchFeed(fetchCtx, id)
@@ -742,18 +751,95 @@ func (s *Server) handleRefreshFeed(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"inserted": n, "feed": feed})
 }
 
+type userRefreshStatus struct {
+	Running    bool       `json:"running"`
+	Total      int        `json:"total"`
+	Completed  int        `json:"completed"`
+	Succeeded  int        `json:"succeeded"`
+	Failed     int        `json:"failed"`
+	NewEntries int        `json:"new_entries"`
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+}
+
+func (s *Server) startUserRefreshJob(userID int64, ids []int64) (queued int, alreadyRunning bool) {
+	if len(ids) == 0 {
+		return 0, false
+	}
+	now := time.Now().UTC()
+	s.refreshMu.Lock()
+	if cur, ok := s.refreshJobs[userID]; ok && cur != nil && cur.Running {
+		s.refreshMu.Unlock()
+		return 0, true
+	}
+	job := &userRefreshStatus{
+		Running:   true,
+		Total:     len(ids),
+		StartedAt: &now,
+	}
+	s.refreshJobs[userID] = job
+	s.refreshMu.Unlock()
+
+	s.bgWG.Add(1)
+	go func(targetIDs []int64, activeJob *userRefreshStatus) {
+		defer s.bgWG.Done()
+		defer func() {
+			doneAt := time.Now().UTC()
+			s.refreshMu.Lock()
+			activeJob.Running = false
+			activeJob.FinishedAt = &doneAt
+			s.refreshMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(s.baseCtx, 3*time.Minute)
+		defer cancel()
+		s.fetcher.RefreshFeedsConcurrentWithProgress(ctx, targetIDs, 6, func(_ int64, inserted int, fetchErr error) {
+			s.refreshMu.Lock()
+			activeJob.Completed++
+			if fetchErr != nil {
+				activeJob.Failed++
+			} else {
+				activeJob.Succeeded++
+				if inserted > 0 {
+					activeJob.NewEntries += inserted
+				}
+			}
+			s.refreshMu.Unlock()
+		})
+	}(append([]int64(nil), ids...), job)
+
+	return len(ids), false
+}
+
+func (s *Server) handleGetRefreshStatus(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	s.refreshMu.Lock()
+	job := s.refreshJobs[user.ID]
+	var snap userRefreshStatus
+	if job != nil {
+		snap = *job
+	}
+	s.refreshMu.Unlock()
+	writeJSON(w, http.StatusOK, snap)
+}
+
 func (s *Server) handleRefreshAllFeeds(w http.ResponseWriter, r *http.Request) {
 	user, ok := mustUser(w, r)
 	if !ok {
 		return
 	}
-	if _, loaded := s.refreshingUsers.LoadOrStore(user.ID, struct{}{}); loaded {
+	s.refreshMu.Lock()
+	if cur, exists := s.refreshJobs[user.ID]; exists && cur != nil && cur.Running {
+		s.refreshMu.Unlock()
 		writeJSON(w, http.StatusAccepted, map[string]any{"queued": 0, "already_running": true})
 		return
 	}
+	s.refreshMu.Unlock()
+
 	rows, err := s.store.DB.QueryContext(r.Context(), `SELECT id FROM feeds WHERE user_id = ? AND unsubscribed_at IS NULL`, user.ID)
 	if err != nil {
-		s.refreshingUsers.Delete(user.ID)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -765,22 +851,340 @@ func (s *Server) handleRefreshAllFeeds(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if len(ids) == 0 {
-		s.refreshingUsers.Delete(user.ID)
 		writeJSON(w, http.StatusAccepted, map[string]any{"queued": 0})
 		return
 	}
 
-	s.bgWG.Add(1)
-	go func() {
-		defer s.bgWG.Done()
-		defer s.refreshingUsers.Delete(user.ID)
-		ctx, cancel := context.WithTimeout(s.baseCtx, 3*time.Minute)
-		defer cancel()
-		s.fetcher.RefreshFeedsConcurrent(ctx, ids, 6)
-	}()
+	queued, alreadyRunning := s.startUserRefreshJob(user.ID, ids)
+	if alreadyRunning {
+		writeJSON(w, http.StatusAccepted, map[string]any{"queued": 0, "already_running": true})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"queued": queued})
+}
 
-	writeJSON(w, http.StatusAccepted, map[string]any{"queued": len(ids)})
+func (s *Server) handleBackfillFeedFulltext(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	feedID, err := parseIDParam(r, "id")
+	if err != nil || feedID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid feed id")
+		return
+	}
+	feed, err := s.getFeedByID(r.Context(), user.ID, feedID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "feed not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if feed.UnsubscribedAt != nil {
+		writeErr(w, http.StatusBadRequest, "该订阅源已退订，请先恢复订阅")
+		return
+	}
+
+	limit := 30
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, pErr := strconv.Atoi(rawLimit)
+		if pErr != nil || parsed <= 0 {
+			writeErr(w, http.StatusBadRequest, "invalid limit")
+			return
+		}
+		if parsed > 100 {
+			parsed = 100
+		}
+		limit = parsed
+	}
+
+	s.backfillMu.Lock()
+	if s.backfillActive[feedID] {
+		s.backfillMu.Unlock()
+		writeJSON(w, http.StatusAccepted, map[string]any{"queued": 0, "already_running": true})
+		return
+	}
+	s.backfillMu.Unlock()
+
+	rows, err := s.store.DB.QueryContext(r.Context(), `
+		SELECT id FROM entries
+		WHERE user_id = ? AND feed_id = ? AND is_read = 0 AND has_fulltext = 0 AND url != ''
+		ORDER BY published_at DESC, id DESC
+		LIMIT ?
+	`, user.ID, feedID, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var entryIDs []int64
+	for rows.Next() {
+		var eid int64
+		if scanErr := rows.Scan(&eid); scanErr == nil {
+			entryIDs = append(entryIDs, eid)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(entryIDs) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"queued": 0, "already_running": false})
+		return
+	}
+
+	s.backfillMu.Lock()
+	if s.backfillActive[feedID] {
+		s.backfillMu.Unlock()
+		writeJSON(w, http.StatusAccepted, map[string]any{"queued": 0, "already_running": true})
+		return
+	}
+	s.backfillActive[feedID] = true
+	s.backfillMu.Unlock()
+
+	s.bgWG.Add(1)
+	go func(uid, fid int64, ids []int64) {
+		defer s.bgWG.Done()
+		defer func() {
+			s.backfillMu.Lock()
+			delete(s.backfillActive, fid)
+			s.backfillMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(s.baseCtx, 5*time.Minute)
+		defer cancel()
+		succeeded, failed := s.fetcher.BackfillFeedEntriesFulltext(ctx, uid, fid, ids)
+		applog.L("fetcher").Info("feed fulltext backfill completed", "user_id", uid, "feed_id", fid, "queued", len(ids), "succeeded", succeeded, "failed", failed)
+	}(user.ID, feedID, entryIDs)
+
+	writeJSON(w, http.StatusAccepted, map[string]any{"queued": len(entryIDs), "already_running": false})
+}
+
+func (s *Server) launchFeedsRefreshOrFallback(userID int64, ids []int64) {
+	if len(ids) == 0 {
+		return
+	}
+	_, alreadyRunning := s.startUserRefreshJob(userID, ids)
+	if alreadyRunning {
+		s.bgWG.Add(1)
+		go func(targetIDs []int64) {
+			defer s.bgWG.Done()
+			ctx, cancel := context.WithTimeout(s.baseCtx, 3*time.Minute)
+			defer cancel()
+			s.fetcher.RefreshFeedsConcurrent(ctx, targetIDs, 6)
+		}(append([]int64(nil), ids...))
+	}
+}
+
+func (s *Server) handleBatchResubscribeFeeds(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Items []struct {
+			// FeedID from client payload is ignored; ownership and matching are strictly scoped by user.ID + canonical feed URL.
+			FeedID     int64  `json:"feed_id"`
+			FeedURL    string `json:"feed_url"`
+			Title      string `json:"title"`
+			SiteURL    string `json:"site_url"`
+			FolderName string `json:"folder_name"`
+		} `json:"items"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if len(body.Items) > 500 {
+		writeErr(w, http.StatusBadRequest, "一次最多重新订阅 500 个源")
+		return
+	}
+	if len(body.Items) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"imported_feeds": 0,
+			"restored_feeds": 0,
+			"skipped_feeds":  0,
+			"feed_ids":       []int64{},
+		})
+		return
+	}
+
+	type validatedItem struct {
+		feedURL    string
+		canonKey   string
+		title      string
+		siteURL    string
+		folderName string
+	}
+	validated := make([]validatedItem, 0, len(body.Items))
+	for _, item := range body.Items {
+		feedURL := strings.TrimSpace(item.FeedURL)
+		if feedURL == "" {
+			continue
+		}
+		parsedURL, pErr := url.Parse(feedURL)
+		scheme := ""
+		if parsedURL != nil {
+			scheme = strings.ToLower(parsedURL.Scheme)
+		}
+		if pErr != nil || (scheme != "http" && scheme != "https") || parsedURL.Host == "" {
+			writeErr(w, http.StatusBadRequest, "无效的订阅源地址: "+feedURL)
+			return
+		}
+		validated = append(validated, validatedItem{
+			feedURL:    feedURL,
+			canonKey:   opml.CanonicalFeedURLKey(feedURL),
+			title:      strings.TrimSpace(item.Title),
+			siteURL:    httputil.SafeExternalURL(item.SiteURL),
+			folderName: strings.TrimSpace(item.FolderName),
+		})
+	}
+
+	defaultInterval, _ := strconv.Atoi(s.store.GetSetting(r.Context(), "default_refresh_min"))
+	if defaultInterval <= 0 {
+		defaultInterval = 30
+	}
+
+	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type existingFeedInfo struct {
+		id           int64
+		unsubscribed bool
+	}
+	existingByKey := make(map[string]existingFeedInfo)
+	fRows, err := tx.QueryContext(r.Context(), `
+		SELECT id, feed_url, unsubscribed_at
+		FROM feeds
+		WHERE user_id = ?
+		ORDER BY (unsubscribed_at IS NOT NULL) ASC, id ASC
+	`, user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for fRows.Next() {
+		var fid int64
+		var fURL string
+		var unsub sql.NullTime
+		if scanErr := fRows.Scan(&fid, &fURL, &unsub); scanErr != nil {
+			fRows.Close()
+			writeErr(w, http.StatusInternalServerError, scanErr.Error())
+			return
+		}
+		if key := opml.CanonicalFeedURLKey(fURL); key != "" {
+			if _, exists := existingByKey[key]; !exists {
+				existingByKey[key] = existingFeedInfo{id: fid, unsubscribed: unsub.Valid}
+			}
+		}
+	}
+	fRows.Close()
+	if err := fRows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	folderCache := make(map[string]int64)
+	imported, restored := 0, 0
+	skipped := len(body.Items) - len(validated)
+	feedIDs := []int64{}
+
+	for _, item := range validated {
+		var folderID *int64
+		if item.folderName != "" {
+			if cachedID, ok := folderCache[item.folderName]; ok {
+				folderID = &cachedID
+			} else {
+				var fid int64
+				qErr := tx.QueryRowContext(r.Context(), `SELECT id FROM folders WHERE user_id = ? AND name = ?`, user.ID, item.folderName).Scan(&fid)
+				if qErr == sql.ErrNoRows {
+					insRes, iErr := tx.ExecContext(r.Context(), `INSERT INTO folders(user_id, name) VALUES (?, ?)`, user.ID, item.folderName)
+					if iErr != nil {
+						writeErr(w, http.StatusInternalServerError, iErr.Error())
+						return
+					}
+					fid, _ = insRes.LastInsertId()
+				} else if qErr != nil {
+					writeErr(w, http.StatusInternalServerError, qErr.Error())
+					return
+				}
+				folderCache[item.folderName] = fid
+				folderID = &fid
+			}
+		}
+
+		if existing, exists := existingByKey[item.canonKey]; exists {
+			if !existing.unsubscribed {
+				skipped++
+				continue
+			}
+			if _, uErr := tx.ExecContext(r.Context(), `
+				UPDATE feeds
+				SET unsubscribed_at = NULL,
+				    folder_id = COALESCE(?, folder_id),
+				    next_fetch_at = NULL,
+				    updated_at = CURRENT_TIMESTAMP
+				WHERE id = ? AND user_id = ?
+			`, folderID, existing.id, user.ID); uErr != nil {
+				writeErr(w, http.StatusInternalServerError, uErr.Error())
+				return
+			}
+			if _, hErr := tx.ExecContext(r.Context(), `DELETE FROM unsubscribed_feed_history WHERE user_id = ? AND canonical_url = ?`, user.ID, item.canonKey); hErr != nil {
+				writeErr(w, http.StatusInternalServerError, hErr.Error())
+				return
+			}
+			existing.unsubscribed = false
+			existingByKey[item.canonKey] = existing
+			restored++
+			feedIDs = append(feedIDs, existing.id)
+			continue
+		}
+
+		title := item.title
+		if title == "" {
+			title = item.feedURL
+		}
+		insRes, iErr := tx.ExecContext(r.Context(), `
+			INSERT INTO feeds(user_id, folder_id, title, feed_url, site_url, refresh_interval_min)
+			VALUES (?, ?, ?, ?, ?, ?)
+		`, user.ID, folderID, title, item.feedURL, item.siteURL, defaultInterval)
+		if iErr != nil {
+			writeErr(w, http.StatusInternalServerError, iErr.Error())
+			return
+		}
+		newID, _ := insRes.LastInsertId()
+		if _, hErr := tx.ExecContext(r.Context(), `DELETE FROM unsubscribed_feed_history WHERE user_id = ? AND canonical_url = ?`, user.ID, item.canonKey); hErr != nil {
+			writeErr(w, http.StatusInternalServerError, hErr.Error())
+			return
+		}
+		existingByKey[item.canonKey] = existingFeedInfo{id: newID, unsubscribed: false}
+		imported++
+		feedIDs = append(feedIDs, newID)
+	}
+
+	if err := tx.Commit(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.launchFeedsRefreshOrFallback(user.ID, feedIDs)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"imported_feeds": imported,
+		"restored_feeds": restored,
+		"skipped_feeds":  skipped,
+		"feed_ids":       feedIDs,
+	})
 }
 
 func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
@@ -813,7 +1217,12 @@ func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
 		reader = r.Body
 	}
 
-	res, err := opml.Import(r.Context(), s.store, user.ID, reader)
+	deferParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("defer_unsubscribed")))
+	deferUnsubscribed := deferParam == "true" || deferParam == "1"
+
+	res, err := opml.ImportWithOptions(r.Context(), s.store, user.ID, reader, opml.ImportOptions{
+		DeferUnsubscribed: deferUnsubscribed,
+	})
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) || strings.Contains(err.Error(), "request body too large") {
@@ -823,15 +1232,7 @@ func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if len(res.NewFeedIDs) > 0 {
-		s.bgWG.Add(1)
-		go func(ids []int64) {
-			defer s.bgWG.Done()
-			ctx, cancel := context.WithTimeout(s.baseCtx, 3*time.Minute)
-			defer cancel()
-			s.fetcher.RefreshFeedsConcurrent(ctx, ids, 6)
-		}(res.NewFeedIDs)
-	}
+	s.launchFeedsRefreshOrFallback(user.ID, res.NewFeedIDs)
 	writeJSON(w, http.StatusOK, res)
 }
 

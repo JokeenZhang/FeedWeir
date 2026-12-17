@@ -9,6 +9,7 @@ import {
 import type {
   AdminUser,
   AnnotationColor,
+  BackfillFulltextResult,
   BackupRecord,
   Entry,
   EntryAnnotation,
@@ -18,6 +19,8 @@ import type {
   FeedDefaultView,
   FeedMarginNotesMode,
   Folder,
+  OPMLImportResult,
+  RefreshStatus,
   RetentionPolicy,
   SettingsMap,
   StorageStats,
@@ -190,11 +193,27 @@ export const api = {
   restoreFeed: (id: number) => request<Feed>(`/api/feeds/${id}/restore`, { method: 'POST' }),
   refreshFeed: (id: number) => request<{ inserted: number; feed: Feed }>(`/api/feeds/${id}/refresh`, { method: 'POST' }),
   refreshAllFeeds: () => request<{ queued: number; already_running?: boolean }>('/api/feeds/refresh-all', { method: 'POST' }),
+  getRefreshStatus: () => request<RefreshStatus>('/api/feeds/refresh-status'),
+  backfillFeedFulltext: (id: number, limit = 30) =>
+    request<BackfillFulltextResult>(`/api/feeds/${id}/backfill-fulltext?limit=${limit}`, { method: 'POST' }),
+  batchResubscribeFeeds: (
+    items: Array<{
+      feed_id?: number
+      feed_url: string
+      title?: string
+      site_url?: string
+      folder_name?: string
+    }>,
+  ) =>
+    request<{ imported_feeds: number; restored_feeds: number; skipped_feeds: number; feed_ids: number[] }>(
+      '/api/feeds/resubscribe-batch',
+      { method: 'POST', body: JSON.stringify({ items }) },
+    ),
 
-  importOPML: (file: File) => {
+  importOPML: (file: File, deferUnsubscribed = true) => {
     const fd = new FormData()
     fd.append('file', file)
-    return request<{ imported_feeds: number; restored_feeds?: number; skipped_feeds: number; created_folders: number }>('/api/opml/import', {
+    return request<OPMLImportResult>(`/api/opml/import${deferUnsubscribed ? '?defer_unsubscribed=true' : ''}`, {
       method: 'POST',
       body: fd,
     })
