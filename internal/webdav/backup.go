@@ -1451,14 +1451,9 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-// RunScheduledBackups runs automatic WebDAV backups for every active user with webdav_enabled=true.
-func RunScheduledBackups(ctx context.Context, store *db.Store, defaultProxy string, allowPrivate bool) {
-	RunScheduledBackupsWithOverride(ctx, store, "", defaultProxy, allowPrivate)
-}
-
 // RunScheduledBackupsWithOverride runs automatic WebDAV backups, honoring overrideProxy (e.g. built-in Clash)
-// ahead of DB proxy_url, falling back to defaultProxy when proxy_url is empty.
-func RunScheduledBackupsWithOverride(ctx context.Context, store *db.Store, overrideProxy, defaultProxy string, allowPrivate bool) {
+// ahead of DB proxy_url, falling back to defaultProxy when proxy_url is empty, or direct when directOverride is true.
+func RunScheduledBackupsWithOverride(ctx context.Context, store *db.Store, overrideProxy, defaultProxy string, directOverride, allowPrivate bool) {
 	rows, err := store.DB.QueryContext(ctx, `
 		SELECT u.id, u.username, u.role
 		FROM users u
@@ -1484,12 +1479,15 @@ func RunScheduledBackupsWithOverride(ctx context.Context, store *db.Store, overr
 	}
 	rows.Close()
 
-	effectiveProxy := strings.TrimSpace(overrideProxy)
-	if effectiveProxy == "" {
-		effectiveProxy = strings.TrimSpace(store.GetSetting(ctx, "proxy_url"))
-	}
-	if effectiveProxy == "" {
-		effectiveProxy = defaultProxy
+	var effectiveProxy string
+	if !directOverride {
+		effectiveProxy = strings.TrimSpace(overrideProxy)
+		if effectiveProxy == "" {
+			effectiveProxy = strings.TrimSpace(store.GetSetting(ctx, "proxy_url"))
+		}
+		if effectiveProxy == "" {
+			effectiveProxy = defaultProxy
+		}
 	}
 
 	for _, u := range users {

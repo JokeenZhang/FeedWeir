@@ -1563,6 +1563,32 @@ func (s *Store) SetInternalSetting(ctx context.Context, key, value string) error
 	return err
 }
 
+// SetInternalSettings persists multiple internal/admin-only keys atomically within one transaction.
+func (s *Store) SetInternalSettings(ctx context.Context, updates map[string]string) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO settings(key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`,
+	)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for k, v := range updates {
+		if _, err := stmt.ExecContext(ctx, k, v); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // UpdateSettingsForUser persists user keys to user_settings and global keys (admin only) to settings.
 func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin bool, updates map[string]string) error {
 	for k, v := range updates {

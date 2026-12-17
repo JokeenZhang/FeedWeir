@@ -924,6 +924,9 @@ func (s *Server) SetClashService(svc *clash.Service) {
 
 func (s *Server) effectiveProxy(ctx context.Context) string {
 	if s.clash != nil {
+		if s.clash.IsDirectOverride() {
+			return ""
+		}
 		if p := strings.TrimSpace(s.clash.ActiveProxyURL()); p != "" {
 			return p
 		}
@@ -934,8 +937,12 @@ func (s *Server) effectiveProxy(ctx context.Context) string {
 	return s.cfg.ProxyURL
 }
 
-func (s *Server) shouldRouteAllProxy() bool {
-	return s.clash != nil && s.clash.ShouldRouteAll()
+func (s *Server) resolveRequestProxy(ctx context.Context, feedUseProxy bool) (initialProxy, fallbackProxy string) {
+	fallbackProxy = s.effectiveProxy(ctx)
+	if feedUseProxy || (s.clash != nil && s.clash.ShouldRouteAll()) {
+		initialProxy = fallbackProxy
+	}
+	return initialProxy, fallbackProxy
 }
 
 func (s *Server) effectiveRenderer(ctx context.Context) (string, string) {

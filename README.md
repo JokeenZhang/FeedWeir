@@ -64,15 +64,16 @@
 2. **全量便携归档（`full`，`.zip`）**：包含上述全部内容 + 历史文章正文、评论时间线与可迁移文章数据；**图片打包策略**默认只打包**受保护文章图片**（`protected`：稍后阅读 / 标签 / 笔记 / 永久离线归档），也可按需切换为 `none`（不打包图片）或 `all`（全部缓存图片）。在新容器从该 `.zip` 恢复时，会无损合并个人配置、订阅偏好、历史文章、全文索引、标签、划线评论时间线与归档图片。
 3. **整库 SQLite 快照（`db`，仅管理员，`.zip`）**：通过 `VACUUM INTO` 打包全实例 `feedweir.db` 进行灾备；恢复时会先校验 SQLite 文件头、`PRAGMA integrity_check` 与核心表结构并暂存为 `feedweir.db.pending-restore`，下次重启容器时自动提前备份原库并原子切换生效。
 
-### 第 6 步：海外 RSS 订阅代理与可选 Mihomo Sidecar
-1. **已有局域网代理（如 Clash Verge）**：在管理后台「抓取与代理」直接填写混合端口（如 `http://192.168.1.2:7890` 或 `socks5://192.168.1.2:7891`），并可点击「测试代理连通性」实时诊断延迟与状态码。
-2. **NAS 同栈可选 Mihomo Sidecar（保持主镜像纯洁轻量）**：
-   - 将 `deploy/mihomo/config.yaml.example` 复制为 `./mihomo/config.yaml` 并填入你的订阅地址与控制面板 `secret`。
-   - 使用叠加编排启动：
+### 第 6 步：内置 Clash（Mihomo）规则分流与海外 RSS 订阅代理
+1. **单容器内置 Clash（推荐，免 YAML / 免双容器）**：Docker 主镜像已内置 Mihomo 内核与中国大陆（CN）`.mrs` 分流规则集；管理员登录管理后台 **设置 → 抓取与代理**，粘贴 Clash 订阅链接并开启开关，即可直接使用**规则模式（国内直连、海外代理）**、**全局代理 / 全局直连热切换**、**自定义域名/网段规则**、节点延迟测速与故障转移。
+2. **已有局域网代理（如 Clash Verge）**：无需开启内置 Clash，直接在管理后台「抓取与代理」填写混合端口（如 `http://192.168.1.2:7890` 或 `socks5://192.168.1.2:7891`），并可点击「测试代理连通性」实时诊断延迟与状态码。
+3. **可选独立 Mihomo Sidecar**：如偏好把代理内核拆出主容器运行，仍可使用伴生编排：
+   - 将 `deploy/mihomo/config.yaml.example` 复制为 `./mihomo/config.yaml` 并填入订阅地址与 `secret`；
+   - 执行：
      ```bash
      docker compose -f docker-compose.yml -f docker-compose.mihomo.yml up -d
      ```
-   - 编排会自动为 `feedweir` 注入 `FEEDWEIR_PROXY_URL=http://mihomo:7890`（若管理后台配置了 `proxy_url` 则以管理后台设置优先）。
+   - 编排会自动为 `feedweir` 注入 `FEEDWEIR_PROXY_URL=http://mihomo:7890`（若开启内置 Clash 或后台 `proxy_url`，以高优先级生效）。
 
 ---
 
@@ -87,7 +88,7 @@
 | `FEEDWEIR_SQLITE_CACHE_MB` | `32` | `2`–`2048`（MB） | SQLite 页缓存上限；512M NAS 容器建议 `32`，SSD + 大内存可调至 `64`–`128` |
 | `FEEDWEIR_SQLITE_MMAP_MB` | `0` | `0`–`4096`（MB） | SQLite `mmap_size`；仅当 `/data` 位于本地直连盘时建议设为 `256`，NFS/SMB 挂载请保持 `0` |
 | `FEEDWEIR_THUMB_CACHE_MB` | `8` | `0`–`64`（MB） | 服务端缩略图内存 LRU 缓存上限；设为 `0` 可完全关闭缓存（客户端仍有长期缓存） |
-| `FEEDWEIR_GOMEMLIMIT` / `GOMEMLIMIT` | `380MiB` | Go 内存格式 | Go 运行时软内存上限（Compose 用 `FEEDWEIR_GOMEMLIMIT` 注入到 `GOMEMLIMIT`），配合 `mem_limit: 512m` 防突发 OOM |
+| `FEEDWEIR_GOMEMLIMIT` / `GOMEMLIMIT` | `300MiB` | Go 内存格式 | 主进程软内存上限（为内置 Mihomo 子进程预留 `96MiB`，配合 `mem_limit: 512m` 防 OOM） |
 | `FEEDWEIR_GOGC` / `GOGC` | `60` | 正整数或 `off` | Go GC 触发阈值（Compose 用 `FEEDWEIR_GOGC` 注入到 `GOGC`），降低长期运行的常驻堆占用 |
 
 ### 网络、外挂渲染与安全

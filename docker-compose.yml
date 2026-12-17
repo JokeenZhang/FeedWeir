@@ -28,8 +28,8 @@ services:
       - FEEDWEIR_SQLITE_MMAP_MB=${FEEDWEIR_SQLITE_MMAP_MB:-0}
       # 缩略图内存 LRU 上限（MB，默认 8；设为 0 可关闭缓存，上限 64）
       - FEEDWEIR_THUMB_CACHE_MB=${FEEDWEIR_THUMB_CACHE_MB:-8}
-      # Go 运行时软内存上限与 GC 阈值（配合 mem_limit: 512m 防止 NAS 容器 OOM）
-      - GOMEMLIMIT=${FEEDWEIR_GOMEMLIMIT:-380MiB}
+      # Go 运行时软内存上限与 GC 阈值（预留 ~96MiB 给内置 Mihomo，配合 mem_limit: 512m 防 NAS 容器 OOM）
+      - GOMEMLIMIT=${FEEDWEIR_GOMEMLIMIT:-300MiB}
       - GOGC=${FEEDWEIR_GOGC:-60}
       - FEEDWEIR_PROXY_URL=${FEEDWEIR_PROXY_URL:-}
       # 可选：外挂 JS 渲染服务（如 Firecrawl /v1/scrape），普通全文失败时自动回退

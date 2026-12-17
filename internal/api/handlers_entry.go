@@ -323,10 +323,7 @@ func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
 			FROM feeds WHERE id = ? AND user_id = ?
 		`, entry.FeedID, user.ID).Scan(&useProxy, &scraperSelector, &customUA, &customCookie, &feedURL, &siteURL)
 	}
-	proxyURL := ""
-	if useProxy != 0 || s.shouldRouteAllProxy() {
-		proxyURL = s.effectiveProxy(r.Context())
-	}
+	proxyURL, fallbackProxy := s.resolveRequestProxy(r.Context(), useProxy != 0)
 	opts := readability.FetchOptions{
 		ProxyURL:           proxyURL,
 		AllowPrivate:       s.cfg.AllowPrivateFeeds,
@@ -338,16 +335,16 @@ func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
 
 	res, err := readability.FetchAndExtractWithOptions(r.Context(), entry.URL, opts)
 	if err != nil && opts.ProxyURL == "" {
-		if globalProxy := s.effectiveProxy(r.Context()); globalProxy != "" && fetcher.ShouldRetryWithProxy(err, 0) {
+		if fallbackProxy != "" && fetcher.ShouldRetryWithProxy(err, 0) {
 			applog.L("api").Info("fulltext direct fetch failed, retrying via proxy",
 				"req_id", applog.RequestID(r.Context()),
 				"entry_id", entry.ID,
 				"feed_id", entry.FeedID,
 				"host", applog.RedactURL(entry.URL),
-				"proxy_host", applog.RedactURL(globalProxy),
+				"proxy_host", applog.RedactURL(fallbackProxy),
 				"error", applog.RedactError(err),
 			)
-			opts.ProxyURL = globalProxy
+			opts.ProxyURL = fallbackProxy
 			res, err = readability.FetchAndExtractWithOptions(r.Context(), entry.URL, opts)
 		}
 	}
@@ -498,11 +495,8 @@ func (s *Server) handleArchiveEntryMedia(w http.ResponseWriter, r *http.Request)
 	if entry.FeedID > 0 {
 		_ = s.store.DB.QueryRowContext(r.Context(), `SELECT use_proxy FROM feeds WHERE id = ? AND user_id = ?`, entry.FeedID, user.ID).Scan(&useProxy)
 	}
-	proxyURL := ""
-	if useProxy != 0 || s.shouldRouteAllProxy() {
-		proxyURL = s.effectiveProxy(r.Context())
-	}
-	count, err := s.media.ArchiveEntryMediaWithFallback(r.Context(), id, proxyURL, s.effectiveProxy(r.Context()), s.cfg.AllowPrivateFeeds)
+	proxyURL, fallbackProxy := s.resolveRequestProxy(r.Context(), useProxy != 0)
+	count, err := s.media.ArchiveEntryMediaWithFallback(r.Context(), id, proxyURL, fallbackProxy, s.cfg.AllowPrivateFeeds)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -961,11 +955,8 @@ func (s *Server) triggerArchiveMediaAsync(entryID int64, force bool) {
 				if entry.FeedID > 0 {
 					_ = s.store.DB.QueryRowContext(ctx, `SELECT use_proxy FROM feeds WHERE id = ?`, entry.FeedID).Scan(&useProxy)
 				}
-				proxyURL := ""
-				if useProxy != 0 || s.shouldRouteAllProxy() {
-					proxyURL = s.effectiveProxy(ctx)
-				}
-				_, _ = s.media.ArchiveEntryMediaWithFallback(ctx, entryID, proxyURL, s.effectiveProxy(ctx), s.cfg.AllowPrivateFeeds)
+				proxyURL, fallbackProxy := s.resolveRequestProxy(ctx, useProxy != 0)
+				_, _ = s.media.ArchiveEntryMediaWithFallback(ctx, entryID, proxyURL, fallbackProxy, s.cfg.AllowPrivateFeeds)
 			}
 			cancel()
 

@@ -18,14 +18,14 @@ COPY --from=web-builder /app/internal/webui/dist ./internal/webui/dist
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /feedweir ./cmd/feedweir
 
 # Stage 2.5: Built-in Mihomo (Clash Meta) core binary
-FROM metacubex/mihomo:latest AS mihomo-bin
+FROM metacubex/mihomo:v1.19.35 AS mihomo-bin
 
 # Stage 3: Minimal runtime image
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata wget \
   && mkdir -p /usr/local/share/feedweir/rules \
-  && (wget -qT 15 -O /usr/local/share/feedweir/rules/geosite-cn.mrs https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs || rm -f /usr/local/share/feedweir/rules/geosite-cn.mrs) \
-  && (wget -qT 15 -O /usr/local/share/feedweir/rules/geoip-cn.mrs https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs || rm -f /usr/local/share/feedweir/rules/geoip-cn.mrs)
+  && (wget -qT 15 -O /usr/local/share/feedweir/rules/geosite-cn.mrs https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs || wget -qT 15 -O /usr/local/share/feedweir/rules/geosite-cn.mrs https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs || rm -f /usr/local/share/feedweir/rules/geosite-cn.mrs) \
+  && (wget -qT 15 -O /usr/local/share/feedweir/rules/geoip-cn.mrs https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs || wget -qT 15 -O /usr/local/share/feedweir/rules/geoip-cn.mrs https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs || rm -f /usr/local/share/feedweir/rules/geoip-cn.mrs)
 WORKDIR /app
 COPY --from=go-builder /feedweir /usr/local/bin/feedweir
 COPY --from=mihomo-bin /mihomo /usr/local/bin/mihomo
@@ -34,7 +34,7 @@ ENV FEEDWEIR_ADDR=:8080
 ENV FEEDWEIR_DATA_DIR=/data
 ENV FEEDWEIR_LOG_LEVEL=info
 ENV FEEDWEIR_LOG_FORMAT=text
-ENV GOMEMLIMIT=380MiB
+ENV GOMEMLIMIT=300MiB
 ENV GOGC=60
 VOLUME ["/data"]
 EXPOSE 8080

@@ -31,9 +31,15 @@ const (
 )
 
 type mediaArchiveJob struct {
-	entryID     int64
-	feedProxy   string
-	globalProxy string
+	entryID      int64
+	feedUseProxy bool
+}
+
+// ProxyPolicy describes dynamic outbound proxy routing state (e.g. from built-in Clash).
+type ProxyPolicy struct {
+	ProxyURL       string
+	RouteAll       bool
+	DirectOverride bool
 }
 
 // DiscoveredFeed describes an automatically detected feed endpoint.
@@ -51,6 +57,7 @@ type Service struct {
 	defaultProxy         string
 	dynamicProxyFn       func() string
 	routeAllFn           func() bool
+	proxyPolicyFn        func() ProxyPolicy
 	defaultRendererURL   string
 	defaultRendererToken string
 	allowPrivate         bool
@@ -82,6 +89,13 @@ func (s *Service) SetRendererDefaults(rendererURL, rendererToken string) {
 	s.defaultRendererToken = strings.TrimSpace(rendererToken)
 }
 
+// SetDynamicProxyPolicy registers a unified dynamic proxy policy callback (e.g. built-in Mihomo).
+func (s *Service) SetDynamicProxyPolicy(fn func() ProxyPolicy) {
+	s.bgMu.Lock()
+	s.proxyPolicyFn = fn
+	s.bgMu.Unlock()
+}
+
 // SetDynamicProxy registers a runtime proxy callback (e.g. built-in Mihomo) evaluated before static proxy_url.
 func (s *Service) SetDynamicProxy(fn func() string) {
 	s.bgMu.Lock()
@@ -96,11 +110,25 @@ func (s *Service) SetDynamicRouteAll(fn func() bool) {
 	s.bgMu.Unlock()
 }
 
-func (s *Service) shouldRouteAll() bool {
+func (s *Service) resolveDynamicPolicy() ProxyPolicy {
 	s.bgMu.RLock()
-	fn := s.routeAllFn
+	policyFn := s.proxyPolicyFn
+	proxyFn := s.dynamicProxyFn
+	routeAllFn := s.routeAllFn
 	s.bgMu.RUnlock()
-	return fn != nil && fn()
+	if policyFn != nil {
+		p := policyFn()
+		p.ProxyURL = strings.TrimSpace(p.ProxyURL)
+		return p
+	}
+	var policy ProxyPolicy
+	if proxyFn != nil {
+		policy.ProxyURL = strings.TrimSpace(proxyFn())
+	}
+	if routeAllFn != nil {
+		policy.RouteAll = routeAllFn()
+	}
+	return policy
 }
 
 // SetDailyMaintenanceHook registers an optional daily maintenance callback (e.g., per-user WebDAV backups).
@@ -230,7 +258,7 @@ func (s *Service) backgroundContext() context.Context {
 	return ctx
 }
 
-func (s *Service) enqueueMediaArchive(entryID int64, feedProxy, globalProxy string) {
+func (s *Service) enqueueMediaArchive(entryID int64, feedUseProxy bool) {
 	if s.media == nil || entryID <= 0 {
 		return
 	}
@@ -253,9 +281,8 @@ func (s *Service) enqueueMediaArchive(entryID int64, feedProxy, globalProxy stri
 	}
 	s.mediaPending[entryID] = struct{}{}
 	s.mediaQueue = append(s.mediaQueue, mediaArchiveJob{
-		entryID:     entryID,
-		feedProxy:   feedProxy,
-		globalProxy: globalProxy,
+		entryID:      entryID,
+		feedUseProxy: feedUseProxy,
 	})
 	if s.mediaWorkers < mediaArchiveWorkers {
 		s.mediaWorkers++
@@ -314,42 +341,35 @@ func (s *Service) runMediaWorker() {
 			}()
 			jobCtx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
 			defer cancel()
-			if _, err := s.media.ArchiveEntryMediaWithFallback(jobCtx, job.entryID, job.feedProxy, job.globalProxy, s.allowPrivate); err != nil && parentCtx.Err() == nil {
+			feedProxy, globalProxy := s.resolveProxy(jobCtx, job.feedUseProxy)
+			if _, err := s.media.ArchiveEntryMediaWithFallback(jobCtx, job.entryID, feedProxy, globalProxy, s.allowPrivate); err != nil && parentCtx.Err() == nil {
 				applog.L("media").Warn("background media archive failed", "entry_id", job.entryID, "error", applog.RedactError(err))
 			}
 		}()
 	}
 }
 
-func (s *Service) effectiveProxy(ctx context.Context, useProxy bool) string {
-	if !useProxy {
-		return ""
+func (s *Service) resolveProxy(ctx context.Context, feedUseProxy bool) (initialProxy, fallbackProxy string) {
+	policy := s.resolveDynamicPolicy()
+	if policy.DirectOverride {
+		return "", ""
 	}
-	return s.globalProxy(ctx)
-}
-
-func (s *Service) globalProxy(ctx context.Context) string {
-	s.bgMu.RLock()
-	fn := s.dynamicProxyFn
-	s.bgMu.RUnlock()
-	if fn != nil {
-		if p := strings.TrimSpace(fn()); p != "" {
-			return p
-		}
+	globalProxy := policy.ProxyURL
+	if globalProxy == "" {
+		globalProxy = strings.TrimSpace(s.store.GetSetting(ctx, "proxy_url"))
 	}
-	if p := strings.TrimSpace(s.store.GetSetting(ctx, "proxy_url")); p != "" {
-		return p
+	if globalProxy == "" {
+		globalProxy = s.defaultProxy
 	}
-	return s.defaultProxy
+	if feedUseProxy || policy.RouteAll {
+		return globalProxy, globalProxy
+	}
+	return "", globalProxy
 }
 
 // DiscoverFeed checks if rawURL is a feed or extracts <link rel="alternate"> feeds from an HTML page.
 func (s *Service) DiscoverFeed(ctx context.Context, rawURL string, useProxy bool) ([]DiscoveredFeed, error) {
-	globalProxy := s.globalProxy(ctx)
-	proxyURL := ""
-	if useProxy || s.shouldRouteAll() {
-		proxyURL = globalProxy
-	}
+	proxyURL, globalProxy := s.resolveProxy(ctx, useProxy)
 	var parsed *url.URL
 	var err error
 	if proxyURL != "" || globalProxy != "" {
@@ -499,11 +519,7 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 	feed.AutoFulltext = autoFT != 0
 	feed.UseProxy = useProxy != 0
 
-	globalProxy := s.globalProxy(ctx)
-	proxyURL := ""
-	if feed.UseProxy || s.shouldRouteAll() {
-		proxyURL = globalProxy
-	}
+	proxyURL, globalProxy := s.resolveProxy(ctx, feed.UseProxy)
 	var parsed *url.URL
 	if proxyURL != "" || globalProxy != "" {
 		parsed, err = httputil.ValidateURLForProxy(feed.FeedURL, s.allowPrivate)
@@ -778,7 +794,7 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 
 	if s.media != nil && len(insertedIDs) > 0 && s.store.GetSetting(ctx, "archive_all_media") != "false" {
 		for _, entryID := range insertedIDs {
-			s.enqueueMediaArchive(entryID, usedProxyURL, globalProxy)
+			s.enqueueMediaArchive(entryID, feed.UseProxy)
 		}
 	}
 
@@ -888,11 +904,7 @@ func (s *Service) BackfillFeedEntriesFulltext(ctx context.Context, userID, feedI
 	}
 	feed.UseProxy = useProxy != 0
 
-	globalProxy := s.globalProxy(ctx)
-	usedProxyURL := ""
-	if feed.UseProxy || s.shouldRouteAll() {
-		usedProxyURL = globalProxy
-	}
+	usedProxyURL, globalProxy := s.resolveProxy(ctx, feed.UseProxy)
 	allowedCookieHosts := BuildAllowedCookieHosts(feed.FeedURL, feed.SiteURL)
 	rendererURL, rendererToken := s.effectiveRenderer(ctx)
 	archiveMedia := s.media != nil && s.store.GetSetting(ctx, "archive_all_media") != "false"
@@ -948,7 +960,7 @@ func (s *Service) BackfillFeedEntriesFulltext(ctx context.Context, userID, feedI
 				}
 				mu.Unlock()
 				if ok && archiveMedia {
-					s.enqueueMediaArchive(entryID, usedProxyURL, globalProxy)
+					s.enqueueMediaArchive(entryID, feed.UseProxy)
 				}
 				select {
 				case <-ctx.Done():

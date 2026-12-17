@@ -29,6 +29,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import { ActionDialog, type ActionDialogConfig } from '../components/ActionDialog'
+import { ClashProxyCard } from '../components/ClashProxyCard'
 import { downloadAuthenticatedFile, isDesktopApp, isMacDesktopApp } from '../platform/bridge'
 import {
   DARK_THEME_PRESETS,
@@ -41,8 +42,6 @@ import {
 import type {
   AdminUser,
   BackupRecord,
-  ClashMode,
-  ClashStatus,
   Feed,
   ProxyTestResult,
   RetentionPolicy,
@@ -216,33 +215,12 @@ export function SettingsPage({
     keep_count: '10',
   })
 
-  // Admin built-in Clash (Mihomo) state
-  const [clashStatus, setClashStatus] = useState<ClashStatus | null>(null)
-  const [clashLoading, setClashLoading] = useState(false)
-  const [clashSaving, setClashSaving] = useState(false)
-  const [clashRefreshing, setClashRefreshing] = useState(false)
-  const [clashTesting, setClashTesting] = useState(false)
-  const [clashInstalling, setClashInstalling] = useState(false)
-  const [clashSelectingNode, setClashSelectingNode] = useState('')
-  const [clashEnabled, setClashEnabled] = useState(false)
-  const [clashSubURL, setClashSubURL] = useState('')
-  const [clashIntervalText, setClashIntervalText] = useState('12')
-  const [clashMode, setClashMode] = useState<ClashMode>('rule')
-  const [clashRouteAll, setClashRouteAll] = useState(true)
-  const [clashDirectRules, setClashDirectRules] = useState('')
-  const [clashProxyRules, setClashProxyRules] = useState('')
-  const [clashRulesExpanded, setClashRulesExpanded] = useState(false)
-  const [clashError, setClashError] = useState('')
+  // Admin built-in Clash dirty tracking (UI & API state live in ClashProxyCard)
+  const [clashDiscardSignal, setClashDiscardSignal] = useState(0)
   const clashDirtyRef = useRef(false)
-  const clashSavedRef = useRef<{
-    enabled: boolean
-    subscription_url: string
-    interval_text: string
-    mode: ClashMode
-    route_all: boolean
-    direct_rules: string
-    proxy_rules: string
-  } | null>(null)
+  const handleClashDirtyChange = useCallback((dirty: boolean) => {
+    clashDirtyRef.current = dirty
+  }, [])
 
   // Admin proxy diagnostics state
   const [proxyTestUrl, setProxyTestUrl] = useState('https://cp.cloudflare.com/generate_204')
@@ -288,16 +266,8 @@ export function SettingsPage({
       setWdAssetScope(savedWd.asset_scope)
       setWdKeepCount(savedWd.keep_count)
     }
-    const savedClash = clashSavedRef.current
-    if (savedClash) {
-      setClashEnabled(savedClash.enabled)
-      setClashSubURL(savedClash.subscription_url)
-      setClashIntervalText(savedClash.interval_text)
-      setClashMode(savedClash.mode)
-      setClashRouteAll(savedClash.route_all)
-      setClashDirectRules(savedClash.direct_rules)
-      setClashProxyRules(savedClash.proxy_rules)
-    }
+    clashDirtyRef.current = false
+    setClashDiscardSignal((n) => n + 1)
   }, [])
 
   const runWithUnsavedGuard = useCallback(
@@ -412,56 +382,6 @@ export function SettingsPage({
     }
   }, [isAdmin, showError])
 
-  const applyClashStatus = useCallback(
-    (st: ClashStatus, syncMode: 'none' | 'ifClean' | 'force' = 'none', preserveError = false) => {
-      setClashStatus(st)
-      if (!preserveError || st.last_error) {
-        setClashError(st.last_error || '')
-      }
-      const nextSaved = {
-        enabled: st.enabled,
-        subscription_url: st.subscription_url || '',
-        interval_text: String(st.update_interval_hours || 12),
-        mode: (st.mode || 'rule') as ClashMode,
-        route_all: st.route_all ?? true,
-        direct_rules: st.direct_rules || '',
-        proxy_rules: st.proxy_rules || '',
-      }
-      clashSavedRef.current = nextSaved
-      if (syncMode === 'force' || (syncMode === 'ifClean' && !clashDirtyRef.current)) {
-        setClashEnabled(nextSaved.enabled)
-        setClashSubURL(nextSaved.subscription_url)
-        setClashIntervalText(nextSaved.interval_text)
-        setClashMode(nextSaved.mode)
-        setClashRouteAll(nextSaved.route_all)
-        setClashDirectRules(nextSaved.direct_rules)
-        setClashProxyRules(nextSaved.proxy_rules)
-        if (nextSaved.direct_rules || nextSaved.proxy_rules) {
-          setClashRulesExpanded(true)
-        }
-      }
-    },
-    [],
-  )
-
-  const loadClashStatus = useCallback(
-    async (syncMode: 'none' | 'ifClean' | 'force' = 'ifClean', preserveError = false) => {
-      if (!isAdmin) return
-      setClashLoading(true)
-      try {
-        const st = await api.getAdminClashStatus()
-        applyClashStatus(st, syncMode, preserveError)
-      } catch (err) {
-        if (!preserveError) {
-          setClashError((err as Error).message || '加载内置 Clash 状态失败')
-        }
-      } finally {
-        setClashLoading(false)
-      }
-    },
-    [applyClashStatus, isAdmin],
-  )
-
   const loadUsers = useCallback(async () => {
     if (!isAdmin) return
     try {
@@ -476,9 +396,8 @@ export function SettingsPage({
     void loadSafetyData()
     if (isAdmin) {
       void loadUsers()
-      void loadClashStatus('ifClean')
     }
-  }, [isAdmin, loadClashStatus, loadSafetyData, loadUsers])
+  }, [isAdmin, loadSafetyData, loadUsers])
 
   const saveFormKeys = async (keys: readonly string[]) => {
     setSaving(true)
@@ -798,154 +717,6 @@ export function SettingsPage({
     }
   }
 
-  const handleSaveClashConfig = async (overrides?: {
-    enabled?: boolean
-    mode?: ClashMode
-    route_all?: boolean
-  }) => {
-    if (clashSaving) return
-    const nextEnabled = overrides?.enabled ?? clashEnabled
-    const nextMode = overrides?.mode ?? clashMode
-    const nextRouteAll = overrides?.route_all ?? clashRouteAll
-    const parsedInterval = Number.parseInt(clashIntervalText.trim() || '12', 10)
-    if (!Number.isFinite(parsedInterval) || parsedInterval < 1 || parsedInterval > 168) {
-      const msg = '自动更新周期须为 1~168 小时之间的整数'
-      setClashError(msg)
-      showError(msg)
-      return
-    }
-    setClashSaving(true)
-    setClashError('')
-    clearNotice()
-    try {
-      const st = await api.updateAdminClashConfig({
-        enabled: nextEnabled,
-        subscription_url: clashSubURL.trim(),
-        update_interval_hours: parsedInterval,
-        mode: nextMode,
-        route_all: nextRouteAll,
-        direct_rules: clashDirectRules,
-        proxy_rules: clashProxyRules,
-      })
-      clashDirtyRef.current = false
-      applyClashStatus(st, 'force')
-      const modeLabel = st.mode === 'global' ? '全局代理' : st.mode === 'direct' ? '全局直连' : '规则模式'
-      showInfo(
-        st.enabled
-          ? st.running
-            ? `内置 Clash 已应用（${modeLabel} · ${st.active_node || st.selected_node || '默认节点'}）`
-            : '内置 Clash 配置已保存'
-          : '内置 Clash 已停用并保存',
-      )
-    } catch (err) {
-      const msg = (err as Error).message || '保存内置 Clash 配置失败'
-      setClashError(msg)
-      showError(msg)
-      void loadClashStatus('none', true)
-    } finally {
-      setClashSaving(false)
-    }
-  }
-
-  const handleToggleClashEnabled = (nextEnabled: boolean) => {
-    clashDirtyRef.current = true
-    setClashEnabled(nextEnabled)
-    // Immediately apply when disabling, or when enabling with a URL already filled.
-    if (!nextEnabled || clashSubURL.trim() !== '') {
-      void handleSaveClashConfig({ enabled: nextEnabled })
-    }
-  }
-
-  const handleChangeClashMode = (nextMode: ClashMode) => {
-    if (clashSaving || nextMode === clashMode) return
-    clashDirtyRef.current = true
-    setClashMode(nextMode)
-    if (clashStatus?.running) {
-      void handleSaveClashConfig({ mode: nextMode })
-    }
-  }
-
-  const handleToggleClashRouteAll = (nextRouteAll: boolean) => {
-    clashDirtyRef.current = true
-    setClashRouteAll(nextRouteAll)
-    if (clashStatus?.running) {
-      void handleSaveClashConfig({ route_all: nextRouteAll })
-    }
-  }
-
-  const handleRefreshClash = async () => {
-    if (clashRefreshing) return
-    setClashRefreshing(true)
-    setClashError('')
-    clearNotice()
-    try {
-      const st = await api.refreshAdminClash()
-      applyClashStatus(st, 'ifClean')
-      showInfo(`订阅已更新，共识别 ${st.nodes.length} 个可用节点`)
-    } catch (err) {
-      const msg = (err as Error).message || '刷新 Clash 订阅失败'
-      setClashError(msg)
-      showError(msg)
-      void loadClashStatus('none', true)
-    } finally {
-      setClashRefreshing(false)
-    }
-  }
-
-  const handleSelectClashNode = async (nodeName: string) => {
-    if (!nodeName || clashSelectingNode) return
-    setClashSelectingNode(nodeName)
-    setClashError('')
-    clearNotice()
-    try {
-      const st = await api.selectAdminClashNode(nodeName)
-      applyClashStatus(st, 'ifClean')
-      showInfo(`已切换 Clash 节点为：${nodeName}`)
-    } catch (err) {
-      const msg = (err as Error).message || '切换 Clash 节点失败'
-      setClashError(msg)
-      showError(msg)
-    } finally {
-      setClashSelectingNode('')
-    }
-  }
-
-  const handleTestClashDelays = async () => {
-    if (clashTesting) return
-    setClashTesting(true)
-    setClashError('')
-    clearNotice()
-    try {
-      const st = await api.testAdminClashDelays()
-      applyClashStatus(st, 'none')
-      showInfo('已完成 Clash 节点延迟测速')
-    } catch (err) {
-      const msg = (err as Error).message || '节点测速失败'
-      setClashError(msg)
-      showError(msg)
-    } finally {
-      setClashTesting(false)
-    }
-  }
-
-  const handleInstallClashBinary = async () => {
-    if (clashInstalling) return
-    setClashInstalling(true)
-    setClashError('')
-    clearNotice()
-    try {
-      const st = await api.installAdminClashBinary()
-      applyClashStatus(st, 'ifClean')
-      showInfo(`已安装 Mihomo 内核：${st.version || st.binary_path || '就绪'}`)
-    } catch (err) {
-      const msg = (err as Error).message || '自动下载 Mihomo 内核失败'
-      setClashError(msg)
-      showError(msg)
-    } finally {
-      setClashInstalling(false)
-    }
-  }
-
   const handleTestAdminProxy = async () => {
     if (testingProxy) return
     setTestingProxy(true)
@@ -1159,7 +930,7 @@ export function SettingsPage({
       className="fixed inset-0 z-[45] flex items-center justify-center bg-black/45 md:p-4 md:backdrop-blur-[2px]"
     >
       <div
-        className="flex h-full w-full flex-col overflow-hidden bg-stone-50 dark:bg-zinc-950 md:h-[88vh] md:max-h-[860px] md:max-w-5xl md:rounded-2xl md:border md:border-stone-200 md:shadow-2xl md:dark:border-zinc-800"
+        className="relative flex h-full w-full flex-col overflow-hidden bg-stone-50 dark:bg-zinc-950 md:h-[88vh] md:max-h-[860px] md:max-w-5xl md:rounded-2xl md:border md:border-stone-200 md:shadow-2xl md:dark:border-zinc-800"
       >
         <header
           data-tauri-drag-region={isMacDesktopApp() ? '' : undefined}
@@ -1198,29 +969,31 @@ export function SettingsPage({
         </header>
 
         {notice && (
-          <div
-            role={notice.kind === 'error' ? 'alert' : 'status'}
-            className={`flex shrink-0 items-start justify-between gap-3 border-b px-4 py-2.5 text-xs font-medium md:px-6 ${
-              notice.kind === 'error'
-                ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300'
-                : 'border-teal-200 bg-teal-50 text-teal-800 dark:border-teal-900/60 dark:bg-teal-950/40 dark:text-teal-300'
-            }`}
-          >
-            <span className="break-words leading-relaxed">{notice.message}</span>
-            <button
-              type="button"
-              onClick={clearNotice}
-              aria-label="关闭提示"
-              className="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100"
+          <div className="pointer-events-none absolute inset-x-4 top-[4.25rem] z-20 flex justify-end md:inset-x-6">
+            <div
+              role={notice.kind === 'error' ? 'alert' : 'status'}
+              className={`pointer-events-auto flex max-w-md items-start justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-lg backdrop-blur-sm ${
+                notice.kind === 'error'
+                  ? 'border-red-200 bg-red-50/95 text-red-700 dark:border-red-900/70 dark:bg-red-950/95 dark:text-red-200'
+                  : 'border-teal-200 bg-teal-50/95 text-teal-800 dark:border-teal-900/70 dark:bg-teal-950/95 dark:text-teal-200'
+              }`}
             >
-              <X className="h-3.5 w-3.5" />
-            </button>
+              <span className="break-words leading-relaxed">{notice.message}</span>
+              <button
+                type="button"
+                onClick={clearNotice}
+                aria-label="关闭提示"
+                className="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
-        <div className="mx-auto flex min-h-0 w-full flex-1 flex-col gap-5 overflow-y-auto p-4 md:flex-row md:p-6">
+        <div className="mx-auto flex min-h-0 w-full flex-1 flex-col gap-5 overflow-y-auto p-4 md:flex-row md:gap-0 md:overflow-hidden md:p-0">
           {/* Left Nav */}
-          <nav className="flex shrink-0 flex-wrap gap-1 md:w-52 md:flex-col">
+          <nav className="flex shrink-0 flex-wrap gap-1 md:h-full md:w-56 md:flex-col md:overflow-y-auto md:border-r md:border-stone-200/80 md:p-5 dark:md:border-zinc-800/80">
             {navItems.map(({ id, label, Icon }) => (
               <button
                 key={id}
@@ -1249,7 +1022,7 @@ export function SettingsPage({
           </nav>
 
         {/* Right Panel */}
-        <div className="flex-1 space-y-6">
+        <div className="min-w-0 flex-1 space-y-6 md:min-h-0 md:overflow-y-auto md:p-6">
           {section === 'safety' && (
             <>
               {/* Stats Grid */}
@@ -2421,333 +2194,14 @@ export function SettingsPage({
 
           {section === 'fetcher' && isAdmin && (
             <div className="space-y-6">
-              <div className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-base font-semibold">内置 Clash 订阅代理（Mihomo 内核）</h2>
-                    <p className="mt-1 text-xs text-stone-500 dark:text-zinc-400">
-                      只需粘贴 Clash 订阅链接即可由讯堰托管内核与节点切换，无需手写 config.yaml 或额外部署容器。
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${
-                        clashStatus?.running
-                          ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                          : clashStatus?.binary_found
-                            ? 'bg-stone-100 text-stone-600 dark:bg-zinc-800 dark:text-zinc-300'
-                            : 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
-                      }`}
-                    >
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full ${
-                          clashStatus?.running
-                            ? 'bg-teal-500'
-                            : clashStatus?.binary_found
-                              ? 'bg-stone-400'
-                              : 'bg-amber-500'
-                        }`}
-                      />
-                      {clashLoading
-                        ? '检查状态中…'
-                        : clashStatus?.running
-                          ? `运行中${clashStatus.active_node ? ` · ${clashStatus.active_node}` : ''}`
-                          : clashStatus?.binary_found
-                            ? '内核就绪（未启动）'
-                            : '未检测到 Mihomo 内核'}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={clashLoading}
-                      onClick={() => void loadClashStatus('ifClean')}
-                      className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1 text-xs text-stone-600 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${clashLoading ? 'animate-spin' : ''}`} />
-                      刷新状态
-                    </button>
-                  </div>
-                </div>
-
-                {clashStatus && !clashStatus.binary_found && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
-                    <div>
-                      <div className="font-medium">尚未检测到 Mihomo 内核二进制</div>
-                      <div className="mt-0.5 text-[11px] opacity-85">
-                        Docker 镜像默认内置该内核；本地开发或纯二进制部署可点击右侧按钮自动下载对应架构的 Mihomo 内核。
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={clashInstalling}
-                      onClick={() => void handleInstallClashBinary()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50"
-                    >
-                      {clashInstalling ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                      {clashInstalling ? '下载安装中…' : '自动下载 Mihomo 内核'}
-                    </button>
-                  </div>
-                )}
-
-                {clashStatus?.binary_found && (
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg bg-stone-50 px-3 py-2 text-[11px] text-stone-500 dark:bg-zinc-800/60 dark:text-zinc-400">
-                    <span>
-                      内核：<span className="font-mono text-stone-700 dark:text-zinc-200">{clashStatus.version || '已就绪'}</span>
-                    </span>
-                    <span
-                      className={
-                        clashStatus.cn_rules_ready
-                          ? 'text-teal-600 dark:text-teal-400'
-                          : 'text-amber-600 dark:text-amber-400'
-                      }
-                    >
-                      {clashStatus.cn_rules_ready ? 'CN 直连规则已就绪' : 'CN 规则集未缓存（启用后自动拉取）'}
-                    </span>
-                    {clashStatus.proxy_url && (
-                      <span>
-                        本地代理通道：<span className="font-mono text-stone-700 dark:text-zinc-200">{clashStatus.proxy_url}</span>
-                      </span>
-                    )}
-                    {clashStatus.last_updated_at && (
-                      <span>上次更新：{new Date(clashStatus.last_updated_at).toLocaleString('zh-CN')}</span>
-                    )}
-                  </div>
-                )}
-
-                <div className="space-y-2">
-                  <label className="flex items-center gap-2.5 text-sm font-medium text-stone-800 dark:text-zinc-100">
-                    <input
-                      type="checkbox"
-                      checked={clashEnabled}
-                      disabled={clashSaving}
-                      onChange={(e) => handleToggleClashEnabled(e.target.checked)}
-                      className="h-4 w-4 rounded border-stone-300 text-teal-600 focus:ring-teal-500"
-                    />
-                    启用内置 Clash 代理（绕过中国大陆规则分流 / 节点测速 / 自动故障转移）
-                  </label>
-                  <label className="flex items-center gap-2.5 pl-6 text-xs text-stone-600 dark:text-zinc-300">
-                    <input
-                      type="checkbox"
-                      checked={clashRouteAll}
-                      disabled={clashSaving}
-                      onChange={(e) => handleToggleClashRouteAll(e.target.checked)}
-                      className="h-3.5 w-3.5 rounded border-stone-300 text-teal-600 focus:ring-teal-500"
-                    />
-                    全站抓取与离线图片默认交由内置 Clash 规则分流（免逐个订阅源勾选「优先走代理」，海外源不再先等直连超时）
-                  </label>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200/80 bg-stone-50/70 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-800/40">
-                  <span className="text-xs font-medium text-stone-600 dark:text-zinc-300">出站工作模式</span>
-                  <div className="inline-flex rounded-lg border border-stone-200 bg-white p-0.5 dark:border-zinc-700 dark:bg-zinc-900">
-                    {(
-                      [
-                        { id: 'rule', label: '规则模式（国内直连）' },
-                        { id: 'global', label: '全局代理' },
-                        { id: 'direct', label: '全局直连' },
-                      ] as const
-                    ).map((opt) => {
-                      const active = clashMode === opt.id
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          disabled={clashSaving}
-                          onClick={() => handleChangeClashMode(opt.id)}
-                          className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                            active
-                              ? 'bg-teal-600 text-white shadow-sm'
-                              : 'text-stone-600 hover:text-stone-900 dark:text-zinc-300 dark:hover:text-white'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      )
-                    })}
-                  </div>
-                </div>
-
-                <div className="grid gap-3 sm:grid-cols-[1fr_140px]">
-                  <div>
-                    <label className="mb-1 block text-xs text-stone-500">Clash 订阅链接（http:// 或 https://）</label>
-                    <input
-                      type="url"
-                      value={clashSubURL}
-                      onChange={(e) => {
-                        clashDirtyRef.current = true
-                        setClashSubURL(e.target.value)
-                      }}
-                      placeholder="https://example.com/api/v1/client/subscribe?token=..."
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-stone-500">自动更新周期（小时）</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={168}
-                      value={clashIntervalText}
-                      onChange={(e) => {
-                        clashDirtyRef.current = true
-                        setClashIntervalText(e.target.value)
-                      }}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <button
-                    type="button"
-                    onClick={() => setClashRulesExpanded((v) => !v)}
-                    className="text-xs font-medium text-teal-700 hover:underline dark:text-teal-400"
-                  >
-                    {clashRulesExpanded ? '▾ 收起自定义分流规则' : '▸ 自定义分流规则（可选 · 优先于 CN 默认规则）'}
-                  </button>
-                  {clashRulesExpanded && (
-                    <div className="mt-2 grid gap-3 sm:grid-cols-2">
-                      <div>
-                        <label className="mb-1 block text-xs text-stone-500">
-                          强制直连域名 / 网段（每行一条）
-                        </label>
-                        <textarea
-                          rows={3}
-                          value={clashDirectRules}
-                          onChange={(e) => {
-                            clashDirtyRef.current = true
-                            setClashDirectRules(e.target.value)
-                          }}
-                          placeholder={'example.cn\n192.168.50.0/24'}
-                          className="w-full rounded-lg border border-stone-300 p-2 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-xs text-stone-500">
-                          强制走代理域名 / 网段（每行一条）
-                        </label>
-                        <textarea
-                          rows={3}
-                          value={clashProxyRules}
-                          onChange={(e) => {
-                            clashDirtyRef.current = true
-                            setClashProxyRules(e.target.value)
-                          }}
-                          placeholder={'rsshub.app\nsubstack.com'}
-                          className="w-full rounded-lg border border-stone-300 p-2 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={clashSaving}
-                    onClick={() => void handleSaveClashConfig()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-                  >
-                    {clashSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-                    {clashSaving ? '应用中…' : '保存并应用'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={clashRefreshing || !clashStatus?.running}
-                    onClick={() => void handleRefreshClash()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-3 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${clashRefreshing ? 'animate-spin' : ''}`} />
-                    立即更新订阅
-                  </button>
-                  <button
-                    type="button"
-                    disabled={clashTesting || !clashStatus?.running}
-                    onClick={() => void handleTestClashDelays()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-3 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    {clashTesting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-                    {clashTesting ? '测速中…' : '节点测速'}
-                  </button>
-                </div>
-
-                {clashError && (
-                  <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
-                    {clashError}
-                  </div>
-                )}
-
-                {clashStatus?.running && (
-                  <div className="space-y-2 border-t border-stone-100 pt-3 dark:border-zinc-800">
-                    <div className="flex items-center justify-between text-xs text-stone-500 dark:text-zinc-400">
-                      <span>可用代理节点（{clashStatus.nodes.length} 个）</span>
-                      {clashStatus.active_node && (
-                        <span>
-                          当前出口：<span className="font-medium text-teal-600 dark:text-teal-400">{clashStatus.active_node}</span>
-                        </span>
-                      )}
-                    </div>
-                    {clashStatus.nodes.length === 0 ? (
-                      <div className="rounded-lg bg-stone-50 px-3 py-2 text-xs text-stone-500 dark:bg-zinc-800/50 dark:text-zinc-400">
-                        订阅已加载，暂无可选节点；可尝试点击「立即更新订阅」。
-                      </div>
-                    ) : (
-                      <div className="grid max-h-60 gap-2 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
-                        {clashStatus.nodes.map((node) => {
-                          const isActive = (clashStatus.active_node || clashStatus.selected_node) === node.name
-                          const selectingThis = clashSelectingNode === node.name
-                          return (
-                            <button
-                              key={node.name}
-                              type="button"
-                              disabled={Boolean(clashSelectingNode)}
-                              onClick={() => void handleSelectClashNode(node.name)}
-                              className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs transition ${
-                                isActive
-                                  ? 'border-teal-500 bg-teal-50/80 text-teal-900 dark:border-teal-600 dark:bg-teal-950/40 dark:text-teal-100'
-                                  : 'border-stone-200 bg-white text-stone-700 hover:border-stone-300 hover:bg-stone-50 dark:border-zinc-700 dark:bg-zinc-800/50 dark:text-zinc-200 dark:hover:border-zinc-600'
-                              }`}
-                            >
-                              <div className="min-w-0 flex-1">
-                                <div className="truncate font-medium">
-                                  {node.name === 'AUTO'
-                                    ? '自动测速 (AUTO)'
-                                    : node.name === 'FALLBACK'
-                                      ? '故障转移 (FALLBACK)'
-                                      : node.name}
-                                </div>
-                                <div className="mt-0.5 text-[10px] text-stone-400 dark:text-zinc-400">
-                                  {node.type || 'Proxy'}
-                                </div>
-                              </div>
-                              <div className="shrink-0 font-mono text-[11px]">
-                                {selectingThis ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
-                                ) : node.delay > 0 ? (
-                                  <span
-                                    className={
-                                      node.delay < 300
-                                        ? 'text-teal-600 dark:text-teal-400'
-                                        : node.delay < 800
-                                          ? 'text-amber-600 dark:text-amber-400'
-                                          : 'text-red-500'
-                                    }
-                                  >
-                                    {node.delay}ms
-                                  </span>
-                                ) : isActive ? (
-                                  <Check className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                                ) : (
-                                  <span className="text-stone-400">—</span>
-                                )}
-                              </div>
-                            </button>
-                          )
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
+              <ClashProxyCard
+                isAdmin={isAdmin}
+                showInfo={showInfo}
+                showError={showError}
+                clearNotice={clearNotice}
+                onDirtyChange={handleClashDirtyChange}
+                discardSignal={clashDiscardSignal}
+              />
 
               <form
                 onSubmit={(e) => {

@@ -1,7 +1,11 @@
 package clash
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,9 +15,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -52,13 +58,16 @@ func TestValidateSubscriptionURL(t *testing.T) {
 func TestRenderConfigYAMLEscaping(t *testing.T) {
 	subURL := `https://sub.example.com/api/v1/client/subscribe?token=abc&flag=clash#my"sub`
 	secret := `s3cr3t"key`
-	yamlOut, err := renderConfigYAML(
-		17890, 19090, secret, subURL, 24,
-		ModeRule,
-		[]string{"cn.example.com", "1.2.3.0/24"},
-		[]string{"blog.example.org"},
-		true,
-	)
+	yamlOut, err := renderConfigYAML(renderConfigParams{
+		mixedPort:      17890,
+		ep:             controllerEndpoint{apiPort: 19090, secret: secret},
+		subURL:         subURL,
+		intervalHours:  24,
+		mode:           ModeRule,
+		directRules:    []string{"cn.example.com", "1.2.3.0/24"},
+		proxyRules:     []string{"blog.example.org"},
+		includeCNRules: true,
+	})
 	if err != nil {
 		t.Fatalf("renderConfigYAML error: %v", err)
 	}
@@ -285,9 +294,9 @@ while true; do sleep 1; done
 	// Test node population & delay/select directly against ctrlSrv
 	svc.mu.Lock()
 	svc.running = true
-	svc.apiPort = ctrlPort
+	svc.ep = controllerEndpoint{apiPort: ctrlPort}
 	svc.mixedPort = 17890
-	svc.setActiveProxyState("http://127.0.0.1:17890", true)
+	svc.setRuntimeRoutingState("http://127.0.0.1:17890", ModeRule, true)
 	svc.mu.Unlock()
 
 	if svc.ActiveProxyURL() != "http://127.0.0.1:17890" {
@@ -525,13 +534,20 @@ func TestRealSubprocessLifecycle(t *testing.T) {
 
 	directMode := ModeDirect
 	st, err = svc.UpdateConfig(ctx, ConfigPatch{Mode: &directMode})
-	if err != nil || st.Mode != ModeDirect || svc.ShouldRouteAll() {
-		t.Fatalf("hot switch to direct failed (ShouldRouteAll should be false): %v %+v routeAll=%v", err, st, svc.ShouldRouteAll())
+	if err != nil || st.Mode != ModeDirect || svc.ShouldRouteAll() || svc.ActiveProxyURL() != "" || !svc.IsDirectOverride() || st.ProxyURL == "" {
+		t.Fatalf("hot switch to direct failed: err=%v st=%+v active=%q routeAll=%v direct=%v", err, st, svc.ActiveProxyURL(), svc.ShouldRouteAll(), svc.IsDirectOverride())
 	}
 	ruleMode := ModeRule
 	st, err = svc.UpdateConfig(ctx, ConfigPatch{Mode: &ruleMode})
-	if err != nil || st.Mode != ModeRule || !svc.ShouldRouteAll() {
+	if err != nil || st.Mode != ModeRule || !svc.ShouldRouteAll() || svc.IsDirectOverride() {
 		t.Fatalf("hot switch back to rule failed: %v %+v", err, st)
+	}
+
+	// Verify UpdateConfig(selected_node) while running hot-selects the node via controller API.
+	jpNode := "JP-01"
+	st, err = svc.UpdateConfig(ctx, ConfigPatch{SelectedNode: &jpNode})
+	if err != nil || st.ActiveNode != "JP-01" || st.SelectedNode != "JP-01" {
+		t.Fatalf("UpdateConfig(SelectedNode=JP-01) failed: err=%v st=%+v", err, st)
 	}
 
 	st, err = svc.SelectNode(ctx, "HK-01")
@@ -547,12 +563,195 @@ func TestRealSubprocessLifecycle(t *testing.T) {
 		t.Fatalf("TestDelays failed: %v %+v", err, st)
 	}
 
+	// Verify disabling & clearing subscription removes config.yaml & providers/sub.yaml and resets last_updated_at.
+	subYAML := filepath.Join(dataDir, "mihomo", "providers", "sub.yaml")
+	_ = os.WriteFile(subYAML, []byte("proxies: []\n"), 0o600)
+	disabled := false
+	emptySub := ""
+	st, err = svc.UpdateConfig(ctx, ConfigPatch{Enabled: &disabled, SubscriptionURL: &emptySub})
+	if err != nil || st.Running || st.LastUpdatedAt != "" {
+		t.Fatalf("expected clean stop & cleared LastUpdatedAt, got err=%v st=%+v", err, st)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "mihomo", "config.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("expected config.yaml to be deleted when cleared/disabled, got err=%v", err)
+	}
+	if _, err := os.Stat(subYAML); !os.IsNotExist(err) {
+		t.Fatalf("expected providers/sub.yaml to be deleted on sub clear, got err=%v", err)
+	}
+
 	// Verify Close cleanly stops subprocess and clears active proxy URL.
 	if err := svc.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
 	}
-	if svc.ActiveProxyURL() != "" {
-		t.Fatalf("expected empty ActiveProxyURL after Close, got %q", svc.ActiveProxyURL())
+	if svc.ActiveProxyURL() != "" || svc.IsDirectOverride() {
+		t.Fatalf("expected empty ActiveProxyURL and false IsDirectOverride after Close, got %q / %v", svc.ActiveProxyURL(), svc.IsDirectOverride())
 	}
 	_ = strconv.Itoa(1)
+}
+
+func TestStartupCrashDoesNotCascadeRestart(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	countFile := filepath.Join(t.TempDir(), "launches.txt")
+	fakeBin := filepath.Join(t.TempDir(), "crash-mihomo")
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then\n  echo \"Mihomo Meta test\"\n  exit 0\nfi\necho 1 >> %q\nexit 1\n", countFile)
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write crashing binary: %v", err)
+	}
+	t.Setenv("FEEDWEIR_MIHOMO_BIN", fakeBin)
+
+	svc := NewService(store, dataDir)
+	defer func() { _ = svc.Close() }()
+
+	// Seed rules so ensureCNRulesets doesn't do network lookups.
+	rulesDir := svc.rulesDir()
+	_ = os.MkdirAll(rulesDir, 0o700)
+	dummy := []byte(strings.Repeat("M", 256))
+	_ = os.WriteFile(filepath.Join(rulesDir, "geosite-cn.mrs"), dummy, 0o600)
+	_ = os.WriteFile(filepath.Join(rulesDir, "geoip-cn.mrs"), dummy, 0o600)
+
+	enabled := true
+	subURL := "https://sub.example.com/clash"
+	if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Enabled: &enabled, SubscriptionURL: &subURL}); err == nil {
+		t.Fatalf("expected startup crash error from UpdateConfig")
+	}
+
+	// Wait a short window and verify watchProcess did NOT schedule background cascade restarts.
+	time.Sleep(250 * time.Millisecond)
+	raw, _ := os.ReadFile(countFile)
+	launches := strings.Count(string(raw), "\n")
+	if launches != 1 {
+		t.Fatalf("expected exactly 1 launch on immediate startup crash (no cascade retry), got %d", launches)
+	}
+}
+
+func TestModeGlobalErrorAndMemoryEnv(t *testing.T) {
+	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/proxies/GLOBAL":
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer ctrlSrv.Close()
+
+	var ctrlPort int
+	_, _ = fmt.Sscanf(ctrlSrv.Listener.Addr().String(), "127.0.0.1:%d", &ctrlPort)
+
+	dataDir := t.TempDir()
+	store, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	svc := NewService(store, dataDir)
+	defer func() { _ = svc.Close() }()
+
+	if err := svc.callSelectGroup(context.Background(), controllerEndpoint{apiPort: ctrlPort}, "GLOBAL", "PROXY"); err == nil {
+		t.Fatalf("expected callSelectGroup to return error on HTTP 500")
+	}
+
+	t.Setenv("GOMEMLIMIT", "380MiB")
+	env := childMihomoEnv()
+	joined := strings.Join(env, "\n")
+	if !strings.Contains(joined, "GOMEMLIMIT=96MiB") || strings.Contains(joined, "GOMEMLIMIT=380MiB") {
+		t.Fatalf("expected childMihomoEnv to override GOMEMLIMIT=96MiB, got %v", env)
+	}
+}
+
+func TestCNRulesetSyncAndInstallBinaryVerification(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	// 1. Test ensureCNRulesets download via proxy & offline failure fallback.
+	mrsPayload := []byte(strings.Repeat("R", 512))
+	var proxyHits atomic.Int32
+	ruleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		switch r.URL.Path {
+		case "/geosite-cn.mrs", "/geoip-cn.mrs":
+			_, _ = w.Write(mrsPayload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ruleSrv.Close()
+
+	svc := NewService(store, dataDir)
+	defer func() { _ = svc.Close() }()
+	svc.allowInsecureCNForTest = true
+	svc.cnSeedDir = filepath.Join(t.TempDir(), "nonexistent-seed")
+	svc.cnRuleAssets = []cnRuleAsset{
+		{fileName: "geosite-cn.mrs", urls: []string{ruleSrv.URL + "/geosite-cn.mrs"}},
+		{fileName: "geoip-cn.mrs", urls: []string{ruleSrv.URL + "/geoip-cn.mrs"}},
+	}
+
+	if ok := svc.ensureCNRulesets(ctx, []string{ruleSrv.URL}); !ok || proxyHits.Load() == 0 {
+		t.Fatalf("expected ensureCNRulesets to succeed via mock proxy/server, ok=%v hits=%d", ok, proxyHits.Load())
+	}
+
+	// 2. Test InstallBinary asset selection, valid SHA256 + `-v` execution check, and bad SHA256 rejection.
+	validScript := []byte("#!/bin/sh\necho \"Mihomo Meta v1.19.35\"\n")
+	var gzValid bytes.Buffer
+	zw := gzip.NewWriter(&gzValid)
+	_, _ = zw.Write(validScript)
+	_ = zw.Close()
+	sumValid := sha256.Sum256(gzValid.Bytes())
+	digestValid := "sha256:" + hex.EncodeToString(sumValid[:])
+
+	var serveDigest string
+	var dlPath atomic.Value
+	assetName := fmt.Sprintf("mihomo-%s-%s-v1.19.35.gz", runtime.GOOS, runtime.GOARCH)
+	instSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v1.19.35",
+				"assets": []map[string]string{
+					{"name": fmt.Sprintf("mihomo-%s-%s-v3-v1.19.35.gz", runtime.GOOS, runtime.GOARCH), "browser_download_url": "http://" + r.Host + "/dl/v3.gz", "digest": serveDigest},
+					{"name": assetName, "browser_download_url": "http://" + r.Host + "/dl/base.gz", "digest": serveDigest},
+				},
+			})
+		case "/dl/base.gz", "/dl/v3.gz":
+			dlPath.Store(r.URL.Path)
+			_, _ = w.Write(gzValid.Bytes())
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer instSrv.Close()
+
+	svc.allowInsecureInstallerForTest = true
+	svc.releaseAPIURL = instSrv.URL + "/releases/latest"
+
+	// Bad SHA256 must fail cleanly and leave zero binaries or .tmp leftovers.
+	serveDigest = "sha256:" + strings.Repeat("0", 64)
+	if _, err := svc.InstallBinary(ctx, ""); err == nil || !strings.Contains(err.Error(), "SHA256") {
+		t.Fatalf("expected SHA256 mismatch error, got %v", err)
+	}
+	if entries, _ := os.ReadDir(svc.binDir); len(entries) != 0 {
+		t.Fatalf("expected no binary or temp file left after failed SHA256, got %v", entries)
+	}
+
+	// Valid SHA256 picks base asset (not -v3) and passes `-v` check.
+	serveDigest = digestValid
+	st, err := svc.InstallBinary(ctx, "")
+	if err != nil {
+		t.Fatalf("InstallBinary valid failed: %v", err)
+	}
+	if dlPath.Load() != "/dl/base.gz" || !st.BinaryFound || !strings.Contains(st.Version, "Mihomo Meta v1.19.35") {
+		t.Fatalf("unexpected InstallBinary result: dl=%v st=%+v", dlPath.Load(), st)
+	}
 }

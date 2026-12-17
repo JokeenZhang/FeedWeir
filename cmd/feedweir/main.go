@@ -50,10 +50,16 @@ func main() {
 
 	authSvc := auth.NewService(store, cfg.SecureCookie)
 	clashSvc := clash.NewService(store, cfg.DataDir)
+	clashSvc.SetDefaultProxy(cfg.ProxyURL)
 	fetcherSvc := fetcher.NewService(store, cfg.ProxyURL, cfg.AllowPrivateFeeds)
 	fetcherSvc.SetRendererDefaults(cfg.RendererURL, cfg.RendererToken)
-	fetcherSvc.SetDynamicProxy(clashSvc.ActiveProxyURL)
-	fetcherSvc.SetDynamicRouteAll(clashSvc.ShouldRouteAll)
+	fetcherSvc.SetDynamicProxyPolicy(func() fetcher.ProxyPolicy {
+		return fetcher.ProxyPolicy{
+			ProxyURL:       clashSvc.ActiveProxyURL(),
+			RouteAll:       clashSvc.ShouldRouteAll(),
+			DirectOverride: clashSvc.IsDirectOverride(),
+		}
+	})
 	mediaSvc := media.NewService(store)
 	mediaSvc.SetThumbCacheMaxMB(cfg.ThumbCacheMB)
 	fetcherSvc.SetMediaService(mediaSvc)
@@ -63,7 +69,7 @@ func main() {
 	go clashSvc.StartFromConfig(ctx)
 
 	fetcherSvc.SetDailyMaintenanceHook(func(ctx context.Context) {
-		webdav.RunScheduledBackupsWithOverride(ctx, store, clashSvc.ActiveProxyURL(), cfg.ProxyURL, cfg.AllowPrivateFeeds)
+		webdav.RunScheduledBackupsWithOverride(ctx, store, clashSvc.ActiveProxyURL(), cfg.ProxyURL, clashSvc.IsDirectOverride(), cfg.AllowPrivateFeeds)
 	})
 	fetcherSvc.StartScheduler(ctx)
 

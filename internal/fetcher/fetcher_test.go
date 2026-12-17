@@ -187,9 +187,9 @@ func TestBoundedMediaArchivePoolDedupeAndCap(t *testing.T) {
 	svc.mediaWorkers = mediaArchiveWorkers // simulate saturated workers without launching goroutines yet
 	for i := int64(1); i <= mediaArchiveQueueCap+25; i++ {
 		svc.mediaMu.Unlock()
-		svc.enqueueMediaArchive(i, "", "")
+		svc.enqueueMediaArchive(i, false)
 		// Enqueue duplicate ID to verify dedupe.
-		svc.enqueueMediaArchive(1, "", "")
+		svc.enqueueMediaArchive(1, false)
 		svc.mediaMu.Lock()
 	}
 	qLen := len(svc.mediaQueue)
@@ -205,7 +205,7 @@ func TestBoundedMediaArchivePoolDedupeAndCap(t *testing.T) {
 	cancelCtx, cancel := context.WithCancel(ctx)
 	svc.StartScheduler(cancelCtx)
 	cancel()
-	svc.enqueueMediaArchive(9999, "", "")
+	svc.enqueueMediaArchive(9999, false)
 	svc.Wait()
 
 	// Spin up workers manually on remaining queue items and confirm they drain cleanly under Wait().
@@ -264,8 +264,8 @@ func TestBoundedMediaArchivePoolDedupeAndCap(t *testing.T) {
 	}
 
 	for _, id := range entryIDs {
-		svcLive.enqueueMediaArchive(id, "", "")
-		svcLive.enqueueMediaArchive(id, "", "") // duplicate enqueue while active/queued
+		svcLive.enqueueMediaArchive(id, false)
+		svcLive.enqueueMediaArchive(id, false) // duplicate enqueue while active/queued
 	}
 	svcLive.Wait()
 
@@ -276,7 +276,7 @@ func TestBoundedMediaArchivePoolDedupeAndCap(t *testing.T) {
 		t.Fatalf("expected worker concurrency <= %d, got peak %d", mediaArchiveWorkers, imgPeak.Load())
 	}
 	// Verify pending map was cleared so finished entry ID can be re-enqueued cleanly and Wait drains.
-	svcLive.enqueueMediaArchive(entryIDs[0], "", "")
+	svcLive.enqueueMediaArchive(entryIDs[0], false)
 	svcLive.Wait()
 	// Exercise refreshDueFeeds -> releaseIdleMemory path.
 	svcLive.refreshDueFeeds(ctx)
@@ -419,5 +419,82 @@ func TestDiscoverFeedDynamicRouteAll(t *testing.T) {
 	}
 	if len(feeds) != 1 || feeds[0].Title != "RoutedFeed" || proxyHits.Load() != 1 {
 		t.Fatalf("expected direct route via proxy once, got feeds=%+v hits=%d", feeds, proxyHits.Load())
+	}
+}
+
+func TestFetchFeedPolicyAndDynamicMediaProxy(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'h', 'admin')`)
+
+	var proxy1Hits, proxy2Hits atomic.Int32
+	proxy1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy1Hits.Add(1)
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>ViaProxy1</title><link>https://routed.example.com</link></channel></rss>`)
+	}))
+	defer proxy1.Close()
+
+	proxy2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy2Hits.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0})
+	}))
+	defer proxy2.Close()
+
+	fRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url, use_proxy) VALUES (1, 'PolicyFeed', 'http://routed.example.invalid/rss.xml', 0)`)
+	feedID, _ := fRes.LastInsertId()
+
+	var curPolicy atomic.Value
+	curPolicy.Store(ProxyPolicy{ProxyURL: proxy1.URL, RouteAll: true})
+
+	svc := NewService(store, "", false)
+	svc.SetMediaService(media.NewService(store))
+	svc.SetDynamicProxyPolicy(func() ProxyPolicy { return curPolicy.Load().(ProxyPolicy) })
+
+	// 1. RouteAll=true routes FetchFeed straight through proxy1 even though use_proxy=0.
+	if _, err := svc.FetchFeed(ctx, feedID); err != nil {
+		t.Fatalf("FetchFeed RouteAll=true failed: %v", err)
+	}
+	if proxy1Hits.Load() != 1 {
+		t.Fatalf("expected 1 hit on proxy1, got %d", proxy1Hits.Load())
+	}
+
+	// 2. DirectOverride=true suppresses fallback to DB proxy_url / proxy1 on direct failure.
+	_ = store.UpdateSettingsForUser(ctx, 1, true, map[string]string{"proxy_url": proxy1.URL})
+	curPolicy.Store(ProxyPolicy{ProxyURL: "", RouteAll: false, DirectOverride: true})
+	_, _ = svc.FetchFeed(ctx, feedID)
+	if proxy1Hits.Load() != 1 {
+		t.Fatalf("expected DirectOverride=true to skip fallback proxy, proxy1Hits=%d", proxy1Hits.Load())
+	}
+
+	// 3. Queued media job resolves updated proxy2 dynamically when worker runs (not stale snapshot).
+	eRes, _ := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'dyn-img', 'DynImg', '<img src="http://routed.example.invalid/pic.png">')`, feedID)
+	entryID, _ := eRes.LastInsertId()
+
+	svc.mediaMu.Lock()
+	svc.mediaWorkers = mediaArchiveWorkers // Hold enqueue before workers run
+	svc.mediaMu.Unlock()
+	svc.enqueueMediaArchive(entryID, false)
+
+	// Switch active proxy to proxy2 BEFORE workers spin up.
+	curPolicy.Store(ProxyPolicy{ProxyURL: proxy2.URL, RouteAll: true})
+	svc.mediaMu.Lock()
+	svc.mediaWorkers = 1
+	svc.mediaWG.Add(1)
+	go svc.runMediaWorker()
+	svc.mediaMu.Unlock()
+	svc.Wait()
+
+	if proxy2Hits.Load() != 1 || proxy1Hits.Load() != 1 {
+		t.Fatalf("expected queued media job to resolve updated proxy2 dynamically, proxy1=%d proxy2=%d", proxy1Hits.Load(), proxy2Hits.Load())
 	}
 }

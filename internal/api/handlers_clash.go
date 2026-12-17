@@ -36,17 +36,25 @@ func writeClashError(w http.ResponseWriter, code int, err error, status *clash.S
 	writeJSON(w, code, payload)
 }
 
-func (s *Server) handleAdminClashStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) requireClash(w http.ResponseWriter) (*clash.Service, bool) {
 	if s.clash == nil {
 		writeErr(w, http.StatusServiceUnavailable, "内置 Clash 服务未初始化")
+		return nil, false
+	}
+	return s.clash, true
+}
+
+func (s *Server) handleAdminClashStatus(w http.ResponseWriter, r *http.Request) {
+	svc, ok := s.requireClash(w)
+	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, s.clash.GetStatus(r.Context()))
+	writeJSON(w, http.StatusOK, svc.GetStatus(r.Context()))
 }
 
 func (s *Server) handleAdminClashUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	if s.clash == nil {
-		writeErr(w, http.StatusServiceUnavailable, "内置 Clash 服务未初始化")
+	svc, ok := s.requireClash(w)
+	if !ok {
 		return
 	}
 	var body clash.ConfigPatch
@@ -54,7 +62,7 @@ func (s *Server) handleAdminClashUpdateConfig(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	status, err := s.clash.UpdateConfig(r.Context(), body)
+	status, err := svc.UpdateConfig(r.Context(), body)
 	if err != nil {
 		code := clashErrorStatus(err)
 		if code == http.StatusBadRequest {
@@ -68,11 +76,11 @@ func (s *Server) handleAdminClashUpdateConfig(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) handleAdminClashRefresh(w http.ResponseWriter, r *http.Request) {
-	if s.clash == nil {
-		writeErr(w, http.StatusServiceUnavailable, "内置 Clash 服务未初始化")
+	svc, ok := s.requireClash(w)
+	if !ok {
 		return
 	}
-	status, err := s.clash.RefreshSubscription(r.Context())
+	status, err := svc.RefreshSubscription(r.Context())
 	if err != nil {
 		code := clashErrorStatus(err)
 		var stPtr *clash.Status
@@ -86,8 +94,8 @@ func (s *Server) handleAdminClashRefresh(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleAdminClashSelectNode(w http.ResponseWriter, r *http.Request) {
-	if s.clash == nil {
-		writeErr(w, http.StatusServiceUnavailable, "内置 Clash 服务未初始化")
+	svc, ok := s.requireClash(w)
+	if !ok {
 		return
 	}
 	var body struct {
@@ -101,7 +109,7 @@ func (s *Server) handleAdminClashSelectNode(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusBadRequest, "请选择节点")
 		return
 	}
-	status, err := s.clash.SelectNode(r.Context(), body.Node)
+	status, err := svc.SelectNode(r.Context(), body.Node)
 	if err != nil {
 		writeClashError(w, clashErrorStatus(err), err, nil)
 		return
@@ -110,11 +118,11 @@ func (s *Server) handleAdminClashSelectNode(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleAdminClashTestDelays(w http.ResponseWriter, r *http.Request) {
-	if s.clash == nil {
-		writeErr(w, http.StatusServiceUnavailable, "内置 Clash 服务未初始化")
+	svc, ok := s.requireClash(w)
+	if !ok {
 		return
 	}
-	status, err := s.clash.TestDelays(r.Context())
+	status, err := svc.TestDelays(r.Context())
 	if err != nil {
 		code := clashErrorStatus(err)
 		var stPtr *clash.Status
@@ -128,15 +136,15 @@ func (s *Server) handleAdminClashTestDelays(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleAdminClashInstallBinary(w http.ResponseWriter, r *http.Request) {
-	if s.clash == nil {
-		writeErr(w, http.StatusServiceUnavailable, "内置 Clash 服务未初始化")
+	svc, ok := s.requireClash(w)
+	if !ok {
 		return
 	}
 	fallbackProxy := strings.TrimSpace(s.store.GetSetting(r.Context(), "proxy_url"))
 	if fallbackProxy == "" {
 		fallbackProxy = s.cfg.ProxyURL
 	}
-	status, err := s.clash.InstallBinary(r.Context(), fallbackProxy)
+	status, err := svc.InstallBinary(r.Context(), fallbackProxy)
 	if err != nil {
 		code := clashErrorStatus(err)
 		if r.Context().Err() != nil && errors.Is(err, r.Context().Err()) {
