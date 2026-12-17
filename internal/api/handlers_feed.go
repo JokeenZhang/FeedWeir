@@ -159,7 +159,7 @@ func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listFeedsForUser(ctx context.Context, userID int64) ([]db.Feed, int, int, error) {
 	rows, err := s.store.DB.QueryContext(ctx, `
 		SELECT f.id, f.user_id, f.folder_id, f.title, f.feed_url, f.site_url, f.description, f.icon_url,
-		       f.auto_fulltext, f.use_proxy, f.default_view, f.is_pinned, f.refresh_interval_min,
+		       f.auto_fulltext, f.use_proxy, f.default_view, f.margin_notes_mode, f.is_pinned, f.refresh_interval_min,
 		       f.last_fetched_at, f.next_fetch_at, f.last_error, f.error_count,
 		       f.scraper_selector, f.user_agent, (CASE WHEN f.request_cookie != '' THEN 1 ELSE 0 END) AS has_cookie,
 		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0) AS unread_count,
@@ -178,7 +178,7 @@ func (s *Server) listFeedsForUser(ctx context.Context, userID int64) ([]db.Feed,
 		var autoFT, useProxy, isPinned, hasCookie int
 		if err := rows.Scan(
 			&f.ID, &f.UserID, &f.FolderID, &f.Title, &f.FeedURL, &f.SiteURL, &f.Description, &f.IconURL,
-			&autoFT, &useProxy, &f.DefaultView, &isPinned, &f.RefreshIntervalMin,
+			&autoFT, &useProxy, &f.DefaultView, &f.MarginNotesMode, &isPinned, &f.RefreshIntervalMin,
 			&f.LastFetchedAt, &f.NextFetchAt, &f.LastError, &f.ErrorCount,
 			&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
@@ -253,6 +253,7 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 		AutoFulltext       bool   `json:"auto_fulltext"`
 		UseProxy           bool   `json:"use_proxy"`
 		DefaultView        string `json:"default_view"`
+		MarginNotesMode    string `json:"margin_notes_mode"`
 		RefreshIntervalMin int    `json:"refresh_interval_min"`
 		ScraperSelector    string `json:"scraper_selector"`
 		UserAgent          string `json:"user_agent"`
@@ -280,6 +281,14 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 	}
 	if !db.IsValidFeedDefaultView(defaultView) {
 		writeErr(w, http.StatusBadRequest, "无效的缺省视图设置")
+		return
+	}
+	marginNotesMode := strings.TrimSpace(body.MarginNotesMode)
+	if marginNotesMode == "" {
+		marginNotesMode = "global"
+	}
+	if !db.IsValidFeedMarginNotesMode(marginNotesMode) {
+		writeErr(w, http.StatusBadRequest, "无效的边注开关设置")
 		return
 	}
 	feedURL := strings.TrimSpace(body.FeedURL)
@@ -362,6 +371,7 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 			    auto_fulltext = ?,
 			    use_proxy = ?,
 			    default_view = ?,
+			    margin_notes_mode = ?,
 			    refresh_interval_min = ?,
 			    scraper_selector = CASE WHEN ? != '' THEN ? ELSE scraper_selector END,
 			    user_agent = CASE WHEN ? != '' THEN ? ELSE user_agent END,
@@ -370,7 +380,7 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 			    updated_at = CURRENT_TIMESTAMP
 			WHERE id = ? AND user_id = ?
 		`, body.FolderID, titleArg, titleArg, siteArg, siteArg,
-			boolToInt(body.AutoFulltext), boolToInt(body.UseProxy), defaultView, interval,
+			boolToInt(body.AutoFulltext), boolToInt(body.UseProxy), defaultView, marginNotesMode, interval,
 			selArg, selArg, uaArg, uaArg, cookieArg, cookieArg,
 			existingID, user.ID); uErr != nil {
 			writeErr(w, http.StatusInternalServerError, uErr.Error())
@@ -390,9 +400,9 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := s.store.DB.ExecContext(r.Context(), `
-		INSERT INTO feeds(user_id, folder_id, title, feed_url, site_url, auto_fulltext, use_proxy, default_view, refresh_interval_min, scraper_selector, user_agent, request_cookie)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, user.ID, body.FolderID, title, feedURL, strings.TrimSpace(body.SiteURL), boolToInt(body.AutoFulltext), boolToInt(body.UseProxy), defaultView, interval, strings.TrimSpace(body.ScraperSelector), strings.TrimSpace(body.UserAgent), strings.TrimSpace(body.RequestCookie))
+		INSERT INTO feeds(user_id, folder_id, title, feed_url, site_url, auto_fulltext, use_proxy, default_view, margin_notes_mode, refresh_interval_min, scraper_selector, user_agent, request_cookie)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, user.ID, body.FolderID, title, feedURL, strings.TrimSpace(body.SiteURL), boolToInt(body.AutoFulltext), boolToInt(body.UseProxy), defaultView, marginNotesMode, interval, strings.TrimSpace(body.ScraperSelector), strings.TrimSpace(body.UserAgent), strings.TrimSpace(body.RequestCookie))
 	if err != nil {
 		writeErr(w, http.StatusConflict, "该订阅源已存在或参数无效")
 		return
@@ -428,6 +438,7 @@ func (s *Server) handleUpdateFeed(w http.ResponseWriter, r *http.Request) {
 		AutoFulltext       *bool   `json:"auto_fulltext"`
 		UseProxy           *bool   `json:"use_proxy"`
 		DefaultView        *string `json:"default_view"`
+		MarginNotesMode    *string `json:"margin_notes_mode"`
 		IsPinned           *bool   `json:"is_pinned"`
 		RefreshIntervalMin *int    `json:"refresh_interval_min"`
 		ScraperSelector    *string `json:"scraper_selector"`
@@ -500,6 +511,17 @@ func (s *Server) handleUpdateFeed(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, err := tx.ExecContext(r.Context(), `UPDATE feeds SET default_view = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`, dv, id, user.ID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if body.MarginNotesMode != nil {
+		mnm := strings.TrimSpace(*body.MarginNotesMode)
+		if !db.IsValidFeedMarginNotesMode(mnm) {
+			writeErr(w, http.StatusBadRequest, "无效的边注开关设置")
+			return
+		}
+		if _, err := tx.ExecContext(r.Context(), `UPDATE feeds SET margin_notes_mode = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`, mnm, id, user.ID); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -612,7 +634,7 @@ func (s *Server) handleListUnsubscribedFeeds(w http.ResponseWriter, r *http.Requ
 	}
 	rows, err := s.store.DB.QueryContext(r.Context(), `
 		SELECT f.id, f.user_id, f.folder_id, f.title, f.feed_url, f.site_url, f.description, f.icon_url,
-		       f.auto_fulltext, f.use_proxy, f.default_view, f.is_pinned, f.refresh_interval_min,
+		       f.auto_fulltext, f.use_proxy, f.default_view, f.margin_notes_mode, f.is_pinned, f.refresh_interval_min,
 		       f.last_fetched_at, f.next_fetch_at, f.last_error, f.error_count,
 		       f.scraper_selector, f.user_agent, (CASE WHEN f.request_cookie != '' THEN 1 ELSE 0 END) AS has_cookie,
 		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0) AS unread_count,
@@ -633,7 +655,7 @@ func (s *Server) handleListUnsubscribedFeeds(w http.ResponseWriter, r *http.Requ
 		var autoFT, useProxy, isPinned, hasCookie int
 		if err := rows.Scan(
 			&f.ID, &f.UserID, &f.FolderID, &f.Title, &f.FeedURL, &f.SiteURL, &f.Description, &f.IconURL,
-			&autoFT, &useProxy, &f.DefaultView, &isPinned, &f.RefreshIntervalMin,
+			&autoFT, &useProxy, &f.DefaultView, &f.MarginNotesMode, &isPinned, &f.RefreshIntervalMin,
 			&f.LastFetchedAt, &f.NextFetchAt, &f.LastError, &f.ErrorCount,
 			&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.EntryCount,
 			&f.UnsubscribedAt, &f.CreatedAt, &f.UpdatedAt,
@@ -833,7 +855,7 @@ func (s *Server) getFeedByID(ctx context.Context, userID, id int64) (*db.Feed, e
 	var autoFT, useProxy, isPinned, hasCookie int
 	err := s.store.DB.QueryRowContext(ctx, `
 		SELECT f.id, f.user_id, f.folder_id, f.title, f.feed_url, f.site_url, f.description, f.icon_url,
-		       f.auto_fulltext, f.use_proxy, f.default_view, f.is_pinned, f.refresh_interval_min,
+		       f.auto_fulltext, f.use_proxy, f.default_view, f.margin_notes_mode, f.is_pinned, f.refresh_interval_min,
 		       f.last_fetched_at, f.next_fetch_at, f.last_error, f.error_count,
 		       f.scraper_selector, f.user_agent, (CASE WHEN f.request_cookie != '' THEN 1 ELSE 0 END) AS has_cookie,
 		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0) AS unread_count,
@@ -841,7 +863,7 @@ func (s *Server) getFeedByID(ctx context.Context, userID, id int64) (*db.Feed, e
 		FROM feeds f WHERE f.id = ? AND f.user_id = ?
 	`, id, userID).Scan(
 		&f.ID, &f.UserID, &f.FolderID, &f.Title, &f.FeedURL, &f.SiteURL, &f.Description, &f.IconURL,
-		&autoFT, &useProxy, &f.DefaultView, &isPinned, &f.RefreshIntervalMin,
+		&autoFT, &useProxy, &f.DefaultView, &f.MarginNotesMode, &isPinned, &f.RefreshIntervalMin,
 		&f.LastFetchedAt, &f.NextFetchAt, &f.LastError, &f.ErrorCount,
 		&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.UnsubscribedAt, &f.CreatedAt, &f.UpdatedAt,
 	)

@@ -1,6 +1,6 @@
 import DOMPurify from 'dompurify'
 import { isRelativeMediaPath, resolveMediaURL } from '../platform/bridge'
-import type { Entry, Feed, FeedDefaultView, ReadMode, ScopeState, SettingsMap, ViewConfig } from '../types'
+import type { Entry, Feed, FeedDefaultView, FeedMarginNotesMode, ReadMode, ScopeState, SettingsMap, ViewConfig } from '../types'
 
 export const DEFAULT_VIEW_CONFIG: ViewConfig = {
   layout: 'magazine',
@@ -78,6 +78,19 @@ export const FEED_DEFAULT_VIEW_LABELS: Record<FeedDefaultView, string> = {
   feed: 'RSS 原文',
   fulltext: '提取全文',
   embed: '内嵌网页',
+}
+
+export const FEED_MARGIN_NOTES_LABELS: Record<FeedMarginNotesMode, string> = {
+  global: '跟随全局',
+  on: '开启',
+  off: '关闭',
+}
+
+export function isMarginNotesEnabled(feed: Feed | null | undefined, settings: SettingsMap): boolean {
+  const mode = feed?.margin_notes_mode || 'global'
+  if (mode === 'on') return true
+  if (mode === 'off') return false
+  return settings.annotation_margin_notes !== 'false'
 }
 
 export function getEffectiveFeedReadMode(feed: Feed | null | undefined, globalDefaultReadMode: ReadMode): ReadMode {
@@ -295,6 +308,9 @@ export function serializeStartPage(scope: ScopeState): string {
 
 export function parseStartPage(raw: string | undefined): ScopeState {
   const v = (raw || '').trim()
+  if (v === 'last') {
+    return { scope: 'all', targetId: 0, label: '全部订阅源' }
+  }
   if (v === 'read_later') {
     return { scope: 'read_later', targetId: 0, label: '稍后阅读' }
   }

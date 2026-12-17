@@ -18,6 +18,8 @@ import {
   Minus,
   MoreVertical,
   Palette,
+  Pin,
+  PinOff,
   Plus,
   RefreshCw,
   Settings2,
@@ -30,7 +32,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import {
   handleExternalAnchorClick,
@@ -40,12 +42,15 @@ import {
   openExternalURL,
   resolveMediaURL,
 } from '../platform/bridge'
-import type { AnnotationColor, Entry, EntryAnnotation, Feed, FeedDefaultView, PodcastTrack, ReadMode, SettingsMap, Tag } from '../types'
+import type { AnnotationColor, Entry, EntryAnnotation, Feed, FeedDefaultView, FeedMarginNotesMode, PodcastTrack, ReadMode, SettingsMap, Tag } from '../types'
 import { ANNOTATION_COLORS, applyAnnotationsToDOM, captureSelectionAnchor, type SelectionAnchor } from '../utils/annotations'
 import { highlightCodeBlocks } from '../utils/highlight'
 import {
   FEED_DEFAULT_VIEW_LABELS,
+  FEED_MARGIN_NOTES_LABELS,
+  formatRelativeTime,
   getEffectiveFeedReadMode,
+  isMarginNotesEnabled,
   isSearchProxyURL,
   READ_MODE_LABELS,
   rewriteContentImages,
@@ -75,6 +80,7 @@ interface Props {
   canJumpToFeed?: boolean
   onJumpToFeed?: (feedId: number, feedTitle: string, opts?: { keepEntry?: boolean }) => void
   onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
+  onQuickUpdateFeedMarginNotes?: (feed: Feed, mode: FeedMarginNotesMode) => void
   onEditFeed?: (feed: Feed) => void
   onRefetchFulltext?: () => void
   onAnnotationsChanged?: () => void
@@ -119,6 +125,7 @@ export const ArticleReader = memo(function ArticleReader({
   canJumpToFeed,
   onJumpToFeed,
   onQuickUpdateFeedDefaultView,
+  onQuickUpdateFeedMarginNotes,
   onEditFeed,
   onRefetchFulltext,
   onAnnotationsChanged,
@@ -140,9 +147,21 @@ export const ArticleReader = memo(function ArticleReader({
   onPlayPodcast,
   onOverlayStateChange,
 }: Props) {
+  const mainRef = useRef<HTMLElement | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const proseRef = useRef<HTMLDivElement | null>(null)
+  const bodyWrapRef = useRef<HTMLDivElement | null>(null)
+  const marginRailRef = useRef<HTMLDivElement | null>(null)
+  const marginCardRefs = useRef<Map<number, HTMLDivElement>>(new Map())
   const progressFillRef = useRef<HTMLDivElement | null>(null)
+  const [readerWidth, setReaderWidth] = useState<number>(() => (typeof window !== 'undefined' ? window.innerWidth : 1200))
+  const [dragPanelWidth, setDragPanelWidth] = useState<number | null>(null)
+  const panelResizeCleanupRef = useRef<(() => void) | null>(null)
+  const [marginPositions, setMarginPositions] = useState<Record<number, number>>({})
+  const [marginRailMinHeight, setMarginRailMinHeight] = useState(0)
+  const [activeAnnotationId, setActiveAnnotationId] = useState<number | null>(null)
+  const activeAnnTimerRef = useRef<number | null>(null)
+  const [highlightLayoutSeq, setHighlightLayoutSeq] = useState(0)
   const lastScrollTop = useRef(0)
   const scrollRafRef = useRef<number | null>(null)
   const toolbarHiddenRef = useRef(false)
@@ -201,7 +220,15 @@ export const ArticleReader = memo(function ArticleReader({
   const fontSize = Number(settings.font_size || 17)
   const fontFamily = settings.font_family || 'sans'
   const lineHeight = Number(settings.line_height || 1.78)
-  const contentWidth = Number(settings.content_width || 720)
+  const contentWidthRaw = settings.content_width ?? '720'
+  const isAdaptiveWidth = contentWidthRaw === '0' || Number(contentWidthRaw) === 0
+  const contentWidth = isAdaptiveWidth ? 0 : Number(contentWidthRaw) || 720
+  const isPanelPinned = settings.annotations_panel_pinned === 'true'
+  const savedPanelWidth = Math.max(260, Math.min(480, Number(settings.annotations_panel_width || 320) || 320))
+  const panelWidth = dragPanelWidth ?? savedPanelWidth
+  const canPinPanel = readerWidth >= 760
+  const canShowMarginRail = readerWidth >= 820
+  const marginNotesEnabled = isMarginNotesEnabled(entryFeed, settings)
   const einkMode = settings.eink_mode === 'true'
   const currentThemeMode =
     settings.theme_mode === 'light' || settings.theme_mode === 'dark' || settings.theme_mode === 'auto'
@@ -253,6 +280,11 @@ export const ArticleReader = memo(function ArticleReader({
       window.clearTimeout(pulseTimerRef.current)
       pulseTimerRef.current = null
     }
+    if (activeAnnTimerRef.current !== null) {
+      window.clearTimeout(activeAnnTimerRef.current)
+      activeAnnTimerRef.current = null
+    }
+    setActiveAnnotationId(null)
     if (scrollRafRef.current !== null) {
       window.cancelAnimationFrame(scrollRafRef.current)
       scrollRafRef.current = null
@@ -537,10 +569,46 @@ export const ArticleReader = memo(function ArticleReader({
   }, [renderedHTML, readMode])
 
   useEffect(() => {
+    const el = mainRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const updateWidth = () => {
+      const w = Math.round(el.getBoundingClientRect().width)
+      if (w > 0) setReaderWidth(w)
+    }
+    updateWidth()
+    const obs = new ResizeObserver(updateWidth)
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [Boolean(entry)])
+
+  useEffect(() => {
+    return () => {
+      panelResizeCleanupRef.current?.()
+      panelResizeCleanupRef.current = null
+      if (activeAnnTimerRef.current !== null) {
+        window.clearTimeout(activeAnnTimerRef.current)
+        activeAnnTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const flashActiveAnnotation = useCallback((annId: number) => {
+    setActiveAnnotationId(annId)
+    if (activeAnnTimerRef.current !== null) {
+      window.clearTimeout(activeAnnTimerRef.current)
+    }
+    activeAnnTimerRef.current = window.setTimeout(() => {
+      activeAnnTimerRef.current = null
+      setActiveAnnotationId((cur) => (cur === annId ? null : cur))
+    }, 1600)
+  }, [])
+
+  useEffect(() => {
     const container = proseRef.current
     if (!container) return
     const rafId = window.requestAnimationFrame(() => {
       applyAnnotationsToDOM(container, visibleAnnotations)
+      setHighlightLayoutSeq((v) => v + 1)
       if (pendingJumpAnnotationIdRef.current) {
         const targetId = pendingJumpAnnotationIdRef.current
         const el = container.querySelector<HTMLElement>(`mark[data-annotation-id="${targetId}"]`)
@@ -686,15 +754,26 @@ export const ArticleReader = memo(function ArticleReader({
           }
           onAnnotationsChanged?.()
         } else if (noteModal.annotationId) {
-          const updated = await api.updateAnnotation(noteModal.annotationId, {
-            color: noteModal.color,
-            note: noteModal.note,
-          })
+          let latestUpdated: EntryAnnotation | null = null
+          const existing = annotationsRef.current.find((a) => a.id === noteModal.annotationId)
+          if (!existing || existing.color !== noteModal.color) {
+            latestUpdated = await api.updateAnnotation(noteModal.annotationId, {
+              color: noteModal.color,
+            })
+          }
+          const trimmedNewNote = noteModal.note.trim()
+          if (trimmedNewNote) {
+            latestUpdated = await api.createAnnotationComment(noteModal.annotationId, trimmedNewNote)
+          }
           if (currentEntryIdRef.current === targetEntryId) {
-            setAnnotations((prev) => prev.map((a) => (a.id === updated.id ? updated : a)))
+            if (latestUpdated) {
+              setAnnotations((prev) => prev.map((a) => (a.id === latestUpdated!.id ? latestUpdated! : a)))
+            }
             setNoteModal(null)
           }
-          onAnnotationsChanged?.()
+          if (latestUpdated) {
+            onAnnotationsChanged?.()
+          }
         }
       } catch (err) {
         if (currentEntryIdRef.current === targetEntryId) {
@@ -734,9 +813,93 @@ export const ArticleReader = memo(function ArticleReader({
     [entry, onAnnotationsChanged],
   )
 
+  const handleAddAnnotationComment = useCallback(
+    async (annId: number, content: string): Promise<boolean> => {
+      if (!entry || savingAnnotationRef.current) return false
+      const trimmed = content.trim()
+      if (!trimmed) return false
+      savingAnnotationRef.current = true
+      setSavingAnnotation(true)
+      setAnnotationErr('')
+      const targetEntryId = entry.id
+      try {
+        const updated = await api.createAnnotationComment(annId, trimmed)
+        if (currentEntryIdRef.current === targetEntryId) {
+          setAnnotations((prev) => prev.map((a) => (a.id === updated.id ? updated : a)))
+        }
+        onAnnotationsChanged?.()
+        return true
+      } catch (err) {
+        if (currentEntryIdRef.current === targetEntryId) {
+          setAnnotationErr((err as Error).message || '添加笔记失败')
+        }
+        return false
+      } finally {
+        savingAnnotationRef.current = false
+        setSavingAnnotation(false)
+      }
+    },
+    [entry, onAnnotationsChanged],
+  )
+
+  const handleUpdateAnnotationComment = useCallback(
+    async (annId: number, commentId: number, content: string): Promise<boolean> => {
+      if (!entry || savingAnnotationRef.current) return false
+      const trimmed = content.trim()
+      if (!trimmed) return false
+      savingAnnotationRef.current = true
+      setSavingAnnotation(true)
+      setAnnotationErr('')
+      const targetEntryId = entry.id
+      try {
+        const updated = await api.updateAnnotationComment(annId, commentId, trimmed)
+        if (currentEntryIdRef.current === targetEntryId) {
+          setAnnotations((prev) => prev.map((a) => (a.id === updated.id ? updated : a)))
+        }
+        onAnnotationsChanged?.()
+        return true
+      } catch (err) {
+        if (currentEntryIdRef.current === targetEntryId) {
+          setAnnotationErr((err as Error).message || '更新笔记失败')
+        }
+        return false
+      } finally {
+        savingAnnotationRef.current = false
+        setSavingAnnotation(false)
+      }
+    },
+    [entry, onAnnotationsChanged],
+  )
+
+  const handleDeleteAnnotationComment = useCallback(
+    async (annId: number, commentId: number): Promise<void> => {
+      if (!entry || savingAnnotationRef.current) return
+      savingAnnotationRef.current = true
+      setSavingAnnotation(true)
+      setAnnotationErr('')
+      const targetEntryId = entry.id
+      try {
+        const updated = await api.deleteAnnotationComment(annId, commentId)
+        if (currentEntryIdRef.current === targetEntryId) {
+          setAnnotations((prev) => prev.map((a) => (a.id === updated.id ? updated : a)))
+        }
+        onAnnotationsChanged?.()
+      } catch (err) {
+        if (currentEntryIdRef.current === targetEntryId) {
+          setAnnotationErr((err as Error).message || '删除笔记失败')
+        }
+      } finally {
+        savingAnnotationRef.current = false
+        setSavingAnnotation(false)
+      }
+    },
+    [entry, onAnnotationsChanged],
+  )
+
   const handleJumpToAnnotation = useCallback(
     (ann: EntryAnnotation) => {
       if (!entry) return
+      flashActiveAnnotation(ann.id)
       const targetMode: ReadMode = ann.view_mode === 'fulltext' && entry.has_fulltext ? 'fulltext' : 'feed'
       if (readMode !== targetMode) {
         pendingJumpAnnotationIdRef.current = ann.id
@@ -748,7 +911,7 @@ export const ArticleReader = memo(function ArticleReader({
         scrollAndPulseMark(el)
       }
     },
-    [entry, readMode, onChangeReadMode, scrollAndPulseMark],
+    [entry, readMode, onChangeReadMode, scrollAndPulseMark, flashActiveAnnotation],
   )
 
   const handleInkClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -800,6 +963,7 @@ export const ArticleReader = memo(function ArticleReader({
       const found = annotationsRef.current.find((a) => a.id === annId)
       if (found) {
         e.stopPropagation()
+        flashActiveAnnotation(found.id)
         setSelectionAnchor(null)
         setAnnotationErr('')
         setNoteModal({
@@ -810,7 +974,7 @@ export const ArticleReader = memo(function ArticleReader({
           prefix_context: found.prefix_context,
           suffix_context: found.suffix_context,
           color: found.color,
-          note: found.note,
+          note: '',
         })
         return
       }
@@ -834,7 +998,61 @@ export const ArticleReader = memo(function ArticleReader({
       setLightboxURL(img.currentSrc || img.src)
       setLightboxOrigURL(isInternalMediaProtocolURL(rawOrig) ? null : rawOrig)
     }
-  }, [])
+  }, [flashActiveAnnotation])
+
+  const isDockedPanel = Boolean(entry && annotationsDrawerOpen && isPanelPinned && canPinPanel && readMode !== 'embed')
+  const showMarginRail = Boolean(
+    entry && readMode !== 'embed' && marginNotesEnabled && canShowMarginRail && !isDockedPanel && visibleAnnotations.length > 0,
+  )
+
+  const recomputeMarginPositions = useCallback(() => {
+    const wrap = bodyWrapRef.current
+    const prose = proseRef.current
+    if (!showMarginRail || !wrap || !prose) return
+    const wrapRect = wrap.getBoundingClientRect()
+    const rawItems = visibleAnnotations.map((ann, idx) => {
+      const markEl = prose.querySelector<HTMLElement>(`mark[data-annotation-id="${ann.id}"]`)
+      const rawTop = markEl ? Math.max(0, Math.round(markEl.getBoundingClientRect().top - wrapRect.top)) : idx * 96
+      const cardEl = marginCardRefs.current.get(ann.id)
+      const height = cardEl ? Math.ceil(cardEl.getBoundingClientRect().height) : 76
+      return { id: ann.id, rawTop, height, idx }
+    })
+    rawItems.sort((a, b) => a.rawTop - b.rawTop || a.idx - b.idx)
+
+    const nextPos: Record<number, number> = {}
+    let cursorBottom = 0
+    for (const item of rawItems) {
+      const top = Math.max(item.rawTop, cursorBottom)
+      nextPos[item.id] = top
+      cursorBottom = top + item.height + 10
+    }
+    setMarginRailMinHeight((prev) => (prev === cursorBottom ? prev : cursorBottom))
+    setMarginPositions((prev) => {
+      const prevKeys = Object.keys(prev)
+      const nextKeys = Object.keys(nextPos)
+      if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[Number(k)] === nextPos[Number(k)])) {
+        return prev
+      }
+      return nextPos
+    })
+  }, [showMarginRail, visibleAnnotations])
+
+  useEffect(() => {
+    if (!isDockedPanel) {
+      panelResizeCleanupRef.current?.()
+      setDragPanelWidth(null)
+    }
+  }, [isDockedPanel])
+
+  useLayoutEffect(() => {
+    if (!showMarginRail || isResizing || dragPanelWidth !== null) return
+    recomputeMarginPositions()
+    const prose = proseRef.current
+    if (!prose || typeof ResizeObserver === 'undefined') return
+    const obs = new ResizeObserver(() => recomputeMarginPositions())
+    obs.observe(prose)
+    return () => obs.disconnect()
+  }, [showMarginRail, recomputeMarginPositions, highlightLayoutSeq, fontSize, lineHeight, contentWidthRaw, isResizing, dragPanelWidth])
 
   if (!entry) {
     return (
@@ -879,7 +1097,7 @@ export const ArticleReader = memo(function ArticleReader({
   )
 
   return (
-    <main className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-white dark:bg-zinc-950">
+    <main ref={mainRef} className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-white dark:bg-zinc-950">
       {customCSS && <style>{customCSS}</style>}
 
       {effectiveToolbarHidden && (
@@ -1303,15 +1521,17 @@ export const ArticleReader = memo(function ArticleReader({
                     <div className="grid grid-cols-3 gap-1">
                       {[
                         { val: '620', label: '窄 (620)' },
-                        { val: '720', label: '中 (720)' },
-                        { val: '880', label: '宽 (880)' },
+                        { val: '720', label: '标准 (720)' },
+                        { val: '840', label: '较宽 (840)' },
+                        { val: '960', label: '超宽 (960)' },
+                        { val: '0', label: '自适应' },
                       ].map((w) => (
                         <button
                           key={w.val}
                           type="button"
                           onClick={() => onUpdateReadingStyle({ content_width: w.val })}
                           className={`rounded-lg border px-2 py-1 ${
-                            String(contentWidth) === w.val
+                            (isAdaptiveWidth ? w.val === '0' : String(contentWidth) === w.val)
                               ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
                               : 'border-stone-200 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800'
                           }`}
@@ -1402,6 +1622,33 @@ export const ArticleReader = memo(function ArticleReader({
                         </div>
                       )}
                     </div>
+                    {onQuickUpdateFeedMarginNotes && (
+                      <div className="border-b border-stone-100 px-3 py-2 dark:border-zinc-800">
+                        <div className="mb-1.5 text-[11px] text-stone-500 dark:text-zinc-400">此源文章边注</div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {(['global', 'on', 'off'] as const).map((mode) => {
+                            const active = (entryFeed.margin_notes_mode || 'global') === mode
+                            return (
+                              <button
+                                key={mode}
+                                type="button"
+                                onClick={() => {
+                                  setMoreMenuOpen(false)
+                                  onQuickUpdateFeedMarginNotes(entryFeed, mode)
+                                }}
+                                className={`rounded-lg border px-1.5 py-1 text-[11px] font-medium transition ${
+                                  active
+                                    ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
+                                    : 'border-stone-200 text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                                }`}
+                              >
+                                {FEED_MARGIN_NOTES_LABELS[mode]}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )}
                     {onEditFeed && (
                       <button
                         type="button"
@@ -1489,6 +1736,25 @@ export const ArticleReader = memo(function ArticleReader({
                 >
                   <Archive className={`h-3.5 w-3.5 ${entry.is_media_pinned ? 'text-emerald-600' : ''}`} />
                   {entry.is_media_pinned ? '取消永久离线归档' : '设为永久离线归档'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    onUpdateReadingStyle({
+                      annotation_margin_notes: settings.annotation_margin_notes === 'false' ? 'true' : 'false',
+                    })
+                  }}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <MessageSquareText className="h-3.5 w-3.5 text-teal-600" />
+                    全局宽屏边注
+                  </span>
+                  <span className="text-[11px] text-stone-500 dark:text-zinc-400">
+                    {settings.annotation_margin_notes === 'false' ? '已关' : '已开'}
+                  </span>
                 </button>
 
                 <button
@@ -1611,13 +1877,18 @@ export const ArticleReader = memo(function ArticleReader({
           />
         </div>
       ) : (
-        <div
-          ref={scrollRef}
-          onScroll={handleScroll}
-          onClick={handleInkClick}
-          className={`flex-1 overflow-y-auto px-5 pb-8 sm:px-10 ${annotationErr && !noteModal ? 'pt-4' : 'pt-16'}`}
-        >
-          <article className="mx-auto" style={{ maxWidth: `${contentWidth}px`, fontSize: `${fontSize}px` }}>
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <div
+            ref={scrollRef}
+            onScroll={handleScroll}
+            onClick={handleInkClick}
+            className={`min-w-0 flex-1 overflow-y-auto px-5 pb-8 sm:px-10 ${annotationErr && !noteModal ? 'pt-4' : 'pt-16'}`}
+          >
+            <div ref={bodyWrapRef} className={showMarginRail ? 'mx-auto flex items-start justify-center gap-6' : ''}>
+              <article
+                className={showMarginRail ? 'min-w-0 flex-1' : 'mx-auto'}
+                style={{ maxWidth: isAdaptiveWidth ? '100%' : `${contentWidth}px`, fontSize: `${fontSize}px` }}
+              >
             {readMode === 'fulltext' && loadingFulltext && !entry.has_fulltext && Boolean(renderedHTML) && (
               <div className="mb-5 flex items-center gap-2 rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2 text-xs text-teal-800 dark:border-teal-900 dark:bg-teal-950/40 dark:text-teal-300">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1800,125 +2071,231 @@ export const ArticleReader = memo(function ArticleReader({
               <p>{entry.summary || '（无正文内容）'}</p>
             </div>
           )}
-          </article>
-        </div>
-      )}
+              </article>
 
-      {/* Annotations Drawer */}
-      {annotationsDrawerOpen && (
-        <aside className="absolute bottom-3 right-3 top-14 z-30 flex w-80 max-w-[calc(100vw-1.5rem)] flex-col rounded-2xl border border-stone-200 bg-white shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
-          <div className="flex items-center justify-between border-b border-stone-200 px-4 py-2.5 dark:border-zinc-800">
-            <div className="flex items-center gap-1.5 text-sm font-semibold">
-              <Highlighter className="h-4 w-4 text-amber-500" />
-              划线与笔记 ({annotations.length})
-            </div>
-            <button
-              type="button"
-              onClick={() => setAnnotationsDrawerOpen(false)}
-              className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
-              aria-label="关闭笔记列表"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-          <div className="flex-1 space-y-2.5 overflow-y-auto p-3 text-xs">
-            {annotationsLoadErr && (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
-                <span className="truncate">{annotationsLoadErr}</span>
-                <button
-                  type="button"
-                  onClick={() => loadAnnotationsForEntry(entry.id)}
-                  className="shrink-0 font-medium underline"
+              {showMarginRail && (
+                <aside
+                  ref={marginRailRef}
+                  aria-label="正文边注栏"
+                  style={{ minHeight: `${marginRailMinHeight}px` }}
+                  className="relative hidden w-56 shrink-0 lg:block"
                 >
-                  重试
-                </button>
-              </div>
-            )}
-            {otherModeAnnotations.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
+                  {visibleAnnotations.map((ann) => {
+                    const top = marginPositions[ann.id] ?? 0
+                    const dotClass = ANNOTATION_COLORS.find((c) => c.id === ann.color)?.dotClass ?? 'bg-amber-400'
+                    const isActive = activeAnnotationId === ann.id
+                    const commentList = ann.comments && ann.comments.length > 0 ? ann.comments : []
+                    return (
+                      <div
+                        key={ann.id}
+                        ref={(el) => {
+                          if (el) marginCardRefs.current.set(ann.id, el)
+                          else marginCardRefs.current.delete(ann.id)
+                        }}
+                        style={{ top: `${top}px` }}
+                        onClick={() => handleJumpToAnnotation(ann)}
+                        className={`absolute left-0 right-0 cursor-pointer rounded-xl border bg-white/95 p-2.5 text-xs shadow-xs transition hover:border-teal-500/70 dark:bg-zinc-900/95 ${
+                          isActive
+                            ? 'border-amber-500 ring-2 ring-amber-400/40 dark:border-amber-400'
+                            : 'border-stone-200/90 dark:border-zinc-800'
+                        }`}
+                      >
+                        <div className="mb-1 flex items-center justify-between gap-1.5 text-[10px] text-stone-400 dark:text-zinc-500">
+                          <span className="inline-flex items-center gap-1">
+                            <span className={`h-2 w-2 rounded-full ${dotClass}`} />
+                            <span>{formatRelativeTime(ann.updated_at)}</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setAnnotationErr('')
+                              setNoteModal({
+                                mode: 'edit',
+                                annotationId: ann.id,
+                                viewMode: ann.view_mode,
+                                quote_text: ann.quote_text,
+                                prefix_context: ann.prefix_context,
+                                suffix_context: ann.suffix_context,
+                                color: ann.color,
+                                note: '',
+                              })
+                            }}
+                            className="rounded px-1 py-0.5 text-[10px] text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                          >
+                            {commentList.length > 0 || ann.note ? '编辑/追记' : '写笔记'}
+                          </button>
+                        </div>
+                        <div className="line-clamp-2 border-l-2 border-amber-400 pl-1.5 text-[11px] leading-snug text-stone-600 dark:text-zinc-300">
+                          {ann.quote_text}
+                        </div>
+                        {commentList.length > 0 ? (
+                          <div className="mt-1.5 space-y-1">
+                            {commentList.map((c) => (
+                              <div
+                                key={c.id}
+                                className="rounded-md bg-stone-50 px-2 py-1 text-[11px] leading-snug text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-200"
+                              >
+                                <div className="line-clamp-3 whitespace-pre-wrap">{c.content}</div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : ann.note ? (
+                          <div className="mt-1.5 line-clamp-3 rounded-md bg-stone-50 px-2 py-1 text-[11px] leading-snug text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-200">
+                            {ann.note}
+                          </div>
+                        ) : null}
+                      </div>
+                    )
+                  })}
+                </aside>
+              )}
+            </div>
+          </div>
+
+          {isDockedPanel && (
+            <aside
+              style={{ width: `${panelWidth}px` }}
+              className={`relative flex h-full shrink-0 flex-col border-l border-stone-200 bg-white dark:border-zinc-800 dark:bg-zinc-900 ${
+                annotationErr && !noteModal ? 'pt-2' : 'pt-12'
+              }`}
+            >
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="拖拽调整笔记栏宽度"
+                title="拖拽调整宽度（260~480px）"
+                onMouseDown={(e) => {
+                  if (e.button !== 0) return
+                  e.preventDefault()
+                  panelResizeCleanupRef.current?.()
+                  const startX = e.clientX
+                  const startW = panelWidth
+                  let latestW = startW
+                  let rafId: number | null = null
+                  const prevUserSelect = document.body.style.userSelect
+                  const prevCursor = document.body.style.cursor
+                  document.body.style.userSelect = 'none'
+                  document.body.style.cursor = 'col-resize'
+                  const onMove = (ev: MouseEvent) => {
+                    latestW = Math.max(260, Math.min(480, Math.round(startW + (startX - ev.clientX))))
+                    if (rafId === null) {
+                      rafId = window.requestAnimationFrame(() => {
+                        rafId = null
+                        setDragPanelWidth(latestW)
+                      })
+                    }
+                  }
+                  const onUp = () => {
+                    cleanup()
+                    setDragPanelWidth(null)
+                    if (latestW !== savedPanelWidth) {
+                      onUpdateReadingStyle({ annotations_panel_width: String(latestW) })
+                    }
+                  }
+                  const cleanup = () => {
+                    if (rafId !== null) {
+                      window.cancelAnimationFrame(rafId)
+                      rafId = null
+                    }
+                    window.removeEventListener('mousemove', onMove)
+                    window.removeEventListener('mouseup', onUp)
+                    window.removeEventListener('blur', onUp)
+                    document.body.style.userSelect = prevUserSelect
+                    document.body.style.cursor = prevCursor
+                    panelResizeCleanupRef.current = null
+                  }
+                  panelResizeCleanupRef.current = cleanup
+                  window.addEventListener('mousemove', onMove)
+                  window.addEventListener('mouseup', onUp)
+                  window.addEventListener('blur', onUp)
+                }}
+                className="absolute bottom-0 left-0 top-12 z-10 w-1.5 -ml-0.5 cursor-col-resize select-none transition-colors hover:bg-teal-500/40"
+              />
+              <NotesPanelBody
+                entry={entry}
+                annotations={annotations}
+                annotationsLoadErr={annotationsLoadErr}
+                otherModeAnnotationsCount={otherModeAnnotations.length}
+                otherModeKey={otherModeKey}
+                savingAnnotation={savingAnnotation}
+                canPinPanel={canPinPanel}
+                isPanelPinned={isPanelPinned}
+                onRetryLoad={() => loadAnnotationsForEntry(entry.id)}
+                onSwitchOtherMode={() => {
                   if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
                     onFetchFulltext()
                   } else {
                     onChangeReadMode(otherModeKey)
                   }
                 }}
-                className="flex w-full items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-left text-[11px] font-medium text-amber-800 hover:bg-amber-100/80 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300"
-              >
-                <span>另一视图（{otherModeKey === 'fulltext' ? '提取全文' : 'RSS原文'}）有 {otherModeAnnotations.length} 条划线</span>
-                <span className="shrink-0 underline">切换</span>
-              </button>
-            )}
-            {annotations.length === 0 ? (
-              <div className="py-10 text-center text-stone-400 dark:text-zinc-500">
-                <p>暂无划线或笔记。</p>
-                <p className="mt-1">在正文中选中任意文字即可划线或写想法。</p>
-              </div>
-            ) : (
-              annotations.map((ann) => (
-                <div
-                  key={ann.id}
-                  className="rounded-xl border border-stone-200 p-2.5 transition hover:border-teal-500/60 dark:border-zinc-800"
-                >
-                  <div className="mb-1 flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-[11px] text-stone-500 dark:text-zinc-400">
-                      <span
-                        className={`h-2 w-2 rounded-full ${
-                          ANNOTATION_COLORS.find((c) => c.id === ann.color)?.dotClass ?? 'bg-amber-400'
-                        }`}
-                      />
-                      {ann.view_mode === 'fulltext' ? '提取全文' : 'RSS原文'}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAnnotationErr('')
-                          setNoteModal({
-                            mode: 'edit',
-                            annotationId: ann.id,
-                            viewMode: ann.view_mode,
-                            quote_text: ann.quote_text,
-                            prefix_context: ann.prefix_context,
-                            suffix_context: ann.suffix_context,
-                            color: ann.color,
-                            note: ann.note,
-                          })
-                        }}
-                        className="rounded px-1.5 py-0.5 text-[11px] text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
-                      >
-                        编辑
-                      </button>
-                      <button
-                        type="button"
-                        disabled={savingAnnotation}
-                        onClick={() => void handleDeleteAnnotation(ann.id)}
-                        className="rounded p-1 text-stone-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30"
-                        title="删除划线"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleJumpToAnnotation(ann)}
-                    className="block w-full text-left"
-                  >
-                    <blockquote className="line-clamp-3 border-l-2 border-amber-400 pl-2 text-stone-800 dark:text-zinc-200">
-                      {ann.quote_text}
-                    </blockquote>
-                  </button>
-                  {ann.note && (
-                    <div className="mt-1.5 rounded-lg bg-stone-50 px-2 py-1.5 text-stone-700 dark:bg-zinc-800/70 dark:text-zinc-300">
-                      {ann.note}
-                    </div>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
+                onTogglePin={() => onUpdateReadingStyle({ annotations_panel_pinned: String(!isPanelPinned) })}
+                onClose={() => setAnnotationsDrawerOpen(false)}
+                onJump={handleJumpToAnnotation}
+                onOpenEdit={(ann) => {
+                  setAnnotationErr('')
+                  setNoteModal({
+                    mode: 'edit',
+                    annotationId: ann.id,
+                    viewMode: ann.view_mode,
+                    quote_text: ann.quote_text,
+                    prefix_context: ann.prefix_context,
+                    suffix_context: ann.suffix_context,
+                    color: ann.color,
+                    note: '',
+                  })
+                }}
+                onDelete={(annId) => void handleDeleteAnnotation(annId)}
+                onAddComment={handleAddAnnotationComment}
+                onUpdateComment={handleUpdateAnnotationComment}
+                onDeleteComment={handleDeleteAnnotationComment}
+              />
+            </aside>
+          )}
+        </div>
+      )}
+
+      {/* Annotations Floating Drawer */}
+      {annotationsDrawerOpen && !isDockedPanel && (
+        <aside className="absolute bottom-3 right-3 top-14 z-30 flex w-80 max-w-[calc(100vw-1.5rem)] flex-col rounded-2xl border border-stone-200 bg-white shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
+          <NotesPanelBody
+            entry={entry}
+            annotations={annotations}
+            annotationsLoadErr={annotationsLoadErr}
+            otherModeAnnotationsCount={otherModeAnnotations.length}
+            otherModeKey={otherModeKey}
+            savingAnnotation={savingAnnotation}
+            canPinPanel={canPinPanel && readMode !== 'embed'}
+            isPanelPinned={isPanelPinned}
+            onRetryLoad={() => loadAnnotationsForEntry(entry.id)}
+            onSwitchOtherMode={() => {
+              if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
+                onFetchFulltext()
+              } else {
+                onChangeReadMode(otherModeKey)
+              }
+            }}
+            onTogglePin={() => onUpdateReadingStyle({ annotations_panel_pinned: String(!isPanelPinned) })}
+            onClose={() => setAnnotationsDrawerOpen(false)}
+            onJump={handleJumpToAnnotation}
+            onOpenEdit={(ann) => {
+              setAnnotationErr('')
+              setNoteModal({
+                mode: 'edit',
+                annotationId: ann.id,
+                viewMode: ann.view_mode,
+                quote_text: ann.quote_text,
+                prefix_context: ann.prefix_context,
+                suffix_context: ann.suffix_context,
+                color: ann.color,
+                note: '',
+              })
+            }}
+            onDelete={(annId) => void handleDeleteAnnotation(annId)}
+            onAddComment={handleAddAnnotationComment}
+            onUpdateComment={handleUpdateAnnotationComment}
+            onDeleteComment={handleDeleteAnnotationComment}
+          />
         </aside>
       )}
 
@@ -1954,7 +2331,7 @@ export const ArticleReader = memo(function ArticleReader({
           <button
             type="button"
             onClick={() => {
-              void navigator.clipboard?.writeText(selectionAnchor.quote_text)
+              void navigator.clipboard?.writeText(selectionAnchor.quote_text).catch(() => {})
               setSelectionAnchor(null)
               window.getSelection()?.removeAllRanges()
             }}
@@ -1967,97 +2344,113 @@ export const ArticleReader = memo(function ArticleReader({
       )}
 
       {/* Annotation Note Editor Modal */}
-      {noteModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="编辑划线与笔记"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget && !savingAnnotation) setNoteModal(null)
-          }}
-        >
-          <form
-            onSubmit={(e) => void handleSaveNoteModal(e)}
-            className="w-full max-w-md space-y-3 rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
+      {noteModal && (() => {
+        const modalAnn =
+          noteModal.mode === 'edit' && noteModal.annotationId
+            ? annotations.find((a) => a.id === noteModal.annotationId) ?? null
+            : null
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="编辑划线与笔记"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget && !savingAnnotation) setNoteModal(null)
+            }}
           >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold">{noteModal.mode === 'create' ? '添加划线笔记' : '编辑划线与笔记'}</h3>
-              <button
-                type="button"
-                onClick={() => setNoteModal(null)}
-                className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <blockquote className="max-h-28 overflow-y-auto rounded-lg border-l-2 border-amber-400 bg-stone-50 p-2.5 text-xs text-stone-700 dark:bg-zinc-800/70 dark:text-zinc-300">
-              {noteModal.quote_text}
-            </blockquote>
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-stone-500">颜色：</span>
-              {ANNOTATION_COLORS.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  onClick={() => setNoteModal((prev) => (prev ? { ...prev, color: c.id } : prev))}
-                  title={c.label}
-                  className={`h-5 w-5 rounded-full ${c.dotClass} ${
-                    noteModal.color === c.id ? 'ring-2 ring-teal-600 ring-offset-2 dark:ring-offset-zinc-900' : 'opacity-70 hover:opacity-100'
-                  }`}
-                />
-              ))}
-            </div>
-            <div>
-              <textarea
-                rows={4}
-                value={noteModal.note}
-                onChange={(e) => setNoteModal((prev) => (prev ? { ...prev, note: e.target.value } : prev))}
-                placeholder="输入阅读笔记或想法（可留空仅保留划线）…"
-                autoFocus
-                className="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
-              />
-            </div>
-            {annotationErr && (
-              <div className="rounded-lg bg-red-50 px-3 py-1.5 text-xs text-red-600 dark:bg-red-950/40 dark:text-red-400">
-                {annotationErr}
-              </div>
-            )}
-            <div className="flex items-center justify-between gap-2 pt-1">
-              {noteModal.mode === 'edit' && noteModal.annotationId ? (
-                <button
-                  type="button"
-                  disabled={savingAnnotation}
-                  onClick={() => void handleDeleteAnnotation(noteModal.annotationId!)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  删除
-                </button>
-              ) : (
-                <span />
-              )}
-              <div className="flex items-center gap-2">
+            <form
+              onSubmit={(e) => void handleSaveNoteModal(e)}
+              className="flex max-h-[88vh] w-full max-w-md flex-col space-y-3 overflow-y-auto rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold">{noteModal.mode === 'create' ? '添加划线笔记' : '编辑划线与笔记'}</h3>
                 <button
                   type="button"
                   onClick={() => setNoteModal(null)}
-                  className="rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
                 >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingAnnotation}
-                  className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-                >
-                  {savingAnnotation && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  保存
+                  <X className="h-4 w-4" />
                 </button>
               </div>
-            </div>
-          </form>
-        </div>
-      )}
+              <blockquote className="max-h-28 overflow-y-auto rounded-lg border-l-2 border-amber-400 bg-stone-50 p-2.5 text-xs text-stone-700 dark:bg-zinc-800/70 dark:text-zinc-300">
+                {noteModal.quote_text}
+              </blockquote>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-stone-500">颜色：</span>
+                {ANNOTATION_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setNoteModal((prev) => (prev ? { ...prev, color: c.id } : prev))}
+                    title={c.label}
+                    className={`h-5 w-5 rounded-full ${c.dotClass} ${
+                      noteModal.color === c.id ? 'ring-2 ring-teal-600 ring-offset-2 dark:ring-offset-zinc-900' : 'opacity-70 hover:opacity-100'
+                    }`}
+                  />
+                ))}
+              </div>
+              {modalAnn && (
+                <AnnotationCommentsSection
+                  ann={modalAnn}
+                  saving={savingAnnotation}
+                  showInlineAdd={false}
+                  onAddComment={handleAddAnnotationComment}
+                  onUpdateComment={handleUpdateAnnotationComment}
+                  onDeleteComment={handleDeleteAnnotationComment}
+                />
+              )}
+              <div>
+                <textarea
+                  rows={modalAnn ? 3 : 4}
+                  value={noteModal.note}
+                  onChange={(e) => setNoteModal((prev) => (prev ? { ...prev, note: e.target.value } : prev))}
+                  placeholder={modalAnn ? '追加一条新笔记（留空仅保存颜色调整）…' : '输入阅读笔记或想法（可留空仅保留划线）…'}
+                  autoFocus
+                  className="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                />
+              </div>
+              {annotationErr && (
+                <div className="rounded-lg bg-red-50 px-3 py-1.5 text-xs text-red-600 dark:bg-red-950/40 dark:text-red-400">
+                  {annotationErr}
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-2 pt-1">
+                {noteModal.mode === 'edit' && noteModal.annotationId ? (
+                  <button
+                    type="button"
+                    disabled={savingAnnotation}
+                    onClick={() => void handleDeleteAnnotation(noteModal.annotationId!)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    删除
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setNoteModal(null)}
+                    className="rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingAnnotation}
+                    className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+                  >
+                    {savingAnnotation && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    {modalAnn && noteModal.note.trim() ? '追加并保存' : '保存'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        )
+      })()}
 
       {lightboxURL && (
         <div
@@ -2164,5 +2557,316 @@ const ArticleProse = memo(function ArticleProse({
       }`}
       dangerouslySetInnerHTML={proseHTMLObj}
     />
+  )
+})
+
+function AnnotationCommentsSection({
+  ann,
+  saving,
+  showInlineAdd,
+  onAddComment,
+  onUpdateComment,
+  onDeleteComment,
+}: {
+  ann: EntryAnnotation
+  saving: boolean
+  showInlineAdd: boolean
+  onAddComment: (annId: number, content: string) => Promise<boolean>
+  onUpdateComment: (annId: number, commentId: number, content: string) => Promise<boolean>
+  onDeleteComment: (annId: number, commentId: number) => Promise<void>
+}) {
+  const [editingId, setEditingId] = useState<number | null>(null)
+  const [editDraft, setEditDraft] = useState('')
+  const [adding, setAdding] = useState(false)
+  const [addDraft, setAddDraft] = useState('')
+
+  const comments = useMemo(() => {
+    if (ann.comments && ann.comments.length > 0) return ann.comments
+    if (ann.note) {
+      return [
+        {
+          id: 0,
+          user_id: ann.user_id,
+          annotation_id: ann.id,
+          content: ann.note,
+          created_at: ann.created_at,
+          updated_at: ann.updated_at,
+        },
+      ]
+    }
+    return []
+  }, [ann])
+
+  return (
+    <div className="mt-1.5 space-y-1.5">
+      {comments.map((c) => (
+        <div key={c.id || 'legacy'} className="rounded-lg bg-stone-50 px-2.5 py-1.5 text-xs text-stone-700 dark:bg-zinc-800/70 dark:text-zinc-300">
+          {editingId === c.id && c.id > 0 ? (
+            <div className="space-y-1.5">
+              <textarea
+                rows={2}
+                value={editDraft}
+                onChange={(e) => setEditDraft(e.target.value)}
+                className="w-full rounded-lg border border-stone-300 bg-white px-2 py-1 text-xs focus:border-teal-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
+              />
+              <div className="flex justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingId(null)
+                    setEditDraft('')
+                  }}
+                  className="rounded px-2 py-0.5 text-[11px] text-stone-500 hover:bg-stone-200/70 dark:hover:bg-zinc-700"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={saving || !editDraft.trim()}
+                  onClick={async () => {
+                    const ok = await onUpdateComment(ann.id, c.id, editDraft)
+                    if (ok) {
+                      setEditingId(null)
+                      setEditDraft('')
+                    }
+                  }}
+                  className="rounded bg-teal-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+                >
+                  保存
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="whitespace-pre-wrap leading-relaxed">{c.content}</div>
+              <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-stone-400 dark:text-zinc-500">
+                <span>{formatRelativeTime(c.created_at)}</span>
+                {c.id > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setEditingId(c.id)
+                        setEditDraft(c.content)
+                      }}
+                      className="hover:text-stone-700 dark:hover:text-zinc-200"
+                    >
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void onDeleteComment(ann.id, c.id)}
+                      className="hover:text-red-600 dark:hover:text-red-400"
+                    >
+                      删除
+                    </button>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      ))}
+      {showInlineAdd && (
+        adding ? (
+          <div className="space-y-1.5 rounded-lg border border-stone-200 bg-stone-50/70 p-2 dark:border-zinc-700 dark:bg-zinc-800/50">
+            <textarea
+              rows={2}
+              value={addDraft}
+              onChange={(e) => setAddDraft(e.target.value)}
+              placeholder="追加新笔记…"
+              className="w-full rounded-lg border border-stone-300 bg-white px-2 py-1 text-xs focus:border-teal-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
+            />
+            <div className="flex justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setAdding(false)
+                  setAddDraft('')
+                }}
+                className="rounded px-2 py-0.5 text-[11px] text-stone-500 hover:bg-stone-200/70 dark:hover:bg-zinc-700"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={saving || !addDraft.trim()}
+                onClick={async () => {
+                  const ok = await onAddComment(ann.id, addDraft)
+                  if (ok) {
+                    setAdding(false)
+                    setAddDraft('')
+                  }
+                }}
+                className="rounded bg-teal-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+              >
+                追加
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => setAdding(true)}
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-teal-700 hover:bg-teal-50 dark:text-teal-400 dark:hover:bg-teal-950/40"
+          >
+            <Plus className="h-3 w-3" />
+            追加笔记
+          </button>
+        )
+      )}
+    </div>
+  )
+}
+
+const NotesPanelBody = memo(function NotesPanelBody({
+  entry,
+  annotations,
+  annotationsLoadErr,
+  otherModeAnnotationsCount,
+  otherModeKey,
+  savingAnnotation,
+  canPinPanel,
+  isPanelPinned,
+  onRetryLoad,
+  onSwitchOtherMode,
+  onTogglePin,
+  onClose,
+  onJump,
+  onOpenEdit,
+  onDelete,
+  onAddComment,
+  onUpdateComment,
+  onDeleteComment,
+}: {
+  entry: Entry
+  annotations: EntryAnnotation[]
+  annotationsLoadErr: string
+  otherModeAnnotationsCount: number
+  otherModeKey: 'feed' | 'fulltext'
+  savingAnnotation: boolean
+  canPinPanel: boolean
+  isPanelPinned: boolean
+  onRetryLoad: () => void
+  onSwitchOtherMode: () => void
+  onTogglePin: () => void
+  onClose: () => void
+  onJump: (ann: EntryAnnotation) => void
+  onOpenEdit: (ann: EntryAnnotation) => void
+  onDelete: (annId: number) => void
+  onAddComment: (annId: number, content: string) => Promise<boolean>
+  onUpdateComment: (annId: number, commentId: number, content: string) => Promise<boolean>
+  onDeleteComment: (annId: number, commentId: number) => Promise<void>
+}) {
+  return (
+    <>
+      <div className="flex items-center justify-between border-b border-stone-200 px-4 py-2.5 dark:border-zinc-800">
+        <div className="flex items-center gap-1.5 text-sm font-semibold">
+          <Highlighter className="h-4 w-4 text-amber-500" />
+          划线与笔记 ({annotations.length})
+        </div>
+        <div className="flex items-center gap-1">
+          {canPinPanel && (
+            <button
+              type="button"
+              onClick={onTogglePin}
+              title={isPanelPinned ? '取消固定（改为浮层）' : '固定到右侧分栏'}
+              className={`rounded-lg p-1 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+                isPanelPinned ? 'text-teal-600 dark:text-teal-400' : 'text-stone-400'
+              }`}
+              aria-label={isPanelPinned ? '取消固定笔记栏' : '固定笔记栏到右侧'}
+            >
+              {isPanelPinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
+            aria-label="关闭笔记列表"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+      <div className="flex-1 space-y-2.5 overflow-y-auto p-3 text-xs">
+        {annotationsLoadErr && (
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
+            <span className="truncate">{annotationsLoadErr}</span>
+            <button type="button" onClick={onRetryLoad} className="shrink-0 font-medium underline">
+              重试
+            </button>
+          </div>
+        )}
+        {otherModeAnnotationsCount > 0 && (
+          <button
+            type="button"
+            onClick={onSwitchOtherMode}
+            className="flex w-full items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-left text-[11px] font-medium text-amber-800 hover:bg-amber-100/80 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300"
+          >
+            <span>另一视图（{otherModeKey === 'fulltext' ? '提取全文' : 'RSS原文'}）有 {otherModeAnnotationsCount} 条划线</span>
+            <span className="shrink-0 underline">切换</span>
+          </button>
+        )}
+        {annotations.length === 0 ? (
+          <div className="py-10 text-center text-stone-400 dark:text-zinc-500">
+            <p>暂无划线或笔记。</p>
+            <p className="mt-1">在正文中选中任意文字即可划线或写想法。</p>
+          </div>
+        ) : (
+          annotations.map((ann) => (
+            <div
+              key={`${entry.id}-${ann.id}`}
+              className="rounded-xl border border-stone-200 p-2.5 transition hover:border-teal-500/60 dark:border-zinc-800"
+            >
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-stone-500 dark:text-zinc-400">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      ANNOTATION_COLORS.find((c) => c.id === ann.color)?.dotClass ?? 'bg-amber-400'
+                    }`}
+                  />
+                  {ann.view_mode === 'fulltext' ? '提取全文' : 'RSS原文'}
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onOpenEdit(ann)}
+                    className="rounded px-1.5 py-0.5 text-[11px] text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  >
+                    颜色/追记
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingAnnotation}
+                    onClick={() => onDelete(ann.id)}
+                    className="rounded p-1 text-stone-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30"
+                    title="删除划线"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+              <button type="button" onClick={() => onJump(ann)} className="block w-full text-left">
+                <blockquote className="line-clamp-3 border-l-2 border-amber-400 pl-2 text-stone-800 dark:text-zinc-200">
+                  {ann.quote_text}
+                </blockquote>
+              </button>
+              <AnnotationCommentsSection
+                ann={ann}
+                saving={savingAnnotation}
+                showInlineAdd
+                onAddComment={onAddComment}
+                onUpdateComment={onUpdateComment}
+                onDeleteComment={onDeleteComment}
+              />
+            </div>
+          ))
+        )}
+      </div>
+    </>
   )
 })

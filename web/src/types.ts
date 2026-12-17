@@ -20,6 +20,7 @@ export interface Folder {
 
 export type ReadMode = 'feed' | 'fulltext' | 'embed'
 export type FeedDefaultView = 'global' | ReadMode
+export type FeedMarginNotesMode = 'global' | 'on' | 'off'
 
 export interface PodcastTrack {
   entryId: number
@@ -39,6 +40,7 @@ export interface Feed {
   auto_fulltext: boolean
   use_proxy: boolean
   default_view: FeedDefaultView
+  margin_notes_mode?: FeedMarginNotesMode
   is_pinned: boolean
   refresh_interval_min: number
   last_fetched_at: string | null
@@ -147,6 +149,15 @@ export type SettingsMap = Record<string, string>
 
 export type AnnotationColor = 'yellow' | 'green' | 'blue' | 'pink'
 
+export interface AnnotationComment {
+  id: number
+  user_id: number
+  annotation_id: number
+  content: string
+  created_at: string
+  updated_at: string
+}
+
 export interface EntryAnnotation {
   id: number
   user_id: number
@@ -157,6 +168,7 @@ export interface EntryAnnotation {
   suffix_context: string
   color: AnnotationColor
   note: string
+  comments?: AnnotationComment[]
   sync_seq?: number
   created_at: string
   updated_at: string
@@ -228,4 +240,5 @@ export interface SyncChangesResponse {
   folders: Folder[]
   feeds: Feed[]
   tags: Tag[]
+  settings?: SettingsMap
 }

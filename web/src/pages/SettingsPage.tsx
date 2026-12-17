@@ -61,6 +61,8 @@ const READER_SETTING_KEYS = [
   'font_family',
   'line_height',
   'content_width',
+  'start_page',
+  'annotation_margin_notes',
   'lazy_load_images',
   'hide_toolbar_on_scroll',
   'show_reading_progress',
@@ -1965,12 +1967,37 @@ export function SettingsPage({
                   >
                     <option value="620">窄版 (620px)</option>
                     <option value="720">标准 (720px)</option>
-                    <option value="880">宽版 (880px)</option>
+                    <option value="840">较宽 (840px)</option>
+                    <option value="960">超宽 (960px)</option>
+                    <option value="0">自适应全宽</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-stone-500">默认启动页</label>
+                  <select
+                    value={form.start_page ?? 'all'}
+                    onChange={(e) => setVal('start_page', e.target.value)}
+                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                  >
+                    <option value="all">全部订阅源（无历史则默认）</option>
+                    <option value="last">恢复上次阅读位置</option>
+                    <option value="read_later">稍后阅读</option>
+                    {/^((feed|folder|tag):\d+)$/.test(form.start_page ?? '') && (
+                      <option value={form.start_page}>固定视图 ({form.start_page})</option>
+                    )}
                   </select>
                 </div>
               </div>
 
               <div className="space-y-2.5 pt-1">
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={form.annotation_margin_notes !== 'false'}
+                    onChange={(e) => setVal('annotation_margin_notes', String(e.target.checked))}
+                  />
+                  <span>宽屏正文右侧显示划线边注栏（可在单个订阅源单独覆写）</span>
+                </label>
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"

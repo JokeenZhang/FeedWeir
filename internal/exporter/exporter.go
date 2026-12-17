@@ -357,7 +357,20 @@ func renderEntryMarkdown(e db.Entry, anns []db.EntryAnnotation) string {
 			for _, ln := range lines {
 				b.WriteString("> " + ln + "\n")
 			}
-			if note := strings.TrimSpace(a.Note); note != "" {
+			if len(a.Comments) > 0 {
+				if len(a.Comments) == 1 {
+					if c := strings.TrimSpace(a.Comments[0].Content); c != "" {
+						b.WriteString("\n- 笔记：" + c + "\n")
+					}
+				} else {
+					b.WriteString("\n- 笔记时间线：\n")
+					for _, c := range a.Comments {
+						if txt := strings.TrimSpace(c.Content); txt != "" {
+							b.WriteString(fmt.Sprintf("  - [%s] %s\n", c.CreatedAt.Local().Format("2006-01-02 15:04"), txt))
+						}
+					}
+				}
+			} else if note := strings.TrimSpace(a.Note); note != "" {
 				b.WriteString("\n- 笔记：" + note + "\n")
 			}
 			b.WriteString("\n")
@@ -406,7 +419,7 @@ func loadFolders(ctx context.Context, store *db.Store, userID int64) ([]db.Folde
 func loadFeeds(ctx context.Context, store *db.Store, userID int64) ([]db.Feed, error) {
 	rows, err := store.DB.QueryContext(ctx, `
 		SELECT id, user_id, folder_id, title, feed_url, site_url, description, icon_url,
-		       auto_fulltext, use_proxy, default_view, is_pinned, refresh_interval_min,
+		       auto_fulltext, use_proxy, default_view, margin_notes_mode, is_pinned, refresh_interval_min,
 		       last_fetched_at, next_fetch_at, last_error, error_count,
 		       scraper_selector, user_agent, created_at, updated_at
 		FROM feeds WHERE user_id = ? AND unsubscribed_at IS NULL ORDER BY id ASC
@@ -422,7 +435,7 @@ func loadFeeds(ctx context.Context, store *db.Store, userID int64) ([]db.Feed, e
 		var folderID sql.NullInt64
 		if err := rows.Scan(
 			&f.ID, &f.UserID, &folderID, &f.Title, &f.FeedURL, &f.SiteURL, &f.Description, &f.IconURL,
-			&autoFT, &useProxy, &f.DefaultView, &isPinned, &f.RefreshIntervalMin,
+			&autoFT, &useProxy, &f.DefaultView, &f.MarginNotesMode, &isPinned, &f.RefreshIntervalMin,
 			&f.LastFetchedAt, &f.NextFetchAt, &f.LastError, &f.ErrorCount,
 			&f.ScraperSelector, &f.UserAgent, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {

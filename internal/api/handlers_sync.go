@@ -113,7 +113,7 @@ func (s *Server) handleSyncChanges(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"entries":                changes.Entries,
 		"deleted_entry_ids":      changes.DeletedEntryIDs,
 		"annotations":            changes.Annotations,
@@ -128,7 +128,27 @@ func (s *Server) handleSyncChanges(w http.ResponseWriter, r *http.Request) {
 		"folders":                folders,
 		"feeds":                  feeds,
 		"tags":                   tags,
-	})
+	}
+	if !changes.ResetRequired {
+		rawSettingsSeq, sErr := s.store.GetUserSecret(ctx, user.ID, db.SecretSettingsSyncSeq)
+		if sErr != nil {
+			writeErr(w, http.StatusInternalServerError, sErr.Error())
+			return
+		}
+		var settingsSeq int64
+		if rawSettingsSeq != "" {
+			settingsSeq, _ = strconv.ParseInt(rawSettingsSeq, 10, 64)
+		}
+		if sinceSeq == 0 || (settingsSeq > sinceSeq && settingsSeq <= changes.NextSeq) {
+			effSettings, eErr := s.store.GetEffectiveSettings(ctx, user.ID, user.Role == auth.RoleAdmin)
+			if eErr != nil {
+				writeErr(w, http.StatusInternalServerError, eErr.Error())
+				return
+			}
+			resp["settings"] = effSettings
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 type syncMutationInput struct {

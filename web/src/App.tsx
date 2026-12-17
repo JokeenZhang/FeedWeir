@@ -35,6 +35,7 @@ import type {
   EntryAnnotationItem,
   Feed,
   FeedDefaultView,
+  FeedMarginNotesMode,
   Folder,
   PodcastTrack,
   ReadMode,
@@ -47,6 +48,7 @@ import type {
 import { buildAppURL, parseAppURL } from './utils/urlSync'
 import {
   FEED_DEFAULT_VIEW_LABELS,
+  FEED_MARGIN_NOTES_LABELS,
   normalizeReadMode,
   parseJSONSafe,
   parseStartPage,
@@ -65,6 +67,42 @@ const SCROLL_MARK_FLUSH_MS = 400
 const PANE_WIDTHS_STORAGE_KEY = 'feedweir.pane_widths'
 const DEFAULT_SIDEBAR_WIDTH = 256
 const DEFAULT_LIST_WIDTH = 384
+
+function parseWorkspaceState(raw: string | undefined): {
+  scope: ScopeState['scope']
+  target_id: number
+  entry_id: number
+  updated_at: number
+} | null {
+  if (!raw || !raw.trim()) return null
+  const parsed = parseJSONSafe<{
+    scope?: unknown
+    target_id?: unknown
+    entry_id?: unknown
+    updated_at?: unknown
+  } | null>(raw, null)
+  if (!parsed || typeof parsed !== 'object') return null
+  const scope = parsed.scope
+  if (
+    scope !== 'all' &&
+    scope !== 'read_later' &&
+    scope !== 'feed' &&
+    scope !== 'folder' &&
+    scope !== 'tag' &&
+    scope !== 'annotations'
+  ) {
+    return null
+  }
+  const targetId = Number(parsed.target_id || 0)
+  const entryId = Number(parsed.entry_id || 0)
+  const updatedAt = Number(parsed.updated_at || 0)
+  return {
+    scope,
+    target_id: Number.isInteger(targetId) && targetId > 0 ? targetId : 0,
+    entry_id: Number.isInteger(entryId) && entryId > 0 ? entryId : 0,
+    updated_at: Number.isFinite(updatedAt) ? updatedAt : 0,
+  }
+}
 
 function shallowEqualSettings(a: SettingsMap, b: SettingsMap): boolean {
   if (a === b) return true
@@ -273,6 +311,20 @@ export default function App() {
   const scrollMarkPendingResolversRef = useRef<Array<{ id: number; resolve: (ok: boolean) => void }>>([])
   const lastNativeThemeRef = useRef<string>('')
   const syncEpochRef = useRef(0)
+  const collapsedFoldersTimerRef = useRef<number | null>(null)
+  const workspaceSaveTimerRef = useRef<number | null>(null)
+  const lastSavedWorkspaceKeyRef = useRef('')
+
+  const clearWorkspaceSyncTimers = useCallback(() => {
+    if (collapsedFoldersTimerRef.current !== null) {
+      window.clearTimeout(collapsedFoldersTimerRef.current)
+      collapsedFoldersTimerRef.current = null
+    }
+    if (workspaceSaveTimerRef.current !== null) {
+      window.clearTimeout(workspaceSaveTimerRef.current)
+      workspaceSaveTimerRef.current = null
+    }
+  }, [])
 
   const clearScrollMarkQueue = useCallback(() => {
     if (scrollMarkTimerRef.current !== null) {
@@ -357,6 +409,8 @@ export default function App() {
       skipHistoryPushRef.current = false
       clearBackgroundRefreshTimers()
       clearScrollMarkQueue()
+      clearWorkspaceSyncTimers()
+      lastSavedWorkspaceKeyRef.current = ''
       clearToastTimer()
       setToast(null)
       setMetadataReady(false)
@@ -413,16 +467,17 @@ export default function App() {
       }
       updateUnreadBadge(0)
     },
-    [clearBackgroundRefreshTimers, clearEntryDetailCache, clearScrollMarkQueue, clearToastTimer],
+    [clearBackgroundRefreshTimers, clearEntryDetailCache, clearScrollMarkQueue, clearToastTimer, clearWorkspaceSyncTimers],
   )
 
   useEffect(() => {
     return () => {
       clearBackgroundRefreshTimers()
       clearScrollMarkQueue()
+      clearWorkspaceSyncTimers()
       clearToastTimer()
     }
-  }, [clearBackgroundRefreshTimers, clearScrollMarkQueue, clearToastTimer])
+  }, [clearBackgroundRefreshTimers, clearScrollMarkQueue, clearToastTimer, clearWorkspaceSyncTimers])
 
   useEffect(() => {
     if (user) {
@@ -845,6 +900,8 @@ export default function App() {
     try {
       for (let page = 0; page < 5; page += 1) {
         const startSeq = syncSeqRef.current
+        const mutSeqAtStart = settingsMutationSeqRef.current
+        const inFlightAtStart = settingsInFlightRef.current
         const res = await api.syncChanges(startSeq, 100, false)
         if (!userRef.current || sessionEpochRef.current !== epoch) return
 
@@ -861,6 +918,16 @@ export default function App() {
 
         if (res.next_seq > syncSeqRef.current) {
           syncSeqRef.current = res.next_seq
+        }
+
+        if (
+          res.settings &&
+          inFlightAtStart === 0 &&
+          settingsInFlightRef.current === 0 &&
+          settingsMutationSeqRef.current === mutSeqAtStart
+        ) {
+          const nextSettings = res.settings
+          setSettings((prev) => (shallowEqualSettings(prev, nextSettings) ? prev : nextSettings))
         }
 
         const hasAnnotationDeltas =
@@ -1246,16 +1313,41 @@ export default function App() {
       setPageMode(parsed.pageMode)
 
       let targetScope = parsed.scope
+      let restoreEntryId: number | undefined
       if (
         isInitial &&
         !parsed.entryId &&
         parsed.scope?.scope === 'all' &&
         window.location.pathname === '/' &&
-        !window.location.search &&
-        settings.start_page &&
-        settings.start_page !== 'all'
+        !window.location.search
       ) {
-        targetScope = parseStartPage(settings.start_page)
+        const sp = settings.start_page || 'all'
+        if (sp === 'last' || sp === 'all') {
+          const ws = parseWorkspaceState(settings.last_workspace_state)
+          if (ws) {
+            if (ws.scope === 'all') {
+              targetScope = { scope: 'all', targetId: 0, label: '全部订阅源' }
+            } else if (ws.scope === 'read_later') {
+              targetScope = { scope: 'read_later', targetId: 0, label: '稍后阅读' }
+            } else if (ws.scope === 'annotations') {
+              targetScope = { scope: 'annotations', targetId: 0, label: '划线与笔记' }
+            } else if (ws.scope === 'feed' && ws.target_id > 0) {
+              const found = feeds.find((f) => f.id === ws.target_id)
+              if (found) targetScope = { scope: 'feed', targetId: found.id, label: found.title }
+            } else if (ws.scope === 'folder' && ws.target_id > 0) {
+              const found = folders.find((f) => f.id === ws.target_id)
+              if (found) targetScope = { scope: 'folder', targetId: found.id, label: found.name }
+            } else if (ws.scope === 'tag' && ws.target_id > 0) {
+              const found = tags.find((t) => t.id === ws.target_id)
+              if (found) targetScope = { scope: 'tag', targetId: found.id, label: found.name }
+            }
+            if (ws.entry_id > 0) {
+              restoreEntryId = ws.entry_id
+            }
+          }
+        } else {
+          targetScope = parseStartPage(sp)
+        }
       }
 
       if (targetScope) {
@@ -1279,16 +1371,26 @@ export default function App() {
         }
       }
 
-      if (parsed.entryId) {
-        if (selectedEntryIdRef.current === parsed.entryId && selectedEntryRef.current) {
+      const effectiveEntryId = parsed.entryId ?? restoreEntryId
+      if (isInitial) {
+        const finalScope = targetScope ?? scopeRef.current
+        lastSavedWorkspaceKeyRef.current = JSON.stringify({
+          scope: finalScope.scope,
+          target_id: finalScope.targetId,
+          entry_id: effectiveEntryId ?? 0,
+        })
+      }
+
+      if (effectiveEntryId) {
+        if (selectedEntryIdRef.current === effectiveEntryId && selectedEntryRef.current) {
           setActivePane('article')
         } else {
-          const existing = entriesRef.current.find((e) => e.id === parsed.entryId)
+          const existing = entriesRef.current.find((e) => e.id === effectiveEntryId)
           if (existing) {
             openEntryWithDefaultMode(existing)
           } else {
             try {
-              const fetched = await fetchEntryDetailDeduped(parsed.entryId)
+              const fetched = await fetchEntryDetailDeduped(effectiveEntryId)
               if (!userRef.current || reqSeq !== routeReqSeqRef.current) return
               skipHistoryPushRef.current = true
               openEntryWithDefaultMode(fetched)
@@ -1314,7 +1416,7 @@ export default function App() {
         urlHydratedRef.current = true
       }
     },
-    [feeds, folders, tags, settings.start_page, openEntryWithDefaultMode, fetchEntryDetailDeduped],
+    [feeds, folders, tags, settings.start_page, settings.last_workspace_state, openEntryWithDefaultMode, fetchEntryDetailDeduped],
   )
 
   useEffect(() => {
@@ -2438,6 +2540,69 @@ export default function App() {
     [notifyInfo, notifyError, syncCurrentEntryReadMode],
   )
 
+  const handleQuickUpdateFeedMarginNotes = useCallback(
+    async (feed: Feed, mode: FeedMarginNotesMode) => {
+      const epoch = sessionEpochRef.current
+      try {
+        const updated = await api.updateFeed(feed.id, { margin_notes_mode: mode })
+        if (sessionEpochRef.current !== epoch) return
+        const nextFeeds = feedsRef.current.map((f) => (f.id === feed.id ? updated : f))
+        feedsRef.current = nextFeeds
+        setFeeds(nextFeeds)
+        notifyInfo(`已将「${updated.title}」文章边注设为${FEED_MARGIN_NOTES_LABELS[mode]}`)
+      } catch (err) {
+        if (sessionEpochRef.current === epoch) {
+          notifyError(err)
+        }
+      }
+    },
+    [notifyInfo, notifyError],
+  )
+
+  const handleCollapsedFoldersChange = useCallback(
+    (collapsedIds: number[]) => {
+      if (!userRef.current) return
+      const epoch = sessionEpochRef.current
+      const encoded = JSON.stringify(collapsedIds)
+      if (collapsedFoldersTimerRef.current !== null) {
+        window.clearTimeout(collapsedFoldersTimerRef.current)
+      }
+      collapsedFoldersTimerRef.current = window.setTimeout(() => {
+        collapsedFoldersTimerRef.current = null
+        if (!userRef.current || sessionEpochRef.current !== epoch) return
+        void handleCommitSettings({ collapsed_folder_ids: encoded }).catch(() => {})
+      }, 500)
+    },
+    [handleCommitSettings],
+  )
+
+  useEffect(() => {
+    if (!user || !metadataReady || !urlHydratedRef.current || pageMode !== 'reader') return
+    const key = JSON.stringify({
+      scope: scope.scope,
+      target_id: scope.targetId,
+      entry_id: selectedEntry?.id ?? 0,
+    })
+    if (key === lastSavedWorkspaceKeyRef.current) return
+    const epoch = sessionEpochRef.current
+    if (workspaceSaveTimerRef.current !== null) {
+      window.clearTimeout(workspaceSaveTimerRef.current)
+    }
+    workspaceSaveTimerRef.current = window.setTimeout(() => {
+      workspaceSaveTimerRef.current = null
+      if (!userRef.current || sessionEpochRef.current !== epoch) return
+      lastSavedWorkspaceKeyRef.current = key
+      void handleCommitSettings({
+        last_workspace_state: JSON.stringify({
+          scope: scope.scope,
+          target_id: scope.targetId,
+          entry_id: selectedEntry?.id ?? 0,
+          updated_at: Date.now(),
+        }),
+      }).catch(() => {})
+    }, 800)
+  }, [user, metadataReady, scope.scope, scope.targetId, selectedEntry?.id, pageMode, handleCommitSettings])
+
   const handleSelectScope = useCallback((s: ScopeState) => {
     entryDetailReqSeqRef.current += 1
     setLoadingEntryDetail(false)
@@ -2757,6 +2922,9 @@ export default function App() {
             onTogglePinFeed={handleTogglePinFeed}
             onRefreshFeed={handleRefreshSingleFeed}
             onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
+            onQuickUpdateFeedMarginNotes={handleQuickUpdateFeedMarginNotes}
+            syncedCollapsedFolderIds={settings.collapsed_folder_ids}
+            onCollapsedFoldersChange={handleCollapsedFoldersChange}
             globalDefaultReadMode={globalDefaultReadMode}
             onRefreshAll={handleRefreshAll}
             focusFeedSeq={focusFeedSeq}
@@ -2897,6 +3065,7 @@ export default function App() {
             canJumpToFeed={canJumpFromReader}
             onJumpToFeed={handleJumpToFeed}
             onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
+            onQuickUpdateFeedMarginNotes={handleQuickUpdateFeedMarginNotes}
             onEditFeed={setEditingFeed}
             onRefetchFulltext={handleRefetchFulltext}
             onAnnotationsChanged={handleAnnotationsChanged}

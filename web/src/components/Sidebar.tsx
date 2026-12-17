@@ -31,8 +31,8 @@ import {
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { downloadAuthenticatedFile, isDesktopApp, isMacDesktopApp } from '../platform/bridge'
-import type { Feed, FeedDefaultView, Folder, ReadMode, ScopeState, Tag, User } from '../types'
-import { FEED_DEFAULT_VIEW_LABELS, proxyImageURL, READ_MODE_LABELS } from '../utils/viewConfig'
+import type { Feed, FeedDefaultView, FeedMarginNotesMode, Folder, ReadMode, ScopeState, Tag, User } from '../types'
+import { FEED_DEFAULT_VIEW_LABELS, FEED_MARGIN_NOTES_LABELS, proxyImageURL, READ_MODE_LABELS } from '../utils/viewConfig'
 
 interface Props {
   user: User
@@ -64,6 +64,9 @@ interface Props {
   onTogglePinFeed: (feed: Feed) => void
   onRefreshFeed?: (feed: Feed) => void
   onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
+  onQuickUpdateFeedMarginNotes?: (feed: Feed, mode: FeedMarginNotesMode) => void
+  syncedCollapsedFolderIds?: string
+  onCollapsedFoldersChange?: (collapsedIds: number[]) => void
   globalDefaultReadMode?: ReadMode
   onRefreshAll: () => void
   focusFeedSeq?: number
@@ -200,6 +203,9 @@ export const Sidebar = memo(function Sidebar({
   onTogglePinFeed,
   onRefreshFeed,
   onQuickUpdateFeedDefaultView,
+  onQuickUpdateFeedMarginNotes,
+  syncedCollapsedFolderIds,
+  onCollapsedFoldersChange,
   globalDefaultReadMode = 'feed',
   onRefreshAll,
   focusFeedSeq = 0,
@@ -217,12 +223,42 @@ export const Sidebar = memo(function Sidebar({
   const [feedFilterQuery, setFeedFilterQuery] = useState('')
   const feedsRef = useRef(feeds)
   feedsRef.current = feeds
+  const expandedFoldersRef = useRef(expandedFolders)
+  expandedFoldersRef.current = expandedFolders
+  const lastAppliedSyncedCollapsedRef = useRef<string | undefined>(undefined)
+  const lastReportedCollapsedRef = useRef<string | null>(null)
   const lastFocusedFeedIdRef = useRef<number>(0)
   const lastFocusSeqRef = useRef<number>(0)
   const pendingLocateFeedIdRef = useRef<number>(0)
   const pulseTimerRef = useRef<number | null>(null)
   const [pulsingFeedId, setPulsingFeedId] = useState<number | null>(null)
   const bindLongPress = useLongPressContextMenu()
+
+  useEffect(() => {
+    if (syncedCollapsedFolderIds === undefined) return
+    if (syncedCollapsedFolderIds === lastAppliedSyncedCollapsedRef.current) {
+      return
+    }
+    if (syncedCollapsedFolderIds === lastReportedCollapsedRef.current) {
+      lastAppliedSyncedCollapsedRef.current = syncedCollapsedFolderIds
+      return
+    }
+    try {
+      const parsed = JSON.parse(syncedCollapsedFolderIds || '[]') as unknown
+      if (!Array.isArray(parsed)) return
+      lastAppliedSyncedCollapsedRef.current = syncedCollapsedFolderIds
+      const next: Record<number, boolean> = {}
+      for (const rawId of parsed) {
+        const id = Number(rawId)
+        if (Number.isInteger(id) && id > 0) {
+          next[id] = false
+        }
+      }
+      setExpandedFolders(next)
+    } catch {
+      // ignore invalid remote JSON
+    }
+  }, [syncedCollapsedFolderIds])
 
   useEffect(() => {
     try {
@@ -320,7 +356,7 @@ export const Sidebar = memo(function Sidebar({
   const openFeedContextMenu = useCallback((feed: Feed, rawX: number, rawY: number) => {
     setFeedMenuOpen(false)
     setSettingsMenuOpen(false)
-    const { x, y } = clampMenuPos(rawX, rawY, 224, 290)
+    const { x, y } = clampMenuPos(rawX, rawY, 224, 410)
     setContextMenu({ kind: 'feed', feed, x, y })
   }, [])
 
@@ -376,21 +412,37 @@ export const Sidebar = memo(function Sidebar({
     [folders, expandedFolders],
   )
 
+  const extractCollapsedIds = useCallback((map: Record<number, boolean>): number[] => {
+    return Object.entries(map)
+      .filter(([, expanded]) => expanded === false)
+      .map(([id]) => Number(id))
+      .filter((id) => Number.isInteger(id) && id > 0)
+      .sort((a, b) => a - b)
+  }, [])
+
   const handleToggleAllFolders = useCallback(() => {
     const nextVal = !allFoldersExpanded
     const next: Record<number, boolean> = {}
     for (const f of folders) {
       next[f.id] = nextVal
     }
+    const collapsedIds = extractCollapsedIds(next)
+    lastReportedCollapsedRef.current = JSON.stringify(collapsedIds)
     setExpandedFolders(next)
-  }, [allFoldersExpanded, folders])
+    onCollapsedFoldersChange?.(collapsedIds)
+  }, [allFoldersExpanded, folders, extractCollapsedIds, onCollapsedFoldersChange])
 
   if (collapsed) {
     return null
   }
 
   const toggleFolder = (id: number) => {
-    setExpandedFolders((prev) => ({ ...prev, [id]: !(prev[id] ?? true) }))
+    const cur = expandedFoldersRef.current
+    const next = { ...cur, [id]: !(cur[id] ?? true) }
+    const collapsedIds = extractCollapsedIds(next)
+    lastReportedCollapsedRef.current = JSON.stringify(collapsedIds)
+    setExpandedFolders(next)
+    onCollapsedFoldersChange?.(collapsedIds)
   }
 
   const isSelected = (s: ScopeState['scope'], id = 0) => scope.scope === s && scope.targetId === id
@@ -972,6 +1024,34 @@ export const Sidebar = memo(function Sidebar({
                             }`}
                           >
                             {FEED_DEFAULT_VIEW_LABELS[mode]}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+                {onQuickUpdateFeedMarginNotes && (
+                  <div className="border-b border-stone-100 px-3 py-2 dark:border-zinc-800">
+                    <div className="mb-1.5 text-[11px] text-stone-500 dark:text-zinc-400">文章边注</div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(['global', 'on', 'off'] as const).map((mode) => {
+                        const active = (contextMenu.feed.margin_notes_mode || 'global') === mode
+                        return (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() => {
+                              const targetFeed = contextMenu.feed
+                              setContextMenu(null)
+                              onQuickUpdateFeedMarginNotes(targetFeed, mode)
+                            }}
+                            className={`rounded-lg border px-1.5 py-1 text-[11px] font-medium transition ${
+                              active
+                                ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
+                                : 'border-stone-200 text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                            }`}
+                          >
+                            {FEED_MARGIN_NOTES_LABELS[mode]}
                           </button>
                         )
                       })}

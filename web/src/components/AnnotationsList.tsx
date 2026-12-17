@@ -192,11 +192,27 @@ export const AnnotationsList = memo(function AnnotationsList({
                     {item.quote_text}
                   </blockquote>
 
-                  {item.note && (
+                  {item.comments && item.comments.length > 0 ? (
+                    <div className="mt-1.5 space-y-1">
+                      {item.comments.map((c) => (
+                        <div
+                          key={c.id}
+                          className="rounded-lg bg-stone-100/80 px-2.5 py-1.5 text-xs leading-relaxed text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-300"
+                        >
+                          <div className="whitespace-pre-wrap">{c.content}</div>
+                          {item.comments && item.comments.length > 1 && (
+                            <div className="mt-0.5 text-[10px] text-stone-400 dark:text-zinc-500">
+                              {formatRelativeTime(c.created_at)}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : item.note ? (
                     <div className="mt-1.5 rounded-lg bg-stone-100/80 px-2.5 py-1.5 text-xs leading-relaxed text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-300">
                       {item.note}
                     </div>
-                  )}
+                  ) : null}
 
                   <div className="mt-1.5 truncate text-[11px] font-medium text-stone-500 dark:text-zinc-400">
                     文章：{item.entry_title}

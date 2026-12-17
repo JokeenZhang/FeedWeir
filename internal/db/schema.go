@@ -33,6 +33,16 @@ func IsValidFeedDefaultView(v string) bool {
 	}
 }
 
+// IsValidFeedMarginNotesMode reports whether v is a valid per-feed margin notes override option.
+func IsValidFeedMarginNotesMode(v string) bool {
+	switch v {
+	case "global", "on", "off":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsValidDefaultReadMode reports whether v is a valid user-level default reading mode.
 func IsValidDefaultReadMode(v string) bool {
 	switch v {
@@ -95,7 +105,7 @@ func isValidFontFamily(v string) bool {
 }
 
 func isValidStartPage(v string) bool {
-	if v == "all" || v == "read_later" {
+	if v == "all" || v == "last" || v == "read_later" {
 		return true
 	}
 	for _, prefix := range []string{"feed:", "folder:", "tag:"} {
@@ -152,6 +162,7 @@ CREATE TABLE IF NOT EXISTS feeds (
 	auto_fulltext INTEGER NOT NULL DEFAULT 0,
 	use_proxy INTEGER NOT NULL DEFAULT 0,
 	default_view TEXT NOT NULL DEFAULT 'global' CHECK (default_view IN ('global', 'feed', 'fulltext', 'embed')),
+	margin_notes_mode TEXT NOT NULL DEFAULT 'global' CHECK (margin_notes_mode IN ('global', 'on', 'off')),
 	is_pinned INTEGER NOT NULL DEFAULT 0,
 	refresh_interval_min INTEGER NOT NULL DEFAULT 30,
 	last_fetched_at DATETIME,
@@ -827,6 +838,7 @@ func (s *Store) ensureFeedColumns(ctx context.Context) error {
 		return err
 	}
 	hasDefaultView := false
+	hasMarginNotesMode := false
 	hasPinned := false
 	hasNextFetchAt := false
 	hasScraperSelector := false
@@ -842,6 +854,8 @@ func (s *Store) ensureFeedColumns(ctx context.Context) error {
 			switch name {
 			case "default_view":
 				hasDefaultView = true
+			case "margin_notes_mode":
+				hasMarginNotesMode = true
 			case "is_pinned":
 				hasPinned = true
 			case "next_fetch_at":
@@ -860,6 +874,11 @@ func (s *Store) ensureFeedColumns(ctx context.Context) error {
 	rows.Close()
 	if !hasDefaultView {
 		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE feeds ADD COLUMN default_view TEXT NOT NULL DEFAULT 'global' CHECK (default_view IN ('global', 'feed', 'fulltext', 'embed'))`); err != nil {
+			return err
+		}
+	}
+	if !hasMarginNotesMode {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE feeds ADD COLUMN margin_notes_mode TEXT NOT NULL DEFAULT 'global' CHECK (margin_notes_mode IN ('global', 'on', 'off'))`); err != nil {
 			return err
 		}
 	}
@@ -936,6 +955,15 @@ func (s *Store) ensureAnnotationsTable(ctx context.Context) error {
 			PRIMARY KEY (user_id, annotation_id)
 		);
 		CREATE INDEX IF NOT EXISTS idx_deleted_annotations_user_seq ON deleted_annotations(user_id, sync_seq);
+		CREATE TABLE IF NOT EXISTS entry_annotation_comments (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			annotation_id INTEGER NOT NULL REFERENCES entry_annotations(id) ON DELETE CASCADE,
+			content TEXT NOT NULL,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE INDEX IF NOT EXISTS idx_entry_annotation_comments_ann ON entry_annotation_comments(annotation_id, id ASC);
 	`); err != nil {
 		return err
 	}
@@ -963,7 +991,16 @@ func (s *Store) ensureAnnotationsTable(ctx context.Context) error {
 			return err
 		}
 	}
-	_, err = s.DB.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_seq ON entry_annotations(user_id, sync_seq)`)
+	if _, err := s.DB.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_entry_annotations_user_seq ON entry_annotations(user_id, sync_seq)`); err != nil {
+		return err
+	}
+	_, err = s.DB.ExecContext(ctx, `
+		INSERT INTO entry_annotation_comments(user_id, annotation_id, content, created_at, updated_at)
+		SELECT a.user_id, a.id, TRIM(a.note), a.created_at, a.updated_at
+		FROM entry_annotations a
+		WHERE TRIM(a.note) != ''
+		  AND NOT EXISTS (SELECT 1 FROM entry_annotation_comments c WHERE c.annotation_id = a.id)
+	`)
 	return err
 }
 
@@ -1057,9 +1094,14 @@ func userSettingDefaults() map[string]string {
 		"webdav_keep_count":          "10",
 		"custom_css":                 "",
 		"default_read_mode":      "feed",
-		"view_desktop_global":    string(defaultViewDesktop),
-		"view_mobile_global":     string(defaultViewMobile),
-		"view_feed_overrides":    "{}",
+		"view_desktop_global":      string(defaultViewDesktop),
+		"view_mobile_global":       string(defaultViewMobile),
+		"view_feed_overrides":      "{}",
+		"annotation_margin_notes":  "true",
+		"annotations_panel_pinned": "false",
+		"annotations_panel_width":  "320",
+		"collapsed_folder_ids":     "[]",
+		"last_workspace_state":     "",
 	}
 }
 
@@ -1233,8 +1275,8 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 			}
 		}
 		if k == "content_width" {
-			cw, err := strconv.Atoi(v)
-			if err != nil || cw < 560 || cw > 1100 {
+			cw, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil || (cw != 0 && (cw < 560 || cw > 1200)) {
 				return fmt.Errorf("%w: invalid content_width %q", ErrInvalidSetting, v)
 			}
 		}
@@ -1277,8 +1319,55 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 				}
 			}
 		}
-		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled") && v != "true" && v != "false" {
+		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned") && v != "true" && v != "false" {
 			return fmt.Errorf("%w: invalid boolean setting %s=%q", ErrInvalidSetting, k, v)
+		}
+		if k == "annotations_panel_width" {
+			pw, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil || pw < 260 || pw > 480 {
+				return fmt.Errorf("%w: invalid annotations_panel_width %q", ErrInvalidSetting, v)
+			}
+		}
+		if k == "collapsed_folder_ids" {
+			if len(v) > 4096 {
+				return fmt.Errorf("%w: collapsed_folder_ids too large", ErrInvalidSetting)
+			}
+			var ids []int64
+			if err := json.Unmarshal([]byte(v), &ids); err != nil || ids == nil {
+				return fmt.Errorf("%w: invalid collapsed_folder_ids JSON", ErrInvalidSetting)
+			}
+			for _, id := range ids {
+				if id <= 0 {
+					return fmt.Errorf("%w: invalid folder id in collapsed_folder_ids", ErrInvalidSetting)
+				}
+			}
+		}
+		if k == "last_workspace_state" {
+			if len(v) > 1024 {
+				return fmt.Errorf("%w: last_workspace_state too large", ErrInvalidSetting)
+			}
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				if trimmed == "null" {
+					return fmt.Errorf("%w: invalid last_workspace_state JSON", ErrInvalidSetting)
+				}
+				var ws struct {
+					Scope     string `json:"scope"`
+					TargetID  int64  `json:"target_id"`
+					EntryID   int64  `json:"entry_id"`
+					UpdatedAt int64  `json:"updated_at"`
+				}
+				if err := json.Unmarshal([]byte(trimmed), &ws); err != nil {
+					return fmt.Errorf("%w: invalid last_workspace_state JSON", ErrInvalidSetting)
+				}
+				if ws.TargetID < 0 || ws.EntryID < 0 {
+					return fmt.Errorf("%w: negative id in last_workspace_state", ErrInvalidSetting)
+				}
+				switch ws.Scope {
+				case "", "all", "read_later", "feed", "folder", "tag", "annotations":
+				default:
+					return fmt.Errorf("%w: invalid last_workspace_state scope %q", ErrInvalidSetting, ws.Scope)
+				}
+			}
 		}
 		if k == "webdav_url" {
 			trimmed := strings.TrimSpace(v)
@@ -1457,15 +1546,30 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 		}
 	}
 
+	updatedUserSetting := false
 	for k, v := range effectiveUpdates {
 		if IsUserSettingKey(k) {
 			if _, err := userStmt.ExecContext(ctx, userID, k, v); err != nil {
 				return err
 			}
+			updatedUserSetting = true
 		} else if IsGlobalSettingKey(k) && isAdmin {
 			if _, err := globalStmt.ExecContext(ctx, k, v); err != nil {
 				return err
 			}
+		}
+	}
+	if updatedUserSetting && userID > 0 {
+		seq, err := NextSyncSeqTx(ctx, tx, 1)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO user_secrets(user_id, key, value, updated_at)
+			VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+			ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+		`, userID, SecretSettingsSyncSeq, strconv.FormatInt(seq, 10)); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
@@ -2128,6 +2232,7 @@ type Feed struct {
 	AutoFulltext       bool       `json:"auto_fulltext"`
 	UseProxy           bool       `json:"use_proxy"`
 	DefaultView        string     `json:"default_view"`
+	MarginNotesMode    string     `json:"margin_notes_mode"`
 	IsPinned           bool       `json:"is_pinned"`
 	RefreshIntervalMin int        `json:"refresh_interval_min"`
 	LastFetchedAt      *time.Time `json:"last_fetched_at"`
@@ -2734,6 +2839,22 @@ func (s *Store) ListEntriesSince(ctx context.Context, userID, sinceSeq int64, li
 	annRows.Close()
 	if err := annRows.Err(); err != nil {
 		return nil, err
+	}
+	if len(res.Annotations) > 0 {
+		annIDs := make([]int64, len(res.Annotations))
+		for i := range res.Annotations {
+			annIDs[i] = res.Annotations[i].ID
+			res.Annotations[i].Comments = []AnnotationComment{}
+		}
+		commentMap, cErr := loadCommentsForAnnotationsQuery(ctx, tx, annIDs)
+		if cErr != nil {
+			return nil, cErr
+		}
+		for i := range res.Annotations {
+			if comments, ok := commentMap[res.Annotations[i].ID]; ok {
+				res.Annotations[i].Comments = comments
+			}
+		}
 	}
 
 	delAnnRows, err := tx.QueryContext(ctx, `

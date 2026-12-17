@@ -153,3 +153,99 @@ func (s *Server) handleDeleteAnnotation(w http.ResponseWriter, r *http.Request) 
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
+
+func (s *Server) handleCreateAnnotationComment(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	annID, err := parseIDParam(r, "id")
+	if err != nil || annID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid annotation id")
+		return
+	}
+	var body struct {
+		Content string `json:"content"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	updated, err := s.store.CreateAnnotationComment(r.Context(), user.ID, annID, body.Content)
+	if err != nil {
+		switch {
+		case errors.Is(err, db.ErrInvalidAnnotation):
+			writeErr(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, sql.ErrNoRows):
+			writeErr(w, http.StatusNotFound, "annotation not found")
+		default:
+			writeErr(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, updated)
+}
+
+func (s *Server) handleUpdateAnnotationComment(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	annID, err := parseIDParam(r, "id")
+	if err != nil || annID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid annotation id")
+		return
+	}
+	commentID, err := parseIDParam(r, "commentId")
+	if err != nil || commentID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid comment id")
+		return
+	}
+	var body struct {
+		Content string `json:"content"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	updated, err := s.store.UpdateAnnotationComment(r.Context(), user.ID, annID, commentID, body.Content)
+	if err != nil {
+		switch {
+		case errors.Is(err, db.ErrInvalidAnnotation):
+			writeErr(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, sql.ErrNoRows):
+			writeErr(w, http.StatusNotFound, "comment not found")
+		default:
+			writeErr(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteAnnotationComment(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	annID, err := parseIDParam(r, "id")
+	if err != nil || annID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid annotation id")
+		return
+	}
+	commentID, err := parseIDParam(r, "commentId")
+	if err != nil || commentID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid comment id")
+		return
+	}
+	updated, err := s.store.DeleteAnnotationComment(r.Context(), user.ID, annID, commentID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "comment not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}

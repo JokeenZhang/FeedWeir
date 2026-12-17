@@ -11,20 +11,31 @@ import (
 
 var ErrInvalidAnnotation = errors.New("invalid annotation input")
 
+// AnnotationComment represents a single comment/note entry in an annotation's chronological timeline.
+type AnnotationComment struct {
+	ID           int64     `json:"id"`
+	UserID       int64     `json:"user_id"`
+	AnnotationID int64     `json:"annotation_id"`
+	Content      string    `json:"content"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
 // EntryAnnotation represents a user highlight and optional note attached to an article.
 type EntryAnnotation struct {
-	ID            int64     `json:"id"`
-	UserID        int64     `json:"user_id"`
-	EntryID       int64     `json:"entry_id"`
-	ViewMode      string    `json:"view_mode"`
-	QuoteText     string    `json:"quote_text"`
-	PrefixContext string    `json:"prefix_context"`
-	SuffixContext string    `json:"suffix_context"`
-	Color         string    `json:"color"`
-	Note          string    `json:"note"`
-	SyncSeq       int64     `json:"sync_seq"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ID            int64               `json:"id"`
+	UserID        int64               `json:"user_id"`
+	EntryID       int64               `json:"entry_id"`
+	ViewMode      string              `json:"view_mode"`
+	QuoteText     string              `json:"quote_text"`
+	PrefixContext string              `json:"prefix_context"`
+	SuffixContext string              `json:"suffix_context"`
+	Color         string              `json:"color"`
+	Note          string              `json:"note"`
+	Comments      []AnnotationComment `json:"comments"`
+	SyncSeq       int64               `json:"sync_seq"`
+	CreatedAt     time.Time           `json:"created_at"`
+	UpdatedAt     time.Time           `json:"updated_at"`
 }
 
 // IsValidAnnotationColor reports whether c is one of the supported highlight colors.
@@ -48,6 +59,85 @@ func truncateRunes(s string, max int) string {
 		return s
 	}
 	return string(runes[:max])
+}
+
+func loadCommentsForAnnotationsQuery(ctx context.Context, q rowQuerier, annIDs []int64) (map[int64][]AnnotationComment, error) {
+	result := make(map[int64][]AnnotationComment, len(annIDs))
+	if len(annIDs) == 0 {
+		return result, nil
+	}
+	placeholders := make([]string, len(annIDs))
+	args := make([]any, len(annIDs))
+	for i, id := range annIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	query := fmt.Sprintf(`
+		SELECT id, user_id, annotation_id, content, created_at, updated_at
+		FROM entry_annotation_comments
+		WHERE annotation_id IN (%s)
+		ORDER BY id ASC
+	`, strings.Join(placeholders, ","))
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c AnnotationComment
+		if err := rows.Scan(&c.ID, &c.UserID, &c.AnnotationID, &c.Content, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		result[c.AnnotationID] = append(result[c.AnnotationID], c)
+	}
+	return result, rows.Err()
+}
+
+func attachComments(ctx context.Context, q rowQuerier, anns []EntryAnnotation) error {
+	if len(anns) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(anns))
+	for i := range anns {
+		ids[i] = anns[i].ID
+		anns[i].Comments = []AnnotationComment{}
+	}
+	cMap, err := loadCommentsForAnnotationsQuery(ctx, q, ids)
+	if err != nil {
+		return err
+	}
+	for i := range anns {
+		if list, ok := cMap[anns[i].ID]; ok {
+			anns[i].Comments = list
+		}
+	}
+	return nil
+}
+
+func getAnnotationTx(ctx context.Context, q interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	rowQuerier
+}, userID, annotationID int64) (*EntryAnnotation, error) {
+	var out EntryAnnotation
+	if err := q.QueryRowContext(ctx, `
+		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq, created_at, updated_at
+		FROM entry_annotations
+		WHERE id = ? AND user_id = ?
+	`, annotationID, userID).Scan(
+		&out.ID, &out.UserID, &out.EntryID, &out.ViewMode, &out.QuoteText,
+		&out.PrefixContext, &out.SuffixContext, &out.Color, &out.Note, &out.SyncSeq, &out.CreatedAt, &out.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	out.Comments = []AnnotationComment{}
+	cMap, err := loadCommentsForAnnotationsQuery(ctx, q, []int64{out.ID})
+	if err != nil {
+		return nil, err
+	}
+	if list, ok := cMap[out.ID]; ok {
+		out.Comments = list
+	}
+	return &out, nil
 }
 
 // ListEntryAnnotations returns all highlights and notes for an entry owned by userID.
@@ -80,7 +170,13 @@ func (s *Store) ListEntryAnnotations(ctx context.Context, userID, entryID int64)
 		}
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := attachComments(ctx, s.DB, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListAllAnnotationsForUser returns every annotation owned by userID, ordered by entry_id ASC, id ASC.
@@ -109,7 +205,13 @@ func (s *Store) ListAllAnnotationsForUser(ctx context.Context, userID int64) ([]
 		}
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := attachComments(ctx, s.DB, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // EntryAnnotationItem enriches an annotation with parent entry and feed display metadata.
@@ -149,8 +251,8 @@ func (s *Store) ListUserAnnotations(ctx context.Context, userID int64, query str
 	q := strings.TrimSpace(query)
 	if q != "" {
 		like := "%" + escapeLike(q) + "%"
-		where = append(where, `(a.quote_text LIKE ? ESCAPE '\' OR a.note LIKE ? ESCAPE '\' OR e.title LIKE ? ESCAPE '\' OR COALESCE(f.title, NULLIF(e.feed_title_snapshot, ''), '') LIKE ? ESCAPE '\')`)
-		args = append(args, like, like, like, like)
+		where = append(where, `(a.quote_text LIKE ? ESCAPE '\' OR a.note LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM entry_annotation_comments c WHERE c.annotation_id = a.id AND c.content LIKE ? ESCAPE '\') OR e.title LIKE ? ESCAPE '\' OR COALESCE(f.title, NULLIF(e.feed_title_snapshot, ''), '') LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like, like, like)
 	}
 	whereClause := "WHERE " + strings.Join(where, " AND ")
 
@@ -194,9 +296,28 @@ func (s *Store) ListUserAnnotations(ctx context.Context, userID int64, query str
 		); err != nil {
 			return nil, 0, err
 		}
+		item.Comments = []AnnotationComment{}
 		out = append(out, item)
 	}
-	return out, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if len(out) > 0 {
+		ids := make([]int64, len(out))
+		for i := range out {
+			ids[i] = out[i].ID
+		}
+		cMap, cErr := loadCommentsForAnnotationsQuery(ctx, s.DB, ids)
+		if cErr != nil {
+			return nil, 0, cErr
+		}
+		for i := range out {
+			if list, ok := cMap[out[i].ID]; ok {
+				out[i].Comments = list
+			}
+		}
+	}
+	return out, total, nil
 }
 
 // CreateEntryAnnotation stores a new highlight/note for an entry owned by userID and advances sync_seq.
@@ -254,25 +375,27 @@ func (s *Store) CreateEntryAnnotation(ctx context.Context, userID, entryID int64
 	}
 	id, _ := res.LastInsertId()
 
+	if note != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO entry_annotation_comments(user_id, annotation_id, content)
+			VALUES (?, ?, ?)
+		`, userID, id, note); err != nil {
+			return nil, err
+		}
+	}
+
 	if _, err := TouchEntriesSyncSeqTx(ctx, tx, []int64{entryID}); err != nil {
 		return nil, err
 	}
 
-	var out EntryAnnotation
-	if err := tx.QueryRowContext(ctx, `
-		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq, created_at, updated_at
-		FROM entry_annotations
-		WHERE id = ? AND user_id = ?
-	`, id, userID).Scan(
-		&out.ID, &out.UserID, &out.EntryID, &out.ViewMode, &out.QuoteText,
-		&out.PrefixContext, &out.SuffixContext, &out.Color, &out.Note, &out.SyncSeq, &out.CreatedAt, &out.UpdatedAt,
-	); err != nil {
+	out, err := getAnnotationTx(ctx, tx, userID, id)
+	if err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &out, nil
+	return out, nil
 }
 
 // UpdateEntryAnnotation updates color and/or note on an annotation owned by userID.
@@ -326,25 +449,232 @@ func (s *Store) UpdateEntryAnnotation(ctx context.Context, userID, annotationID 
 		return nil, err
 	}
 
+	if note != nil {
+		var latestCommentID int64
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT id FROM entry_annotation_comments WHERE annotation_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1
+		`, annotationID, userID).Scan(&latestCommentID)
+		if nextNote == "" {
+			if qErr == nil {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM entry_annotation_comments WHERE id = ? AND user_id = ?`, latestCommentID, userID); err != nil {
+					return nil, err
+				}
+				var remainingNote string
+				remErr := tx.QueryRowContext(ctx, `
+					SELECT content FROM entry_annotation_comments WHERE annotation_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1
+				`, annotationID, userID).Scan(&remainingNote)
+				if remErr == nil && remainingNote != "" {
+					if _, err := tx.ExecContext(ctx, `UPDATE entry_annotations SET note = ? WHERE id = ? AND user_id = ?`, remainingNote, annotationID, userID); err != nil {
+						return nil, err
+					}
+				} else if remErr != nil && !errors.Is(remErr, sql.ErrNoRows) {
+					return nil, remErr
+				}
+			} else if !errors.Is(qErr, sql.ErrNoRows) {
+				return nil, qErr
+			}
+		} else if errors.Is(qErr, sql.ErrNoRows) {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO entry_annotation_comments(user_id, annotation_id, content)
+				VALUES (?, ?, ?)
+			`, userID, annotationID, nextNote); err != nil {
+				return nil, err
+			}
+		} else if qErr != nil {
+			return nil, qErr
+		} else if nextNote != curNote {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE entry_annotation_comments SET content = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?
+			`, nextNote, latestCommentID, userID); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	if _, err := TouchEntriesSyncSeqTx(ctx, tx, []int64{entryID}); err != nil {
 		return nil, err
 	}
 
-	var out EntryAnnotation
-	if err := tx.QueryRowContext(ctx, `
-		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq, created_at, updated_at
-		FROM entry_annotations
-		WHERE id = ? AND user_id = ?
-	`, annotationID, userID).Scan(
-		&out.ID, &out.UserID, &out.EntryID, &out.ViewMode, &out.QuoteText,
-		&out.PrefixContext, &out.SuffixContext, &out.Color, &out.Note, &out.SyncSeq, &out.CreatedAt, &out.UpdatedAt,
-	); err != nil {
+	out, err := getAnnotationTx(ctx, tx, userID, annotationID)
+	if err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &out, nil
+	return out, nil
+}
+
+// CreateAnnotationComment appends a new chronological note/comment to an annotation and syncs its summary note.
+func (s *Store) CreateAnnotationComment(ctx context.Context, userID, annotationID int64, content string) (*EntryAnnotation, error) {
+	if userID <= 0 || annotationID <= 0 {
+		return nil, sql.ErrNoRows
+	}
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" || len([]rune(trimmed)) > 8000 {
+		return nil, fmt.Errorf("%w: 笔记内容不能为空且不能超过 8000 字", ErrInvalidAnnotation)
+	}
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var entryID int64
+	if err := tx.QueryRowContext(ctx, `SELECT entry_id FROM entry_annotations WHERE id = ? AND user_id = ?`, annotationID, userID).Scan(&entryID); err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO entry_annotation_comments(user_id, annotation_id, content)
+		VALUES (?, ?, ?)
+	`, userID, annotationID, trimmed); err != nil {
+		return nil, err
+	}
+
+	annSeq, err := NextSyncSeqTx(ctx, tx, 1)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE entry_annotations SET note = ?, sync_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?
+	`, trimmed, annSeq, annotationID, userID); err != nil {
+		return nil, err
+	}
+	if _, err := TouchEntriesSyncSeqTx(ctx, tx, []int64{entryID}); err != nil {
+		return nil, err
+	}
+
+	out, err := getAnnotationTx(ctx, tx, userID, annotationID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// UpdateAnnotationComment edits an existing comment on annotationID owned by userID and refreshes the annotation summary note.
+func (s *Store) UpdateAnnotationComment(ctx context.Context, userID, annotationID, commentID int64, content string) (*EntryAnnotation, error) {
+	if userID <= 0 || annotationID <= 0 || commentID <= 0 {
+		return nil, sql.ErrNoRows
+	}
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" || len([]rune(trimmed)) > 8000 {
+		return nil, fmt.Errorf("%w: 笔记内容不能为空且不能超过 8000 字", ErrInvalidAnnotation)
+	}
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var entryID int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT a.entry_id
+		FROM entry_annotation_comments c
+		JOIN entry_annotations a ON a.id = c.annotation_id
+		WHERE c.id = ? AND c.annotation_id = ? AND c.user_id = ? AND a.user_id = ?
+	`, commentID, annotationID, userID, userID).Scan(&entryID); err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE entry_annotation_comments SET content = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND annotation_id = ? AND user_id = ?
+	`, trimmed, commentID, annotationID, userID); err != nil {
+		return nil, err
+	}
+
+	var latestNote string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT content FROM entry_annotation_comments WHERE annotation_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1
+	`, annotationID, userID).Scan(&latestNote); err != nil {
+		return nil, err
+	}
+
+	annSeq, err := NextSyncSeqTx(ctx, tx, 1)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE entry_annotations SET note = ?, sync_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?
+	`, latestNote, annSeq, annotationID, userID); err != nil {
+		return nil, err
+	}
+	if _, err := TouchEntriesSyncSeqTx(ctx, tx, []int64{entryID}); err != nil {
+		return nil, err
+	}
+
+	out, err := getAnnotationTx(ctx, tx, userID, annotationID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// DeleteAnnotationComment removes a comment on annotationID owned by userID and recalculates the summary note.
+func (s *Store) DeleteAnnotationComment(ctx context.Context, userID, annotationID, commentID int64) (*EntryAnnotation, error) {
+	if userID <= 0 || annotationID <= 0 || commentID <= 0 {
+		return nil, sql.ErrNoRows
+	}
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var entryID int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT a.entry_id
+		FROM entry_annotation_comments c
+		JOIN entry_annotations a ON a.id = c.annotation_id
+		WHERE c.id = ? AND c.annotation_id = ? AND c.user_id = ? AND a.user_id = ?
+	`, commentID, annotationID, userID, userID).Scan(&entryID); err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM entry_annotation_comments WHERE id = ? AND annotation_id = ? AND user_id = ?
+	`, commentID, annotationID, userID); err != nil {
+		return nil, err
+	}
+
+	var latestNote string
+	err = tx.QueryRowContext(ctx, `
+		SELECT content FROM entry_annotation_comments WHERE annotation_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1
+	`, annotationID, userID).Scan(&latestNote)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	annSeq, err := NextSyncSeqTx(ctx, tx, 1)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE entry_annotations SET note = ?, sync_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?
+	`, latestNote, annSeq, annotationID, userID); err != nil {
+		return nil, err
+	}
+	if _, err := TouchEntriesSyncSeqTx(ctx, tx, []int64{entryID}); err != nil {
+		return nil, err
+	}
+
+	out, err := getAnnotationTx(ctx, tx, userID, annotationID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // DeleteEntryAnnotation deletes an annotation owned by userID and touches the parent entry sync_seq.

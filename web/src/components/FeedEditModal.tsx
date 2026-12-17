@@ -1,7 +1,7 @@
 import { Trash2, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api } from '../api/client'
-import type { Feed, FeedDefaultView, Folder, ReadMode } from '../types'
+import type { Feed, FeedDefaultView, FeedMarginNotesMode, Folder, ReadMode } from '../types'
 import { READ_MODE_LABELS } from '../utils/viewConfig'
 
 interface Props {
@@ -17,6 +17,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
   const [title, setTitle] = useState('')
   const [folderId, setFolderId] = useState('')
   const [defaultView, setDefaultView] = useState<FeedDefaultView>('global')
+  const [marginNotesMode, setMarginNotesMode] = useState<FeedMarginNotesMode>('global')
   const [isPinned, setIsPinned] = useState(false)
   const [autoFulltext, setAutoFulltext] = useState(false)
   const [useProxy, setUseProxy] = useState(false)
@@ -34,6 +35,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
       setTitle(feed.title)
       setFolderId(feed.folder_id ? String(feed.folder_id) : '')
       setDefaultView(feed.default_view || 'global')
+      setMarginNotesMode(feed.margin_notes_mode || 'global')
       setIsPinned(Boolean(feed.is_pinned))
       setAutoFulltext(feed.auto_fulltext)
       setUseProxy(feed.use_proxy)
@@ -72,6 +74,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
         folder_id: folderId ? Number(folderId) : null,
         clear_folder: !folderId,
         default_view: defaultView,
+        margin_notes_mode: marginNotesMode,
         is_pinned: isPinned,
         auto_fulltext: autoFulltext,
         use_proxy: useProxy,
@@ -171,18 +174,32 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
             </div>
           </div>
 
-          <div>
-            <label className="mb-1 block text-xs text-stone-500">默认阅读模式</label>
-            <select
-              value={defaultView}
-              onChange={(e) => setDefaultView(e.target.value as FeedDefaultView)}
-              className="w-full rounded-lg border border-stone-300 px-3 py-2 outline-none dark:border-zinc-700 dark:bg-zinc-800"
-            >
-              <option value="global">跟随全局（当前：{READ_MODE_LABELS[globalDefaultReadMode]}）</option>
-              <option value="feed">RSS 原文</option>
-              <option value="fulltext">提取全文（打开时自动加载）</option>
-              <option value="embed">内嵌网页</option>
-            </select>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-xs text-stone-500">默认阅读模式</label>
+              <select
+                value={defaultView}
+                onChange={(e) => setDefaultView(e.target.value as FeedDefaultView)}
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 outline-none dark:border-zinc-700 dark:bg-zinc-800"
+              >
+                <option value="global">跟随全局（当前：{READ_MODE_LABELS[globalDefaultReadMode]}）</option>
+                <option value="feed">RSS 原文</option>
+                <option value="fulltext">提取全文（打开时自动加载）</option>
+                <option value="embed">内嵌网页</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-stone-500">文章边注</label>
+              <select
+                value={marginNotesMode}
+                onChange={(e) => setMarginNotesMode(e.target.value as FeedMarginNotesMode)}
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 outline-none dark:border-zinc-700 dark:bg-zinc-800"
+              >
+                <option value="global">跟随全局</option>
+                <option value="on">始终开启</option>
+                <option value="off">始终关闭</option>
+              </select>
+            </div>
           </div>
 
           <label className="flex cursor-pointer items-center gap-2 pt-1">

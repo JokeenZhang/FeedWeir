@@ -11,6 +11,7 @@ const (
 	SecretWebDAVPassword     = "webdav_password"
 	SecretWebDAVLastBackupAt = "webdav_last_backup_at"
 	SecretWebDAVLastError    = "webdav_last_error"
+	SecretSettingsSyncSeq    = "settings_sync_seq"
 )
 
 // SetUserSecret upserts a private per-user secret (never exposed through GetUserSettings or exports).

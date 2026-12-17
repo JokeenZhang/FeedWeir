@@ -16,6 +16,7 @@ import type {
   Feed,
   FeedCleanupMode,
   FeedDefaultView,
+  FeedMarginNotesMode,
   Folder,
   RetentionPolicy,
   SettingsMap,
@@ -161,6 +162,7 @@ export const api = {
     auto_fulltext?: boolean
     use_proxy?: boolean
     default_view?: FeedDefaultView
+    margin_notes_mode?: FeedMarginNotesMode
     refresh_interval_min?: number
   }) => request<Feed>('/api/feeds', { method: 'POST', body: JSON.stringify(payload) }),
   updateFeed: (
@@ -172,6 +174,7 @@ export const api = {
       auto_fulltext?: boolean
       use_proxy?: boolean
       default_view?: FeedDefaultView
+      margin_notes_mode?: FeedMarginNotesMode
       is_pinned?: boolean
       refresh_interval_min?: number
       scraper_selector?: string
@@ -261,6 +264,20 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteAnnotation: (id: number) => request<{ ok: boolean }>(`/api/annotations/${id}`, { method: 'DELETE' }),
+  createAnnotationComment: (annotationId: number, content: string) =>
+    request<EntryAnnotation>(`/api/annotations/${annotationId}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    }),
+  updateAnnotationComment: (annotationId: number, commentId: number, content: string) =>
+    request<EntryAnnotation>(`/api/annotations/${annotationId}/comments/${commentId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ content }),
+    }),
+  deleteAnnotationComment: (annotationId: number, commentId: number) =>
+    request<EntryAnnotation>(`/api/annotations/${annotationId}/comments/${commentId}`, {
+      method: 'DELETE',
+    }),
 
   listTags: () => request<{ tags: Tag[] }>('/api/tags'),
   createTag: (name: string, color = '#0ea5e9') =>

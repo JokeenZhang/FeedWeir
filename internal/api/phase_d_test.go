@@ -643,3 +643,247 @@ func TestSyncChangesIncludesAnnotationsAndTombstones(t *testing.T) {
 		t.Fatalf("expected cascaded deleted_annotation_ids=[%d %d], got status=%d %+v", legacyID, created2.ID, resp.StatusCode, s4)
 	}
 }
+
+func TestAnnotationCommentsTimelineAndMigration(t *testing.T) {
+	ctx := context.Background()
+
+	// Verify idempotent legacy annotation note -> entry_annotation_comments backfill across restarts.
+	dbPath := filepath.Join(t.TempDir(), "legacy_comments.db")
+	st1, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st1.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'hash', 'admin')`); err != nil {
+		t.Fatal(err)
+	}
+	fRes, _ := st1.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'LegacyFeed', 'https://example.com/leg.xml')`)
+	fID, _ := fRes.LastInsertId()
+	eRes, _ := st1.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, ?, 'g1', 'LegacyEntry', '<p>text</p>')`, fID)
+	eID, _ := eRes.LastInsertId()
+	aRes, err := st1.DB.ExecContext(ctx, `
+		INSERT INTO entry_annotations(user_id, entry_id, view_mode, quote_text, color, note, sync_seq)
+		VALUES (1, ?, 'feed', 'text', 'yellow', 'legacy backfill note', 1)
+	`, eID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aID, _ := aRes.LastInsertId()
+	st1.Close()
+
+	for round := 0; round < 2; round++ {
+		st2, err := db.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		anns, err := st2.ListEntryAnnotations(ctx, 1, eID)
+		st2.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(anns) != 1 || anns[0].ID != aID || len(anns[0].Comments) != 1 || anns[0].Comments[0].Content != "legacy backfill note" {
+			t.Fatalf("round %d expected 1 backfilled comment, got %+v", round, anns)
+		}
+	}
+
+	// Verify chronological comment CRUD, cross-user isolation, search, and sync hydration via HTTP API.
+	srv, store, adminTok, adminID, bobTok, _ := setupTwoUsersForPhaseD(t)
+	feedRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'CommentFeed', 'https://example.com/c.xml')`, adminID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := feedRes.LastInsertId()
+	entryRes, err := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (?, ?, 'c-1', 'CommentEntry', '<p>alpha beta gamma</p>')`, adminID, feedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryID, _ := entryRes.LastInsertId()
+
+	resp := doBearerJSON(t, http.MethodPost, fmt.Sprintf("%s/api/entries/%d/annotations", srv.URL, entryID), adminTok, map[string]any{
+		"view_mode":  "feed",
+		"quote_text": "alpha",
+		"color":      "yellow",
+		"note":       "first thought",
+	})
+	var ann db.EntryAnnotation
+	_ = json.NewDecoder(resp.Body).Decode(&ann)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || len(ann.Comments) != 1 || ann.Comments[0].Content != "first thought" {
+		t.Fatalf("expected 1 initial comment, got status=%d %+v", resp.StatusCode, ann)
+	}
+
+	resp = doBearerJSON(t, http.MethodPost, fmt.Sprintf("%s/api/annotations/%d/comments", srv.URL, ann.ID), adminTok, map[string]any{
+		"content": "second thought",
+	})
+	var ann2 db.EntryAnnotation
+	_ = json.NewDecoder(resp.Body).Decode(&ann2)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || len(ann2.Comments) != 2 || ann2.Comments[1].Content != "second thought" || ann2.Note != "second thought" || ann2.SyncSeq <= ann.SyncSeq {
+		t.Fatalf("expected 2 chronological comments, got status=%d %+v", resp.StatusCode, ann2)
+	}
+	c2ID := ann2.Comments[1].ID
+
+	// Cross-user isolation on comment endpoints
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, fmt.Sprintf("/api/annotations/%d/comments", ann.ID), map[string]string{"content": "hijack"}},
+		{http.MethodPatch, fmt.Sprintf("/api/annotations/%d/comments/%d", ann.ID, c2ID), map[string]string{"content": "hijack"}},
+		{http.MethodDelete, fmt.Sprintf("/api/annotations/%d/comments/%d", ann.ID, c2ID), nil},
+	} {
+		r2 := doBearerJSON(t, tc.method, srv.URL+tc.path, bobTok, tc.body)
+		r2.Body.Close()
+		if r2.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for bob on %s %s, got %d", tc.method, tc.path, r2.StatusCode)
+		}
+	}
+
+	// Search by historical comment content ("first") even though summary note is now "second thought"
+	resp = doBearerJSON(t, http.MethodGet, srv.URL+"/api/annotations?q=first", adminTok, nil)
+	var listRes struct {
+		Annotations []db.EntryAnnotationItem `json:"annotations"`
+		Total       int                      `json:"total"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&listRes)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || listRes.Total != 1 || len(listRes.Annotations) != 1 || len(listRes.Annotations[0].Comments) != 2 {
+		t.Fatalf("expected search match with 2 comments, got status=%d %+v", resp.StatusCode, listRes)
+	}
+
+	// Edit second comment
+	resp = doBearerJSON(t, http.MethodPatch, fmt.Sprintf("%s/api/annotations/%d/comments/%d", srv.URL, ann.ID, c2ID), adminTok, map[string]any{
+		"content": "edited second thought",
+	})
+	var ann3 db.EntryAnnotation
+	_ = json.NewDecoder(resp.Body).Decode(&ann3)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || ann3.Note != "edited second thought" || len(ann3.Comments) != 2 || ann3.Comments[1].Content != "edited second thought" {
+		t.Fatalf("expected edited comment, got status=%d %+v", resp.StatusCode, ann3)
+	}
+
+	// Delete second comment -> summary note reverts cleanly to first comment
+	resp = doBearerJSON(t, http.MethodDelete, fmt.Sprintf("%s/api/annotations/%d/comments/%d", srv.URL, ann.ID, c2ID), adminTok, nil)
+	var ann4 db.EntryAnnotation
+	_ = json.NewDecoder(resp.Body).Decode(&ann4)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(ann4.Comments) != 1 || ann4.Note != "first thought" {
+		t.Fatalf("expected summary note reverted to first thought, got status=%d %+v", resp.StatusCode, ann4)
+	}
+
+	// Sync changes includes hydrated comments
+	resp = doBearerJSON(t, http.MethodGet, srv.URL+"/api/sync/changes?since_seq=0&include_content=false", adminTok, nil)
+	var syncRes struct {
+		Annotations []db.EntryAnnotation `json:"annotations"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&syncRes)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(syncRes.Annotations) != 1 || len(syncRes.Annotations[0].Comments) != 1 || syncRes.Annotations[0].Comments[0].Content != "first thought" {
+		t.Fatalf("expected hydrated comments in sync/changes, got status=%d %+v", resp.StatusCode, syncRes)
+	}
+}
+
+func TestFeedMarginNotesAndWorkspaceSettingsSync(t *testing.T) {
+	ctx := context.Background()
+	srv, store, adminTok, adminID, _, _ := setupTwoUsersForPhaseD(t)
+
+	fRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'MarginFeed', 'https://example.com/m.xml')`, adminID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+
+	// Feed margin_notes_mode validation and updates
+	for _, mode := range []string{"on", "off", "global"} {
+		resp := doBearerJSON(t, http.MethodPatch, fmt.Sprintf("%s/api/feeds/%d", srv.URL, feedID), adminTok, map[string]any{
+			"margin_notes_mode": mode,
+		})
+		var updated db.Feed
+		_ = json.NewDecoder(resp.Body).Decode(&updated)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || updated.MarginNotesMode != mode {
+			t.Fatalf("expected margin_notes_mode=%q, got status=%d %+v", mode, resp.StatusCode, updated)
+		}
+	}
+	resp := doBearerJSON(t, http.MethodPatch, fmt.Sprintf("%s/api/feeds/%d", srv.URL, feedID), adminTok, map[string]any{
+		"margin_notes_mode": "invalid_mode",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid margin_notes_mode, got %d", resp.StatusCode)
+	}
+
+	// Baseline sync snapshot -> next poll with no settings changes omits settings
+	resp = doBearerJSON(t, http.MethodGet, srv.URL+"/api/sync/changes?since_seq=0&include_content=false", adminTok, nil)
+	var s0 struct {
+		NextSeq  int64             `json:"next_seq"`
+		Settings map[string]string `json:"settings"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&s0)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || s0.Settings["annotation_margin_notes"] != "true" {
+		t.Fatalf("expected initial settings with annotation_margin_notes=true, got status=%d %+v", resp.StatusCode, s0)
+	}
+
+	// Invalid Phase 2 settings must be rejected
+	for _, bad := range []map[string]string{
+		{"content_width": "400"},
+		{"annotations_panel_width": "900"},
+		{"collapsed_folder_ids": "null"},
+		{"collapsed_folder_ids": "[-1]"},
+		{"last_workspace_state": "null"},
+		{"last_workspace_state": `{"scope":"bogus"}`},
+	} {
+		rBad := doBearerJSON(t, http.MethodPut, srv.URL+"/api/settings", adminTok, map[string]any{"settings": bad})
+		rBad.Body.Close()
+		if rBad.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for bad settings %+v, got %d", bad, rBad.StatusCode)
+		}
+	}
+
+	// Valid Phase 2 settings update triggers incremental settings sync
+	resp = doBearerJSON(t, http.MethodPut, srv.URL+"/api/settings", adminTok, map[string]any{
+		"settings": map[string]string{
+			"content_width":            "0",
+			"start_page":               "last",
+			"annotation_margin_notes":  "false",
+			"annotations_panel_pinned": "true",
+			"annotations_panel_width":  "360",
+			"collapsed_folder_ids":     "[1,2]",
+			"last_workspace_state":     `{"scope":"feed","target_id":1,"entry_id":2,"updated_at":123}`,
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid settings update failed: %d", resp.StatusCode)
+	}
+
+	resp = doBearerJSON(t, http.MethodGet, fmt.Sprintf("%s/api/sync/changes?since_seq=%d&include_content=false", srv.URL, s0.NextSeq), adminTok, nil)
+	var s1 struct {
+		NextSeq  int64             `json:"next_seq"`
+		Settings map[string]string `json:"settings"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&s1)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || s1.Settings == nil ||
+		s1.Settings["content_width"] != "0" ||
+		s1.Settings["start_page"] != "last" ||
+		s1.Settings["annotation_margin_notes"] != "false" ||
+		s1.Settings["annotations_panel_pinned"] != "true" ||
+		s1.Settings["annotations_panel_width"] != "360" ||
+		s1.Settings["collapsed_folder_ids"] != "[1,2]" {
+		t.Fatalf("expected updated settings in sync/changes, got status=%d %+v", resp.StatusCode, s1)
+	}
+
+	// Subsequent poll with no changes omits settings
+	resp = doBearerJSON(t, http.MethodGet, fmt.Sprintf("%s/api/sync/changes?since_seq=%d&include_content=false", srv.URL, s1.NextSeq), adminTok, nil)
+	var s2 struct {
+		NextSeq  int64             `json:"next_seq"`
+		Settings map[string]string `json:"settings"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&s2)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || s2.Settings != nil {
+		t.Fatalf("expected nil settings when unchanged, got status=%d %+v", resp.StatusCode, s2.Settings)
+	}
+}
