@@ -29,6 +29,7 @@ clients/harmonyos/*/build/
 clients/harmonyos/oh_modules/
 clients/harmonyos/*/oh_modules/
 clients/harmonyos/local.properties
+clients/harmonyos/build-profile.json5
 
 # OpenSpec（仅本地，不推送）
 openspec/

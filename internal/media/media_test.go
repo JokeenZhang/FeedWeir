@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/gif"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"net/http"
@@ -902,5 +903,170 @@ func TestArchiveEntryMediaConcurrentSerialization(t *testing.T) {
 	svc.entryLockMu.Unlock()
 	if leftLocks != 0 {
 		t.Fatalf("expected entryLocks map cleaned up after releases, got %d", leftLocks)
+	}
+}
+
+func TestStreamingDownloadLimitsAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'h', 'admin')`)
+
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			img.Set(x, y, color.RGBA{R: 30, G: 160, B: 80, A: 255})
+		}
+	}
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	validPNG := pngBuf.Bytes()
+
+	// Oversized payload with valid PNG magic header to exercise streaming size limit.
+	pngHeader := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok1.png", "/ok2.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(validPNG)
+		case "/huge.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngHeader)
+			chunk := bytes.Repeat([]byte{0x01}, 64*1024)
+			for written := len(pngHeader); written < maxImageBytes+128*1024; written += len(chunk) {
+				if _, wErr := w.Write(chunk); wErr != nil {
+					return
+				}
+			}
+		case "/bad.html":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>not an image</html>"))
+		}
+	}))
+	defer srv.Close()
+
+	fRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'StreamFeed', 'https://example.com/stream.xml')`)
+	feedID, _ := fRes.LastInsertId()
+
+	htmlBody := fmt.Sprintf(`<img src="%s/ok1.png"/><img src="%s/ok2.png"/><img src="%s/huge.png"/><img src="%s/bad.html"/>`,
+		srv.URL, srv.URL, srv.URL, srv.URL)
+	eRes, _ := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, content_html)
+		VALUES (1, ?, 'stream-1', 'Stream Entry', ?)
+	`, feedID, htmlBody)
+	entryID, _ := eRes.LastInsertId()
+
+	svc := NewService(store)
+	n, err := svc.ArchiveEntryMedia(ctx, entryID, "", true)
+	if err != nil {
+		t.Fatalf("ArchiveEntryMedia failed: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("expected 2 rewritten local refs (ok1 + ok2), got %d", n)
+	}
+
+	// Ensure deduplicated content maps to exactly 1 final asset and 0 leftover .tmp-* files.
+	var assetCount, tmpCount int
+	_ = filepath.WalkDir(store.AssetsDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".tmp-") {
+			tmpCount++
+		} else {
+			assetCount++
+		}
+		return nil
+	})
+	if tmpCount != 0 {
+		t.Fatalf("expected 0 leftover .tmp-* files, got %d", tmpCount)
+	}
+	if assetCount != 1 {
+		t.Fatalf("expected 1 deduplicated asset file on disk, got %d", assetCount)
+	}
+}
+
+func TestDownsampleNRGBADirectFastPaths(t *testing.T) {
+	const srcW, srcH, dstW, dstH = 400, 300, 100, 75
+
+	// 1. YCbCr (JPEG)
+	rgbaForJPEG := image.NewRGBA(image.Rect(0, 0, srcW, srcH))
+	for y := 0; y < srcH; y++ {
+		for x := 0; x < srcW; x++ {
+			rgbaForJPEG.SetRGBA(x, y, color.RGBA{R: 200, G: 80, B: 40, A: 255})
+		}
+	}
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, rgbaForJPEG, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatal(err)
+	}
+	jpgImg, _, err := image.Decode(bytes.NewReader(jpgBuf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := jpgImg.(*image.YCbCr); !ok {
+		t.Fatalf("expected *image.YCbCr from JPEG decode, got %T", jpgImg)
+	}
+	dstYCbCr := downsampleNRGBA(jpgImg, dstW, dstH)
+	if dstYCbCr.Bounds().Dx() != dstW || dstYCbCr.Bounds().Dy() != dstH {
+		t.Fatalf("unexpected YCbCr bounds: %v", dstYCbCr.Bounds())
+	}
+	c := dstYCbCr.NRGBAAt(dstW/2, dstH/2)
+	if c.R < 180 || c.G > 100 || c.B > 60 || c.A != 255 {
+		t.Fatalf("unexpected YCbCr center pixel: %+v", c)
+	}
+
+	// 2. NRGBA with transparency
+	nrgba := image.NewNRGBA(image.Rect(0, 0, srcW, srcH))
+	for y := 0; y < srcH; y++ {
+		for x := 0; x < srcW; x++ {
+			if x < srcW/2 {
+				nrgba.SetNRGBA(x, y, color.NRGBA{R: 255, G: 0, B: 0, A: 128})
+			} else {
+				nrgba.SetNRGBA(x, y, color.NRGBA{R: 0, G: 0, B: 0, A: 0})
+			}
+		}
+	}
+	dstNRGBA := downsampleNRGBA(nrgba, dstW, dstH)
+	left := dstNRGBA.NRGBAAt(10, dstH/2)
+	right := dstNRGBA.NRGBAAt(dstW-10, dstH/2)
+	if left.R != 255 || left.G != 0 || left.B != 0 || left.A != 128 {
+		t.Fatalf("unexpected NRGBA left pixel: %+v", left)
+	}
+	if right.A != 0 {
+		t.Fatalf("expected transparent NRGBA right pixel, got %+v", right)
+	}
+
+	// 3. Premultiplied RGBA
+	rgba := image.NewRGBA(image.Rect(0, 0, srcW, srcH))
+	for y := 0; y < srcH; y++ {
+		for x := 0; x < srcW; x++ {
+			rgba.SetRGBA(x, y, color.RGBA{R: 0, G: 128, B: 0, A: 128})
+		}
+	}
+	dstRGBA := downsampleNRGBA(rgba, dstW, dstH)
+	rc := dstRGBA.NRGBAAt(dstW/2, dstH/2)
+	if rc.G < 254 || rc.R != 0 || rc.B != 0 || rc.A != 128 {
+		t.Fatalf("unexpected RGBA center pixel (expected unpremultiplied green): %+v", rc)
+	}
+
+	// 4. Gray
+	gray := image.NewGray(image.Rect(0, 0, srcW, srcH))
+	for y := 0; y < srcH; y++ {
+		for x := 0; x < srcW; x++ {
+			gray.SetGray(x, y, color.Gray{Y: 180})
+		}
+	}
+	dstGray := downsampleNRGBA(gray, dstW, dstH)
+	gc := dstGray.NRGBAAt(dstW/2, dstH/2)
+	if gc.R != 180 || gc.G != 180 || gc.B != 180 || gc.A != 255 {
+		t.Fatalf("unexpected Gray center pixel: %+v", gc)
 	}
 }

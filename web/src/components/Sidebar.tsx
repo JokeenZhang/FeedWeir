@@ -27,6 +27,7 @@ import {
   Tag as TagIcon,
   Trash2,
   Upload,
+  WifiOff,
   X,
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -50,7 +51,7 @@ interface Props {
   showFeedIcons: boolean
   themeSummaryLabel: string
   onOpenThemeSettings: () => void
-  onOpenSettings: () => void
+  onOpenSettings: (section?: 'safety' | 'theme' | 'reader' | 'fetcher' | 'users' | 'account') => void
   onOpenShortcuts: () => void
   onOpenFeedback: () => void
   onOpenAddFeed: (tab?: 'feed' | 'opml') => void
@@ -412,6 +413,11 @@ export const Sidebar = memo(function Sidebar({
     return { folderFeedsMap: byFolder, folderUnreadMap: unreadByFolder, unfolderedFeeds: unfoldered }
   }, [feeds, onlyUnreadFeeds, normalizedFeedQuery, activeSelectedFeedId])
 
+  const failedFeedCount = useMemo(
+    () => feeds.filter((f) => f.error_count > 0 || Boolean(f.last_error)).length,
+    [feeds],
+  )
+
   const allFoldersExpanded = useMemo(
     () => folders.length > 0 && folders.every((f) => (expandedFolders[f.id] ?? true) === true),
     [folders, expandedFolders],
@@ -724,6 +730,24 @@ export const Sidebar = memo(function Sidebar({
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
                     立即全部刷新
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFeedMenuOpen(false)
+                      onOpenSettings('safety')
+                    }}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  >
+                    <span className="flex items-center gap-2">
+                      <WifiOff className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                      网络恢复与补图…
+                    </span>
+                    {failedFeedCount > 0 && (
+                      <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
+                        {failedFeedCount}
+                      </span>
+                    )}
                   </button>
                   <label className="flex cursor-pointer items-center justify-between px-3 py-1.5 text-xs hover:bg-stone-100 dark:hover:bg-zinc-800">
                     <span>仅显示未读源</span>

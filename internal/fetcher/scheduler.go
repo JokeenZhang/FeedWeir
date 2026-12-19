@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/feedweir/feedweir/internal/applog"
+	"github.com/feedweir/feedweir/internal/httputil"
 	"github.com/feedweir/feedweir/internal/readability"
 )
 
@@ -104,6 +105,9 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 
 	if len(due) == 0 {
 		applog.L("scheduler").Debug("no due feeds")
+		if now.Unix()-s.lastShrinkUnix.Load() >= int64((10 * time.Minute).Seconds()) {
+			s.ReleaseIdleMemory(ctx)
+		}
 		return
 	}
 
@@ -112,7 +116,7 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 		ids[i] = c.id
 	}
 	start := time.Now()
-	succeeded, failed, newEntries := s.refreshFeedsConcurrentWithStats(ctx, ids, 6)
+	succeeded, failed, newEntries := s.refreshFeedsConcurrentWithStats(ctx, ids, 4)
 	applog.L("scheduler").Info("scheduled feed refresh completed",
 		"due", len(ids),
 		"succeeded", succeeded,
@@ -120,19 +124,26 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 		"new_entries", newEntries,
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
-	s.releaseIdleMemory(ctx)
+	s.ReleaseIdleMemory(ctx)
 }
 
-func (s *Service) releaseIdleMemory(ctx context.Context) {
+// ReleaseIdleMemory closes idle HTTP connections, shrinks SQLite page cache, and hints Go runtime to free OS pages.
+func (s *Service) ReleaseIdleMemory(ctx context.Context) {
 	if s == nil || s.store == nil || ctx.Err() != nil {
 		return
 	}
+	httputil.CloseIdleConnections()
 	shrinkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := s.store.ShrinkMemory(shrinkCtx); err != nil && ctx.Err() == nil {
 		applog.L("maintenance").Warn("sqlite shrink_memory failed", "error", applog.RedactError(err))
 	}
 	debug.FreeOSMemory()
+	s.lastShrinkUnix.Store(time.Now().Unix())
+}
+
+func (s *Service) releaseIdleMemory(ctx context.Context) {
+	s.ReleaseIdleMemory(ctx)
 }
 
 // RefreshFeedsConcurrent fetches the given feed IDs concurrently with a bounded worker pool.
@@ -149,6 +160,17 @@ func (s *Service) RefreshFeedsConcurrentWithProgress(
 	ctx context.Context,
 	feedIDs []int64,
 	workers int,
+	onItemDone func(feedID int64, inserted int, err error),
+) (succeeded, failed, newEntries int) {
+	return s.RefreshFeedsConcurrentWithOptions(ctx, feedIDs, workers, FetchOptions{}, onItemDone)
+}
+
+// RefreshFeedsConcurrentWithOptions fetches feedIDs concurrently with per-fetch options and progress callback.
+func (s *Service) RefreshFeedsConcurrentWithOptions(
+	ctx context.Context,
+	feedIDs []int64,
+	workers int,
+	opts FetchOptions,
 	onItemDone func(feedID int64, inserted int, err error),
 ) (succeeded, failed, newEntries int) {
 	if len(feedIDs) == 0 {
@@ -181,7 +203,7 @@ func (s *Service) RefreshFeedsConcurrentWithProgress(
 							fetchErr = fmt.Errorf("panic fetching feed %d: %v", feedID, rec)
 						}
 					}()
-					return s.FetchFeed(ctx, feedID)
+					return s.FetchFeedWithOptions(ctx, feedID, opts)
 				}(id)
 				if err != nil {
 					errCount.Add(1)
@@ -264,9 +286,12 @@ func (s *Service) runDailyMaintenanceTick(ctx context.Context, now time.Time, st
 			if ftsErr != nil {
 				applog.L("maintenance").Error("repair FTS index failed", "error", applog.RedactError(ftsErr))
 			}
-			walErr := s.store.CheckpointWAL(ctx, "PASSIVE")
+			if ivErr := s.store.IncrementalVacuum(ctx, 2000); ivErr != nil {
+				applog.L("maintenance").Warn("incremental vacuum failed", "error", applog.RedactError(ivErr))
+			}
+			walErr := s.store.CheckpointWAL(ctx, "TRUNCATE")
 			if walErr != nil {
-				applog.L("maintenance").Warn("wal passive checkpoint failed", "error", applog.RedactError(walErr))
+				applog.L("maintenance").Warn("wal truncate checkpoint failed", "error", applog.RedactError(walErr))
 			}
 			_ = s.store.Optimize(ctx)
 

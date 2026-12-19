@@ -956,7 +956,9 @@ func (s *Server) triggerArchiveMediaAsync(entryID int64, force bool) {
 					_ = s.store.DB.QueryRowContext(ctx, `SELECT use_proxy FROM feeds WHERE id = ?`, entry.FeedID).Scan(&useProxy)
 				}
 				proxyURL, fallbackProxy := s.resolveRequestProxy(ctx, useProxy != 0)
-				_, _ = s.media.ArchiveEntryMediaWithFallback(ctx, entryID, proxyURL, fallbackProxy, s.cfg.AllowPrivateFeeds)
+				if _, archErr := s.media.ArchiveEntryMediaDetailed(ctx, entryID, proxyURL, fallbackProxy, s.cfg.AllowPrivateFeeds); archErr != nil && s.baseCtx.Err() == nil {
+					applog.L("media").Warn("async media archive failed", "entry_id", entryID, "error", applog.RedactError(archErr))
+				}
 			}
 			cancel()
 

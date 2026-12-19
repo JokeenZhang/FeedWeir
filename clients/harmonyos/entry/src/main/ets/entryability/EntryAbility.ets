@@ -2,6 +2,7 @@ import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want 
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { UIContext, window } from '@kit.ArkUI';
 import { appController } from '../state/AppController';
+import { appLogger } from '../utils/AppLogger';
 
 const DOMAIN = 0x0000;
 const TAG = 'FeedWeirEntryAbility';
@@ -13,8 +14,8 @@ export default class EntryAbility extends UIAbility {
   private sysBarSeq: number = 0;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    hilog.info(DOMAIN, TAG, 'EntryAbility onCreate action=%{public}s reason=%{public}d',
-      want.action ?? '', launchParam.launchReason);
+    appLogger.init(this.context);
+    appLogger.info(TAG, `onCreate action=${want.action ?? ''} reason=${launchParam.launchReason}`);
     appController.isDarkMode =
       this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     appController.handleIncomingWant(want);

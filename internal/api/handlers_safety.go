@@ -231,7 +231,8 @@ func (s *Server) handleExportArchive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
-	s.media.ProxyImage(w, r, s.effectiveProxy(r.Context()))
+	initialProxy, fallbackProxy := s.resolveRequestProxy(r.Context(), false)
+	s.media.ProxyImageWithFallback(w, r, initialProxy, fallbackProxy)
 }
 
 func (s *Server) handleMediaAsset(w http.ResponseWriter, r *http.Request) {

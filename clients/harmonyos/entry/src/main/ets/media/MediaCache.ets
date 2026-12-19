@@ -3,6 +3,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
+import { appLogger } from '../utils/AppLogger';
 
 export interface CachedMedia {
   data: ArrayBuffer;
@@ -12,6 +13,43 @@ export interface CachedMedia {
 interface CachePathTuple {
   binPath: string;
   ctPath: string;
+}
+
+function isValidFeedDirSegment(rawPrefix: string): boolean {
+  let decoded = '';
+  try {
+    decoded = decodeURIComponent(rawPrefix);
+  } catch {
+    return false;
+  }
+  if (!decoded || decoded.includes('/') || decoded.includes('\\') || decoded.includes('..') || decoded.includes('\0')) {
+    return false;
+  }
+  // Legacy 2-hex bucket
+  if (/^[0-9a-f]{2}$/.test(decoded)) {
+    return true;
+  }
+  // v1.0.1 per-feed bucket: feed-<digits> or feed-<digits>_<slug>
+  if (!decoded.startsWith('feed-')) {
+    return false;
+  }
+  const rest = decoded.substring('feed-'.length);
+  const usIdx = rest.indexOf('_');
+  const idPart = usIdx >= 0 ? rest.substring(0, usIdx) : rest;
+  const slugPart = usIdx >= 0 ? rest.substring(usIdx + 1) : '';
+  if (!/^[0-9]+$/.test(idPart)) {
+    return false;
+  }
+  if (usIdx >= 0) {
+    if (slugPart.length === 0 || slugPart.length > 80) {
+      return false;
+    }
+    // Reject path/control/whitespace/URL-unsafe punctuation while allowing Unicode letters/digits, '_', '-'
+    if (/[\s\/\\?#%&+:=@"'<>`{}|^~[\]]/.test(slugPart)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function isValidMediaRelativePath(relPath: string): boolean {
@@ -34,7 +72,16 @@ export function isValidMediaRelativePath(relPath: string): boolean {
   }
   if (pathOnly.startsWith('/api/media/asset/')) {
     const rel = pathOnly.substring('/api/media/asset/'.length);
-    return /^[0-9a-f]{2}\/[0-9a-f]{64}\.[a-z0-9]{1,8}$/.test(rel);
+    const parts = rel.split('/');
+    if (parts.length !== 2) {
+      return false;
+    }
+    const prefix = parts[0];
+    const filename = parts[1];
+    if (!isValidFeedDirSegment(prefix)) {
+      return false;
+    }
+    return /^[0-9a-f]{64}\.[a-z0-9]{1,8}$/.test(filename);
   }
   return false;
 }
@@ -147,6 +194,9 @@ export class MediaCache {
 
   async getOrFetch(baseUrl: string, token: string, relPath: string): Promise<CachedMedia | null> {
     if (!baseUrl || !isValidMediaRelativePath(relPath)) {
+      if (relPath) {
+        appLogger.warn('MediaCache', `rejected invalid media path: ${relPath.split('?')[0]}`);
+      }
       return null;
     }
     const existing = this.inFlightMap.get(relPath);
@@ -183,6 +233,8 @@ export class MediaCache {
         readTimeout: 30000
       });
       if (resp.responseCode !== 200 || !(resp.result instanceof ArrayBuffer)) {
+        const pathOnly = relPath.split('?')[0];
+        appLogger.warn('MediaCache', `media fetch failed status=${resp.responseCode} path=${pathOnly}`);
         return null;
       }
       const headerMap = resp.header as Record<string, string>;
@@ -197,7 +249,9 @@ export class MediaCache {
         data: resp.result,
         mimeType: ct || 'application/octet-stream'
       };
-    } catch {
+    } catch (err) {
+      const pathOnly = relPath.split('?')[0];
+      appLogger.warn('MediaCache', `media fetch error path=${pathOnly}: ${String(err)}`);
       return null;
     } finally {
       req.destroy();

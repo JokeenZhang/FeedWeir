@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/feedweir/feedweir/internal/applog"
@@ -26,7 +27,7 @@ import (
 
 const (
 	maxFeedBytes         = 10 * 1024 * 1024
-	mediaArchiveWorkers  = 4
+	mediaArchiveWorkers  = 2
 	mediaArchiveQueueCap = 256
 )
 
@@ -70,17 +71,20 @@ type Service struct {
 	mediaWorkers         int
 	schedWG              sync.WaitGroup
 	mediaWG              sync.WaitGroup
+	lastShrinkUnix       atomic.Int64
 }
 
 // NewService constructs a fetcher Service.
 func NewService(store *db.Store, defaultProxy string, allowPrivate bool) *Service {
-	return &Service{
+	svc := &Service{
 		store:        store,
 		defaultProxy: defaultProxy,
 		allowPrivate: allowPrivate,
 		bgCtx:        context.Background(),
 		mediaPending: make(map[int64]struct{}),
 	}
+	svc.lastShrinkUnix.Store(time.Now().Unix())
+	return svc
 }
 
 // SetRendererDefaults configures optional fallback external renderer defaults from environment config.
@@ -318,7 +322,11 @@ func (s *Service) runMediaWorker() {
 		}
 		if len(s.mediaQueue) == 0 {
 			s.mediaWorkers--
+			isLast := s.mediaWorkers == 0
 			s.mediaMu.Unlock()
+			if isLast {
+				s.ReleaseIdleMemory(parentCtx)
+			}
 			return
 		}
 		job := s.mediaQueue[0]
@@ -499,8 +507,18 @@ func (s *Service) DiscoverFeed(ctx context.Context, rawURL string, useProxy bool
 	return results, nil
 }
 
+// FetchOptions controls per-fetch behavior overrides.
+type FetchOptions struct {
+	IgnoreCache bool
+}
+
 // FetchFeed fetches a single feed by ID, updates ETag/Last-Modified/backoff, upserts new entries, and optionally fetches fulltext.
 func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
+	return s.FetchFeedWithOptions(ctx, feedID, FetchOptions{})
+}
+
+// FetchFeedWithOptions fetches a single feed by ID with optional cache-bypass behavior.
+func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts FetchOptions) (int, error) {
 	var feed db.Feed
 	var autoFT, useProxy int
 	err := s.store.DB.QueryRowContext(ctx, `
@@ -565,11 +583,13 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 		if cookie := strings.TrimSpace(feed.RequestCookie); cookie != "" && readability.HostMatchesAllowed(parsed.Hostname(), allowedCookieHosts) {
 			req.Header.Set("Cookie", cookie)
 		}
-		if feed.ETag != "" {
-			req.Header.Set("If-None-Match", feed.ETag)
-		}
-		if feed.LastModified != "" {
-			req.Header.Set("If-Modified-Since", feed.LastModified)
+		if !opts.IgnoreCache {
+			if feed.ETag != "" {
+				req.Header.Set("If-None-Match", feed.ETag)
+			}
+			if feed.LastModified != "" {
+				req.Header.Set("If-Modified-Since", feed.LastModified)
+			}
 		}
 		return client.Do(req)
 	}
@@ -888,6 +908,16 @@ func (s *Service) fetchAndSaveEntryFulltext(
 
 // BackfillFeedEntriesFulltext extracts and persists readable fulltext for up to a list of entries belonging to feedID using bounded concurrency.
 func (s *Service) BackfillFeedEntriesFulltext(ctx context.Context, userID, feedID int64, entryIDs []int64) (succeeded, failed int) {
+	return s.BackfillFeedEntriesFulltextWithProgress(ctx, userID, feedID, entryIDs, nil)
+}
+
+// BackfillFeedEntriesFulltextWithProgress extracts readable fulltext for entryIDs and invokes onItemDone after each entry.
+func (s *Service) BackfillFeedEntriesFulltextWithProgress(
+	ctx context.Context,
+	userID, feedID int64,
+	entryIDs []int64,
+	onItemDone func(entryID int64, ok bool),
+) (succeeded, failed int) {
 	if len(entryIDs) == 0 {
 		return 0, 0
 	}
@@ -937,10 +967,16 @@ func (s *Service) BackfillFeedEntriesFulltext(ctx context.Context, userID, feedI
 						mu.Lock()
 						failed++
 						mu.Unlock()
+						if onItemDone != nil {
+							onItemDone(entryID, false)
+						}
 					}
 					continue
 				}
 				if hasFT != 0 || strings.TrimSpace(entryURL) == "" {
+					if onItemDone != nil {
+						onItemDone(entryID, false)
+					}
 					continue
 				}
 				ok := func() (success bool) {
@@ -959,6 +995,9 @@ func (s *Service) BackfillFeedEntriesFulltext(ctx context.Context, userID, feedI
 					failed++
 				}
 				mu.Unlock()
+				if onItemDone != nil {
+					onItemDone(entryID, ok)
+				}
 				if ok && archiveMedia {
 					s.enqueueMediaArchive(entryID, feed.UseProxy)
 				}

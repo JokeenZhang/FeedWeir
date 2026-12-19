@@ -1,3 +1,5 @@
+import { clientLog } from '../utils/logger'
+
 export interface ServerProfile {
   id: string
   name: string
@@ -27,6 +29,7 @@ interface DesktopHttpResponse {
   status: number
   body: string
   contentType: string
+  requestId?: string
 }
 
 let activeBaseURL = ''
@@ -111,10 +114,17 @@ export async function saveDesktopConfig(cfg: DesktopConfig): Promise<void> {
 }
 
 export async function probeServer(localUrl: string, remoteUrl: string): Promise<ProbeResult> {
-  return invokeTauri<ProbeResult>('desktop_probe_server', {
-    localUrl: normalizeServerURL(localUrl),
-    remoteUrl: normalizeServerURL(remoteUrl),
-  })
+  try {
+    const res = await invokeTauri<ProbeResult>('desktop_probe_server', {
+      localUrl: normalizeServerURL(localUrl),
+      remoteUrl: normalizeServerURL(remoteUrl),
+    })
+    clientLog.info('probe', `connected source=${res.source} latency=${res.latencyMs}ms`)
+    return res
+  } catch (err) {
+    clientLog.warn('probe', err instanceof Error ? err.message : String(err))
+    throw err
+  }
 }
 
 export function getDesktopClientName(): string {
@@ -138,12 +148,14 @@ const textDecoder = new TextDecoder()
 function decodeDesktopHttpFrame(raw: ArrayBuffer | Uint8Array | DesktopHttpResponse): {
   status: number
   contentType: string
+  requestId: string
   bodyBytes: Uint8Array | string
 } {
   if (!(raw instanceof ArrayBuffer) && !(raw instanceof Uint8Array)) {
     return {
       status: raw.status,
       contentType: raw.contentType,
+      requestId: raw.requestId ?? '',
       bodyBytes: raw.body,
     }
   }
@@ -159,10 +171,12 @@ function decodeDesktopHttpFrame(raw: ArrayBuffer | Uint8Array | DesktopHttpRespo
   const header = JSON.parse(textDecoder.decode(bytes.subarray(4, 4 + headerLen))) as {
     status: number
     contentType?: string
+    requestId?: string
   }
   return {
     status: header.status,
     contentType: header.contentType ?? '',
+    requestId: header.requestId ?? '',
     bodyBytes: bytes.subarray(4 + headerLen),
   }
 }
@@ -218,8 +232,11 @@ export async function desktopFetch(path: string, init?: RequestInit): Promise<Re
   })
   const res = decodeDesktopHttpFrame(rawResp)
 
+  const respHeaders: Record<string, string> = {}
+  if (res.contentType) respHeaders['Content-Type'] = res.contentType
+  if (res.requestId) respHeaders['X-Request-Id'] = res.requestId
   if (res.status === 204 || res.status === 304) {
-    return new Response(null, { status: res.status })
+    return new Response(null, { status: res.status, headers: respHeaders })
   }
   const bodyInit: BodyInit =
     typeof res.bodyBytes === 'string'
@@ -227,7 +244,7 @@ export async function desktopFetch(path: string, init?: RequestInit): Promise<Re
       : (res.bodyBytes.slice().buffer as ArrayBuffer)
   return new Response(bodyInit, {
     status: res.status,
-    headers: res.contentType ? { 'Content-Type': res.contentType } : undefined,
+    headers: respHeaders,
   })
 }
 
@@ -287,11 +304,41 @@ export async function downloadAuthenticatedFile(path: string, suggestedFilename:
     })
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
+    clientLog.warn('download', `${path.split('?')[0]} failed: ${msg}`)
     if (msg.includes('HTTP 401')) {
       onDownloadUnauthorized?.()
     }
     throw err
   }
+}
+
+export async function readDesktopLogs(maxLines = 500): Promise<string> {
+  if (!isDesktopApp()) return ''
+  try {
+    return await invokeTauri<string>('desktop_read_logs', { maxLines })
+  } catch (err) {
+    clientLog.warn('desktop', `read logs failed: ${err instanceof Error ? err.message : String(err)}`)
+    return ''
+  }
+}
+
+export async function saveTextFile(suggestedFilename: string, content: string): Promise<boolean> {
+  if (isDesktopApp()) {
+    return invokeTauri<boolean>('desktop_save_text_file', {
+      suggestedFilename,
+      content,
+    })
+  }
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = suggestedFilename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  return true
 }
 
 export function updateUnreadBadge(count: number): void {

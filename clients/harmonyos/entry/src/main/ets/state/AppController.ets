@@ -15,6 +15,8 @@ import {
   ReaderTheme,
   ReadingListSource,
   ReadMode,
+  RecoveryRequest,
+  RecoveryStatus,
   RefreshStatus,
   ScopeFilter,
   ScopeType,
@@ -37,6 +39,7 @@ import { TtsController } from '../media/TtsController';
 import { AccountDatabase } from '../storage/AccountDatabase';
 import { TokenVault } from '../storage/TokenVault';
 import { SyncEngine } from '../sync/SyncEngine';
+import { appLogger } from '../utils/AppLogger';
 
 const DOMAIN = 0x0000;
 const TAG = 'FeedWeirController';
@@ -124,6 +127,12 @@ export class AppController {
   @Trace refreshTotal: number = 0;
   @Trace refreshLabel: string = '';
 
+  @Trace recoveryRunning: boolean = false;
+  @Trace recoveryPhase: string = 'idle';
+  @Trace recoverySummary: string = '';
+  @Trace mediaRetrySeq: number = 0;
+  @Trace logSizeBytes: number = 0;
+
   @Trace lightboxImages: string[] = [];
   @Trace lightboxIndex: number = 0;
   @Trace lightboxVisible: boolean = false;
@@ -154,6 +163,8 @@ export class AppController {
   private toastTimerId: number = -1;
   private deferredReloadTimerId: number = -1;
   private refreshPollTimerId: number = -1;
+  private recoveryPollTimerId: number = -1;
+  private recoveryPollFailures: number = 0;
   private settingsSyncTimerId: number = -1;
   private pendingSettingsPatch: Record<string, string> = {};
   private workspaceRestoredLocalForAccount: string = '';
@@ -181,11 +192,22 @@ export class AppController {
     this.pendingSettingsPatch = {};
   }
 
+  private stopRecoveryStatusPolling(): void {
+    if (this.recoveryPollTimerId >= 0) {
+      clearTimeout(this.recoveryPollTimerId);
+      this.recoveryPollTimerId = -1;
+    }
+  }
+
   private resetTransientSessionState(): void {
     this.entryDetailSeq += 1;
     this.annotationsSeq += 1;
     this.cancelDeferredReload();
     this.stopRefreshStatusPolling(true);
+    this.stopRecoveryStatusPolling();
+    this.recoveryRunning = false;
+    this.recoveryPhase = 'idle';
+    this.recoverySummary = '';
     this.cancelPendingSettingsSync();
     this.workspaceRestoredLocalForAccount = '';
     this.workspaceRestoredRemoteForAccount = '';
@@ -216,11 +238,13 @@ export class AppController {
 
   async init(context: common.UIAbilityContext): Promise<void> {
     this.appContext = context;
+    appLogger.init(context);
     try {
       await this.vault.init(context);
       this.mediaCache.init(context);
       this.podcastPlayer.init(context);
       this.cacheSizeBytes = this.mediaCache.getCacheSizeBytes();
+      this.logSizeBytes = appLogger.getLogSizeBytes();
 
       this.api.setUnauthorizedHandler(() => {
         void this.handleUnauthorized();
@@ -1764,7 +1788,122 @@ export class AppController {
     this.imageUriCache.clear();
     this.mediaCache.clearCache();
     this.cacheSizeBytes = 0;
+    this.mediaRetrySeq += 1;
+    appLogger.info('MediaCache', 'cleared local media cache');
     this.showToast('已清理图片与媒体磁盘缓存');
+  }
+
+  refreshLogSize(): void {
+    this.logSizeBytes = appLogger.getLogSizeBytes();
+  }
+
+  getDiagnosticLogsText(maxLines: number = 400): string {
+    const header = appLogger.buildDiagnosticHeader(this.connectedUrl, this.user?.role ?? 'unknown');
+    const body = appLogger.readRecentLogs(maxLines);
+    return body ? `${header}${body}\n` : `${header}(暂无客户端日志记录)\n`;
+  }
+
+  clearClientLogs(): void {
+    appLogger.clearLogs();
+    this.logSizeBytes = 0;
+    this.showToast('已清空客户端日志');
+  }
+
+  private formatRecoverySummary(st: RecoveryStatus): string {
+    const parts: string[] = [];
+    if (st.phase === 'feeds') {
+      parts.push(`正在重拉订阅源 (${st.feeds_completed}/${st.feeds_total})`);
+    } else if (st.phase === 'fulltext') {
+      parts.push(`正在补抓全文 (${st.fulltext_completed}/${st.fulltext_total})`);
+    } else if (st.phase === 'media') {
+      parts.push(`正在补抓图片 (${st.media_entries_completed}/${st.media_entries_total})`);
+    } else if (st.phase === 'queued') {
+      parts.push('正在排队启动补拉…');
+    } else if (st.phase === 'done') {
+      parts.push(
+        `完成：源 ${st.feeds_succeeded}/${st.feeds_total}（+${st.new_entries} 篇）· 全文 ${st.fulltext_succeeded} 篇 · 补图 ${st.media_images_downloaded} 张`
+      );
+      if (st.media_images_failed > 0 || st.feeds_failed > 0) {
+        parts.push(`（失败 源 ${st.feeds_failed} / 图 ${st.media_images_failed}）`);
+      }
+    } else if (st.phase === 'failed') {
+      parts.push(`补拉未完成：${st.last_error || '任务中断'}`);
+    }
+    return parts.join('');
+  }
+
+  async refreshRecoveryStatusOnce(): Promise<void> {
+    const epoch = this.connectSeq;
+    try {
+      const st = await this.api.getRecoveryStatus();
+      if (epoch !== this.connectSeq || !this.user) {
+        return;
+      }
+      this.recoveryPollFailures = 0;
+      const wasRunning = this.recoveryRunning;
+      this.recoveryRunning = st.running;
+      this.recoveryPhase = st.phase;
+      this.recoverySummary = this.formatRecoverySummary(st);
+      if (st.running) {
+        this.scheduleNextRecoveryPoll(1500);
+      } else if (wasRunning) {
+        this.stopRecoveryStatusPolling();
+        this.mediaRetrySeq += 1;
+        this.showToast(st.phase === 'done' ? '网络恢复与补拉已完成' : (st.last_error || '补拉已结束'));
+        await this.syncNow(false);
+      }
+    } catch (err) {
+      if (epoch !== this.connectSeq || !this.user) {
+        return;
+      }
+      appLogger.warn('Recovery', `poll status failed: ${String(err)}`);
+      if (this.recoveryRunning) {
+        this.recoveryPollFailures += 1;
+        if (this.recoveryPollFailures >= 5) {
+          this.stopRecoveryStatusPolling();
+          this.recoveryRunning = false;
+          this.recoverySummary = '网络异常，已暂停状态轮询，稍后可重新查看';
+        } else {
+          this.scheduleNextRecoveryPoll(Math.min(8000, 1500 * this.recoveryPollFailures));
+        }
+      }
+    }
+  }
+
+  private scheduleNextRecoveryPoll(delayMs: number = 1500): void {
+    this.stopRecoveryStatusPolling();
+    this.recoveryPollTimerId = setTimeout(() => {
+      this.recoveryPollTimerId = -1;
+      void this.refreshRecoveryStatusOnce();
+    }, delayMs);
+  }
+
+  async startRecovery(req: RecoveryRequest): Promise<void> {
+    if (!req.refresh_feeds && !req.backfill_media && !req.backfill_fulltext) {
+      this.showToast('请至少选择一项补拉操作');
+      return;
+    }
+    const epoch = this.connectSeq;
+    try {
+      const res = await this.api.runRecovery(req);
+      if (epoch !== this.connectSeq || !this.user) {
+        return;
+      }
+      this.recoveryPollFailures = 0;
+      this.recoveryRunning = res.status.running;
+      this.recoveryPhase = res.status.phase;
+      this.recoverySummary = this.formatRecoverySummary(res.status);
+      this.scheduleNextRecoveryPoll(1500);
+      this.showToast(res.already_running ? '已有补拉任务在后台运行' : '已在后台启动网络恢复与补拉');
+      appLogger.info('Recovery', `started window=${req.window} scope=${req.feed_scope} ignore_cache=${req.ignore_cache}`);
+    } catch (err) {
+      if (epoch !== this.connectSeq || !this.user) {
+        return;
+      }
+      const msg = (err as Error).message || '启动补拉失败';
+      appLogger.warn('Recovery', `start failed: ${msg}`);
+      this.showToast(msg);
+    }
   }
 
   async playPodcastForEntry(entry: Entry): Promise<void> {
@@ -1820,6 +1959,7 @@ export class AppController {
   async destroy(): Promise<void> {
     this.cancelDeferredReload();
     this.stopRefreshStatusPolling(false);
+    this.stopRecoveryStatusPolling();
     this.cancelPendingSettingsSync();
     if (this.toastTimerId >= 0) {
       clearTimeout(this.toastTimerId);

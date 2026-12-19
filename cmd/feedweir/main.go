@@ -28,8 +28,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	applog.Init(cfg.LogLevel, cfg.LogFormat, os.Stderr)
+	_, logCloser, logErr := applog.InitWithFile(cfg.LogLevel, cfg.LogFormat, os.Stderr, cfg.LogsDir, cfg.LogMaxSizeMB, cfg.LogMaxFiles)
 	appLog := applog.L("app")
+	if logCloser != nil {
+		defer func() { _ = logCloser.Close() }()
+	}
+	if logErr != nil {
+		appLog.Warn("file log init failed, falling back to stderr only", "logs_dir", cfg.LogsDir, "error", applog.RedactError(logErr))
+	}
 
 	store, err := db.OpenWithOptions(db.Options{
 		DataDir:     cfg.DataDir,
@@ -96,6 +102,9 @@ func main() {
 		"renderer_configured", cfg.RendererURL != "",
 		"log_level", cfg.LogLevel,
 		"log_format", cfg.LogFormat,
+		"logs_dir", cfg.LogsDir,
+		"log_max_size_mb", cfg.LogMaxSizeMB,
+		"log_max_files", cfg.LogMaxFiles,
 	}
 	if cfg.ProxyURL != "" {
 		startupAttrs = append(startupAttrs, "proxy_host", applog.RedactURL(cfg.ProxyURL))

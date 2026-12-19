@@ -745,6 +745,7 @@ func (s *Server) handleRefreshFeed(w http.ResponseWriter, r *http.Request) {
 	n, err := s.fetcher.FetchFeed(r.Context(), id)
 	feed, _ := s.getFeedByID(r.Context(), user.ID, id)
 	if err != nil {
+		setRecordedError(w, err.Error())
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "feed": feed})
 		return
 	}
@@ -788,11 +789,23 @@ func (s *Server) startUserRefreshJob(userID int64, ids []int64) (queued int, alr
 			s.refreshMu.Lock()
 			activeJob.Running = false
 			activeJob.FinishedAt = &doneAt
+			total := activeJob.Total
+			succeeded := activeJob.Succeeded
+			failed := activeJob.Failed
+			newEntries := activeJob.NewEntries
 			s.refreshMu.Unlock()
+			applog.L("fetcher").Info("manual refresh-all completed",
+				"user_id", userID,
+				"total", total,
+				"succeeded", succeeded,
+				"failed", failed,
+				"new_entries", newEntries,
+				"duration_ms", doneAt.Sub(now).Milliseconds(),
+			)
 		}()
 		ctx, cancel := context.WithTimeout(s.baseCtx, 3*time.Minute)
 		defer cancel()
-		s.fetcher.RefreshFeedsConcurrentWithProgress(ctx, targetIDs, 6, func(_ int64, inserted int, fetchErr error) {
+		s.fetcher.RefreshFeedsConcurrentWithProgress(ctx, targetIDs, 4, func(_ int64, inserted int, fetchErr error) {
 			s.refreshMu.Lock()
 			activeJob.Completed++
 			if fetchErr != nil {
@@ -805,6 +818,7 @@ func (s *Server) startUserRefreshJob(userID int64, ids []int64) (queued int, alr
 			}
 			s.refreshMu.Unlock()
 		})
+		s.fetcher.ReleaseIdleMemory(s.baseCtx)
 	}(append([]int64(nil), ids...), job)
 
 	return len(ids), false
@@ -960,6 +974,7 @@ func (s *Server) handleBackfillFeedFulltext(w http.ResponseWriter, r *http.Reque
 		ctx, cancel := context.WithTimeout(s.baseCtx, 5*time.Minute)
 		defer cancel()
 		succeeded, failed := s.fetcher.BackfillFeedEntriesFulltext(ctx, uid, fid, ids)
+		s.fetcher.ReleaseIdleMemory(s.baseCtx)
 		applog.L("fetcher").Info("feed fulltext backfill completed", "user_id", uid, "feed_id", fid, "queued", len(ids), "succeeded", succeeded, "failed", failed)
 	}(user.ID, feedID, entryIDs)
 
@@ -977,7 +992,8 @@ func (s *Server) launchFeedsRefreshOrFallback(userID int64, ids []int64) {
 			defer s.bgWG.Done()
 			ctx, cancel := context.WithTimeout(s.baseCtx, 3*time.Minute)
 			defer cancel()
-			s.fetcher.RefreshFeedsConcurrent(ctx, targetIDs, 6)
+			s.fetcher.RefreshFeedsConcurrent(ctx, targetIDs, 4)
+			s.fetcher.ReleaseIdleMemory(s.baseCtx)
 		}(append([]int64(nil), ids...))
 	}
 }

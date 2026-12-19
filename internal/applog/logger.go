@@ -8,10 +8,20 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+)
+
+var (
+	levelVar      = new(slog.LevelVar)
+	stateMu       sync.RWMutex
+	activeLevel   = "info"
+	activeFormat  = "text"
+	activeLogsDir string
+	activeFile    *RotatingFileWriter
 )
 
 var sensitiveStringKeys = map[string]struct{}{
@@ -69,14 +79,73 @@ func NormalizeFormat(raw string) string {
 	return "text"
 }
 
+// NormalizeLevel normalizes a level string to "debug", "info", "warn", or "error".
+func NormalizeLevel(raw string) (string, slog.Level, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return "debug", slog.LevelDebug, true
+	case "", "info":
+		return "info", slog.LevelInfo, true
+	case "warn", "warning":
+		return "warn", slog.LevelWarn, true
+	case "error":
+		return "error", slog.LevelError, true
+	default:
+		return "info", slog.LevelInfo, false
+	}
+}
+
 // Init configures the global default slog logger with redaction rules and returns it.
+// Calling Init resets any previously attached rolling file logger state (keeping tests isolated).
 func Init(levelStr, formatStr string, out io.Writer) *slog.Logger {
+	logger := initWithWriter(levelStr, formatStr, out)
+	stateMu.Lock()
+	activeLogsDir = ""
+	activeFile = nil
+	stateMu.Unlock()
+	return logger
+}
+
+// InitWithFile configures the global default slog logger to write to both out (default os.Stderr)
+// and a size-rotated file at <logsDir>/feedweir.log. If logsDir is empty or maxSizeMB <= 0,
+// it behaves identically to Init. On file creation error, stderr-only logging is installed and the error is returned.
+func InitWithFile(levelStr, formatStr string, out io.Writer, logsDir string, maxSizeMB, maxFiles int) (*slog.Logger, io.Closer, error) {
 	if out == nil {
 		out = os.Stderr
 	}
-	lvl, _ := ParseLevel(levelStr)
+	trimmedDir := strings.TrimSpace(logsDir)
+	if trimmedDir == "" || maxSizeMB <= 0 {
+		return Init(levelStr, formatStr, out), nil, nil
+	}
+	if maxFiles < 1 {
+		maxFiles = 5
+	}
+	rf, err := NewRotatingFileWriter(filepath.Join(trimmedDir, DefaultLogFileName), int64(maxSizeMB)*1024*1024, maxFiles)
+	if err != nil {
+		return Init(levelStr, formatStr, out), nil, err
+	}
+	logger := initWithWriter(levelStr, formatStr, io.MultiWriter(out, rf))
+	stateMu.Lock()
+	activeLogsDir = trimmedDir
+	activeFile = rf
+	stateMu.Unlock()
+	return logger, rf, nil
+}
+
+func initWithWriter(levelStr, formatStr string, out io.Writer) *slog.Logger {
+	if out == nil {
+		out = os.Stderr
+	}
+	normLevel, lvl, _ := NormalizeLevel(levelStr)
+	normFormat := NormalizeFormat(formatStr)
+	levelVar.Set(lvl)
+	stateMu.Lock()
+	activeLevel = normLevel
+	activeFormat = normFormat
+	stateMu.Unlock()
+
 	opts := &slog.HandlerOptions{
-		Level: lvl,
+		Level: levelVar,
 		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
 			k := strings.ToLower(a.Key)
 			if _, ok := sensitiveStringKeys[k]; ok {
@@ -102,7 +171,7 @@ func Init(levelStr, formatStr string, out io.Writer) *slog.Logger {
 	}
 
 	var handler slog.Handler
-	if NormalizeFormat(formatStr) == "json" {
+	if normFormat == "json" {
 		handler = slog.NewJSONHandler(out, opts)
 	} else {
 		handler = slog.NewTextHandler(out, opts)
@@ -110,6 +179,65 @@ func Init(levelStr, formatStr string, out io.Writer) *slog.Logger {
 	logger := slog.New(handler)
 	slog.SetDefault(logger)
 	return logger
+}
+
+// SetLevel dynamically updates the global logger level without restarting the process.
+func SetLevel(levelStr string) (string, bool) {
+	normLevel, lvl, ok := NormalizeLevel(levelStr)
+	if !ok {
+		return CurrentLevel(), false
+	}
+	levelVar.Set(lvl)
+	stateMu.Lock()
+	activeLevel = normLevel
+	stateMu.Unlock()
+	return normLevel, true
+}
+
+// CurrentLevel returns the currently active normalized log level.
+func CurrentLevel() string {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	return activeLevel
+}
+
+// CurrentFormat returns the currently active normalized log format.
+func CurrentFormat() string {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	return activeFormat
+}
+
+// LogsDir returns the active file log directory, or empty when file logging is disabled.
+func LogsDir() string {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	return activeLogsDir
+}
+
+// FileLoggingEnabled reports whether rolling file logging is currently active.
+func FileLoggingEnabled() bool {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	return activeFile != nil && activeLogsDir != ""
+}
+
+// ListFiles returns active and rotated server log files when file logging is enabled.
+func ListFiles() ([]LogFileInfo, error) {
+	dir := LogsDir()
+	if dir == "" {
+		return nil, nil
+	}
+	return ListLogFiles(dir)
+}
+
+// ReadTail reads up to maxLines most recent lines from the active rolling log directory.
+func ReadTail(maxLines, maxBytes int) ([]string, error) {
+	dir := LogsDir()
+	if dir == "" {
+		return []string{}, nil
+	}
+	return ReadTailFromDir(dir, maxLines, maxBytes)
 }
 
 // L returns the default logger tagged with the given component name.

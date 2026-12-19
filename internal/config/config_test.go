@@ -12,6 +12,7 @@ func clearEnvForConfigTest(t *testing.T) {
 		"FEEDWEIR_EXPORTS_DIR",
 		"FEEDWEIR_SQLITE_CACHE_MB",
 		"FEEDWEIR_SQLITE_MMAP_MB",
+		"FEEDWEIR_THUMB_CACHE_MB",
 		"FEEDWEIR_PROXY_URL",
 		"HTTPS_PROXY",
 		"https_proxy",
@@ -133,5 +134,19 @@ func TestLoadLogConfigDefaultsAndValidation(t *testing.T) {
 				t.Fatalf("got (%q, %q), want (%q, %q)", cfg.LogLevel, cfg.LogFormat, tc.wantLevel, tc.wantFormat)
 			}
 		})
+	}
+}
+
+func TestLoadCacheDefaults(t *testing.T) {
+	clearEnvForConfigTest(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.SQLiteCacheMB != 8 {
+		t.Fatalf("SQLiteCacheMB = %d, want 8", cfg.SQLiteCacheMB)
+	}
+	if cfg.ThumbCacheMB != 4 {
+		t.Fatalf("ThumbCacheMB = %d, want 4", cfg.ThumbCacheMB)
 	}
 }

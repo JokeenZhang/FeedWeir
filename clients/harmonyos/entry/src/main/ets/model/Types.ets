@@ -182,6 +182,52 @@ export interface BackfillFulltextResponse {
   already_running?: boolean;
 }
 
+export interface RecoveryRequest {
+  window: string;
+  feed_scope: string;
+  refresh_feeds: boolean;
+  ignore_cache: boolean;
+  backfill_media: boolean;
+  backfill_fulltext: boolean;
+}
+
+export interface RecoveryFailedFeed {
+  feed_id: number;
+  title: string;
+  error: string;
+}
+
+export interface RecoveryStatus {
+  running: boolean;
+  phase: string;
+  window?: string;
+  feed_scope?: string;
+  ignore_cache?: boolean;
+  feeds_total: number;
+  feeds_completed: number;
+  feeds_succeeded: number;
+  feeds_failed: number;
+  new_entries: number;
+  fulltext_total: number;
+  fulltext_completed: number;
+  fulltext_succeeded: number;
+  fulltext_failed: number;
+  media_entries_total: number;
+  media_entries_completed: number;
+  media_entries_recovered: number;
+  media_images_downloaded: number;
+  media_images_failed: number;
+  failed_feeds?: RecoveryFailedFeed[];
+  started_at?: string;
+  finished_at?: string;
+  last_error?: string;
+}
+
+export interface RecoveryRunResponse {
+  already_running?: boolean;
+  status: RecoveryStatus;
+}
+
 export interface ArchiveEntryMediaResponse {
   archived_count?: number;
   entry: Entry;

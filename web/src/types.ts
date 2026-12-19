@@ -331,3 +331,65 @@ export interface ClashStatus {
   last_updated_at?: string
   last_error?: string
 }
+
+export type RecoveryWindow = '24h' | '7d' | 'unread'
+export type RecoveryFeedScope = 'all' | 'failed'
+
+export interface RecoveryRequest {
+  window?: RecoveryWindow
+  feed_scope?: RecoveryFeedScope
+  refresh_feeds?: boolean
+  ignore_cache?: boolean
+  backfill_media?: boolean
+  backfill_fulltext?: boolean
+}
+
+export interface RecoveryFailedFeed {
+  feed_id: number
+  title: string
+  error: string
+}
+
+export interface RecoveryStatus {
+  running: boolean
+  phase: string
+  window?: string
+  feed_scope?: string
+  ignore_cache?: boolean
+  feeds_total: number
+  feeds_completed: number
+  feeds_succeeded: number
+  feeds_failed: number
+  new_entries: number
+  fulltext_total: number
+  fulltext_completed: number
+  fulltext_succeeded: number
+  fulltext_failed: number
+  media_entries_total: number
+  media_entries_completed: number
+  media_entries_recovered: number
+  media_images_downloaded: number
+  media_images_failed: number
+  failed_feeds?: RecoveryFailedFeed[]
+  started_at?: string
+  finished_at?: string
+  last_error?: string
+}
+
+export type ServerLogLevel = 'debug' | 'info' | 'warn' | 'error'
+
+export interface AdminLogFileInfo {
+  name: string
+  size_bytes: number
+  modified_at: string
+}
+
+export interface AdminLogsResponse {
+  level: ServerLogLevel
+  format: string
+  logs_dir: string
+  file_logging_enabled: boolean
+  files: AdminLogFileInfo[]
+  lines: string[]
+  total_lines: number
+}

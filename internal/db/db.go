@@ -14,8 +14,26 @@ import (
 	"time"
 
 	"github.com/feedweir/feedweir/internal/applog"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	"modernc.org/sqlite/pcache"
 )
+
+var registerPageCacheOnce sync.Once
+
+func init() {
+	registerDefaultPageCache()
+}
+
+func registerDefaultPageCache() {
+	registerPageCacheOnce.Do(func() {
+		// Split 4 KiB page buffers and ~200 B headers into separate off-heap allocations
+		// so modernc.org/memory does not round each page up to an 8 KiB slot (2x RAM).
+		err := sqlite.RegisterPageCache(pcache.New())
+		if err != nil && !errors.Is(err, sqlite.ErrPageCacheTooLate) && !errors.Is(err, sqlite.ErrPageCacheConflict) {
+			applog.L("db").Warn("register sqlite pcache failed", "error", applog.RedactError(err))
+		}
+	})
+}
 
 // PendingRestoreFilename is the staged SQLite file in DataDir applied on next OpenWithOptions.
 const PendingRestoreFilename = "feedweir.db.pending-restore"
@@ -80,13 +98,13 @@ func OpenWithOptions(opts Options) (*Store, error) {
 
 	cacheMB := opts.CacheSizeMB
 	if cacheMB <= 0 {
-		cacheMB = 32
+		cacheMB = 8
 	}
 	cacheKB := cacheMB * 1024
 
 	dbPath := filepath.Join(dataDir, "feedweir.db")
 	rawQuery := fmt.Sprintf(
-		"_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-%d)&_pragma=wal_autocheckpoint(2000)&_pragma=auto_vacuum(INCREMENTAL)",
+		"_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(DEFAULT)&_pragma=cache_size(-%d)&_pragma=wal_autocheckpoint(2000)&_pragma=auto_vacuum(INCREMENTAL)",
 		cacheKB,
 	)
 	if opts.MmapSizeMB > 0 {
@@ -128,6 +146,10 @@ func OpenWithOptions(opts Options) (*Store, error) {
 	} else if migrated > 0 {
 		applog.L("db").Info("migrated legacy assets into per-feed directories", "migrated", migrated)
 	}
+	// Release unpinned pages read during startup quick_check and migrations immediately.
+	if err := store.ShrinkMemory(context.Background()); err != nil {
+		applog.L("db").Warn("startup sqlite shrink_memory failed", "error", applog.RedactError(err))
+	}
 	return store, nil
 }
 
@@ -137,6 +159,19 @@ func (s *Store) ShrinkMemory(ctx context.Context) error {
 		return nil
 	}
 	_, err := s.DB.ExecContext(ctx, `PRAGMA shrink_memory`)
+	return err
+}
+
+// IncrementalVacuum reclaims up to maxPages free pages from the SQLite freelist (0 reclaims all).
+func (s *Store) IncrementalVacuum(ctx context.Context, maxPages int) error {
+	if s == nil || s.DB == nil {
+		return nil
+	}
+	if maxPages <= 0 {
+		_, err := s.DB.ExecContext(ctx, `PRAGMA incremental_vacuum`)
+		return err
+	}
+	_, err := s.DB.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", maxPages))
 	return err
 }
 

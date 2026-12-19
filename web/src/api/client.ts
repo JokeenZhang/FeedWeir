@@ -6,7 +6,9 @@ import {
   setDownloadUnauthorizedHandler,
   syncActiveConnection,
 } from '../platform/bridge'
+import { clientLog } from '../utils/logger'
 import type {
+  AdminLogsResponse,
   AdminUser,
   AnnotationColor,
   BackfillFulltextResult,
@@ -22,8 +24,12 @@ import type {
   FeedMarginNotesMode,
   Folder,
   OPMLImportResult,
+  ProxyTestResult,
+  RecoveryRequest,
+  RecoveryStatus,
   RefreshStatus,
   RetentionPolicy,
+  ServerLogLevel,
   SettingsMap,
   StorageStats,
   SyncBootstrapResponse,
@@ -35,7 +41,6 @@ import type {
   WebDAVConfig,
   WebDAVMode,
   WebDAVRestoreSummary,
-  ProxyTestResult,
 } from '../types'
 
 let onUnauthorized: (() => void) | null = null
@@ -64,15 +69,27 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     ...((init?.headers as Record<string, string>) ?? {}),
   }
 
-  const res = desktop
-    ? await desktopFetch(url, { ...init, headers })
-    : await fetch(url, {
-        credentials: 'same-origin',
-        ...init,
-        headers,
-      })
+  const method = (init?.method || 'GET').toUpperCase()
+  const pathOnly = url.split('?')[0]
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  let res: Response
+  try {
+    res = desktop
+      ? await desktopFetch(url, { ...init, headers })
+      : await fetch(url, {
+          credentials: 'same-origin',
+          ...init,
+          headers,
+        })
+  } catch (err) {
+    const durMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+    clientLog.warn('api', `${method} ${pathOnly} network error (${durMs}ms): ${err instanceof Error ? err.message : String(err)}`)
+    throw err
+  }
 
   if (!res.ok) {
+    const reqId = res.headers.get('X-Request-Id') || undefined
+    const durMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
     const isPublicAuth =
       url === '/api/auth/login' ||
       url === '/api/auth/setup' ||
@@ -87,6 +104,11 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
       if (data?.error) msg = data.error
     } catch {
       // ignore non-json error
+    }
+    if (res.status >= 500) {
+      clientLog.error('api', `${method} ${pathOnly} status=${res.status} (${durMs}ms): ${msg}`, reqId)
+    } else {
+      clientLog.warn('api', `${method} ${pathOnly} status=${res.status} (${durMs}ms): ${msg}`, reqId)
     }
     throw new Error(msg)
   }
@@ -199,6 +221,12 @@ export const api = {
   refreshFeed: (id: number) => request<{ inserted: number; feed: Feed }>(`/api/feeds/${id}/refresh`, { method: 'POST' }),
   refreshAllFeeds: () => request<{ queued: number; already_running?: boolean }>('/api/feeds/refresh-all', { method: 'POST' }),
   getRefreshStatus: () => request<RefreshStatus>('/api/feeds/refresh-status'),
+  runRecovery: (payload: RecoveryRequest) =>
+    request<{ already_running?: boolean; status: RecoveryStatus }>('/api/recovery/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getRecoveryStatus: () => request<RecoveryStatus>('/api/recovery/status'),
   backfillFeedFulltext: (id: number, limit = 30) =>
     request<BackfillFulltextResult>(`/api/feeds/${id}/backfill-fulltext?limit=${limit}`, { method: 'POST' }),
   batchResubscribeFeeds: (
@@ -424,5 +452,12 @@ export const api = {
   installAdminClashBinary: () =>
     request<ClashStatus>('/api/admin/clash/install-binary', {
       method: 'POST',
+    }),
+  getAdminLogs: (lines = 200) =>
+    request<AdminLogsResponse>(`/api/admin/diagnostics/logs?lines=${encodeURIComponent(String(lines))}`),
+  setAdminLogLevel: (level: ServerLogLevel, ttl_minutes?: number) =>
+    request<{ level: ServerLogLevel; revert_in_minutes: number }>('/api/admin/diagnostics/log-level', {
+      method: 'PUT',
+      body: JSON.stringify({ level, ...(ttl_minutes !== undefined ? { ttl_minutes } : {}) }),
     }),
 }

@@ -353,7 +353,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
 	title,
 	summary,
 	content_text,
-	fulltext_text
+	fulltext_text,
+	content='',
+	contentless_delete=1
 );
 `
 
@@ -391,6 +393,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.ensurePerformanceIndexes(ctx); err != nil {
 			return err
 		}
+		if err := s.ensureContentlessFTS(ctx); err != nil {
+			return err
+		}
 		return s.ensureDefaultSettings(ctx)
 	}
 
@@ -421,6 +426,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		if err := s.ensurePerformanceIndexes(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureContentlessFTS(ctx); err != nil {
 			return err
 		}
 		return s.ensureDefaultSettings(ctx)
@@ -659,8 +667,76 @@ func (s *Store) migrateV1ToV2(ctx context.Context) error {
 	if err := s.ensurePerformanceIndexes(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureContentlessFTS(ctx); err != nil {
+		return err
+	}
 
 	return s.ensureDefaultSettings(ctx)
+}
+
+func (s *Store) ensureContentlessFTS(ctx context.Context) error {
+	var ftsSQL string
+	if err := s.DB.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='entries_fts'`).Scan(&ftsSQL); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var legacyCount int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='entries_fts_legacy'`).Scan(&legacyCount); err != nil {
+		return err
+	}
+	compactDDL := strings.Join(strings.Fields(strings.ToLower(ftsSQL)), "")
+	if legacyCount == 0 && strings.Contains(compactDDL, "contentless_delete=1") {
+		return nil
+	}
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	hasLegacy := legacyCount > 0
+	if !hasLegacy && ftsSQL != "" {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE entries_fts RENAME TO entries_fts_legacy`); err != nil {
+			return fmt.Errorf("rename legacy entries_fts: %w", err)
+		}
+		hasLegacy = true
+	}
+
+	createSQL := `CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+		title,
+		summary,
+		content_text,
+		fulltext_text,
+		content='',
+		contentless_delete=1
+	)`
+	if _, err := tx.ExecContext(ctx, createSQL); err != nil {
+		return fmt.Errorf("create contentless entries_fts: %w", err)
+	}
+
+	if hasLegacy {
+		// Copy existing extracted plain text from legacy FTS table while dropping orphans.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO entries_fts(rowid, title, summary, content_text, fulltext_text)
+			SELECT l.rowid, COALESCE(l.title, ''), COALESCE(l.summary, ''), COALESCE(l.content_text, ''), COALESCE(l.fulltext_text, '')
+			FROM entries_fts_legacy l
+			WHERE EXISTS (SELECT 1 FROM entries e WHERE e.id = l.rowid)
+		`); err != nil {
+			return fmt.Errorf("copy legacy entries_fts rows: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE entries_fts_legacy`); err != nil {
+			return fmt.Errorf("drop legacy entries_fts: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	applog.L("db").Info("migrated entries_fts to contentless_delete=1")
+	_ = s.IncrementalVacuum(ctx, 0)
+	_ = s.CheckpointWAL(ctx, "TRUNCATE")
+	return nil
 }
 
 func (s *Store) ensurePerformanceIndexes(ctx context.Context) error {

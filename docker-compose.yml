@@ -22,15 +22,18 @@ services:
       - FEEDWEIR_ASSETS_DIR=/assets
       - FEEDWEIR_BACKUPS_DIR=/backups
       - FEEDWEIR_EXPORTS_DIR=/exports
-      # SQLite 内存页缓存（MB，默认 32，适配 512M NAS 容器；大内存可按需调至 64~128）
-      - FEEDWEIR_SQLITE_CACHE_MB=${FEEDWEIR_SQLITE_CACHE_MB:-32}
+      # SQLite 内存页缓存（MB，默认 8；已启用 pcache 消除 2x 槽位放大，大内存可按需调至 32~128）
+      - FEEDWEIR_SQLITE_CACHE_MB=${FEEDWEIR_SQLITE_CACHE_MB:-8}
       # 仅当 /data 位于本地直连盘（非 NFS/SMB 网络挂载）时可设为 256 开启内存映射
       - FEEDWEIR_SQLITE_MMAP_MB=${FEEDWEIR_SQLITE_MMAP_MB:-0}
-      # 缩略图内存 LRU 上限（MB，默认 8；设为 0 可关闭缓存，上限 64）
-      - FEEDWEIR_THUMB_CACHE_MB=${FEEDWEIR_THUMB_CACHE_MB:-8}
-      # Go 运行时软内存上限与 GC 阈值（预留 ~96MiB 给内置 Mihomo，配合 mem_limit: 512m 防 NAS 容器 OOM）
-      - GOMEMLIMIT=${FEEDWEIR_GOMEMLIMIT:-300MiB}
-      - GOGC=${FEEDWEIR_GOGC:-60}
+      # 缩略图内存 LRU 上限（MB，默认 4；设为 0 可关闭缓存，上限 64）
+      - FEEDWEIR_THUMB_CACHE_MB=${FEEDWEIR_THUMB_CACHE_MB:-4}
+      # Go 运行时软内存上限与 GC 阈值（配合内置 Mihomo 默认 48MiB 软上限，适配 NAS 低内存部署）
+      - GOMEMLIMIT=${FEEDWEIR_GOMEMLIMIT:-128MiB}
+      - GOGC=${FEEDWEIR_GOGC:-40}
+      # 内置 Mihomo 子进程软内存上限与 GC 阈值
+      - FEEDWEIR_MIHOMO_GOMEMLIMIT=${FEEDWEIR_MIHOMO_GOMEMLIMIT:-48MiB}
+      - FEEDWEIR_MIHOMO_GOGC=${FEEDWEIR_MIHOMO_GOGC:-25}
       - FEEDWEIR_PROXY_URL=${FEEDWEIR_PROXY_URL:-}
       # 可选：外挂 JS 渲染服务（如 Firecrawl /v1/scrape），普通全文失败时自动回退
       - FEEDWEIR_RENDERER_URL=${FEEDWEIR_RENDERER_URL:-}
@@ -40,9 +43,12 @@ services:
       - FEEDWEIR_CORS_ORIGINS=${FEEDWEIR_CORS_ORIGINS:-}
       # 如需订阅同台 NAS 上部署的内网 RSSHub，可设为 true
       - FEEDWEIR_ALLOW_PRIVATE_FEEDS=${FEEDWEIR_ALLOW_PRIVATE_FEEDS:-false}
-      # 日志级别（debug / info / warn / error）与格式（text / json）；日志已自动脱敏
+      # 日志级别（debug / info / warn / error）与格式（text / json）；日志已自动脱敏并双写滚动文件
       - FEEDWEIR_LOG_LEVEL=${FEEDWEIR_LOG_LEVEL:-info}
       - FEEDWEIR_LOG_FORMAT=${FEEDWEIR_LOG_FORMAT:-text}
+      - FEEDWEIR_LOGS_DIR=${FEEDWEIR_LOGS_DIR:-/data/logs}
+      - FEEDWEIR_LOG_MAX_SIZE_MB=${FEEDWEIR_LOG_MAX_SIZE_MB:-10}
+      - FEEDWEIR_LOG_MAX_FILES=${FEEDWEIR_LOG_MAX_FILES:-5}
     logging:
       driver: json-file
       options:

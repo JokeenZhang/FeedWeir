@@ -1,3 +1,4 @@
+import { pasteboard } from '@kit.BasicServicesKit';
 import { CircleIconButton, IconButtonMetrics } from '../components/CircleIconButton';
 import { HeaderGradientBlurOverlay } from '../components/HeaderGradientBlurOverlay';
 import { PageHeader } from '../components/PageHeader';
@@ -18,6 +19,12 @@ export struct SettingsView {
   @Local private loadingTokens: boolean = false;
   @Local private scrolledDown: boolean = false;
   @Local private serverSheetOpen: boolean = false;
+  @Local private logSheetOpen: boolean = false;
+  @Local private logPreviewText: string = '';
+  @Local private recoveryWindow: string = '24h';
+  @Local private recoveryIgnoreCache: boolean = false;
+  @Local private recoveryMedia: boolean = true;
+  @Local private recoveryFulltext: boolean = true;
   private readonly scroller: Scroller = new Scroller();
 
   private activeScroller(): Scroller {
@@ -26,6 +33,40 @@ export struct SettingsView {
 
   aboutToAppear(): void {
     void this.loadTokens();
+    this.controller.refreshLogSize();
+    void this.controller.refreshRecoveryStatusOnce();
+  }
+
+  private copyLogsToClipboard(): void {
+    try {
+      const content = this.controller.getDiagnosticLogsText(400);
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, content);
+      pasteboard.getSystemPasteboard().setDataSync(data);
+      this.controller.showToast('已复制客户端脱敏日志');
+    } catch (err) {
+      this.controller.showToast(`复制失败：${String(err)}`);
+    }
+  }
+
+  private confirmClearLogs(): void {
+    this.getUIContext().showAlertDialog({
+      title: '清空客户端日志？',
+      message: '清空后本地已保存的历史排障记录将被删除。',
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: '取消',
+        action: () => {}
+      },
+      secondaryButton: {
+        value: '确认清空',
+        fontColor: $r('app.color.danger_text'),
+        action: () => {
+          this.controller.clearClientLogs();
+          this.logPreviewText = '';
+        }
+      }
+    });
   }
 
   private headerHeight(): number {
@@ -104,6 +145,67 @@ export struct SettingsView {
       return `${(bytes / 1024).toFixed(1)} KB`;
     }
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  @Builder
+  private logPreviewSheetBuilder() {
+    Column({ space: 12 }) {
+      PageHeader({
+        title: '客户端运行日志',
+        subtitle: '已自动脱敏令牌、密码与查询参数',
+        titleSize: 18
+      })
+
+      Scroll() {
+        Text(this.logPreviewText || '（暂无日志记录）')
+          .fontSize(11)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+          .copyOption(CopyOptions.LocalDevice)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 160, maxHeight: 360 })
+      .padding(12)
+      .borderRadius(12)
+      .backgroundColor($r('app.color.surface_subtle'))
+
+      Row({ space: 10 }) {
+        Button('复制全部')
+          .type(ButtonType.Normal)
+          .layoutWeight(1)
+          .height(40)
+          .fontSize(13)
+          .borderRadius(10)
+          .backgroundColor($r('app.color.accent_primary'))
+          .fontColor($r('app.color.on_accent_text'))
+          .stateStyles({
+            pressed: { .opacity(0.75) },
+            normal: { .opacity(1) }
+          })
+          .onClick(() => {
+            this.copyLogsToClipboard();
+          })
+
+        Button('清空日志')
+          .type(ButtonType.Normal)
+          .layoutWeight(1)
+          .height(40)
+          .fontSize(13)
+          .borderRadius(10)
+          .backgroundColor($r('app.color.surface_subtle'))
+          .fontColor($r('app.color.danger_text'))
+          .stateStyles({
+            pressed: { .opacity(0.75) },
+            normal: { .opacity(1) }
+          })
+          .onClick(() => {
+            this.confirmClearLogs();
+          })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding({ left: 20, right: 20, top: 12, bottom: this.controller.bottomAvoidVp + 24 })
   }
 
   @Builder
@@ -316,6 +418,179 @@ export struct SettingsView {
                 })
                 .onClick(() => {
                   this.confirmClearCache();
+                })
+            }
+            .width('100%')
+          }
+          .padding(16)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.surface_background'))
+          .border({ width: 0.5, color: $r('app.color.card_border') })
+
+          // Network Recovery & Media Backfill Card
+          Column({ space: 12 }) {
+            Text('网络恢复与统一补拉')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_main'))
+              .width('100%')
+
+            Text('Wi-Fi 波动或断网恢复后，可一键重拉退避订阅源并补抓缺失配图与全文（不改变自动清理规则）。')
+              .fontSize(12)
+              .fontColor($r('app.color.text_muted'))
+              .width('100%')
+
+            Row({ space: 8 }) {
+              ForEach(['24h', '7d', 'unread'], (w: string) => {
+                Button(w === '24h' ? '近 24 小时' : w === '7d' ? '近 7 天' : '全部未读', {
+                  type: ButtonType.Normal
+                })
+                  .layoutWeight(1)
+                  .height(40)
+                  .padding({ left: 4, right: 4 })
+                  .fontSize(12)
+                  .borderRadius(10)
+                  .backgroundColor(
+                    this.recoveryWindow === w
+                      ? $r('app.color.accent_primary')
+                      : $r('app.color.surface_subtle')
+                  )
+                  .fontColor(
+                    this.recoveryWindow === w
+                      ? $r('app.color.on_accent_text')
+                      : $r('app.color.text_secondary')
+                  )
+                  .enabled(!this.controller.recoveryRunning)
+                  .stateStyles({
+                    pressed: { .opacity(0.75) },
+                    disabled: { .opacity(0.45) },
+                    normal: { .opacity(1) }
+                  })
+                  .onClick(() => {
+                    this.recoveryWindow = w;
+                  })
+              }, (w: string) => `rec_w_${w}`)
+            }
+            .width('100%')
+
+            Row() {
+              Text('忽略缓存强制抓取（跳过 304）')
+                .fontSize(13)
+                .fontColor($r('app.color.text_secondary'))
+                .layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.recoveryIgnoreCache })
+                .selectedColor($r('app.color.accent_primary'))
+                .switchPointColor($r('app.color.on_accent_text'))
+                .switchStyle({ unselectedColor: $r('app.color.input_border') })
+                .enabled(!this.controller.recoveryRunning)
+                .accessibilityText('切换忽略缓存强制抓取')
+                .onChange((isOn: boolean) => {
+                  this.recoveryIgnoreCache = isOn;
+                })
+            }
+            .width('100%')
+
+            Row() {
+              Text('同时补抓缺失图片与全文')
+                .fontSize(13)
+                .fontColor($r('app.color.text_secondary'))
+                .layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.recoveryMedia && this.recoveryFulltext })
+                .selectedColor($r('app.color.accent_primary'))
+                .switchPointColor($r('app.color.on_accent_text'))
+                .switchStyle({ unselectedColor: $r('app.color.input_border') })
+                .enabled(!this.controller.recoveryRunning)
+                .accessibilityText('切换同时补抓缺失图片与全文')
+                .onChange((isOn: boolean) => {
+                  this.recoveryMedia = isOn;
+                  this.recoveryFulltext = isOn;
+                })
+            }
+            .width('100%')
+
+            Button(this.controller.recoveryRunning ? '正在后台补拉…' : '开始统一补拉')
+              .type(ButtonType.Normal)
+              .width('100%')
+              .height(40)
+              .fontSize(13)
+              .borderRadius(10)
+              .backgroundColor($r('app.color.accent_primary'))
+              .fontColor($r('app.color.on_accent_text'))
+              .enabled(!this.controller.recoveryRunning)
+              .stateStyles({
+                pressed: { .opacity(0.75) },
+                disabled: { .opacity(0.45) },
+                normal: { .opacity(1) }
+              })
+              .onClick(() => {
+                void this.controller.startRecovery({
+                  window: this.recoveryWindow,
+                  feed_scope: 'all',
+                  refresh_feeds: true,
+                  ignore_cache: this.recoveryIgnoreCache,
+                  backfill_media: this.recoveryMedia,
+                  backfill_fulltext: this.recoveryFulltext
+                });
+              })
+
+            if (this.controller.recoverySummary.length > 0) {
+              Text(this.controller.recoverySummary)
+                .fontSize(12)
+                .fontColor($r('app.color.text_muted'))
+                .width('100%')
+            }
+          }
+          .padding(16)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.surface_background'))
+          .border({ width: 0.5, color: $r('app.color.card_border') })
+
+          // Diagnostics & Client Logs Card
+          Column({ space: 10 }) {
+            Text('客户端日志与诊断')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_main'))
+              .width('100%')
+
+            Text(`本地滚动日志：${this.formatBytes(this.controller.logSizeBytes)}（已脱敏，提问排障时可复制发送）`)
+              .fontSize(12)
+              .fontColor($r('app.color.text_muted'))
+              .width('100%')
+
+            Row({ space: 10 }) {
+              Button('查看日志')
+                .type(ButtonType.Normal)
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .borderRadius(10)
+                .backgroundColor($r('app.color.surface_subtle'))
+                .fontColor($r('app.color.text_secondary'))
+                .stateStyles({
+                  pressed: { .opacity(0.75) },
+                  normal: { .opacity(1) }
+                })
+                .onClick(() => {
+                  this.controller.refreshLogSize();
+                  this.logPreviewText = this.controller.getDiagnosticLogsText(400);
+                  this.logSheetOpen = true;
+                })
+
+              Button('复制日志')
+                .type(ButtonType.Normal)
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .borderRadius(10)
+                .backgroundColor($r('app.color.surface_subtle'))
+                .fontColor($r('app.color.text_secondary'))
+                .stateStyles({
+                  pressed: { .opacity(0.75) },
+                  normal: { .opacity(1) }
+                })
+                .onClick(() => {
+                  this.copyLogsToClipboard();
                 })
             }
             .width('100%')
@@ -584,6 +859,20 @@ export struct SettingsView {
           backgroundColor: $r('app.color.page_background'),
           onDisappear: () => {
             this.serverSheetOpen = false;
+          }
+        })
+
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet(this.logSheetOpen, this.logPreviewSheetBuilder(), {
+          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          dragBar: true,
+          showClose: true,
+          backgroundColor: $r('app.color.page_background'),
+          onDisappear: () => {
+            this.logSheetOpen = false;
           }
         })
     }

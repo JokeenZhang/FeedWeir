@@ -38,15 +38,21 @@ type Server struct {
 	ui             http.Handler
 	baseCtx        context.Context
 	bgWG           sync.WaitGroup
-	refreshMu      sync.Mutex
-	refreshJobs    map[int64]*userRefreshStatus
-	backfillMu     sync.Mutex
-	backfillActive map[int64]bool
-	archiveSem     chan struct{}
-	archiveMu       sync.Mutex
-	archiveActive   map[int64]bool
-	rateMu          sync.Mutex
-	rateAttempts    map[string][]time.Time
+	refreshMu           sync.Mutex
+	refreshJobs         map[int64]*userRefreshStatus
+	recoveryMu          sync.Mutex
+	recoveryJobs        map[int64]*userRecoveryStatus
+	backfillMu          sync.Mutex
+	backfillActive      map[int64]bool
+	archiveSem          chan struct{}
+	archiveMu           sync.Mutex
+	archiveActive       map[int64]bool
+	rateMu              sync.Mutex
+	rateAttempts        map[string][]time.Time
+	startedAt           time.Time
+	logLevelMu          sync.Mutex
+	logLevelGen         uint64
+	logLevelRevertTimer *time.Timer
 }
 
 // NewServer constructs the root HTTP handler for FeedWeir.
@@ -64,10 +70,12 @@ func NewServer(cfg *config.Config, store *db.Store, authSvc *auth.Service, fetch
 		ui:             uiHandler,
 		baseCtx:        ctx,
 		refreshJobs:    make(map[int64]*userRefreshStatus),
+		recoveryJobs:   make(map[int64]*userRecoveryStatus),
 		backfillActive: make(map[int64]bool),
 		archiveSem:     make(chan struct{}, 3),
 		archiveActive:  make(map[int64]bool),
 		rateAttempts:   make(map[string][]time.Time),
+		startedAt:      time.Now().UTC(),
 	}
 }
 
@@ -106,6 +114,8 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("GET /api/feeds/refresh-status", s.handleGetRefreshStatus)
 	priv.HandleFunc("POST /api/feeds/refresh-all", s.handleRefreshAllFeeds)
 	priv.HandleFunc("POST /api/feeds/resubscribe-batch", s.handleBatchResubscribeFeeds)
+	priv.HandleFunc("POST /api/recovery/run", s.handleRunRecovery)
+	priv.HandleFunc("GET /api/recovery/status", s.handleGetRecoveryStatus)
 
 	priv.HandleFunc("POST /api/opml/import", s.handleImportOPML)
 	priv.HandleFunc("GET /api/opml/export", s.handleExportOPML)
@@ -170,6 +180,9 @@ func (s *Server) Handler() http.Handler {
 	adminMux.HandleFunc("GET /api/backups/{filename}/download", s.handleDownloadBackup)
 	adminMux.HandleFunc("DELETE /api/backups/{filename}", s.handleDeleteBackup)
 	adminMux.HandleFunc("POST /api/maintenance/prune", s.handleRunMaintenancePrune)
+	adminMux.HandleFunc("GET /api/admin/diagnostics/logs", s.handleAdminDiagnosticsLogs)
+	adminMux.HandleFunc("PUT /api/admin/diagnostics/log-level", s.handleAdminSetLogLevel)
+	adminMux.HandleFunc("GET /api/admin/diagnostics/bundle", s.handleAdminDiagnosticsBundle)
 
 	adminProtected := s.auth.RequireAdmin(adminMux)
 	priv.Handle("/api/admin/", adminProtected)
@@ -266,6 +279,10 @@ func accessLogLevel(method, path string, status int, durMs int64) slog.Level {
 func withAccessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, meta := applog.WithRequestMeta(r.Context())
+		reqID, _, _ := meta.Snapshot()
+		if reqID != "" {
+			w.Header().Set("X-Request-Id", reqID)
+		}
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		start := time.Now()
 		next.ServeHTTP(rec, r.WithContext(ctx))
@@ -336,6 +353,13 @@ func withRecover(next http.Handler) http.Handler {
 
 // Wait waits for any detached background goroutines launched by API requests to drain.
 func (s *Server) Wait() {
+	s.logLevelMu.Lock()
+	s.logLevelGen++
+	if s.logLevelRevertTimer != nil {
+		s.logLevelRevertTimer.Stop()
+		s.logLevelRevertTimer = nil
+	}
+	s.logLevelMu.Unlock()
 	s.bgWG.Wait()
 }
 
@@ -347,6 +371,7 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id")
 			w.Header().Set("Access-Control-Max-Age", "86400")
 			if r.Method == http.MethodOptions && strings.HasPrefix(r.URL.Path, "/api/") {
 				w.WriteHeader(http.StatusNoContent)
@@ -368,7 +393,8 @@ func (s *Server) isAllowedCORSOrigin(origin string) bool {
 
 var gzipWriterPool = sync.Pool{
 	New: func() any {
-		return gzip.NewWriter(io.Discard)
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
 	},
 }
 
@@ -542,6 +568,7 @@ func (s *Server) requireMediaAuth(next http.HandlerFunc) http.HandlerFunc {
 				next(w, r)
 				return
 			}
+			setRecordedError(w, "media unauthorized")
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
@@ -553,6 +580,7 @@ func (s *Server) requireMediaAuth(next http.HandlerFunc) http.HandlerFunc {
 					return
 				}
 			}
+			setRecordedError(w, "invalid or expired media signature")
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
@@ -561,6 +589,7 @@ func (s *Server) requireMediaAuth(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
+		setRecordedError(w, "media unauthorized")
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 	}
 }
@@ -970,7 +999,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
-	if status >= 500 {
+	if status >= 400 {
 		setRecordedError(w, msg)
 	}
 	writeJSON(w, status, map[string]string{"error": msg})

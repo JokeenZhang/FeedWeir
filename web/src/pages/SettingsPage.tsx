@@ -30,6 +30,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import { ActionDialog, type ActionDialogConfig } from '../components/ActionDialog'
 import { ClashProxyCard } from '../components/ClashProxyCard'
+import { RecoveryAndDiagnosticsSection } from '../components/RecoveryAndDiagnosticsSection'
 import { downloadAuthenticatedFile, isDesktopApp, isMacDesktopApp } from '../platform/bridge'
 import {
   DARK_THEME_PRESETS,
@@ -155,6 +156,10 @@ export function SettingsPage({
 
   const showInfo = useCallback((msg: string) => showNotice('info', msg), [showNotice])
   const showError = useCallback((msg: string) => showNotice('error', msg), [showNotice])
+  const handleRecoveryNotice = useCallback(
+    (kind: 'info' | 'error', msg: string) => showNotice(kind, msg),
+    [showNotice],
+  )
 
   useEffect(() => {
     return () => {
@@ -1045,6 +1050,13 @@ export function SettingsPage({
                   )}
                 </div>
               )}
+
+              {/* Network Recovery & Diagnostics */}
+              <RecoveryAndDiagnosticsSection
+                isAdmin={isAdmin}
+                onFeedsChanged={onFeedsChanged}
+                onNotice={handleRecoveryNotice}
+              />
 
               {/* Zero lock-in personal exports */}
               <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">

@@ -306,6 +306,14 @@ func randomHexSecret() string {
 }
 
 func childMihomoEnv() []string {
+	memLimit := strings.TrimSpace(os.Getenv("FEEDWEIR_MIHOMO_GOMEMLIMIT"))
+	if memLimit == "" {
+		memLimit = "48MiB"
+	}
+	gogc := strings.TrimSpace(os.Getenv("FEEDWEIR_MIHOMO_GOGC"))
+	if gogc == "" {
+		gogc = "25"
+	}
 	base := os.Environ()
 	out := make([]string, 0, len(base)+2)
 	for _, kv := range base {
@@ -314,7 +322,7 @@ func childMihomoEnv() []string {
 		}
 		out = append(out, kv)
 	}
-	out = append(out, "GOMEMLIMIT=96MiB", "GOGC=50")
+	out = append(out, "GOMEMLIMIT="+memLimit, "GOGC="+gogc)
 	return out
 }
 
@@ -336,6 +344,8 @@ func (s *Service) StartFromConfig(ctx context.Context) {
 		s.lastError = msg
 		s.mu.Unlock()
 		applog.L("clash").Warn("failed to start built-in mihomo on boot", "error", msg)
+	} else if !errors.Is(err, ErrServiceClosed) {
+		applog.L("clash").Info("built-in mihomo started on boot", "mode", cfg.Mode, "route_all", cfg.RouteAll)
 	}
 }
 
@@ -964,8 +974,10 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (Status, 
 		s.mu.Lock()
 		s.lastError = msg
 		s.mu.Unlock()
+		applog.L("clash").Warn("clash config update failed to start mihomo", "mode", next.Mode, "error", msg)
 		return s.GetStatus(s.baseCtx), err
 	}
+	applog.L("clash").Info("clash config applied", "enabled", next.Enabled, "mode", next.Mode, "route_all", next.RouteAll, "sub_host", applog.RedactURL(next.SubscriptionURL))
 	return s.GetStatus(s.baseCtx), nil
 }
 
@@ -1015,6 +1027,7 @@ func (s *Service) RefreshSubscription(ctx context.Context) (Status, error) {
 			s.lastError = msg
 		}
 		s.mu.Unlock()
+		applog.L("clash").Warn("clash subscription refresh failed", "error", msg)
 		return s.GetStatus(s.baseCtx), err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -1024,6 +1037,7 @@ func (s *Service) RefreshSubscription(ctx context.Context) (Status, error) {
 		s.lastError = ""
 	}
 	s.mu.Unlock()
+	applog.L("clash").Info("clash subscription refreshed")
 	return s.GetStatus(ctx), nil
 }
 
@@ -1058,6 +1072,7 @@ func (s *Service) SelectNode(ctx context.Context, node string) (Status, error) {
 	if err := s.store.SetInternalSetting(ctx, SettingClashSelectedNode, clean); err != nil {
 		return Status{}, err
 	}
+	applog.L("clash").Info("clash outbound node selected", "node", clean)
 	return s.GetStatus(ctx), nil
 }
 
@@ -1075,6 +1090,7 @@ func (s *Service) TestDelays(ctx context.Context) (Status, error) {
 	defer cancel()
 	testPath := fmt.Sprintf("/group/PROXY/delay?url=%s&timeout=5000", url.QueryEscape(defaultDelayTestURL))
 	if err := s.doControllerJSON(tCtx, ep, http.MethodGet, testPath, nil, nil); err != nil {
+		applog.L("clash").Warn("clash delay test failed", "error", applog.RedactError(err))
 		return s.GetStatus(ctx), err
 	}
 	return s.GetStatus(ctx), nil

@@ -1,5 +1,6 @@
 import { http } from '@kit.NetworkKit';
 import { HealthResponse, ProbeResult } from '../model/Types';
+import { appLogger } from '../utils/AppLogger';
 
 interface ProbeAttempt {
   ok: boolean;
@@ -79,14 +80,17 @@ function formatProbeError(err: Object): string {
 async function tryProbeEndpoint(baseUrl: string, timeoutMs: number, source: string): Promise<ProbeAttempt> {
   try {
     const ms = await probeHealth(baseUrl, timeoutMs);
+    appLogger.info('ServerProbe', `probe ok source=${source} latency_ms=${ms}`);
     return {
       ok: true,
       result: { url: baseUrl, latencyMs: ms, source }
     };
   } catch (err) {
+    const msg = formatProbeError(err as Object);
+    appLogger.warn('ServerProbe', `probe failed source=${source}: ${msg}`);
     return {
       ok: false,
-      error: formatProbeError(err as Object)
+      error: msg
     };
   }
 }

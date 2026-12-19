@@ -101,8 +101,11 @@
 | `FEEDWEIR_CORS_ORIGINS` | 空 | 允许跨域访问的 Origin 白名单，逗号分隔（如 `tauri://localhost`，自动忽略 `*` 与 `null`） |
 | `FEEDWEIR_SECURE_COOKIE` | `false` | 经 HTTPS 反向代理访问时设为 `true` |
 | `FEEDWEIR_ALLOW_PRIVATE_FEEDS` | `false` | 允许抓取内网 / 回环地址订阅源（如部署在同一台 NAS 上的 RSSHub）时设为 `true` |
-| `FEEDWEIR_LOG_LEVEL` | `info` | 日志级别（`debug` / `info` / `warn` / `error`）；默认 `info` 低噪运行，仅排障复现时可临时调为 `debug` |
+| `FEEDWEIR_LOG_LEVEL` | `info` | 日志级别（`debug` / `info` / `warn` / `error`）；支持在管理员设置页运行时热切换（`debug` 默认 30 分钟自动回退） |
 | `FEEDWEIR_LOG_FORMAT` | `text` | 日志格式（`text` / `json`） |
+| `FEEDWEIR_LOGS_DIR` | `<DATA_DIR>/logs`（Compose `/data/logs`） | 服务端滚动日志文件目录（`feedweir.log`） |
+| `FEEDWEIR_LOG_MAX_SIZE_MB` | `10` | 单份日志滚动阈值（MB，范围 `0`–`100`；设为 `0` 仅写 `stderr`） |
+| `FEEDWEIR_LOG_MAX_FILES` | `5` | 滚动保留的历史备份份数（范围 `1`–`20`） |
 
 ### 服务端目录与 Docker Compose 编排
 
@@ -125,9 +128,11 @@
 
 ## 日志查看与问题反馈导出
 
-容器默认以 `FEEDWEIR_LOG_LEVEL=info` 输出结构化运行日志到标准错误流（由 Docker `json-file` 轮转管理，最大 `10m × 3` 份），并自动过滤健康检查与静态资源噪音、对密码 / Cookie / Token / 用户名 / URL 路径与查询参数及客户端 IP 末段进行脱敏。
+容器默认以 `FEEDWEIR_LOG_LEVEL=info` 输出结构化运行日志到标准错误流（由 Docker `json-file` 轮转管理，最大 `10m × 3` 份），同时滚动落盘至 `/data/logs/feedweir.log`（默认 `10MB × 5` 份），并自动过滤健康检查与静态资源噪音、对密码 / Cookie / Token / 用户名 / URL 路径与查询参数及客户端 IP 末段进行脱敏。
 
-向开发者反馈问题时，可直接导出最近日志上传：
+**方式一（推荐，无需 SSH）：** 管理员登录 Web 设置页 →「数据与安全」→「运行日志与问题诊断」，可直接切换运行时日志级别（切至 `debug` 默认 30 分钟自动回退）、预览最近日志、下载服务端日志或一键导出完整脱敏诊断包 `.zip`。
+
+**方式二（命令行导出）：**
 
 ```bash
 # 导出最近 500 行容器日志
@@ -137,7 +142,7 @@ docker logs --tail 500 feedweir > feedweir.log
 docker compose logs --since 24h feedweir > feedweir.log
 ```
 
-若需要定位偶发网络或静态资源加载问题，可在 `.env` 中临时设置 `FEEDWEIR_LOG_LEVEL=debug` 并重启容器复现后导出日志，排障完成后再改回 `info`。
+若需要定位偶发网络或静态资源加载问题，可在网页设置页临时切至 `debug`（或在 `.env` 中设置 `FEEDWEIR_LOG_LEVEL=debug` 并重启容器）复现后导出日志，排障完成后再改回 `info`。
 
 ---
 

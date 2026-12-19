@@ -659,10 +659,47 @@ func TestModeGlobalErrorAndMemoryEnv(t *testing.T) {
 	}
 
 	t.Setenv("GOMEMLIMIT", "380MiB")
+	t.Setenv("FEEDWEIR_MIHOMO_GOMEMLIMIT", "")
+	t.Setenv("FEEDWEIR_MIHOMO_GOGC", "")
 	env := childMihomoEnv()
 	joined := strings.Join(env, "\n")
-	if !strings.Contains(joined, "GOMEMLIMIT=96MiB") || strings.Contains(joined, "GOMEMLIMIT=380MiB") {
-		t.Fatalf("expected childMihomoEnv to override GOMEMLIMIT=96MiB, got %v", env)
+	if !strings.Contains(joined, "GOMEMLIMIT=48MiB") || strings.Contains(joined, "GOMEMLIMIT=380MiB") {
+		t.Fatalf("expected childMihomoEnv to override GOMEMLIMIT=48MiB, got %v", env)
+	}
+	if !strings.Contains(joined, "GOGC=25") {
+		t.Fatalf("expected childMihomoEnv to set GOGC=25, got %v", env)
+	}
+
+	t.Setenv("FEEDWEIR_MIHOMO_GOMEMLIMIT", "64MiB")
+	t.Setenv("FEEDWEIR_MIHOMO_GOGC", "40")
+	customEnv := strings.Join(childMihomoEnv(), "\n")
+	if !strings.Contains(customEnv, "GOMEMLIMIT=64MiB") || !strings.Contains(customEnv, "GOGC=40") {
+		t.Fatalf("expected custom Mihomo env overrides, got %s", customEnv)
+	}
+
+	rendered, err := renderConfigYAML(renderConfigParams{
+		mixedPort:     7890,
+		ep:            controllerEndpoint{apiPort: 9090, secret: "test-secret"},
+		subURL:        "https://example.com/sub.yaml",
+		intervalHours: 12,
+		mode:          ModeRule,
+	})
+	if err != nil {
+		t.Fatalf("renderConfigYAML: %v", err)
+	}
+	for _, want := range []string{
+		"find-process-mode: off",
+		"store-selected: false",
+		"store-fake-ip: false",
+		"lazy: true",
+		"interval: 1800",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("expected rendered mihomo config to contain %q, got:\n%s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "interval: 300") {
+		t.Fatalf("did not expect interval: 300 in rendered mihomo config:\n%s", rendered)
 	}
 }
 

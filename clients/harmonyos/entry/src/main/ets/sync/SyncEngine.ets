@@ -1,6 +1,7 @@
 import { PendingMutationRow, SyncMutationItem } from '../model/Types';
 import { ApiClient } from '../network/ApiClient';
 import { AccountDatabase } from '../storage/AccountDatabase';
+import { appLogger } from '../utils/AppLogger';
 
 export class SyncEngine {
   private db: AccountDatabase;
@@ -99,6 +100,7 @@ export class SyncEngine {
         }));
         const resp = await this.api.syncMutations({ mutations: items });
         const doneIds: string[] = [];
+        let rejectedCount = 0;
         for (let i = 0; i < resp.results.length; i++) {
           const res = resp.results[i];
           const permanentReject =
@@ -107,9 +109,15 @@ export class SyncEngine {
             res.error === 'unsupported scope' ||
             res.error === 'entry_id and value are required' ||
             res.error === 'client_mutation_id exceeds maximum length of 128';
+          if (!res.ok) {
+            rejectedCount += 1;
+          }
           if (res.ok || permanentReject) {
             doneIds.push(res.client_mutation_id);
           }
+        }
+        if (rejectedCount > 0) {
+          appLogger.warn('SyncEngine', `mutations had rejections count=${rejectedCount} batch=${resp.results.length}`);
         }
         await this.db.removePendingMutations(doneIds);
       }
@@ -117,11 +125,13 @@ export class SyncEngine {
   }
 
   private async runFullBootstrap(): Promise<void> {
+    appLogger.info('SyncEngine', 'starting full bootstrap sync');
     const boot = await this.api.bootstrap();
     await this.db.applyBootstrapMetadata(boot);
     await this.pullChangesFrom(0, false);
     await this.db.setMeta('media_cols_backfilled', '1');
     await this.db.setMeta('phase5_sync_backfilled', '1');
+    appLogger.info('SyncEngine', `full bootstrap completed sync_seq=${boot.sync_seq}`);
   }
 
   private async pullChangesFrom(startSeq: number, allowResetRetry: boolean): Promise<void> {
@@ -132,6 +142,7 @@ export class SyncEngine {
       pages += 1;
       const changes = await this.api.syncChanges(cursorSeq, 200, false);
       if (changes.reset_required) {
+        appLogger.warn('SyncEngine', `server requested sync reset from cursor=${cursorSeq}`);
         if (allowResetRetry) {
           await this.runFullBootstrap();
         }

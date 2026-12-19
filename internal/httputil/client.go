@@ -165,6 +165,19 @@ func getOrCreateTransport(opts ClientOptions) (*http.Transport, error) {
 	return transport, nil
 }
 
+// CloseIdleConnections closes idle HTTP/TLS connections across all cached outbound transports.
+func CloseIdleConnections() {
+	transportMu.Lock()
+	snapshot := make([]*http.Transport, 0, len(transportCache))
+	for _, tr := range transportCache {
+		snapshot = append(snapshot, tr)
+	}
+	transportMu.Unlock()
+	for _, tr := range snapshot {
+		tr.CloseIdleConnections()
+	}
+}
+
 // NewClient builds an HTTP client supporting HTTP/HTTPS/SOCKS5 proxies and SSRF IP filtering, reusing pooled transports.
 func NewClient(opts ClientOptions) (*http.Client, error) {
 	if opts.Timeout <= 0 {

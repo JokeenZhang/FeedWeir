@@ -2761,8 +2761,8 @@ export default function App() {
   const handleMobileBackToSidebar = useCallback(() => setActivePane('sidebar'), [])
   const handleBackToList = useCallback(() => setActivePane('list'), [])
   const handleToggleFullscreen = useCallback(() => setFullscreen((v) => !v), [])
-  const handleOpenSettings = useCallback(() => {
-    setSettingsInitialSection('safety')
+  const handleOpenSettings = useCallback((section: SettingsSection = 'safety') => {
+    setSettingsInitialSection(section)
     setPageMode('settings')
   }, [])
   const handleOpenThemeSettings = useCallback(() => {

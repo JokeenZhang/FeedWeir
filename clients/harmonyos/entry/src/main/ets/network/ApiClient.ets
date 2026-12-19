@@ -13,6 +13,9 @@ import {
   LoginResponse,
   MediaSignResponse,
   OkResponse,
+  RecoveryRequest,
+  RecoveryRunResponse,
+  RecoveryStatus,
   RefreshStatus,
   SettingsResponse,
   SyncChangesResponse,
@@ -23,6 +26,7 @@ import {
   UpdateFeedPayload
 } from '../model/Types';
 import { normalizeServerUrl } from './ServerProbe';
+import { appLogger } from '../utils/AppLogger';
 
 interface LoginPayload {
   username: string;
@@ -102,6 +106,8 @@ export class ApiClient {
       throw new Error('尚未连接 FeedWeir 服务器');
     }
     const req = http.createHttp();
+    const pathOnly = path.split('?')[0];
+    const startedAt = Date.now();
     try {
       const headers: Record<string, string> = {};
       if (this.token.length > 0) {
@@ -119,6 +125,8 @@ export class ApiClient {
         readTimeout: 45000
       });
       const rawBody = typeof resp.result === 'string' ? resp.result : '';
+      const respHeaders = resp.header as Record<string, string>;
+      const reqId = respHeaders['x-request-id'] ?? respHeaders['X-Request-Id'] ?? '';
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
         if (resp.responseCode === 401 && !isPublicAuth && this.onUnauthorized) {
           this.onUnauthorized();
@@ -132,12 +140,25 @@ export class ApiClient {
         } catch {
           // ignore invalid JSON error payload
         }
+        const durMs = Date.now() - startedAt;
+        const reqPart = reqId ? ` req_id=${reqId}` : '';
+        if (resp.responseCode >= 500) {
+          appLogger.error('ApiClient', `${method} ${pathOnly} status=${resp.responseCode} (${durMs}ms)${reqPart}: ${msg}`);
+        } else {
+          appLogger.warn('ApiClient', `${method} ${pathOnly} status=${resp.responseCode} (${durMs}ms)${reqPart}: ${msg}`);
+        }
         throw new HttpStatusError(resp.responseCode, msg);
       }
       if (!rawBody) {
         return JSON.parse('{}') as T;
       }
       return JSON.parse(rawBody) as T;
+    } catch (err) {
+      if (!(err instanceof HttpStatusError)) {
+        const durMs = Date.now() - startedAt;
+        appLogger.warn('ApiClient', `${method} ${pathOnly} network error (${durMs}ms): ${String(err)}`);
+      }
+      throw err as Error;
     } finally {
       req.destroy();
     }
@@ -218,6 +239,18 @@ export class ApiClient {
 
   async getRefreshStatus(): Promise<RefreshStatus> {
     return this.request<RefreshStatus>(http.RequestMethod.GET, '/api/feeds/refresh-status');
+  }
+
+  async runRecovery(payload: RecoveryRequest): Promise<RecoveryRunResponse> {
+    return this.request<RecoveryRunResponse>(
+      http.RequestMethod.POST,
+      '/api/recovery/run',
+      JSON.stringify(payload)
+    );
+  }
+
+  async getRecoveryStatus(): Promise<RecoveryStatus> {
+    return this.request<RecoveryStatus>(http.RequestMethod.GET, '/api/recovery/status');
   }
 
   async refreshFeed(feedId: number): Promise<OkResponse> {

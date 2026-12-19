@@ -1,6 +1,7 @@
-import { Bug, Check, Copy, ExternalLink, HelpCircle, Lightbulb, MessageSquarePlus, X } from 'lucide-react'
+import { Bug, Check, Copy, Download, ExternalLink, HelpCircle, Lightbulb, MessageSquarePlus, X } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
-import { isDesktopApp, openExternalURL } from '../platform/bridge'
+import { isDesktopApp, openExternalURL, readDesktopLogs, saveTextFile } from '../platform/bridge'
+import { formatClientLogsText, formatRecentErrorsSummary } from '../utils/logger'
 
 interface Props {
   open: boolean
@@ -51,7 +52,9 @@ export function FeedbackModal({ open, onClose, theme = 'auto' }: Props) {
   const [title, setTitle] = useState('')
   const [desc, setDesc] = useState('')
   const [includeEnv, setIncludeEnv] = useState(true)
+  const [includeErrors, setIncludeErrors] = useState(true)
   const [copiedEnv, setCopiedEnv] = useState(false)
+  const [exportingLogs, setExportingLogs] = useState(false)
 
   useEffect(() => {
     if (!open) return
@@ -81,6 +84,8 @@ export function FeedbackModal({ open, onClose, theme = 'auto' }: Props) {
     ].join('\n')
   }, [theme, open])
 
+  const recentErrorsSummary = useMemo(() => (open ? formatRecentErrorsSummary(10) : ''), [open])
+
   if (!open) return null
 
   const activeKindMeta = KIND_OPTIONS.find((item) => item.id === kind) ?? KIND_OPTIONS[0]
@@ -100,8 +105,23 @@ export function FeedbackModal({ open, onClose, theme = 'auto' }: Props) {
     if (includeEnv && envInfo) {
       parts.push('### 运行环境（已脱敏）\n' + envInfo)
     }
+    if (includeErrors && recentErrorsSummary) {
+      parts.push('### 近期客户端错误摘要（已脱敏）\n' + recentErrorsSummary)
+    }
     params.set('body', parts.join('\n\n'))
     return `${GITHUB_REPO_URL}/issues/new?${params.toString()}`
+  }
+
+  const handleExportLogs = async () => {
+    setExportingLogs(true)
+    try {
+      const desktopLogs = isDesktopApp() ? await readDesktopLogs(500) : ''
+      const content = formatClientLogsText(desktopLogs)
+      const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+      await saveTextFile(`feedweir-client-logs-${ts}.log`, content)
+    } finally {
+      setExportingLogs(false)
+    }
   }
 
   const handleCopyEnv = async () => {
@@ -224,6 +244,29 @@ export function FeedbackModal({ open, onClose, theme = 'auto' }: Props) {
                 {envInfo}
               </pre>
             )}
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-stone-200/80 pt-2.5 dark:border-zinc-800">
+              {recentErrorsSummary ? (
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-stone-600 dark:text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={includeErrors}
+                    onChange={(e) => setIncludeErrors(e.target.checked)}
+                  />
+                  <span>附带近期脱敏错误摘要</span>
+                </label>
+              ) : (
+                <span className="text-[11px] text-stone-400">当前会话暂无前端报错记录</span>
+              )}
+              <button
+                type="button"
+                disabled={exportingLogs}
+                onClick={() => void handleExportLogs()}
+                className="inline-flex items-center gap-1 rounded-md border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                <Download className="h-3 w-3" />
+                {exportingLogs ? '正在导出…' : '导出客户端日志'}
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">

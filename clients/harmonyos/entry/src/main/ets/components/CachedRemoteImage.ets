@@ -22,7 +22,7 @@ export struct CachedRemoteImage {
     this.startLoad();
   }
 
-  @Monitor('rawUrl')
+  @Monitor('rawUrl', 'controller.mediaRetrySeq')
   onRawUrlChanged(): void {
     this.startLoad();
   }

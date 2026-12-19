@@ -268,3 +268,32 @@ func TestTransportCacheBounded(t *testing.T) {
 		t.Fatalf("expected transportCache len <= %d, got %d", maxCachedTransports, size)
 	}
 }
+
+func TestCloseIdleConnections(t *testing.T) {
+	transportMu.Lock()
+	for k, tr := range transportCache {
+		tr.CloseIdleConnections()
+		delete(transportCache, k)
+	}
+	transportMu.Unlock()
+
+	// Safe when transport cache is empty.
+	CloseIdleConnections()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientOptions{AllowPrivateIP: true, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	CloseIdleConnections()
+}

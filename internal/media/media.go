@@ -26,24 +26,34 @@ import (
 	"sync"
 	"time"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/httputil"
 	"github.com/feedweir/feedweir/internal/readability"
 	"golang.org/x/net/html"
 )
 
+// ArchiveStats summarizes a single entry's media localization run.
+type ArchiveStats struct {
+	Downloaded      int
+	Failed          int
+	Skipped         int
+	FirstFailedHost string
+	FirstReason     string
+}
+
 const (
-	maxImageBytes        = 15 * 1024 * 1024
-	DefaultMediaSignTTL  = 2 * time.Hour
-	mediaHMACSecretKey   = "media_hmac_secret"
-	assetURLCacheTTL     = 7 * 24 * time.Hour
-	thumbMaxWidth        = 240
-	thumbMaxPixels       = 36_000_000
-	thumbCacheMaxBytes     = 8 * 1024 * 1024
+	maxImageBytes          = 15 * 1024 * 1024
+	DefaultMediaSignTTL    = 2 * time.Hour
+	mediaHMACSecretKey     = "media_hmac_secret"
+	assetURLCacheTTL       = 7 * 24 * time.Hour
+	thumbMaxWidth          = 240
+	thumbMaxPixels         = 20_000_000
+	thumbCacheMaxBytes     = 4 * 1024 * 1024
 	thumbCacheMaxAllowedMB = 64
-	thumbCacheMaxEntries   = 512
+	thumbCacheMaxEntries   = 256
 	thumbSmallStaticMax    = 48 * 1024
-	thumbDecodeConcurrency = 3
+	thumbDecodeConcurrency = 2
 )
 
 var (
@@ -302,11 +312,28 @@ func downsampleNRGBA(src image.Image, dstW, dstH int) *image.NRGBA {
 	sb := src.Bounds()
 	srcW := sb.Dx()
 	srcH := sb.Dy()
-	srcNRGBA := image.NewNRGBA(image.Rect(0, 0, srcW, srcH))
-	draw.Draw(srcNRGBA, srcNRGBA.Bounds(), src, sb.Min, draw.Src)
 	if dstW == srcW && dstH == srcH {
-		return srcNRGBA
+		if nrgba, ok := src.(*image.NRGBA); ok && nrgba.Rect.Min == (image.Point{}) {
+			return nrgba
+		}
+		out := image.NewNRGBA(image.Rect(0, 0, srcW, srcH))
+		draw.Draw(out, out.Bounds(), src, sb.Min, draw.Src)
+		return out
 	}
+
+	// Read pixels directly from src without allocating a full-resolution NRGBA copy.
+	ycbcrImg, isYCbCr := src.(*image.YCbCr)
+	rgbaImg, isRGBA := src.(*image.RGBA)
+	nrgbaImg, isNRGBA := src.(*image.NRGBA)
+	grayImg, isGray := src.(*image.Gray)
+
+	clampU8 := func(v uint64) uint8 {
+		if v > 255 {
+			return 255
+		}
+		return uint8(v)
+	}
+
 	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
 	for y := 0; y < dstH; y++ {
 		sy0 := (y * srcH) / dstH
@@ -327,27 +354,83 @@ func downsampleNRGBA(src image.Image, dstW, dstH int) *image.NRGBA {
 				sx1 = srcW
 			}
 			var sr, sg, sbSum, sa, cnt uint64
-			for py := sy0; py < sy1; py++ {
-				rowOff := py * srcNRGBA.Stride
-				for px := sx0; px < sx1; px++ {
-					off := rowOff + px*4
-					a := uint64(srcNRGBA.Pix[off+3])
-					sr += uint64(srcNRGBA.Pix[off]) * a
-					sg += uint64(srcNRGBA.Pix[off+1]) * a
-					sbSum += uint64(srcNRGBA.Pix[off+2]) * a
-					sa += a
-					cnt++
+			switch {
+			case isYCbCr:
+				for py := sy0; py < sy1; py++ {
+					ay := sb.Min.Y + py
+					for px := sx0; px < sx1; px++ {
+						ax := sb.Min.X + px
+						yi := ycbcrImg.YOffset(ax, ay)
+						ci := ycbcrImg.COffset(ax, ay)
+						r, g, b := color.YCbCrToRGB(ycbcrImg.Y[yi], ycbcrImg.Cb[ci], ycbcrImg.Cr[ci])
+						sr += uint64(r) * 255
+						sg += uint64(g) * 255
+						sbSum += uint64(b) * 255
+						sa += 255
+						cnt++
+					}
+				}
+			case isNRGBA:
+				for py := sy0; py < sy1; py++ {
+					rowOff := py * nrgbaImg.Stride
+					for px := sx0; px < sx1; px++ {
+						off := rowOff + px*4
+						a := uint64(nrgbaImg.Pix[off+3])
+						sr += uint64(nrgbaImg.Pix[off]) * a
+						sg += uint64(nrgbaImg.Pix[off+1]) * a
+						sbSum += uint64(nrgbaImg.Pix[off+2]) * a
+						sa += a
+						cnt++
+					}
+				}
+			case isRGBA:
+				for py := sy0; py < sy1; py++ {
+					rowOff := py * rgbaImg.Stride
+					for px := sx0; px < sx1; px++ {
+						off := rowOff + px*4
+						a := uint64(rgbaImg.Pix[off+3])
+						sr += uint64(rgbaImg.Pix[off]) * 255
+						sg += uint64(rgbaImg.Pix[off+1]) * 255
+						sbSum += uint64(rgbaImg.Pix[off+2]) * 255
+						sa += a
+						cnt++
+					}
+				}
+			case isGray:
+				for py := sy0; py < sy1; py++ {
+					rowOff := py * grayImg.Stride
+					for px := sx0; px < sx1; px++ {
+						gv := uint64(grayImg.Pix[rowOff+px]) * 255
+						sr += gv
+						sg += gv
+						sbSum += gv
+						sa += 255
+						cnt++
+					}
+				}
+			default:
+				for py := sy0; py < sy1; py++ {
+					ay := sb.Min.Y + py
+					for px := sx0; px < sx1; px++ {
+						r16, g16, b16, a16 := src.At(sb.Min.X+px, ay).RGBA()
+						a := uint64(a16 >> 8)
+						sr += uint64(r16>>8) * 255
+						sg += uint64(g16>>8) * 255
+						sbSum += uint64(b16>>8) * 255
+						sa += a
+						cnt++
+					}
 				}
 			}
 			dOff := y*dst.Stride + x*4
 			if cnt == 0 {
 				continue
 			}
-			avgA := uint8(sa / cnt)
+			avgA := clampU8(sa / cnt)
 			if sa > 0 {
-				dst.Pix[dOff] = uint8(sr / sa)
-				dst.Pix[dOff+1] = uint8(sg / sa)
-				dst.Pix[dOff+2] = uint8(sbSum / sa)
+				dst.Pix[dOff] = clampU8(sr / sa)
+				dst.Pix[dOff+1] = clampU8(sg / sa)
+				dst.Pix[dOff+2] = clampU8(sbSum / sa)
 			}
 			dst.Pix[dOff+3] = avgA
 		}
@@ -463,18 +546,39 @@ func (s *Service) runThumbFlight(ctx context.Context, key string, flight *thumbF
 	flight.ok = true
 }
 
+func shouldRetryMediaProxyWithFallback(err error, statusCode int) bool {
+	if errors.Is(err, httputil.ErrBlockedHost) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	return statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests || (statusCode >= 500 && statusCode <= 599)
+}
+
 // ProxyImage streams a remote image safely with SSRF protection and anti-hotlink Referer header.
 func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL string) {
+	s.ProxyImageWithFallback(w, r, proxyURL, "")
+}
+
+// ProxyImageWithFallback streams a remote image using primaryProxy and retries once via fallbackProxy
+// when a direct request fails with a retryable network error or HTTP 403/429/5xx.
+func (s *Service) ProxyImageWithFallback(w http.ResponseWriter, r *http.Request, primaryProxy, fallbackProxy string) {
 	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
 	if rawURL == "" {
+		applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "status", http.StatusBadRequest, "reason", "missing url parameter")
 		http.Error(w, "missing url parameter", http.StatusBadRequest)
 		return
 	}
+	redactedHost := applog.RedactURL(rawURL)
+	primaryProxy = strings.TrimSpace(primaryProxy)
+	fallbackProxy = strings.TrimSpace(fallbackProxy)
+	hasAnyProxy := primaryProxy != "" || fallbackProxy != ""
 
 	// Never allow private/loopback IP access from the image proxy endpoint.
 	var parsed *url.URL
 	var err error
-	if strings.TrimSpace(proxyURL) != "" {
+	if hasAnyProxy {
 		parsed, err = httputil.ValidateURLForProxy(rawURL, false)
 	} else {
 		parsed, err = httputil.ValidateURL(rawURL, false)
@@ -484,6 +588,7 @@ func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL st
 		if errors.Is(err, httputil.ErrBlockedHost) {
 			status = http.StatusForbidden
 		}
+		applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "host", redactedHost, "status", status, "reason", applog.RedactError(err))
 		http.Error(w, err.Error(), status)
 		return
 	}
@@ -494,32 +599,60 @@ func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL st
 		return
 	}
 
-	client, err := httputil.NewClient(httputil.ClientOptions{
-		ProxyURL:       proxyURL,
-		Timeout:        20 * time.Second,
-		AllowPrivateIP: false,
-	})
-	if err != nil {
-		http.Error(w, "proxy client error", http.StatusBadGateway)
-		return
-	}
-
+	const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	const accept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
 	referer := strings.TrimSpace(r.URL.Query().Get("ref"))
 	if referer == "" {
 		referer = parsed.Scheme + "://" + parsed.Host + "/"
 	}
-	resp, err := doImageRequestWithRetry(r.Context(), client, parsed, referer, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8", "", "")
-	if err != nil {
-		if errors.Is(err, httputil.ErrBlockedHost) {
-			http.Error(w, err.Error(), http.StatusForbidden)
-			return
+
+	doAttempt := func(pURL string) (*http.Response, error) {
+		client, cErr := httputil.NewClient(httputil.ClientOptions{
+			ProxyURL:       pURL,
+			Timeout:        20 * time.Second,
+			AllowPrivateIP: false,
+		})
+		if cErr != nil {
+			return nil, cErr
 		}
-		http.Error(w, "upstream fetch failed", http.StatusBadGateway)
+		return doImageRequestWithRetry(r.Context(), client, parsed, referer, ua, accept, "", "")
+	}
+
+	resp, err := doAttempt(primaryProxy)
+	if primaryProxy == "" && fallbackProxy != "" {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		if shouldRetryMediaProxyWithFallback(err, status) {
+			applog.L("media").Info("media proxy direct fetch failed, retrying via proxy",
+				"req_id", applog.RequestID(r.Context()),
+				"host", redactedHost,
+				"proxy_host", applog.RedactURL(fallbackProxy),
+				"direct_status", status,
+				"direct_error", applog.RedactError(err),
+			)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			resp, err = doAttempt(fallbackProxy)
+		}
+	}
+	if err != nil {
+		status := http.StatusBadGateway
+		msg := "upstream fetch failed"
+		if errors.Is(err, httputil.ErrBlockedHost) {
+			status = http.StatusForbidden
+			msg = err.Error()
+		}
+		applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "host", redactedHost, "status", status, "reason", applog.RedactError(err))
+		http.Error(w, msg, status)
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "host", redactedHost, "status", http.StatusBadGateway, "upstream_status", resp.StatusCode)
 		http.Error(w, fmt.Sprintf("upstream status %d", resp.StatusCode), http.StatusBadGateway)
 		return
 	}
@@ -532,6 +665,7 @@ func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL st
 	var prefixBuf [512]byte
 	n, readErr := io.ReadFull(resp.Body, prefixBuf[:])
 	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "host", redactedHost, "status", http.StatusBadGateway, "reason", "read upstream prefix failed")
 		http.Error(w, "failed reading upstream image", http.StatusBadGateway)
 		return
 	}
@@ -546,6 +680,7 @@ func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL st
 		safeMIME = sniffed
 	}
 	if safeMIME == "" {
+		applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "host", redactedHost, "status", http.StatusUnsupportedMediaType, "reason", "non-raster content-type", "content_type", mediaType, "sniffed", sniffed)
 		http.Error(w, "upstream response is not a safe raster image", http.StatusUnsupportedMediaType)
 		return
 	}
@@ -553,6 +688,7 @@ func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL st
 	if wantThumb {
 		rawBytes, readThumbErr := readBoundedImageBytes(prefixBuf[:n], resp.Body, maxImageBytes)
 		if readThumbErr != nil {
+			applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "host", redactedHost, "status", http.StatusBadGateway, "reason", "upstream read failed")
 			http.Error(w, "upstream read failed", http.StatusBadGateway)
 			return
 		}
@@ -646,18 +782,114 @@ func (s *Service) ArchiveEntryMedia(ctx context.Context, entryID int64, proxyURL
 	return s.ArchiveEntryMediaWithFallback(ctx, entryID, proxyURL, "", allowPrivate)
 }
 
+// HasUnarchivedExternalMedia reports whether content/fulltext HTML or thumbnail still references
+// any unlocalized http(s) image URL that could be backfilled.
+func HasUnarchivedExternalMedia(contentHTML, fulltextHTML, thumbnailURL string) bool {
+	if isHTTPURL(thumbnailURL) {
+		return true
+	}
+	hasHTTP := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		lower := strings.ToLower(s)
+		return strings.Contains(lower, "http://") || strings.Contains(lower, "https://")
+	}
+	if !hasHTTP(contentHTML) && !hasHTTP(fulltextHTML) {
+		return false
+	}
+	checkHTML := func(rawHTML string) bool {
+		if !hasHTTP(rawHTML) {
+			return false
+		}
+		doc, err := html.Parse(strings.NewReader(rawHTML))
+		if err != nil {
+			return false
+		}
+		found := false
+		var walk func(*html.Node)
+		walk = func(n *html.Node) {
+			if found {
+				return
+			}
+			if n.Type == html.ElementNode {
+				tag := strings.ToLower(n.Data)
+				switch tag {
+				case "img":
+					for _, a := range n.Attr {
+						k := strings.ToLower(a.Key)
+						if k == "src" || isLazyAttrKey(k) {
+							if isHTTPURL(a.Val) {
+								found = true
+								return
+							}
+						} else if k == "srcset" {
+							for _, part := range readability.SplitSrcsetCandidates(a.Val) {
+								fields := strings.Fields(part)
+								if len(fields) > 0 && isHTTPURL(fields[0]) {
+									found = true
+									return
+								}
+							}
+						}
+					}
+				case "source":
+					if n.Parent != nil && strings.EqualFold(n.Parent.Data, "picture") {
+						for _, a := range n.Attr {
+							k := strings.ToLower(a.Key)
+							if k == "src" && isHTTPURL(a.Val) {
+								found = true
+								return
+							}
+							if k == "srcset" {
+								for _, part := range readability.SplitSrcsetCandidates(a.Val) {
+									fields := strings.Fields(part)
+									if len(fields) > 0 && isHTTPURL(fields[0]) {
+										found = true
+										return
+									}
+								}
+							}
+						}
+					}
+				case "video":
+					for _, a := range n.Attr {
+						if strings.EqualFold(a.Key, "poster") && isHTTPURL(a.Val) {
+							found = true
+							return
+						}
+					}
+				}
+			}
+			for c := n.FirstChild; c != nil && !found; c = c.NextSibling {
+				walk(c)
+			}
+		}
+		walk(doc)
+		return found
+	}
+	return checkHTML(contentHTML) || checkHTML(fulltextHTML)
+}
+
 // ArchiveEntryMediaWithFallback downloads images (img src, srcset, picture source, video poster, thumbnail)
 // using primaryProxy and retrying with fallbackProxy if needed, rewriting URLs to /api/media/asset/...
 func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int64, primaryProxy, fallbackProxy string, allowPrivate bool) (int, error) {
+	stats, err := s.ArchiveEntryMediaDetailed(ctx, entryID, primaryProxy, fallbackProxy, allowPrivate)
+	return stats.Downloaded, err
+}
+
+// ArchiveEntryMediaDetailed downloads images for entryID and returns per-entry download/failure statistics.
+func (s *Service) ArchiveEntryMediaDetailed(ctx context.Context, entryID int64, primaryProxy, fallbackProxy string, allowPrivate bool) (ArchiveStats, error) {
+	var stats ArchiveStats
 	unlock, lockErr := s.acquireEntryLock(ctx, entryID)
 	if lockErr != nil {
-		return 0, lockErr
+		return stats, lockErr
 	}
 	defer unlock()
 
 	entry, err := s.store.GetEntry(ctx, entryID)
 	if err != nil || entry == nil {
-		return 0, fmt.Errorf("entry not found")
+		return stats, fmt.Errorf("entry not found")
 	}
 
 	primaryProxy = strings.TrimSpace(primaryProxy)
@@ -669,7 +901,7 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 		AllowPrivateIP: allowPrivate,
 	})
 	if err != nil {
-		return 0, err
+		return stats, err
 	}
 
 	var fallbackClient *http.Client
@@ -685,9 +917,11 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 	feedDir := db.ResolveFeedAssetDir(s.store.AssetsDir, entry.FeedID, entry.FeedTitle)
 	downloaded := 0
 	urlCache := make(map[string]string)
+	failedSeen := make(map[string]struct{})
 	fetchLocal := func(rawURL string) (string, bool) {
 		trimmed := strings.TrimSpace(rawURL)
 		if strings.HasPrefix(trimmed, "/api/media/asset/") {
+			stats.Skipped++
 			return trimmed, true
 		}
 		if !isHTTPURL(trimmed) {
@@ -696,13 +930,22 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 		if cached, ok := urlCache[trimmed]; ok {
 			return cached, cached != ""
 		}
-		localPath, ok := s.downloadAssetWithFallback(ctx, client, fallbackClient, trimmed, entry.URL, feedDir, allowPrivate, hasProxy)
+		localPath, ok, failReason := s.downloadAssetWithFallback(ctx, client, fallbackClient, trimmed, entry.URL, feedDir, allowPrivate, hasProxy)
 		if ok {
 			urlCache[trimmed] = localPath
 			downloaded++
+			stats.Downloaded++
 			return localPath, true
 		}
 		urlCache[trimmed] = ""
+		if _, seen := failedSeen[trimmed]; !seen {
+			failedSeen[trimmed] = struct{}{}
+			stats.Failed++
+			if stats.FirstFailedHost == "" {
+				stats.FirstFailedHost = applog.RedactURL(trimmed)
+				stats.FirstReason = failReason
+			}
+		}
 		return "", false
 	}
 
@@ -879,7 +1122,7 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 	// Update each field conditionally inside a single transaction so concurrent fulltext extraction is never overwritten and sync_seq advances atomically.
 	tx, err := s.store.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return downloaded, err
+		return stats, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -889,7 +1132,7 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 			UPDATE entries SET content_html = ?, is_media_archived = 1
 			WHERE id = ? AND content_html = ?
 		`, newContent, entryID, entry.ContentHTML); err != nil {
-			return downloaded, err
+			return stats, err
 		} else if n, _ := res.RowsAffected(); n > 0 {
 			changed = true
 		}
@@ -899,7 +1142,7 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 			UPDATE entries SET fulltext_html = ?, is_media_archived = 1
 			WHERE id = ? AND fulltext_html = ?
 		`, newFulltext, entryID, entry.FulltextHTML); err != nil {
-			return downloaded, err
+			return stats, err
 		} else if n, _ := res.RowsAffected(); n > 0 {
 			changed = true
 		}
@@ -909,27 +1152,37 @@ func (s *Service) ArchiveEntryMediaWithFallback(ctx context.Context, entryID int
 			UPDATE entries SET thumbnail_url = ?, is_media_archived = 1
 			WHERE id = ? AND thumbnail_url = ?
 		`, newThumb, entryID, entry.ThumbnailURL); err != nil {
-			return downloaded, err
+			return stats, err
 		} else if n, _ := res.RowsAffected(); n > 0 {
 			changed = true
 		}
 	}
 	if downloaded > 0 {
 		if res, err := tx.ExecContext(ctx, `UPDATE entries SET is_media_archived = 1 WHERE id = ? AND is_media_archived = 0`, entryID); err != nil {
-			return downloaded, err
+			return stats, err
 		} else if n, _ := res.RowsAffected(); n > 0 {
 			changed = true
 		}
 	}
 	if changed {
 		if _, err := db.TouchEntriesSyncSeqTx(ctx, tx, []int64{entryID}); err != nil {
-			return downloaded, err
+			return stats, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return downloaded, err
+		return stats, err
 	}
-	return downloaded, nil
+	if stats.Failed > 0 {
+		applog.L("media").Warn("entry media archive completed with failures",
+			"entry_id", entryID,
+			"feed_id", entry.FeedID,
+			"downloaded", stats.Downloaded,
+			"failed", stats.Failed,
+			"first_failed_host", stats.FirstFailedHost,
+			"first_reason", stats.FirstReason,
+		)
+	}
+	return stats, nil
 }
 
 func isAllowedMediaPath(p string, q url.Values) bool {
@@ -1117,7 +1370,7 @@ func (s *Service) resolveCachedAssetDiskPath(assetPath string) (string, bool) {
 	return target, true
 }
 
-func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbackClient *http.Client, rawURL, referer, feedDir string, allowPrivate, hasProxy bool) (string, bool) {
+func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbackClient *http.Client, rawURL, referer, feedDir string, allowPrivate, hasProxy bool) (string, bool, string) {
 	var parsed *url.URL
 	var err error
 	if hasProxy {
@@ -1126,7 +1379,7 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 		parsed, err = httputil.ValidateURL(rawURL, allowPrivate)
 	}
 	if err != nil {
-		return "", false
+		return "", false, "validate_url"
 	}
 	sourceURL := parsed.String()
 	expectedPrefix := "/api/media/asset/" + feedDir + "/"
@@ -1140,7 +1393,7 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 				if !entry.VerifiedAt.IsZero() && time.Since(entry.VerifiedAt) < assetURLCacheTTL {
 					now := time.Now()
 					_ = os.Chtimes(diskPath, now, now)
-					return entry.AssetPath, true
+					return entry.AssetPath, true, ""
 				}
 				cached = entry
 				cachedDiskPath = diskPath
@@ -1159,14 +1412,14 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 	const accept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
 
 	resp, err := doImageRequestWithRetry(ctx, client, parsed, referer, ua, accept, condETag, condLastMod)
-	if ((err != nil && !errors.Is(err, httputil.ErrBlockedHost)) || (resp != nil && resp.StatusCode >= 500)) && fallbackClient != nil {
+	if ((err != nil && !errors.Is(err, httputil.ErrBlockedHost)) || (resp != nil && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500))) && fallbackClient != nil {
 		if resp != nil {
 			resp.Body.Close()
 		}
 		resp, err = doImageRequestWithRetry(ctx, fallbackClient, parsed, referer, ua, accept, condETag, condLastMod)
 	}
 	if err != nil {
-		return "", false
+		return "", false, "http_error"
 	}
 	defer resp.Body.Close()
 
@@ -1180,24 +1433,73 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 			LastModified: strings.TrimSpace(resp.Header.Get("Last-Modified")),
 			VerifiedAt:   now,
 		})
-		return cached.AssetPath, true
+		return cached.AssetPath, true, ""
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", false
+		return "", false, fmt.Sprintf("http_status_%d", resp.StatusCode)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
-	if err != nil || len(data) == 0 || len(data) > maxImageBytes {
-		return "", false
+	// Sniff first 512 bytes before streaming the rest to disk to reject non-images early.
+	var prefixBuf [512]byte
+	nPrefix, readErr := io.ReadFull(resp.Body, prefixBuf[:])
+	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		return "", false, "read_error"
 	}
-
-	ext := detectSafeExtension(data, resp.Header.Get("Content-Type"))
+	if nPrefix == 0 {
+		return "", false, "read_error"
+	}
+	ext := detectSafeExtension(prefixBuf[:nPrefix], resp.Header.Get("Content-Type"))
 	if ext == "" {
-		return "", false
+		return "", false, "unsupported_mime"
 	}
-	sum := sha256.Sum256(data)
-	hexHash := hex.EncodeToString(sum[:])
+
+	tmpDir := s.store.AssetsDir
+	if feedDir != "" {
+		tmpDir = filepath.Join(s.store.AssetsDir, feedDir)
+	}
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return "", false, "disk_write_error"
+	}
+	tmp, tmpErr := os.CreateTemp(tmpDir, ".tmp-*")
+	if tmpErr != nil {
+		return "", false, "disk_write_error"
+	}
+	tmpName := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+
+	hasher := sha256.New()
+	mw := io.MultiWriter(tmp, hasher)
+	var totalBytes int64
+	wn, wErr := mw.Write(prefixBuf[:nPrefix])
+	if wErr != nil {
+		cleanupTmp()
+		return "", false, "disk_write_error"
+	}
+	totalBytes += int64(wn)
+
+	if readErr == nil && maxImageBytes+1 > nPrefix {
+		buf := make([]byte, 32*1024)
+		copied, cErr := io.CopyBuffer(mw, io.LimitReader(resp.Body, int64(maxImageBytes+1-nPrefix)), buf)
+		if cErr != nil {
+			cleanupTmp()
+			return "", false, "read_error"
+		}
+		totalBytes += copied
+	}
+	if totalBytes == 0 || totalBytes > maxImageBytes {
+		cleanupTmp()
+		return "", false, "read_error"
+	}
+	if cErr := tmp.Close(); cErr != nil {
+		_ = os.Remove(tmpName)
+		return "", false, "disk_write_error"
+	}
+
+	hexHash := hex.EncodeToString(hasher.Sum(nil))
 	if feedDir == "" {
 		feedDir = hexHash[:2]
 	}
@@ -1205,35 +1507,26 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 
 	subDir := filepath.Join(s.store.AssetsDir, feedDir)
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
-		return "", false
+		_ = os.Remove(tmpName)
+		return "", false, "disk_write_error"
 	}
 	target := filepath.Join(subDir, filename)
-	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
-		tmp, tmpErr := os.CreateTemp(subDir, ".tmp-*")
-		if tmpErr != nil {
-			return "", false
-		}
-		tmpName := tmp.Name()
-		if _, wErr := tmp.Write(data); wErr != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmpName)
-			return "", false
-		}
-		if cErr := tmp.Close(); cErr != nil {
-			_ = os.Remove(tmpName)
-			return "", false
-		}
+	if _, statErr := os.Stat(target); errors.Is(statErr, os.ErrNotExist) {
 		if chErr := os.Chmod(tmpName, 0o644); chErr != nil {
 			_ = os.Remove(tmpName)
-			return "", false
+			return "", false, "disk_write_error"
 		}
 		if rErr := os.Rename(tmpName, target); rErr != nil {
 			_ = os.Remove(tmpName)
-			return "", false
+			return "", false, "disk_write_error"
 		}
-	} else if err == nil {
+	} else if statErr == nil {
+		_ = os.Remove(tmpName)
 		now := time.Now()
 		_ = os.Chtimes(target, now, now)
+	} else {
+		_ = os.Remove(tmpName)
+		return "", false, "disk_write_error"
 	}
 	assetURL := "/api/media/asset/" + feedDir + "/" + filename
 	_ = s.store.UpsertAssetURLCache(ctx, db.AssetURLCacheEntry{
@@ -1243,7 +1536,7 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 		LastModified: strings.TrimSpace(resp.Header.Get("Last-Modified")),
 		VerifiedAt:   time.Now().UTC(),
 	})
-	return assetURL, true
+	return assetURL, true, ""
 }
 
 func detectSafeExtension(data []byte, contentType string) string {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/auth"
 	"github.com/feedweir/feedweir/internal/db"
 )
@@ -92,6 +93,14 @@ func (s *Server) handleSyncChanges(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if changes.ResetRequired {
+		applog.L("sync").Info("sync reset required for client cursor",
+			"req_id", applog.RequestID(ctx),
+			"user_id", user.ID,
+			"since_seq", sinceSeq,
+			"latest_seq", changes.LatestSeq,
+		)
 	}
 	folders, err := s.listFoldersForUser(ctx, user.ID)
 	if err != nil {
@@ -490,6 +499,26 @@ func (s *Server) handleSyncMutations(w http.ResponseWriter, r *http.Request) {
 			seen[eid] = struct{}{}
 			s.triggerArchiveMediaAsync(eid, false)
 		}
+	}
+
+	rejected := 0
+	var firstReject string
+	for _, item := range results {
+		if !item.OK {
+			rejected++
+			if firstReject == "" {
+				firstReject = item.Error
+			}
+		}
+	}
+	if rejected > 0 {
+		applog.L("sync").Warn("sync mutations had rejections",
+			"req_id", applog.RequestID(ctx),
+			"user_id", user.ID,
+			"total", len(results),
+			"rejected", rejected,
+			"first_error", firstReject,
+		)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

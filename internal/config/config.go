@@ -27,6 +27,9 @@ type Config struct {
 	AllowPrivateFeeds bool
 	LogLevel          string
 	LogFormat         string
+	LogsDir           string
+	LogMaxSizeMB      int
+	LogMaxFiles       int
 }
 
 func resolveDirEnv(envKey, fallback string) (string, error) {
@@ -117,6 +120,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	logsDir, err := resolveDirEnv("FEEDWEIR_LOGS_DIR", filepath.Join(absDataDir, "logs"))
+	if err != nil {
+		return nil, err
+	}
 
 	secureCookie := strings.EqualFold(strings.TrimSpace(os.Getenv("FEEDWEIR_SECURE_COOKIE")), "true")
 	allowPrivate := strings.EqualFold(strings.TrimSpace(os.Getenv("FEEDWEIR_ALLOW_PRIVATE_FEEDS")), "true")
@@ -128,6 +135,8 @@ func Load() (*Config, error) {
 		logLevel = "warn"
 	}
 	logFormat := applog.NormalizeFormat(os.Getenv("FEEDWEIR_LOG_FORMAT"))
+	logMaxSizeMB := parseIntEnvClamped("FEEDWEIR_LOG_MAX_SIZE_MB", 10, 0, 100)
+	logMaxFiles := parseIntEnvClamped("FEEDWEIR_LOG_MAX_FILES", 5, 1, 20)
 
 	cfg := &Config{
 		Addr:              addr,
@@ -135,9 +144,9 @@ func Load() (*Config, error) {
 		AssetsDir:         assetsDir,
 		BackupsDir:        backupsDir,
 		ExportsDir:        exportsDir,
-		SQLiteCacheMB:     parseIntEnvClamped("FEEDWEIR_SQLITE_CACHE_MB", 32, 2, 2048),
+		SQLiteCacheMB:     parseIntEnvClamped("FEEDWEIR_SQLITE_CACHE_MB", 8, 2, 2048),
 		SQLiteMmapMB:      parseIntEnvClamped("FEEDWEIR_SQLITE_MMAP_MB", 0, 0, 4096),
-		ThumbCacheMB:      parseIntEnvClamped("FEEDWEIR_THUMB_CACHE_MB", 8, 0, 64),
+		ThumbCacheMB:      parseIntEnvClamped("FEEDWEIR_THUMB_CACHE_MB", 4, 0, 64),
 		ProxyURL:          resolveProxyURLFromEnv(),
 		RendererURL:       strings.TrimSpace(os.Getenv("FEEDWEIR_RENDERER_URL")),
 		RendererToken:     strings.TrimSpace(os.Getenv("FEEDWEIR_RENDERER_TOKEN")),
@@ -146,9 +155,16 @@ func Load() (*Config, error) {
 		AllowPrivateFeeds: allowPrivate,
 		LogLevel:          logLevel,
 		LogFormat:         logFormat,
+		LogsDir:           logsDir,
+		LogMaxSizeMB:      logMaxSizeMB,
+		LogMaxFiles:       logMaxFiles,
 	}
 
-	for _, dir := range []string{cfg.DataDir, cfg.AssetsDir, cfg.BackupsDir, cfg.ExportsDir} {
+	dirs := []string{cfg.DataDir, cfg.AssetsDir, cfg.BackupsDir, cfg.ExportsDir}
+	if cfg.LogMaxSizeMB > 0 {
+		dirs = append(dirs, cfg.LogsDir)
+	}
+	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, err
 		}

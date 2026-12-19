@@ -1500,11 +1500,14 @@ func TestDefaultCacheWatermarkAndShrinkMemory(t *testing.T) {
 	if err := store.DB.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&cacheSize); err != nil {
 		t.Fatalf("query PRAGMA cache_size: %v", err)
 	}
-	if cacheSize != -32*1024 {
-		t.Fatalf("expected default cache_size=-32768 (32 MB), got %d", cacheSize)
+	if cacheSize != -8*1024 {
+		t.Fatalf("expected default cache_size=-8192 (8 MB), got %d", cacheSize)
 	}
 	if err := store.ShrinkMemory(ctx); err != nil {
 		t.Fatalf("ShrinkMemory failed: %v", err)
+	}
+	if err := store.IncrementalVacuum(ctx, 200); err != nil {
+		t.Fatalf("IncrementalVacuum failed: %v", err)
 	}
 
 	// Verify GetEntriesByIDsForUser across >500 SQL chunk boundary preserves order, ignores missing IDs, and deduplicates.
@@ -1840,5 +1843,153 @@ func TestMigrateLegacyV2EntryAnnotationsWithoutSyncSeq(t *testing.T) {
 		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_entry_annotations_user_seq'`,
 	).Scan(&idxCount); err != nil || idxCount != 1 {
 		t.Fatalf("expected idx_entry_annotations_user_seq index to exist, got count=%d err=%v", idxCount, err)
+	}
+}
+
+func TestContentlessFTSMigrationAndOperations(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "feedweir.db")
+
+	// Bootstrap a real v2 database first, then replace entries_fts with a legacy content-bearing table.
+	initStore, err := Open(dir)
+	if err != nil {
+		t.Fatalf("bootstrap store: %v", err)
+	}
+	seedTestUser(t, initStore)
+	if _, err := initStore.DB.Exec(`INSERT INTO feeds(id, user_id, title, feed_url) VALUES (1, 1, 'Feed', 'https://example.com/rss')`); err != nil {
+		_ = initStore.Close()
+		t.Fatalf("seed feed: %v", err)
+	}
+	if _, err := initStore.DB.Exec(`INSERT INTO entries(id, user_id, feed_id, guid, title, summary, content_html) VALUES (1, 1, 1, 'g1', 'Legacy Entry', 'Legacy Summary', '<p>LegacyBodyToken</p>')`); err != nil {
+		_ = initStore.Close()
+		t.Fatalf("seed entry: %v", err)
+	}
+	if err := initStore.Close(); err != nil {
+		t.Fatalf("close bootstrap store: %v", err)
+	}
+
+	rawDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=auto_vacuum(INCREMENTAL)")
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	legacySQL := `
+		DROP TABLE entries_fts;
+		CREATE VIRTUAL TABLE entries_fts USING fts5(title, summary, content_text, fulltext_text);
+		INSERT INTO entries_fts(rowid, title, summary, content_text, fulltext_text) VALUES (1, 'Legacy Entry', 'Legacy Summary', 'LegacyBodyToken', 'LegacyFulltextToken');
+		INSERT INTO entries_fts(rowid, title, summary, content_text, fulltext_text) VALUES (9999, 'Orphan Entry', 'Orphan Summary', 'OrphanOnlyToken', '');
+	`
+	if _, err := rawDB.Exec(legacySQL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy fts db: %v", err)
+	}
+	// Seed substantial padding in legacy FTS rows to verify size reduction after migration.
+	pad := strings.Repeat("ContentlessShrinkMetricWord ", 400)
+	for i := 2; i <= 40; i++ {
+		if _, err := rawDB.Exec(
+			`INSERT INTO entries(id, user_id, feed_id, guid, title, summary, content_html) VALUES (?, 1, 1, ?, ?, ?, ?)`,
+			i, fmt.Sprintf("g-%d", i), fmt.Sprintf("Entry %d", i), "sum", "<p>"+pad+"</p>",
+		); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("insert pad entry %d: %v", i, err)
+		}
+		if _, err := rawDB.Exec(
+			`INSERT INTO entries_fts(rowid, title, summary, content_text, fulltext_text) VALUES (?, ?, ?, ?, ?)`,
+			i, fmt.Sprintf("Entry %d", i), "sum", pad, pad,
+		); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("insert pad fts %d: %v", i, err)
+		}
+	}
+	_, _ = rawDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	_ = rawDB.Close()
+
+	beforeInfo, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("stat db before migration: %v", err)
+	}
+
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open migrating legacy FTS: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	var ftsDDL string
+	if err := store.DB.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='entries_fts'`).Scan(&ftsDDL); err != nil {
+		t.Fatalf("query entries_fts ddl: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(ftsDDL), "contentless_delete=1") {
+		t.Fatalf("expected contentless_delete=1 in entries_fts DDL, got: %s", ftsDDL)
+	}
+	var contentShadowCount int
+	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='entries_fts_content'`).Scan(&contentShadowCount); err != nil {
+		t.Fatalf("check entries_fts_content shadow table: %v", err)
+	}
+	if contentShadowCount != 0 {
+		t.Fatalf("expected entries_fts_content shadow table removed, got %d", contentShadowCount)
+	}
+
+	var hits int
+	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'LegacyFulltextToken'`).Scan(&hits); err != nil || hits != 1 {
+		t.Fatalf("expected migrated entry searchable, got hits=%d err=%v", hits, err)
+	}
+	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'OrphanOnlyToken'`).Scan(&hits); err != nil || hits != 0 {
+		t.Fatalf("expected orphan dropped during migration, got hits=%d err=%v", hits, err)
+	}
+
+	// Update and delete work under contentless_delete=1.
+	if err := store.SyncEntryFTS(ctx, 1, "Updated Entry", "Updated Summary", "UpdatedContentToken", "UpdatedFullToken"); err != nil {
+		t.Fatalf("SyncEntryFTS update failed: %v", err)
+	}
+	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'LegacyFulltextToken'`).Scan(&hits); err != nil || hits != 0 {
+		t.Fatalf("expected old token gone after update, got hits=%d err=%v", hits, err)
+	}
+	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'UpdatedFullToken'`).Scan(&hits); err != nil || hits != 1 {
+		t.Fatalf("expected new token searchable after update, got hits=%d err=%v", hits, err)
+	}
+
+	// Delete entry 1 from FTS, inject an orphan row, and verify RepairFTSIndex handles both.
+	if _, err := store.DB.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = 1`); err != nil {
+		t.Fatalf("delete fts rowid 1: %v", err)
+	}
+	if _, err := store.DB.ExecContext(ctx, `INSERT INTO entries_fts(rowid, title, summary, content_text, fulltext_text) VALUES (88888, 'Orphan2', '', 'Orphan2Token', '')`); err != nil {
+		t.Fatalf("insert orphan fts row: %v", err)
+	}
+	repaired, orphans, err := store.RepairFTSIndex(ctx, func(raw string) string {
+		return strings.ReplaceAll(strings.ReplaceAll(raw, "<p>", ""), "</p>", "")
+	})
+	if err != nil || repaired != 1 || orphans != 1 {
+		t.Fatalf("expected RepairFTSIndex repaired=1 orphans=1, got repaired=%d orphans=%d err=%v", repaired, orphans, err)
+	}
+	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'LegacyBodyToken'`).Scan(&hits); err != nil || hits != 1 {
+		t.Fatalf("expected repaired row searchable, got hits=%d err=%v", hits, err)
+	}
+	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'Orphan2Token'`).Scan(&hits); err != nil || hits != 0 {
+		t.Fatalf("expected repaired orphan removed, got hits=%d err=%v", hits, err)
+	}
+
+	if qc, err := store.QuickCheck(ctx); err != nil || !strings.EqualFold(strings.TrimSpace(qc), "ok") {
+		t.Fatalf("expected quick_check ok, got qc=%q err=%v", qc, err)
+	}
+	if err := store.IncrementalVacuum(ctx, 200); err != nil {
+		t.Fatalf("IncrementalVacuum failed: %v", err)
+	}
+	snapPath := filepath.Join(t.TempDir(), "snap.db")
+	if err := store.ExportSnapshotTo(ctx, snapPath); err != nil {
+		t.Fatalf("ExportSnapshotTo (VACUUM INTO) failed: %v", err)
+	}
+
+	afterInfo, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("stat db after migration: %v", err)
+	}
+	snapInfo, err := os.Stat(snapPath)
+	if err != nil {
+		t.Fatalf("stat snapshot: %v", err)
+	}
+	t.Logf("contentless FTS5 migration size: before=%d after=%d snap=%d", beforeInfo.Size(), afterInfo.Size(), snapInfo.Size())
+	if afterInfo.Size() >= beforeInfo.Size() {
+		t.Fatalf("expected db size to shrink after contentless FTS5 migration, before=%d after=%d", beforeInfo.Size(), afterInfo.Size())
 	}
 }
