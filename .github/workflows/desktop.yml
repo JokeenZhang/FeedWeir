@@ -108,6 +108,29 @@ jobs:
         working-directory: clients/desktop
         run: npm ci
 
+      # 按 v* tag 同步 tauri.conf.json 版本号（仅改构建期工作副本，不改 Cargo.toml 以保持缓存命中）
+      - name: Sync desktop version from tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node -e '
+          const fs = require("fs");
+          const path = "clients/desktop/src-tauri/tauri.conf.json";
+          const raw = process.env.TAG || "";
+          const ver = raw.replace(/^v/, "");
+          if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.test(ver)) {
+            console.error(`::error::Invalid SemVer tag for desktop bundle: ${raw}`);
+            process.exit(1);
+          }
+          const cfg = JSON.parse(fs.readFileSync(path, "utf8"));
+          const prev = cfg.version;
+          cfg.version = ver;
+          fs.writeFileSync(path, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+          console.log(`Synced tauri.conf.json version: ${prev} -> ${ver}`);
+          '
+
       # 有 releaseId 时上传到 prepare 建好的草稿；手动运行时 releaseId 为空，只打包
       - name: Build and upload
         uses: tauri-apps/tauri-action@v0
