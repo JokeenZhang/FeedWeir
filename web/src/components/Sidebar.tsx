@@ -336,7 +336,7 @@ export const Sidebar = memo(function Sidebar({
       const el = document.querySelector(`[data-sidebar-feed-id="${targetId}"]`)
       if (!el) return
       pendingLocateFeedIdRef.current = 0
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
       setPulsingFeedId(targetId)
       if (pulseTimerRef.current !== null) {
         window.clearTimeout(pulseTimerRef.current)
@@ -351,6 +351,8 @@ export const Sidebar = memo(function Sidebar({
 
   const handleSelectFeed = useCallback(
     (feed: Feed) => {
+      lastFocusedFeedIdRef.current = feed.id
+      pendingLocateFeedIdRef.current = 0
       onSelectScope({ scope: 'feed', targetId: feed.id, label: feed.title })
     },
     [onSelectScope],
