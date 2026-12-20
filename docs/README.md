@@ -1,0 +1,21 @@
+# 文档总索引
+
+> **状态说明**：`authoritative` = 现行有效，修改对应代码前必读；`参考` = 产品说明、背景资料或历史记录。
+> 功能行为规格正本在 OpenSpec，本索引不重复维护需求正文。
+
+## 一、工程契约与产品入口
+
+| 文档 / 目录 | 类型 | 状态 | 管辖代码 / 说明 |
+| --- | --- | --- | --- |
+| [dev-rules/client-api-compatibility.md](dev-rules/client-api-compatibility.md) | 跨端契约 | authoritative | `internal/api/`、`internal/auth/`、`internal/media/` 与各客户端鉴权/同步边界 |
+| [../AGENTS.md](../AGENTS.md) | 根入口 | authoritative | 四端边界、硬红线与服务端构建测试命令 |
+| [../clients/desktop/AGENTS.md](../clients/desktop/AGENTS.md) | 子入口 | authoritative | Tauri v2 桌面端边界与本地命令 |
+| [../clients/harmonyos/AGENTS.md](../clients/harmonyos/AGENTS.md) | 子入口 | authoritative | HarmonyOS 原生端边界与媒体鉴权约定 |
+| [../README.md](../README.md) | 产品与部署 | 参考 | 产品特性、Docker Compose 冷热分离部署与 OPML 迁移指引 |
+
+## 二、OpenSpec 规格与变更
+
+| 路径 | 类型 | 状态 | 管辖范围 |
+| --- | --- | --- | --- |
+| [../openspec/specs/](../openspec/specs/) | 行为规格正本 | authoritative | 已归档规格：`auth-and-deployment`、`data-safety`、`feed-ingestion`、`reader-ui` |
+| [../openspec/changes/](../openspec/changes/) | 在飞变更 | 参考 | 进行中提案：`client-foundation-api`、`desktop-tauri-client`、`harmonyos-native-client`、`network-recovery-and-diagnostics-logging` |

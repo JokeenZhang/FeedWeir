@@ -45,6 +45,7 @@ import {
 import type { AnnotationColor, Entry, EntryAnnotation, Feed, FeedDefaultView, FeedMarginNotesMode, PodcastTrack, ReadMode, SettingsMap, Tag } from '../types'
 import { ANNOTATION_COLORS, applyAnnotationsToDOM, captureSelectionAnchor, type SelectionAnchor } from '../utils/annotations'
 import { highlightCodeBlocks } from '../utils/highlight'
+import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 import {
   FEED_DEFAULT_VIEW_LABELS,
   FEED_MARGIN_NOTES_LABELS,
@@ -70,6 +71,8 @@ interface Props {
   hasPrev: boolean
   hasNext: boolean
   loadingFulltext: boolean
+  fulltextError?: { entryId: number; message: string } | null
+  onDismissFulltextError?: () => void
   loadingContent?: boolean
   archivingMedia: boolean
   isResizing?: boolean
@@ -77,6 +80,8 @@ interface Props {
   focusAnnotation?: { id: number; viewMode: 'feed' | 'fulltext'; seq: number } | null
   annotationSyncVersion?: number
   activePodcastEntryId?: number | null
+  activePodcastPlaying?: boolean
+  macInset?: boolean
   canJumpToFeed?: boolean
   onJumpToFeed?: (feedId: number, feedTitle: string, opts?: { keepEntry?: boolean }) => void
   onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
@@ -115,6 +120,8 @@ export const ArticleReader = memo(function ArticleReader({
   hasPrev,
   hasNext,
   loadingFulltext,
+  fulltextError = null,
+  onDismissFulltextError,
   loadingContent,
   archivingMedia,
   isResizing,
@@ -122,6 +129,8 @@ export const ArticleReader = memo(function ArticleReader({
   focusAnnotation,
   annotationSyncVersion = 0,
   activePodcastEntryId,
+  activePodcastPlaying = false,
+  macInset,
   canJumpToFeed,
   onJumpToFeed,
   onQuickUpdateFeedDefaultView,
@@ -183,8 +192,14 @@ export const ArticleReader = memo(function ArticleReader({
   const lastTtsSeqRef = useRef(ttsToggleSeq)
   const [lightboxURL, setLightboxURL] = useState<string | null>(null)
   const [lightboxOrigURL, setLightboxOrigURL] = useState<string | null>(null)
+  const [lightboxItems, setLightboxItems] = useState<Array<{ src: string; orig: string | null }>>([])
+  const [lightboxIndex, setLightboxIndex] = useState(0)
   const [lightboxZoomed, setLightboxZoomed] = useState(false)
   const [lightboxError, setLightboxError] = useState(false)
+  const [confirmDeleteNoteId, setConfirmDeleteNoteId] = useState<number | null>(null)
+  const noteModalRef = useRef<HTMLFormElement | null>(null)
+  const lightboxRef = useRef<HTMLDivElement | null>(null)
+  const flushCommentEditRef = useRef<(() => Promise<boolean>) | null>(null)
 
   // Text highlights & notes state
   const currentEntryIdRef = useRef<number | undefined>(entry?.id)
@@ -372,6 +387,13 @@ export const ArticleReader = memo(function ArticleReader({
     }
   }, [focusAnnotation, entry?.id, entry?.has_fulltext, loadingContent, readMode, onChangeReadMode, scrollAndPulseMark])
 
+  useModalFocusTrap(noteModalRef, Boolean(noteModal))
+  useModalFocusTrap(lightboxRef, Boolean(lightboxURL))
+
+  useEffect(() => {
+    setConfirmDeleteNoteId(null)
+  }, [noteModal?.annotationId, noteModal?.mode])
+
   useEffect(() => {
     if (!noteModal && !selectionAnchor) return
     const onKey = (e: KeyboardEvent) => {
@@ -379,7 +401,9 @@ export const ArticleReader = memo(function ArticleReader({
         e.stopPropagation()
         e.stopImmediatePropagation()
         setSelectionAnchor(null)
-        setNoteModal(null)
+        if (!savingAnnotationRef.current) {
+          setNoteModal(null)
+        }
       }
     }
     window.addEventListener('keydown', onKey, true)
@@ -465,18 +489,42 @@ export const ArticleReader = memo(function ArticleReader({
     }
   }, [])
 
+  const stepLightbox = useCallback(
+    (delta: number) => {
+      if (lightboxItems.length <= 1) return
+      const nextIdx = (lightboxIndex + delta + lightboxItems.length) % lightboxItems.length
+      const item = lightboxItems[nextIdx]
+      if (!item) return
+      setLightboxIndex(nextIdx)
+      setLightboxURL(item.src)
+      setLightboxOrigURL(item.orig)
+      setLightboxZoomed(false)
+      setLightboxError(false)
+    },
+    [lightboxItems, lightboxIndex],
+  )
+
   useEffect(() => {
     if (!lightboxURL) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing) {
+      if (e.isComposing) return
+      if (e.key === 'Escape') {
         e.stopPropagation()
         e.stopImmediatePropagation()
         setLightboxURL(null)
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        e.stopPropagation()
+        stepLightbox(-1)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        e.stopPropagation()
+        stepLightbox(1)
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [lightboxURL])
+  }, [lightboxURL, stepLightbox])
 
   const renderedHTML = useMemo(() => {
     if (!entry) return ''
@@ -643,11 +691,11 @@ export const ArticleReader = memo(function ArticleReader({
         progressFillRef.current.style.transform = `scaleX(${ratio})`
       }
 
-      if (!hideToolbarOnScroll || anyHeaderMenuOpenRef.current) return
-      const st = el.scrollTop
       if (selectionAnchorRef.current) {
         setSelectionAnchor(null)
       }
+      if (!hideToolbarOnScroll || anyHeaderMenuOpenRef.current) return
+      const st = el.scrollTop
       if (st > 80 && st > lastScrollTop.current + 12) {
         if (!toolbarHiddenRef.current) {
           toolbarHiddenRef.current = true
@@ -754,6 +802,12 @@ export const ArticleReader = memo(function ArticleReader({
           }
           onAnnotationsChanged?.()
         } else if (noteModal.annotationId) {
+          if (flushCommentEditRef.current) {
+            const flushedOk = await flushCommentEditRef.current()
+            if (!flushedOk) {
+              return
+            }
+          }
           let latestUpdated: EntryAnnotation | null = null
           const existing = annotationsRef.current.find((a) => a.id === noteModal.annotationId)
           if (!existing || existing.color !== noteModal.color) {
@@ -931,13 +985,18 @@ export const ArticleReader = memo(function ArticleReader({
   }
 
   const toggleSpeech = useCallback(() => {
-    if (!entry || !('speechSynthesis' in window)) return
+    if (!entry) return
+    if (!('speechSynthesis' in window)) {
+      setAnnotationErr('当前浏览器不支持语音朗读 (TTS)')
+      return
+    }
     if (speakingRef.current) {
       window.speechSynthesis.cancel()
       setSpeaking(false)
       return
     }
-    const text = scrollRef.current?.innerText || `${entry.title}\n${entry.summary}`
+    const bodyText = proseRef.current?.innerText?.trim() || entry.summary || ''
+    const text = `${entry.title}。${bodyText}`
     const utter = new SpeechSynthesisUtterance(text)
     utter.lang = /[\u4e00-\u9fff]/.test(text) ? 'zh-CN' : 'en-US'
     utter.onend = () => setSpeaking(false)
@@ -992,7 +1051,20 @@ export const ArticleReader = memo(function ArticleReader({
     if (target.tagName === 'IMG' && !anchor) {
       e.stopPropagation()
       const img = target as HTMLImageElement
+      const allImgs = proseRef.current
+        ? Array.from(proseRef.current.querySelectorAll<HTMLImageElement>('img')).filter((el) => !el.closest('a'))
+        : [img]
+      const items = allImgs.map((el) => {
+        const raw = el.dataset.origSrc || el.currentSrc || el.src
+        return {
+          src: el.currentSrc || el.src,
+          orig: isInternalMediaProtocolURL(raw) ? null : raw,
+        }
+      })
+      const idx = Math.max(0, allImgs.indexOf(img))
       const rawOrig = img.dataset.origSrc || img.currentSrc || img.src
+      setLightboxItems(items)
+      setLightboxIndex(idx)
       setLightboxZoomed(false)
       setLightboxError(false)
       setLightboxURL(img.currentSrc || img.src)
@@ -1055,12 +1127,16 @@ export const ArticleReader = memo(function ArticleReader({
   }, [showMarginRail, recomputeMarginPositions, highlightLayoutSeq, fontSize, lineHeight, contentWidthRaw, isResizing, dragPanelWidth])
 
   if (!entry) {
+    const emptyMacDesktop = isMacDesktopApp()
     return (
       <main
-        className={`${
+        className={`relative ${
           fullscreen ? 'flex' : 'hidden md:flex'
         } min-w-0 flex-1 flex-col items-center justify-center bg-stone-50/50 text-stone-400 dark:bg-zinc-950`}
       >
+        {emptyMacDesktop && (
+          <div data-tauri-drag-region className="absolute inset-x-0 top-0 h-10" />
+        )}
         <img src="/icon.svg" alt="" className="mb-3 h-12 w-12 opacity-40" />
         <p className="text-sm">选择一篇文章开始从容阅读</p>
         <p className="mt-1 text-xs">按 ? 查看全部快捷键 · J/K 切换条目</p>
@@ -1087,7 +1163,8 @@ export const ArticleReader = memo(function ArticleReader({
     Boolean(safeEnclosureURL) &&
     (entry.enclosure_type.startsWith('audio/') || /\.(mp3|m4a|aac|ogg|opus|wav)(\?|$)/i.test(safeEnclosureURL))
   const macDesktop = isMacDesktopApp()
-  const effectiveToolbarHidden = toolbarHidden && readMode !== 'embed' && !anyHeaderMenuOpen
+  const showMacInset = macInset ?? (macDesktop && fullscreen)
+  const effectiveToolbarHidden = toolbarHidden && readMode !== 'embed' && !anyHeaderMenuOpen && !(macDesktop && fullscreen)
   const effectiveFeedMode = entryFeed ? getEffectiveFeedReadMode(entryFeed, globalDefaultReadMode) : globalDefaultReadMode
   const canRememberCurrentMode = Boolean(
     entryFeed &&
@@ -1103,6 +1180,7 @@ export const ArticleReader = memo(function ArticleReader({
       {effectiveToolbarHidden && (
         <div
           aria-hidden="true"
+          data-tauri-drag-region={macDesktop ? '' : undefined}
           onMouseEnter={() => {
             toolbarHiddenRef.current = false
             setToolbarHidden(false)
@@ -1114,11 +1192,12 @@ export const ArticleReader = memo(function ArticleReader({
       {/* Toolbar (transform-only hide avoids layout reflow while scrolling) */}
       <header
         data-tauri-drag-region={macDesktop ? '' : undefined}
+        inert={effectiveToolbarHidden || undefined}
         className={`absolute left-0 right-0 top-0 ${
           anyHeaderMenuOpen ? 'z-[35]' : 'z-20'
         } flex h-12 items-center justify-between gap-2 border-b border-stone-200 bg-white px-3 transition-transform duration-200 will-change-transform dark:border-zinc-800 dark:bg-zinc-950 ${
           effectiveToolbarHidden ? '-translate-y-full pointer-events-none' : 'translate-y-0'
-        } ${macDesktop && fullscreen ? 'md:pl-[76px]' : ''}`}
+        } ${showMacInset ? 'pl-[76px]' : ''}`}
       >
         <div className="flex items-center gap-1">
           <button
@@ -1381,7 +1460,7 @@ export const ArticleReader = memo(function ArticleReader({
               </span>
             </button>
             {styleMenuOpen && (
-              <div className="absolute right-0 top-9 z-40 w-72 space-y-3 rounded-xl border border-stone-200 bg-white p-3.5 text-xs shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="absolute right-0 top-9 z-40 max-h-[calc(100vh-72px)] w-72 space-y-3 overflow-y-auto rounded-xl border border-stone-200 bg-white p-3.5 text-xs shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
                 <div>
                   <div className="mb-1.5 flex items-center justify-between gap-2">
                     <span className="font-medium text-stone-500">外观主题</span>
@@ -1545,6 +1624,19 @@ export const ArticleReader = memo(function ArticleReader({
             )}
           </div>
 
+          {speaking && (
+            <button
+              type="button"
+              onClick={toggleSpeech}
+              title="停止语音朗读 (T)"
+              aria-label="停止语音朗读"
+              className="inline-flex items-center gap-1 rounded-lg bg-teal-50 px-2 py-1 text-xs font-medium text-teal-700 hover:bg-teal-100 dark:bg-teal-950/50 dark:text-teal-300 dark:hover:bg-teal-950/80"
+            >
+              <VolumeX className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">停止朗读</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onToggleFullscreen}
@@ -1574,7 +1666,7 @@ export const ArticleReader = memo(function ArticleReader({
               <MoreVertical className="h-4 w-4" />
             </button>
             {moreMenuOpen && (
-              <div className="absolute right-0 top-9 z-40 w-64 rounded-xl border border-stone-200 bg-white py-1.5 text-xs text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
+              <div className="absolute right-0 top-9 z-40 max-h-[calc(100vh-72px)] w-64 overflow-y-auto rounded-xl border border-stone-200 bg-white py-1.5 text-xs text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
                 {entryFeed && (
                   <>
                     <div className="border-b border-stone-100 px-3 py-2 dark:border-zinc-800">
@@ -1732,7 +1824,7 @@ export const ArticleReader = memo(function ArticleReader({
                     setMoreMenuOpen(false)
                     onArchiveMedia()
                   }}
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-zinc-800"
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:opacity-40 xl:hidden dark:hover:bg-zinc-800"
                 >
                   <Archive className={`h-3.5 w-3.5 ${entry.is_media_pinned ? 'text-emerald-600' : ''}`} />
                   {entry.is_media_pinned ? '取消永久离线归档' : '设为永久离线归档'}
@@ -1763,7 +1855,7 @@ export const ArticleReader = memo(function ArticleReader({
                     setMoreMenuOpen(false)
                     setAnnotationsDrawerOpen((v) => !v)
                   }}
-                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 xl:hidden dark:hover:bg-zinc-800"
                 >
                   <span className="inline-flex items-center gap-2">
                     <Highlighter className="h-3.5 w-3.5 text-amber-500" />
@@ -1782,7 +1874,7 @@ export const ArticleReader = memo(function ArticleReader({
                     setMoreMenuOpen(false)
                     toggleSpeech()
                   }}
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 xl:hidden dark:hover:bg-zinc-800"
                 >
                   {speaking ? <VolumeX className="h-3.5 w-3.5 text-teal-600" /> : <Volume2 className="h-3.5 w-3.5" />}
                   {speaking ? '停止语音朗读 (T)' : '语音朗读 (T)'}
@@ -1794,7 +1886,7 @@ export const ArticleReader = memo(function ArticleReader({
                     setMoreMenuOpen(false)
                     onToggleFullscreen()
                   }}
-                  className="hidden w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 md:flex dark:hover:bg-zinc-800"
+                  className="hidden w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 md:flex lg:hidden dark:hover:bg-zinc-800"
                 >
                   {fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
                   {fullscreen ? '退出全屏 (U)' : '进入全屏 (U)'}
@@ -1864,7 +1956,7 @@ export const ArticleReader = memo(function ArticleReader({
                 onClick={(e) => handleExternalAnchorClick(e, embedArticleURL)}
                 className="rounded-md bg-teal-600 px-2 py-0.5 font-medium text-white hover:bg-teal-700"
               >
-                新标签页打开
+                {isDesktopApp() ? '在默认浏览器打开' : '新标签页打开'}
               </a>
             </div>
           </div>
@@ -1889,10 +1981,54 @@ export const ArticleReader = memo(function ArticleReader({
                 className={showMarginRail ? 'min-w-0 flex-1' : 'mx-auto'}
                 style={{ maxWidth: isAdaptiveWidth ? '100%' : `${contentWidth}px`, fontSize: `${fontSize}px` }}
               >
-            {readMode === 'fulltext' && loadingFulltext && !entry.has_fulltext && Boolean(renderedHTML) && (
+            {loadingFulltext && (
               <div className="mb-5 flex items-center gap-2 rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2 text-xs text-teal-800 dark:border-teal-900 dark:bg-teal-950/40 dark:text-teal-300">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                正在自动提取网页全文…
+                正在提取网页全文…
+              </div>
+            )}
+            {fulltextError && fulltextError.entryId === entry.id && !loadingFulltext && (
+              <div className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-200">
+                <span className="min-w-0 flex-1 break-words">全文提取失败：{fulltextError.message}</span>
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  {embedArticleURL && (
+                    <button
+                      type="button"
+                      onClick={() => onChangeReadMode('embed')}
+                      className="rounded-md border border-amber-300 bg-white px-2 py-0.5 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-zinc-900 dark:text-amber-200 dark:hover:bg-amber-950/70"
+                    >
+                      改用内嵌网页
+                    </button>
+                  )}
+                  {safeArticleURL && (
+                    <button
+                      type="button"
+                      onClick={() => openExternalURL(safeArticleURL)}
+                      className="rounded-md border border-amber-300 bg-white px-2 py-0.5 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-zinc-900 dark:text-amber-200 dark:hover:bg-amber-950/70"
+                    >
+                      浏览器打开
+                    </button>
+                  )}
+                  {entryFeed && onEditFeed && (
+                    <button
+                      type="button"
+                      onClick={() => onEditFeed(entryFeed)}
+                      className="rounded-md border border-amber-300 bg-white px-2 py-0.5 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-zinc-900 dark:text-amber-200 dark:hover:bg-amber-950/70"
+                    >
+                      编辑源规则
+                    </button>
+                  )}
+                  {onDismissFulltextError && (
+                    <button
+                      type="button"
+                      aria-label="关闭全文提取失败提示"
+                      onClick={onDismissFulltextError}
+                      className="rounded p-0.5 opacity-70 hover:opacity-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             )}
             <header className="mb-6 border-b border-stone-200/80 pb-5 dark:border-zinc-800">
@@ -1999,7 +2135,7 @@ export const ArticleReader = memo(function ArticleReader({
                       onChangeReadMode(otherModeKey)
                     }
                   }}
-                  className="inline-flex items-center gap-1 rounded-full border border-amber-300/80 bg-amber-50/80 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100/80 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-300/80 bg-amber-50/80 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100/80 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-950/70"
                 >
                   <Highlighter className="h-3 w-3" />
                   {otherModeKey === 'fulltext' ? '提取全文' : 'RSS原文'}中有 {otherModeAnnotations.length} 条划线 · 切换查看
@@ -2009,7 +2145,7 @@ export const ArticleReader = memo(function ArticleReader({
                 <button
                   type="button"
                   onClick={() => loadAnnotationsForEntry(entry.id)}
-                  className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                  className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300 dark:hover:bg-red-950/70"
                 >
                   划线加载失败 · 点击重试
                 </button>
@@ -2040,7 +2176,11 @@ export const ArticleReader = memo(function ArticleReader({
                 }
                 className="shrink-0 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700"
               >
-                {activePodcastEntryId === entry.id ? '正在底部播放' : '播放播客'}
+                {activePodcastEntryId === entry.id
+                  ? activePodcastPlaying
+                    ? '正在底部播放 · 点击暂停'
+                    : '底部已暂停 · 点击继续'
+                  : '播放播客'}
               </button>
             </div>
           )}
@@ -2078,7 +2218,7 @@ export const ArticleReader = memo(function ArticleReader({
                   ref={marginRailRef}
                   aria-label="正文边注栏"
                   style={{ minHeight: `${marginRailMinHeight}px` }}
-                  className="relative hidden w-56 shrink-0 lg:block"
+                  className="relative w-56 shrink-0"
                 >
                   {visibleAnnotations.map((ann) => {
                     const top = marginPositions[ann.id] ?? 0
@@ -2093,7 +2233,10 @@ export const ArticleReader = memo(function ArticleReader({
                           else marginCardRefs.current.delete(ann.id)
                         }}
                         style={{ top: `${top}px` }}
-                        onClick={() => handleJumpToAnnotation(ann)}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleJumpToAnnotation(ann)
+                        }}
                         className={`absolute left-0 right-0 cursor-pointer rounded-xl border bg-white/95 p-2.5 text-xs shadow-xs transition hover:border-teal-500/70 dark:bg-zinc-900/95 ${
                           isActive
                             ? 'border-amber-500 ring-2 ring-amber-400/40 dark:border-amber-400'
@@ -2303,7 +2446,11 @@ export const ArticleReader = memo(function ArticleReader({
       {selectionAnchor && !noteModal && (
         <div
           style={{
-            top: `${Math.max(54, selectionAnchor.rect.top - 46)}px`,
+            top: `${
+              selectionAnchor.rect.top < 96
+                ? Math.min(window.innerHeight - 52, selectionAnchor.rect.bottom + 8)
+                : Math.max(54, selectionAnchor.rect.top - 46)
+            }px`,
             left: `${Math.max(16, Math.min(window.innerWidth - 260, selectionAnchor.rect.left + selectionAnchor.rect.width / 2 - 115))}px`,
           }}
           onMouseDown={(e) => e.preventDefault()}
@@ -2316,7 +2463,7 @@ export const ArticleReader = memo(function ArticleReader({
               disabled={savingAnnotation}
               onClick={() => void handleCreateQuickHighlight(c.id, false)}
               title={`高亮：${c.label}`}
-              className={`h-5 w-5 rounded-full ${c.dotClass} ring-2 ring-transparent transition hover:scale-110 hover:ring-stone-400`}
+              className={`h-5 w-5 rounded-full ${c.dotClass} ring-2 ring-transparent transition hover:scale-110 hover:ring-stone-400 disabled:opacity-50`}
             />
           ))}
           <div className="mx-0.5 h-4 w-px bg-stone-200 dark:bg-zinc-700" />
@@ -2360,6 +2507,7 @@ export const ArticleReader = memo(function ArticleReader({
             }}
           >
             <form
+              ref={noteModalRef}
               onSubmit={(e) => void handleSaveNoteModal(e)}
               className="flex max-h-[88vh] w-full max-w-md flex-col space-y-3 overflow-y-auto rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
             >
@@ -2367,8 +2515,12 @@ export const ArticleReader = memo(function ArticleReader({
                 <h3 className="text-sm font-semibold">{noteModal.mode === 'create' ? '添加划线笔记' : '编辑划线与笔记'}</h3>
                 <button
                   type="button"
-                  onClick={() => setNoteModal(null)}
-                  className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  disabled={savingAnnotation}
+                  aria-label="关闭"
+                  onClick={() => {
+                    if (!savingAnnotation) setNoteModal(null)
+                  }}
+                  className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 disabled:opacity-50 dark:hover:bg-zinc-800"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -2395,6 +2547,7 @@ export const ArticleReader = memo(function ArticleReader({
                   ann={modalAnn}
                   saving={savingAnnotation}
                   showInlineAdd={false}
+                  flushEditRef={flushCommentEditRef}
                   onAddComment={handleAddAnnotationComment}
                   onUpdateComment={handleUpdateAnnotationComment}
                   onDeleteComment={handleDeleteAnnotationComment}
@@ -2417,23 +2570,50 @@ export const ArticleReader = memo(function ArticleReader({
               )}
               <div className="flex items-center justify-between gap-2 pt-1">
                 {noteModal.mode === 'edit' && noteModal.annotationId ? (
-                  <button
-                    type="button"
-                    disabled={savingAnnotation}
-                    onClick={() => void handleDeleteAnnotation(noteModal.annotationId!)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    删除
-                  </button>
+                  confirmDeleteNoteId === noteModal.annotationId ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={savingAnnotation}
+                        onClick={() => {
+                          setConfirmDeleteNoteId(null)
+                          void handleDeleteAnnotation(noteModal.annotationId!)
+                        }}
+                        className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-50"
+                      >
+                        确认删除
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingAnnotation}
+                        onClick={() => setConfirmDeleteNoteId(null)}
+                        className="rounded-lg border border-stone-200 px-2 py-1.5 text-xs text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={savingAnnotation}
+                      onClick={() => setConfirmDeleteNoteId(noteModal.annotationId!)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 disabled:opacity-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      删除
+                    </button>
+                  )
                 ) : (
                   <span />
                 )}
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setNoteModal(null)}
-                    className="rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                    disabled={savingAnnotation}
+                    onClick={() => {
+                      if (!savingAnnotation) setNoteModal(null)
+                    }}
+                    className="rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
                   >
                     取消
                   </button>
@@ -2454,6 +2634,7 @@ export const ArticleReader = memo(function ArticleReader({
 
       {lightboxURL && (
         <div
+          ref={lightboxRef}
           role="dialog"
           aria-modal="true"
           aria-label="图片预览"
@@ -2461,6 +2642,29 @@ export const ArticleReader = memo(function ArticleReader({
           onClick={() => setLightboxURL(null)}
         >
           <div className="mb-3 flex items-center gap-2 rounded-full bg-zinc-900/90 px-3 py-1.5 text-xs text-zinc-200" onClick={(e) => e.stopPropagation()}>
+            {lightboxItems.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => stepLightbox(-1)}
+                  aria-label="上一张图片"
+                  className="rounded-full p-1 hover:bg-zinc-800"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                </button>
+                <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+                  {lightboxIndex + 1} / {lightboxItems.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => stepLightbox(1)}
+                  aria-label="下一张图片"
+                  className="rounded-full p-1 hover:bg-zinc-800"
+                >
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => setLightboxZoomed((v) => !v)}
@@ -2504,7 +2708,7 @@ export const ArticleReader = memo(function ArticleReader({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    直接在新标签页打开原图
+                    {isDesktopApp() ? '在默认浏览器打开原图' : '直接在新标签页打开原图'}
                   </a>
                 )}
               </div>
@@ -2564,6 +2768,7 @@ function AnnotationCommentsSection({
   ann,
   saving,
   showInlineAdd,
+  flushEditRef,
   onAddComment,
   onUpdateComment,
   onDeleteComment,
@@ -2571,6 +2776,7 @@ function AnnotationCommentsSection({
   ann: EntryAnnotation
   saving: boolean
   showInlineAdd: boolean
+  flushEditRef?: React.MutableRefObject<(() => Promise<boolean>) | null>
   onAddComment: (annId: number, content: string) => Promise<boolean>
   onUpdateComment: (annId: number, commentId: number, content: string) => Promise<boolean>
   onDeleteComment: (annId: number, commentId: number) => Promise<void>
@@ -2579,6 +2785,24 @@ function AnnotationCommentsSection({
   const [editDraft, setEditDraft] = useState('')
   const [adding, setAdding] = useState(false)
   const [addDraft, setAddDraft] = useState('')
+
+  useEffect(() => {
+    if (!flushEditRef) return
+    flushEditRef.current = async () => {
+      if (editingId && editDraft.trim()) {
+        const ok = await onUpdateComment(ann.id, editingId, editDraft)
+        if (ok) {
+          setEditingId(null)
+          setEditDraft('')
+        }
+        return ok
+      }
+      return true
+    }
+    return () => {
+      flushEditRef.current = null
+    }
+  }, [flushEditRef, editingId, editDraft, ann.id, onUpdateComment])
 
   const comments = useMemo(() => {
     if (ann.comments && ann.comments.length > 0) return ann.comments
@@ -2761,6 +2985,7 @@ const NotesPanelBody = memo(function NotesPanelBody({
   onUpdateComment: (annId: number, commentId: number, content: string) => Promise<boolean>
   onDeleteComment: (annId: number, commentId: number) => Promise<void>
 }) {
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
   return (
     <>
       <div className="flex items-center justify-between border-b border-stone-200 px-4 py-2.5 dark:border-zinc-800">
@@ -2805,7 +3030,7 @@ const NotesPanelBody = memo(function NotesPanelBody({
           <button
             type="button"
             onClick={onSwitchOtherMode}
-            className="flex w-full items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-left text-[11px] font-medium text-amber-800 hover:bg-amber-100/80 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300"
+            className="flex w-full items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-left text-[11px] font-medium text-amber-800 hover:bg-amber-100/80 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-950/70"
           >
             <span>另一视图（{otherModeKey === 'fulltext' ? '提取全文' : 'RSS原文'}）有 {otherModeAnnotationsCount} 条划线</span>
             <span className="shrink-0 underline">切换</span>
@@ -2839,15 +3064,40 @@ const NotesPanelBody = memo(function NotesPanelBody({
                   >
                     颜色/追记
                   </button>
-                  <button
-                    type="button"
-                    disabled={savingAnnotation}
-                    onClick={() => onDelete(ann.id)}
-                    className="rounded p-1 text-stone-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30"
-                    title="删除划线"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
+                  {confirmDeleteId === ann.id ? (
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={savingAnnotation}
+                        onClick={() => {
+                          setConfirmDeleteId(null)
+                          onDelete(ann.id)
+                        }}
+                        className="rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-red-700 disabled:opacity-50"
+                      >
+                        确认删除
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingAnnotation}
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="rounded border border-stone-200 px-1 py-0.5 text-[10px] text-stone-500 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={savingAnnotation}
+                      onClick={() => setConfirmDeleteId(ann.id)}
+                      className="rounded p-1 text-stone-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30"
+                      title="删除划线"
+                      aria-label="删除划线"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  )}
                 </div>
               </div>
               <button type="button" onClick={() => onJump(ann)} className="block w-full text-left">

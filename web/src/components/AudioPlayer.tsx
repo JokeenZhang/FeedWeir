@@ -5,6 +5,7 @@ import type { PodcastTrack } from '../types'
 interface GlobalPodcastBarProps {
   track: PodcastTrack
   playTrigger: number
+  onPlayingChange?: (playing: boolean) => void
   onOpenEntry: (entryId: number) => void
   onClose: () => void
 }
@@ -13,14 +14,22 @@ const SPEEDS = [0.75, 1, 1.25, 1.5, 2]
 
 function formatSec(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return '00:00'
-  const m = Math.floor(sec / 60)
-  const s = Math.floor(sec % 60)
+  const total = Math.floor(sec)
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  }
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
-export function GlobalPodcastBar({ track, playTrigger, onOpenEntry, onClose }: GlobalPodcastBarProps) {
+export function GlobalPodcastBar({ track, playTrigger, onPlayingChange, onOpenEntry, onClose }: GlobalPodcastBarProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const loadedSrcRef = useRef('')
   const [playing, setPlaying] = useState(false)
+  const [buffering, setBuffering] = useState(false)
+  const [audioError, setAudioError] = useState('')
   const [current, setCurrent] = useState(0)
   const [duration, setDuration] = useState(0)
   const [speedIdx, setSpeedIdx] = useState(1)
@@ -28,22 +37,49 @@ export function GlobalPodcastBar({ track, playTrigger, onOpenEntry, onClose }: G
   const lastSecRef = useRef(-1)
 
   useEffect(() => {
-    lastSecRef.current = 0
-    setCurrent(0)
-    setDuration(0)
+    onPlayingChange?.(playing)
+  }, [playing, onPlayingChange])
+
+  useEffect(() => {
     const el = audioRef.current
     if (!el) return
-    el.load()
-    void el.play().catch(() => {
-      setPlaying(false)
-    })
+    if (loadedSrcRef.current !== track.src) {
+      loadedSrcRef.current = track.src
+      lastSecRef.current = 0
+      setCurrent(0)
+      setDuration(0)
+      setAudioError('')
+      setBuffering(true)
+      el.load()
+      void el.play().catch(() => {
+        setPlaying(false)
+        setBuffering(false)
+      })
+      return
+    }
+    if (playTrigger > 0) {
+      setAudioError('')
+      if (el.paused) {
+        void el.play().catch(() => {
+          setPlaying(false)
+          setAudioError('播放失败，请检查音频地址或网络')
+        })
+      } else {
+        el.pause()
+      }
+    }
   }, [track.src, playTrigger])
 
   const togglePlay = () => {
     const el = audioRef.current
     if (!el) return
     if (el.paused) {
-      void el.play()
+      setAudioError('')
+      void el.play().catch(() => {
+        setPlaying(false)
+        setBuffering(false)
+        setAudioError('无法播放此音频，请检查网络或打开原文')
+      })
     } else {
       el.pause()
     }
@@ -64,14 +100,24 @@ export function GlobalPodcastBar({ track, playTrigger, onOpenEntry, onClose }: G
   }
 
   return (
-    <div className="z-40 shrink-0 border-t border-teal-200/80 bg-white px-4 py-2 dark:border-zinc-800 dark:bg-zinc-900">
+    <div className="z-40 shrink-0 border-t border-teal-200/80 bg-white px-4 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-2 dark:border-zinc-800 dark:bg-zinc-900">
       <audio
         ref={audioRef}
         src={track.src}
         preload="metadata"
-        onPlay={() => setPlaying(true)}
+        onPlay={() => {
+          setPlaying(true)
+          setAudioError('')
+        }}
         onPause={() => setPlaying(false)}
         onEnded={() => setPlaying(false)}
+        onWaiting={() => setBuffering(true)}
+        onCanPlay={() => setBuffering(false)}
+        onError={() => {
+          setPlaying(false)
+          setBuffering(false)
+          setAudioError('音频加载失败')
+        }}
         onTimeUpdate={(e) => {
           const next = e.currentTarget.currentTime
           const sec = Math.floor(next)
@@ -120,6 +166,7 @@ export function GlobalPodcastBar({ track, playTrigger, onOpenEntry, onClose }: G
           </button>
           <input
             type="range"
+            aria-label="播客播放进度"
             min={0}
             max={Number.isFinite(duration) && duration > 0 ? duration : 100}
             value={Number.isFinite(current) ? current : 0}
@@ -130,8 +177,14 @@ export function GlobalPodcastBar({ track, playTrigger, onOpenEntry, onClose }: G
             }}
             className="h-1.5 flex-1 cursor-pointer accent-teal-600"
           />
-          <span className="w-20 shrink-0 text-right font-mono text-[11px] text-stone-500 dark:text-zinc-400">
-            {formatSec(current)} / {formatSec(duration)}
+          <span className="min-w-[5.5rem] shrink-0 whitespace-nowrap text-right font-mono text-[11px] tabular-nums text-stone-500 dark:text-zinc-400">
+            {audioError ? (
+              <span className="text-red-500">{audioError}</span>
+            ) : buffering ? (
+              '缓冲中…'
+            ) : (
+              `${formatSec(current)} / ${formatSec(duration)}`
+            )}
           </span>
           <button
             type="button"

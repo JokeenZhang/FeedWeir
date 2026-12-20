@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::http::{header, Request as HttpRequest, Response as HttpResponse, StatusCode};
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State};
 use tokio::io::AsyncWriteExt;
@@ -419,11 +419,27 @@ pub struct ServerProfile {
     pub token: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_close_to_tray() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopConfig {
     pub active_profile_id: String,
     pub profiles: Vec<ServerProfile>,
+    #[serde(default = "default_close_to_tray")]
+    pub close_to_tray: bool,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            active_profile_id: String::new(),
+            profiles: Vec::new(),
+            close_to_tray: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -484,6 +500,8 @@ struct AppState {
     logger: DesktopLogger,
     media_sem: Arc<Semaphore>,
     media_inflight: Arc<Mutex<HashMap<String, broadcast::Sender<Result<CachedMediaPayload, String>>>>>,
+    close_to_tray: Arc<AtomicBool>,
+    quitting: Arc<AtomicBool>,
 }
 
 pub fn normalize_server_url(raw: &str) -> Option<String> {
@@ -708,10 +726,12 @@ fn write_config_atomic(path: &Path, json: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn save_desktop_config(app: AppHandle, config: DesktopConfig) -> Result<(), String> {
+fn save_desktop_config(app: AppHandle, state: State<'_, AppState>, config: DesktopConfig) -> Result<(), String> {
     let path = config_file_path(&app)?;
     let json = serde_json::to_string_pretty(&config).map_err(|e| format!("序列化配置失败: {e}"))?;
-    write_config_atomic(&path, &json)
+    write_config_atomic(&path, &json)?;
+    state.close_to_tray.store(config.close_to_tray, Ordering::Relaxed);
+    Ok(())
 }
 
 #[tauri::command]
@@ -730,6 +750,21 @@ fn set_active_connection(state: State<'_, AppState>, base_url: String, token: St
     Ok(())
 }
 
+fn format_probe_error(base_url: &str, err: &reqwest::Error) -> String {
+    let raw = err.to_string().to_ascii_lowercase();
+    if err.is_timeout() || raw.contains("timed out") {
+        format!("连接超时 ({base_url})：请检查地址可达性、防火墙或代理设置")
+    } else if raw.contains("certificate") || raw.contains("tls") || raw.contains("ssl") || raw.contains("x509") {
+        format!("TLS 证书校验失败 ({base_url})：请检查 HTTPS 证书是否受信任或改用内网 HTTP 地址")
+    } else if raw.contains("connection refused") {
+        format!("连接被拒绝 ({base_url})：请确认 FeedWeir 服务端已启动且端口正确")
+    } else if raw.contains("dns") || raw.contains("failed to lookup") || raw.contains("no such host") {
+        format!("域名解析失败 ({base_url})：请检查域名拼写或 DNS 设置")
+    } else {
+        format!("无法连接 ({base_url})：请检查网络或服务端状态")
+    }
+}
+
 async fn check_health(client: &reqwest::Client, base_url: &str, timeout: Duration) -> Result<u64, String> {
     let start = Instant::now();
     let target = format!("{}/api/health", base_url);
@@ -738,7 +773,7 @@ async fn check_health(client: &reqwest::Client, base_url: &str, timeout: Duratio
         .timeout(timeout)
         .send()
         .await
-        .map_err(|e| format!("连接失败 ({}): {}", base_url, e))?;
+        .map_err(|e| format_probe_error(base_url, &e))?;
     if !resp.status().is_success() {
         return Err(format!("健康检查返回 HTTP {}", resp.status().as_u16()));
     }
@@ -800,11 +835,15 @@ async fn probe_server_endpoints(
                             latency_ms: ms,
                             source: "remote".to_string(),
                         }),
-                        Err(err) => Err(err),
+                        Err(r_err) => {
+                            let l_msg = l_res.err().unwrap_or_default();
+                            Err(format!("内网与外网地址均无法连接。\n• 内网：{l_msg}\n• 外网：{r_err}"))
+                        }
                     }
                 }
                 r_res = &mut remote_fut => {
-                    if let Ok(ms) = (&mut local_fut).await {
+                    let l_res = (&mut local_fut).await;
+                    if let Ok(ms) = l_res {
                         return Ok(ProbeResult {
                             url: l_url.clone(),
                             latency_ms: ms,
@@ -817,7 +856,10 @@ async fn probe_server_endpoints(
                             latency_ms: ms,
                             source: "remote".to_string(),
                         }),
-                        Err(err) => Err(err),
+                        Err(r_err) => {
+                            let l_msg = l_res.err().unwrap_or_default();
+                            Err(format!("内网与外网地址均无法连接。\n• 内网：{l_msg}\n• 外网：{r_err}"))
+                        }
                     }
                 }
             }
@@ -916,7 +958,13 @@ async fn forward_api_request_bytes(
         req = req.body(body);
     }
 
-    let resp = req.send().await.map_err(|e| format!("请求服务端失败: {e}"))?;
+    let resp = req.send().await.map_err(|e| {
+        if e.is_connect() {
+            format!("连接服务端失败: {e}")
+        } else {
+            format!("请求服务端失败: {e}")
+        }
+    })?;
     let status = resp.status().as_u16();
     let content_type = resp
         .headers()
@@ -1138,6 +1186,7 @@ fn desktop_set_badge(app: AppHandle, count: u32) -> Result<(), String> {
             "讯堰 FeedWeir".to_string()
         };
         let _ = win.set_title(&title);
+        let _ = win.set_badge_count(if count > 0 { Some(i64::from(count)) } else { None });
     }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let tooltip = if count > 0 {
@@ -1148,6 +1197,13 @@ fn desktop_set_badge(app: AppHandle, count: u32) -> Result<(), String> {
         let _ = tray.set_tooltip(Some(tooltip));
     }
     Ok(())
+}
+
+#[tauri::command]
+fn desktop_is_fullscreen(app: AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|win| win.is_fullscreen().ok())
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -1547,6 +1603,13 @@ pub fn run() {
             let logger = DesktopLogger::new(log_dir, LOG_MAX_BYTES, LOG_MAX_BACKUPS);
             logger.log("info", "app", "FeedWeir desktop client started");
 
+            let initial_close_to_tray = config_file_path(app.handle())
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|raw| serde_json::from_str::<DesktopConfig>(&raw).ok())
+                .map(|c| c.close_to_tray)
+                .unwrap_or(true);
+
             app.manage(AppState {
                 connection: Arc::new(RwLock::new(ActiveConnection::default())),
                 client: client.clone(),
@@ -1554,9 +1617,75 @@ pub fn run() {
                 logger,
                 media_sem: Arc::new(Semaphore::new(MEDIA_CONCURRENCY_LIMIT)),
                 media_inflight: Arc::new(Mutex::new(HashMap::new())),
+                close_to_tray: Arc::new(AtomicBool::new(initial_close_to_tray)),
+                quitting: Arc::new(AtomicBool::new(false)),
             });
 
             let handle = app.handle();
+            let menu_settings = MenuItemBuilder::with_id("menu-settings", "设置…")
+                .accelerator("CmdOrCtrl+,")
+                .build(handle)?;
+            let menu_refresh = MenuItemBuilder::with_id("menu-refresh", "刷新订阅")
+                .accelerator("CmdOrCtrl+R")
+                .build(handle)?;
+            let menu_quit = MenuItemBuilder::with_id("menu-quit", "退出讯堰")
+                .accelerator("CmdOrCtrl+Q")
+                .build(handle)?;
+
+            let app_submenu = SubmenuBuilder::new(handle, "讯堰")
+                .item(&menu_settings)
+                .separator()
+                .item(&PredefinedMenuItem::hide(handle, None)?)
+                .item(&PredefinedMenuItem::hide_others(handle, None)?)
+                .item(&PredefinedMenuItem::show_all(handle, None)?)
+                .separator()
+                .item(&menu_quit)
+                .build()?;
+            let edit_submenu = SubmenuBuilder::new(handle, "编辑")
+                .item(&PredefinedMenuItem::undo(handle, None)?)
+                .item(&PredefinedMenuItem::redo(handle, None)?)
+                .separator()
+                .item(&PredefinedMenuItem::cut(handle, None)?)
+                .item(&PredefinedMenuItem::copy(handle, None)?)
+                .item(&PredefinedMenuItem::paste(handle, None)?)
+                .item(&PredefinedMenuItem::select_all(handle, None)?)
+                .build()?;
+            let view_submenu = SubmenuBuilder::new(handle, "视图")
+                .item(&menu_refresh)
+                .separator()
+                .item(&PredefinedMenuItem::fullscreen(handle, None)?)
+                .build()?;
+            let window_submenu = SubmenuBuilder::new(handle, "窗口")
+                .item(&PredefinedMenuItem::minimize(handle, None)?)
+                .item(&PredefinedMenuItem::close_window(handle, None)?)
+                .build()?;
+            let app_menu = MenuBuilder::new(handle)
+                .items(&[&app_submenu, &edit_submenu, &view_submenu, &window_submenu])
+                .build()?;
+            app.set_menu(app_menu)?;
+            app.on_menu_event(|app_handle, event| match event.id().as_ref() {
+                "menu-settings" => {
+                    show_main_window(app_handle);
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.eval(
+                            "window.dispatchEvent(new CustomEvent('feedweir-desktop-cmd',{detail:'open-settings'}))",
+                        );
+                    }
+                }
+                "menu-refresh" => {
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.eval(
+                            "window.dispatchEvent(new CustomEvent('feedweir-desktop-cmd',{detail:'refresh-all'}))",
+                        );
+                    }
+                }
+                "menu-quit" => {
+                    app_handle.state::<AppState>().quitting.store(true, Ordering::SeqCst);
+                    app_handle.exit(0);
+                }
+                _ => {}
+            });
+
             let show_item = MenuItemBuilder::with_id("show", "显示主窗口").build(handle)?;
             let hide_item = MenuItemBuilder::with_id("hide", "隐藏到托盘").build(handle)?;
             let quit_item = MenuItemBuilder::with_id("quit", "退出讯堰").build(handle)?;
@@ -1577,7 +1706,10 @@ pub fn run() {
                             let _ = win.hide();
                         }
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        app.state::<AppState>().quitting.store(true, Ordering::SeqCst);
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -1598,6 +1730,19 @@ pub fn run() {
 
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    let state = window.state::<AppState>();
+                    if !state.quitting.load(Ordering::SeqCst)
+                        && state.close_to_tray.load(Ordering::Relaxed)
+                    {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             load_desktop_config,
             save_desktop_config,
@@ -1607,12 +1752,27 @@ pub fn run() {
             desktop_download_file,
             desktop_open_external,
             desktop_set_badge,
+            desktop_is_fullscreen,
             desktop_set_theme,
             desktop_read_logs,
             desktop_save_text_file,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running FeedWeir desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building FeedWeir desktop application")
+        .run(|app_handle, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows, ..
+            } => {
+                if !has_visible_windows {
+                    show_main_window(app_handle);
+                }
+            }
+            tauri::RunEvent::ExitRequested { .. } => {
+                app_handle.state::<AppState>().quitting.store(true, Ordering::SeqCst);
+            }
+            _ => {}
+        });
 }
 
 #[cfg(test)]
@@ -1810,6 +1970,8 @@ mod tests {
             logger: DesktopLogger::new(cache_dir.join("logs"), LOG_MAX_BYTES, LOG_MAX_BACKUPS),
             media_sem: Arc::new(Semaphore::new(2)),
             media_inflight: Arc::new(Mutex::new(HashMap::new())),
+            close_to_tray: Arc::new(AtomicBool::new(true)),
+            quitting: Arc::new(AtomicBool::new(false)),
         };
         let base = format!("http://{addr}");
         let rel = "/api/media/proxy?url=https://a.test/1.png";
@@ -1944,6 +2106,17 @@ mod tests {
         assert!(!lower.contains("evil"));
         assert!(!lower.contains("feedweir_session=hijack"));
         assert!(lower.contains("x-custom: kept"));
+    }
+
+    #[test]
+    fn test_desktop_config_close_to_tray_default() {
+        let legacy: DesktopConfig =
+            serde_json::from_str(r#"{"activeProfileId":"p1","profiles":[]}"#).unwrap();
+        assert!(legacy.close_to_tray);
+        let explicit: DesktopConfig =
+            serde_json::from_str(r#"{"activeProfileId":"p1","profiles":[],"closeToTray":false}"#)
+                .unwrap();
+        assert!(!explicit.close_to_tray);
     }
 
     #[test]

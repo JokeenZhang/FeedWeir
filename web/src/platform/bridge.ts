@@ -13,6 +13,7 @@ export interface ServerProfile {
 export interface DesktopConfig {
   activeProfileId: string
   profiles: ServerProfile[]
+  closeToTray?: boolean
 }
 
 export interface ProbeResult {
@@ -35,9 +36,24 @@ interface DesktopHttpResponse {
 let activeBaseURL = ''
 let activeToken = ''
 let onDownloadUnauthorized: (() => void) | null = null
+let onTransportFailover: (() => Promise<boolean>) | null = null
+let transportFailoverInFlight: Promise<boolean> | null = null
 
 export function setDownloadUnauthorizedHandler(cb: (() => void) | null): void {
   onDownloadUnauthorized = cb
+}
+
+export function setDesktopTransportFailoverHandler(cb: (() => Promise<boolean>) | null): void {
+  onTransportFailover = cb
+}
+
+export async function isDesktopFullscreen(): Promise<boolean> {
+  if (!isDesktopApp()) return false
+  try {
+    return await invokeTauri<boolean>('desktop_is_fullscreen')
+  } catch {
+    return false
+  }
 }
 
 function getTauriInvoke(): (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>) | null {
@@ -221,15 +237,47 @@ export async function desktopFetch(path: string, init?: RequestInit): Promise<Re
     bodyStr = init.body
   }
 
-  const rawResp = await invokeTauri<ArrayBuffer | Uint8Array | DesktopHttpResponse>('desktop_http_request', {
-    request: {
-      path,
-      method,
-      headers,
-      body: bodyStr ?? null,
-      uploadFile: uploadFile ?? null,
-    },
-  })
+  let rawResp: ArrayBuffer | Uint8Array | DesktopHttpResponse
+  try {
+    rawResp = await invokeTauri<ArrayBuffer | Uint8Array | DesktopHttpResponse>('desktop_http_request', {
+      request: {
+        path,
+        method,
+        headers,
+        body: bodyStr ?? null,
+        uploadFile: uploadFile ?? null,
+      },
+    })
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    const upperMethod = method.toUpperCase()
+    const isIdempotent = upperMethod === 'GET' || upperMethod === 'HEAD' || upperMethod === 'OPTIONS'
+    const canFailover =
+      msg.includes('连接服务端失败') || (isIdempotent && msg.includes('请求服务端失败'))
+    if (canFailover && onTransportFailover) {
+      if (!transportFailoverInFlight) {
+        transportFailoverInFlight = onTransportFailover().finally(() => {
+          transportFailoverInFlight = null
+        })
+      }
+      const switched = await transportFailoverInFlight.catch(() => false)
+      if (switched) {
+        rawResp = await invokeTauri<ArrayBuffer | Uint8Array | DesktopHttpResponse>('desktop_http_request', {
+          request: {
+            path,
+            method,
+            headers,
+            body: bodyStr ?? null,
+            uploadFile: uploadFile ?? null,
+          },
+        })
+      } else {
+        throw err
+      }
+    } else {
+      throw err
+    }
+  }
   const res = decodeDesktopHttpFrame(rawResp)
 
   const respHeaders: Record<string, string> = {}

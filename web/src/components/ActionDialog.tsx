@@ -1,5 +1,6 @@
 import { Loader2, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 
 export const TAG_COLOR_PALETTE = [
   '#0ea5e9',
@@ -59,6 +60,8 @@ export function ActionDialog({ config, onClose }: Props) {
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const submittingRef = useRef(false)
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  useModalFocusTrap(cardRef, Boolean(config))
 
   useEffect(() => {
     if (!config) {
@@ -161,7 +164,10 @@ export function ActionDialog({ config, onClose }: Props) {
       }}
       className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
     >
-      <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900">
+      <div
+        ref={cardRef}
+        className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
+      >
         <div className="mb-3 flex items-center justify-between gap-2">
           <h2 className="text-base font-semibold text-stone-900 dark:text-zinc-100">{config.title}</h2>
           <button
@@ -188,6 +194,7 @@ export function ActionDialog({ config, onClose }: Props) {
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
+                autoFocus={Boolean(config.danger)}
                 disabled={submitting}
                 onClick={onClose}
                 className="rounded-xl border border-stone-200 px-3.5 py-2 text-xs font-medium text-stone-600 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
@@ -196,7 +203,7 @@ export function ActionDialog({ config, onClose }: Props) {
               </button>
               <button
                 type="button"
-                autoFocus
+                autoFocus={!config.danger}
                 disabled={submitting}
                 onClick={() => void handleConfirm()}
                 className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium text-white disabled:opacity-50 ${

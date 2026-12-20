@@ -1,7 +1,8 @@
 import { Trash2, X } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { Feed, FeedDefaultView, FeedMarginNotesMode, Folder, ReadMode } from '../types'
+import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 import { READ_MODE_LABELS } from '../utils/viewConfig'
 
 interface Props {
@@ -14,6 +15,8 @@ interface Props {
 }
 
 export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', onClose, onUpdated, onRequestUnsubscribe }: Props) {
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  useModalFocusTrap(cardRef, Boolean(feed))
   const [title, setTitle] = useState('')
   const [folderId, setFolderId] = useState('')
   const [defaultView, setDefaultView] = useState<FeedDefaultView>('global')
@@ -31,6 +34,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
   const [error, setError] = useState('')
   const [backfilling, setBackfilling] = useState(false)
   const [backfillMsg, setBackfillMsg] = useState('')
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
 
   useEffect(() => {
     if (feed) {
@@ -49,8 +53,35 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
       setShowAdvanced(Boolean(feed.scraper_selector || feed.user_agent || feed.has_cookie))
       setError('')
       setBackfillMsg('')
+      setConfirmDiscard(false)
     }
   }, [feed])
+
+  const isDirty = Boolean(
+    feed &&
+      (title !== feed.title ||
+        folderId !== (feed.folder_id ? String(feed.folder_id) : '') ||
+        defaultView !== (feed.default_view || 'global') ||
+        marginNotesMode !== (feed.margin_notes_mode || 'global') ||
+        isPinned !== Boolean(feed.is_pinned) ||
+        autoFulltext !== feed.auto_fulltext ||
+        useProxy !== feed.use_proxy ||
+        interval !== (feed.refresh_interval_min || 30) ||
+        scraperSelector !== (feed.scraper_selector || '') ||
+        userAgent !== (feed.user_agent || '') ||
+        requestCookie.trim() !== '' ||
+        clearCookie),
+  )
+
+  const requestClose = useCallback(() => {
+    if (saving) return
+    if (isDirty && !confirmDiscard) {
+      setConfirmDiscard(true)
+      return
+    }
+    setConfirmDiscard(false)
+    onClose()
+  }, [saving, isDirty, confirmDiscard, onClose])
 
   useEffect(() => {
     if (!feed) return
@@ -58,12 +89,16 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
       if (e.key === 'Escape' && !e.isComposing && !saving) {
         e.stopPropagation()
         e.stopImmediatePropagation()
-        onClose()
+        if (confirmDiscard) {
+          setConfirmDiscard(false)
+        } else {
+          requestClose()
+        }
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [feed, saving, onClose])
+  }, [feed, saving, confirmDiscard, requestClose])
 
   if (!feed) return null
 
@@ -111,10 +146,11 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
       aria-label="编辑订阅源"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !saving) onClose()
+        if (e.target === e.currentTarget && !saving) requestClose()
       }}
     >
       <div
+        ref={cardRef}
         className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-stone-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
       >
         <div className="mb-4 flex items-center justify-between">
@@ -122,7 +158,8 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
           <button
             type="button"
             disabled={saving}
-            onClick={onClose}
+            onClick={requestClose}
+            aria-label="关闭"
             className="rounded-lg p-1 text-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:hover:bg-zinc-800"
           >
             <X className="h-5 w-5" />
@@ -154,7 +191,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
               <select
                 value={folderId}
                 onChange={(e) => setFolderId(e.target.value)}
-                className="w-full rounded-lg border border-stone-300 px-3 py-2 outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 outline-none focus:border-teal-500 dark:border-zinc-700 dark:bg-zinc-800"
               >
                 <option value="">未分类</option>
                 {folders.map((f) => (
@@ -172,7 +209,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
                 max={1440}
                 value={interval}
                 onChange={(e) => setInterval(Number(e.target.value))}
-                className="w-full rounded-lg border border-stone-300 px-3 py-2 outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 outline-none focus:border-teal-500 dark:border-zinc-700 dark:bg-zinc-800"
               />
             </div>
           </div>
@@ -183,7 +220,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
               <select
                 value={defaultView}
                 onChange={(e) => setDefaultView(e.target.value as FeedDefaultView)}
-                className="w-full rounded-lg border border-stone-300 px-3 py-2 outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 outline-none focus:border-teal-500 dark:border-zinc-700 dark:bg-zinc-800"
               >
                 <option value="global">跟随全局（当前：{READ_MODE_LABELS[globalDefaultReadMode]}）</option>
                 <option value="feed">RSS 原文</option>
@@ -196,7 +233,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
               <select
                 value={marginNotesMode}
                 onChange={(e) => setMarginNotesMode(e.target.value as FeedMarginNotesMode)}
-                className="w-full rounded-lg border border-stone-300 px-3 py-2 outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                className="w-full rounded-lg border border-stone-300 px-3 py-2 outline-none focus:border-teal-500 dark:border-zinc-700 dark:bg-zinc-800"
               >
                 <option value="global">跟随全局</option>
                 <option value="on">始终开启</option>
@@ -333,6 +370,31 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
             </div>
           )}
 
+          {confirmDiscard && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+              <span>有未保存的修改，确定放弃并关闭吗？</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDiscard(false)}
+                  className="rounded-md border border-amber-300 bg-white px-2 py-1 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-zinc-900 dark:text-amber-200 dark:hover:bg-amber-950/60"
+                >
+                  继续编辑
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDiscard(false)
+                    onClose()
+                  }}
+                  className="rounded-md bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-700"
+                >
+                  放弃更改
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="flex items-center justify-between pt-3">
             <button
               type="button"
@@ -347,7 +409,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
               <button
                 type="button"
                 disabled={saving}
-                onClick={onClose}
+                onClick={requestClose}
                 className="rounded-lg px-3 py-2 text-stone-600 hover:bg-stone-100 disabled:opacity-50 dark:text-zinc-300 dark:hover:bg-zinc-800"
               >
                 取消

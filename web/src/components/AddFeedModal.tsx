@@ -1,7 +1,8 @@
 import { Loader2, Plus, Search, Upload, X } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { FeedDefaultView, Folder, ReadMode, UnsubscribedCandidate } from '../types'
+import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 import { READ_MODE_LABELS } from '../utils/viewConfig'
 
 interface Props {
@@ -14,19 +15,32 @@ interface Props {
 }
 
 export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefaultReadMode = 'feed', onClose, onAdded }: Props) {
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  useModalFocusTrap(cardRef, open)
   const [tab, setTab] = useState<'feed' | 'opml'>(initialTab)
 
   useEffect(() => {
     if (open) {
       setTab(initialTab)
+      setRawUrl('')
+      setUseProxy(false)
+      setDiscovering(false)
+      setCandidates([])
+      setSelectedUrl('')
+      setTitle('')
+      setSiteUrl('')
+      setFolderId('')
       setDefaultView('global')
+      setAutoFulltext(false)
       setError('')
       setOpmlResult('')
       setUnsubCandidates([])
       setSelectedUnsub({})
       setResubscribing(false)
+      setDragOverOpml(false)
     }
   }, [open, initialTab])
+  const [dragOverOpml, setDragOverOpml] = useState(false)
   const [rawUrl, setRawUrl] = useState('')
   const [useProxy, setUseProxy] = useState(false)
   const [discovering, setDiscovering] = useState(false)
@@ -100,6 +114,11 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
       setCandidates([])
       setSelectedUrl('')
       setTitle('')
+      setSiteUrl('')
+      setFolderId('')
+      setDefaultView('global')
+      setAutoFulltext(false)
+      setUseProxy(false)
       onAdded()
       onClose()
     } catch (e) {
@@ -109,10 +128,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
     }
   }
 
-  const handleOPMLUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const inputEl = e.target
-    const file = inputEl.files?.[0]
-    if (!file) return
+  const importOPMLFile = async (file: File) => {
     setError('')
     setOpmlResult('')
     setUnsubCandidates([])
@@ -133,8 +149,18 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
     } catch (err) {
       setError((err as Error).message)
     } finally {
-      inputEl.value = ''
       setSubmitting(false)
+    }
+  }
+
+  const handleOPMLUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.target
+    const file = inputEl.files?.[0]
+    if (!file) return
+    try {
+      await importOPMLFile(file)
+    } finally {
+      inputEl.value = ''
     }
   }
 
@@ -184,7 +210,8 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
       }}
     >
       <div
-        className="w-full max-w-lg rounded-2xl border border-stone-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+        ref={cardRef}
+        className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-stone-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
       >
         <div className="mb-4 flex items-center justify-between">
           <div className="flex gap-2">
@@ -215,6 +242,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
             type="button"
             disabled={submitting || resubscribing}
             onClick={onClose}
+            aria-label="关闭"
             className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:hover:bg-zinc-800"
           >
             <X className="h-5 w-5" />
@@ -370,10 +398,47 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
             <p className="text-sm text-stone-600 dark:text-zinc-400">
               支持导入从 FreshRSS、Inoreader、Feedly 等导出的标准 OPML（`.opml` / `.xml`）文件，自动还原文件夹结构并去重。
             </p>
-            <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-stone-300 p-8 text-center hover:border-teal-500 dark:border-zinc-700">
-              <Upload className="mb-2 h-8 w-8 text-teal-600" />
-              <span className="text-sm font-medium">点击选择 OPML 文件上传</span>
-              <input type="file" accept=".opml,.xml" onChange={handleOPMLUpload} className="hidden" />
+            <label
+              onDragOver={(e) => {
+                e.preventDefault()
+                if (!submitting && !resubscribing) setDragOverOpml(true)
+              }}
+              onDragLeave={() => setDragOverOpml(false)}
+              onDrop={(e) => {
+                e.preventDefault()
+                setDragOverOpml(false)
+                if (submitting || resubscribing) return
+                const file = e.dataTransfer.files?.[0]
+                if (!file) return
+                if (!/\.(opml|xml)$/i.test(file.name) && file.type && !file.type.includes('xml')) {
+                  setError('请拖入 .opml 或 .xml 格式文件')
+                  return
+                }
+                void importOPMLFile(file)
+              }}
+              className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-8 text-center transition ${
+                submitting || resubscribing
+                  ? 'cursor-not-allowed border-stone-200 opacity-60 dark:border-zinc-800'
+                  : dragOverOpml
+                    ? 'cursor-pointer border-teal-500 bg-teal-50/60 dark:bg-teal-950/30'
+                    : 'cursor-pointer border-stone-300 hover:border-teal-500 dark:border-zinc-700'
+              }`}
+            >
+              {submitting ? (
+                <Loader2 className="mb-2 h-8 w-8 animate-spin text-teal-600" />
+              ) : (
+                <Upload className="mb-2 h-8 w-8 text-teal-600" />
+              )}
+              <span className="text-sm font-medium">
+                {submitting ? '正在导入 OPML…' : '点击选择或拖入 OPML 文件上传'}
+              </span>
+              <input
+                type="file"
+                accept=".opml,.xml"
+                disabled={submitting || resubscribing}
+                onChange={handleOPMLUpload}
+                className="hidden"
+              />
             </label>
             {opmlResult && (
               <div className="rounded-lg bg-teal-50 px-3 py-2 text-sm text-teal-800 dark:bg-teal-950/50 dark:text-teal-200">

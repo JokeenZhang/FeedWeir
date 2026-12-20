@@ -1,5 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
-import { isDesktopApp, readDesktopLogs, saveTextFile } from '../platform/bridge'
+import { isDesktopApp, isMacDesktopApp, readDesktopLogs, saveTextFile } from '../platform/bridge'
 import { clientLog, formatClientLogsText } from '../utils/logger'
 
 interface Props {
@@ -38,7 +38,10 @@ export class ErrorBoundary extends Component<Props, State> {
       return this.props.children
     }
     return (
-      <div className="flex min-h-screen items-center justify-center bg-stone-50 p-6 text-stone-800 dark:bg-zinc-950 dark:text-zinc-100">
+      <div className="relative flex min-h-screen items-center justify-center bg-stone-50 p-6 text-stone-800 dark:bg-zinc-950 dark:text-zinc-100">
+        {isMacDesktopApp() && (
+          <div data-tauri-drag-region className="fixed inset-x-0 top-0 h-10" />
+        )}
         <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-6 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
           <h1 className="text-base font-semibold">界面出现意外错误</h1>
           <p className="mt-2 break-words text-xs text-stone-500 dark:text-zinc-400">{this.state.message}</p>

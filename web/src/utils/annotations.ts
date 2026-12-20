@@ -6,6 +6,7 @@ export interface SelectionAnchor {
   suffix_context: string
   rect: {
     top: number
+    bottom: number
     left: number
     width: number
   }
@@ -145,6 +146,7 @@ export function captureSelectionAnchor(root: HTMLElement, selection: Selection |
     suffix_context: suffix,
     rect: {
       top: rect.top,
+      bottom: rect.bottom,
       left: rect.left,
       width: rect.width,
     },

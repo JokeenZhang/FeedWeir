@@ -1,4 +1,5 @@
 import {
+  Archive,
   Bookmark,
   Check,
   CheckCheck,
@@ -37,11 +38,13 @@ interface Props {
   loading: boolean
   selectedEntryId: number | null
   searchQuery: string
+  focusSearchSeq?: number
   onSearchChange: (q: string) => void
   viewConfig: ViewConfig
   isCustomFeed: boolean
   deviceKey: 'desktop' | 'mobile'
   sidebarCollapsed: boolean
+  macInset?: boolean
   onExpandSidebar: () => void
   onMobileBack: () => void
   onSelectEntry: (entry: Entry) => void
@@ -154,11 +157,13 @@ export const EntryList = memo(function EntryList({
   loading,
   selectedEntryId,
   searchQuery,
+  focusSearchSeq = 0,
   onSearchChange,
   viewConfig,
   isCustomFeed,
   deviceKey,
   sidebarCollapsed,
+  macInset,
   onExpandSidebar,
   onMobileBack,
   onSelectEntry,
@@ -191,9 +196,22 @@ export const EntryList = memo(function EntryList({
   const [batchMode, setBatchMode] = useState(false)
   const [batchSelected, setBatchSelected] = useState<number[]>([])
   const [batchTagId, setBatchTagId] = useState<string>('')
+  const [batchSubmitting, setBatchSubmitting] = useState(false)
+  const programmaticScrollRef = useRef(false)
   const [contextMenu, setContextMenu] = useState<{ entryId: number; x: number; y: number } | null>(null)
   const [tagSubmenuOpen, setTagSubmenuOpen] = useState(false)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
   const listContainerRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (focusSearchSeq <= 0) return
+    setSearchOpen(true)
+    const raf = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus()
+      searchInputRef.current?.select()
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [focusSearchSeq])
 
   useEffect(() => {
     if (!menuOpen && !contextMenu && (!batchMode || viewOpen)) return
@@ -215,7 +233,7 @@ export const EntryList = memo(function EntryList({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [menuOpen, batchMode, viewOpen])
+  }, [menuOpen, contextMenu, batchMode, viewOpen])
   const seenAboveRef = useRef<Set<number>>(new Set())
   const entriesRef = useRef(entries)
   entriesRef.current = entries
@@ -339,10 +357,23 @@ export const EntryList = memo(function EntryList({
   }, [scope.scope, scope.targetId])
 
   useEffect(() => {
+    setBatchSelected((prev) => {
+      if (prev.length === 0) return prev
+      const valid = new Set(entries.map((e) => e.id))
+      const filtered = prev.filter((id) => valid.has(id))
+      return filtered.length === prev.length ? prev : filtered
+    })
+  }, [entries])
+
+  useEffect(() => {
     seenAboveRef.current.clear()
     setScrollTop(0)
     if (listContainerRef.current) {
+      programmaticScrollRef.current = true
       listContainerRef.current.scrollTop = 0
+      window.requestAnimationFrame(() => {
+        programmaticScrollRef.current = false
+      })
     }
   }, [scope.scope, scope.targetId, viewConfig.sort_asc, viewConfig.only_unread, searchQuery])
 
@@ -383,7 +414,9 @@ export const EntryList = memo(function EntryList({
       if (!root) return
       const st = root.scrollTop
       setScrollTop(st)
-      checkScrollMarkRead(st)
+      if (!programmaticScrollRef.current) {
+        checkScrollMarkRead(st)
+      }
     })
   }, [checkScrollMarkRead])
 
@@ -411,12 +444,20 @@ export const EntryList = memo(function EntryList({
     const curTop = root.scrollTop
     const curBottom = curTop + root.clientHeight
     if (top < curTop) {
+      programmaticScrollRef.current = true
       root.scrollTop = top
       setScrollTop(top)
+      window.requestAnimationFrame(() => {
+        programmaticScrollRef.current = false
+      })
     } else if (bottom > curBottom && root.clientHeight > 0) {
       const nextTop = Math.max(0, bottom - root.clientHeight)
+      programmaticScrollRef.current = true
       root.scrollTop = nextTop
       setScrollTop(nextTop)
+      window.requestAnimationFrame(() => {
+        programmaticScrollRef.current = false
+      })
     }
   }, [selectedEntryId])
 
@@ -459,17 +500,31 @@ export const EntryList = memo(function EntryList({
 
   const handleBatchApplyTag = async () => {
     const tid = Number(batchTagId)
-    if (!tid || batchSelected.length === 0) return
-    await onBatchAttachTag(batchSelected, tid)
-    setBatchSelected([])
-    setBatchMode(false)
+    if (!tid || batchSelected.length === 0 || batchSubmitting) return
+    setBatchSubmitting(true)
+    try {
+      await onBatchAttachTag(batchSelected, tid)
+      setBatchSelected([])
+      setBatchMode(false)
+    } catch {
+      // preserve selection so user can retry
+    } finally {
+      setBatchSubmitting(false)
+    }
   }
 
   const handleBatchRead = async () => {
-    if (batchSelected.length === 0) return
-    await onBatchMarkRead(batchSelected)
-    setBatchSelected([])
-    setBatchMode(false)
+    if (batchSelected.length === 0 || batchSubmitting) return
+    setBatchSubmitting(true)
+    try {
+      await onBatchMarkRead(batchSelected)
+      setBatchSelected([])
+      setBatchMode(false)
+    } catch {
+      // preserve selection so user can retry
+    } finally {
+      setBatchSubmitting(false)
+    }
   }
 
   const handleOpenEntryContextMenu = useCallback((entry: Entry, x: number, y: number) => {
@@ -500,9 +555,14 @@ export const EntryList = memo(function EntryList({
     : Math.max(0, total - entries.length)
   const hasSelectedInList = Boolean(selectedEntryId && entries.some((e) => e.id === selectedEntryId))
   const hasActiveViewFilter = Boolean(
-    isCustomFeed || viewConfig.only_unread || viewConfig.sort_asc || viewConfig.open_in_new_tab,
+    isCustomFeed ||
+      viewConfig.only_unread ||
+      viewConfig.sort_asc ||
+      viewConfig.mark_read_on_scroll ||
+      viewConfig.open_in_new_tab,
   )
   const macDesktop = isMacDesktopApp()
+  const showMacInset = macInset ?? (macDesktop && sidebarCollapsed)
 
   return (
     <section
@@ -512,7 +572,7 @@ export const EntryList = memo(function EntryList({
       <div
         data-tauri-drag-region={macDesktop ? '' : undefined}
         className={`relative flex h-12 shrink-0 items-center justify-between gap-2 border-b border-stone-200 px-3 dark:border-zinc-800 ${
-          macDesktop && sidebarCollapsed ? 'md:pl-[76px]' : ''
+          showMacInset ? 'pl-[76px]' : ''
         }`}
       >
         <div
@@ -537,8 +597,8 @@ export const EntryList = memo(function EntryList({
               <PanelLeftOpen className="h-4 w-4" />
             </button>
           )}
-          <h1 className="truncate text-sm font-semibold">{scope.label}</h1>
-          <span className="shrink-0 text-xs text-stone-400">{total}</span>
+          <h1 className="pointer-events-none truncate text-sm font-semibold">{scope.label}</h1>
+          <span className="pointer-events-none shrink-0 text-xs text-stone-400">{total}</span>
           <RefreshStatusBadge refreshBar={refreshBar} />
         </div>
 
@@ -748,6 +808,17 @@ export const EntryList = memo(function EntryList({
               <X className="h-3 w-3" />
             </button>
           )}
+          {viewConfig.mark_read_on_scroll && (
+            <button
+              type="button"
+              onClick={() => onUpdateViewConfig({ ...viewConfig, mark_read_on_scroll: false }, isCustomFeed)}
+              title="点击关闭滚动自动标记已读"
+              className="inline-flex items-center gap-1 rounded-full border border-stone-300 bg-white px-2 py-0.5 font-medium text-stone-700 hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+            >
+              <span>滚动标已读</span>
+              <X className="h-3 w-3" />
+            </button>
+          )}
           {viewConfig.open_in_new_tab && (
             <button
               type="button"
@@ -767,6 +838,7 @@ export const EntryList = memo(function EntryList({
         <div className="flex items-center gap-2 border-b border-stone-200 bg-stone-50 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900">
           <Search className="h-3.5 w-3.5 text-stone-400" />
           <input
+            ref={searchInputRef}
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
@@ -776,6 +848,12 @@ export const EntryList = memo(function EntryList({
                 e.stopPropagation()
                 onSearchChange('')
                 setSearchOpen(false)
+              } else if (e.key === 'Enter' || e.key === 'ArrowDown') {
+                e.preventDefault()
+                e.currentTarget.blur()
+                if (entries.length > 0 && !selectedEntryId) {
+                  onSelectEntry(entries[0])
+                }
               }
             }}
             placeholder="全文搜索标题、摘要与已存正文…"
@@ -829,16 +907,16 @@ export const EntryList = memo(function EntryList({
             </select>
             <button
               type="button"
-              disabled={batchSelected.length === 0 || !batchTagId}
+              disabled={batchSubmitting || batchSelected.length === 0 || !batchTagId}
               onClick={() => void handleBatchApplyTag()}
               className="inline-flex items-center gap-1 rounded bg-teal-600 px-2 py-1 font-medium text-white disabled:opacity-40"
             >
-              <TagIcon className="h-3 w-3" />
+              {batchSubmitting ? <Loader2 className="h-3 w-3 animate-spin" /> : <TagIcon className="h-3 w-3" />}
               批量打标
             </button>
             <button
               type="button"
-              disabled={batchSelected.length === 0}
+              disabled={batchSubmitting || batchSelected.length === 0}
               onClick={() => void handleBatchRead()}
               className="rounded border border-stone-300 bg-white px-2 py-1 font-medium disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-800"
             >
@@ -849,7 +927,12 @@ export const EntryList = memo(function EntryList({
       )}
 
       {/* Entries (Magazine layout, virtualized) */}
-      <div ref={listContainerRef} onScroll={handleListScroll} className="flex-1 overflow-y-auto">
+      <div ref={listContainerRef} onScroll={handleListScroll} className="relative flex-1 overflow-y-auto">
+        {loading && entries.length > 0 && (
+          <div className="pointer-events-none sticky top-0 z-10 h-0.5 w-full overflow-hidden bg-teal-500/20">
+            <div className="h-full w-1/3 animate-pulse bg-teal-600" />
+          </div>
+        )}
         {loading && entries.length === 0 ? (
           <div className="flex h-40 items-center justify-center text-stone-400">
             <Loader2 className="h-5 w-5 animate-spin" />
@@ -889,7 +972,10 @@ export const EntryList = memo(function EntryList({
             )}
           </div>
         ) : (
-          <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
+          <div
+            style={{ height: `${totalHeight}px`, position: 'relative' }}
+            className={loading ? 'opacity-65 transition-opacity' : 'transition-opacity'}
+          >
             <div
               className="divide-y divide-stone-100 dark:divide-zinc-800/80"
               style={{ transform: `translateY(${offsetY}px)`, willChange: 'transform' }}
@@ -1027,37 +1113,42 @@ export const EntryList = memo(function EntryList({
 
           {onToggleEntryTag && tagSubmenuOpen && (
             <div
-              style={{ left: `${tagSubmenuPos.x}px`, top: `${tagSubmenuPos.y}px` }}
-              className="fixed z-50 max-h-64 w-48 overflow-y-auto rounded-xl border border-stone-200 bg-white py-1.5 text-xs shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
+              style={{
+                left: `${tagSubmenuPos.x - 6}px`,
+                top: `${tagSubmenuPos.y}px`,
+              }}
+              className="fixed z-50 pl-1.5"
             >
-              {allTags.length === 0 ? (
-                <div className="px-3 py-2 text-stone-400">暂无标签，请在侧边栏新建</div>
-              ) : (
-                allTags.map((tag) => {
-                  const attached = Boolean(contextMenuEntry.tags?.some((t) => t.id === tag.id))
-                  return (
-                    <button
-                      key={tag.id}
-                      type="button"
-                      onClick={() => {
-                        void onToggleEntryTag(contextMenuEntry, tag.id, attached)
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                    >
-                      <span
-                        className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
-                          attached
-                            ? 'border-teal-600 bg-teal-600 text-white'
-                            : 'border-stone-400 dark:border-zinc-500'
-                        }`}
+              <div className="max-h-64 w-48 overflow-y-auto rounded-xl border border-stone-200 bg-white py-1.5 text-xs shadow-2xl dark:border-zinc-800 dark:bg-zinc-900">
+                {allTags.length === 0 ? (
+                  <div className="px-3 py-2 text-stone-400">暂无标签，请在侧边栏新建</div>
+                ) : (
+                  allTags.map((tag) => {
+                    const attached = Boolean(contextMenuEntry.tags?.some((t) => t.id === tag.id))
+                    return (
+                      <button
+                        key={tag.id}
+                        type="button"
+                        onClick={() => {
+                          void onToggleEntryTag(contextMenuEntry, tag.id, attached)
+                        }}
+                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
                       >
-                        {attached && <Check className="h-2.5 w-2.5" />}
-                      </span>
-                      <span className="truncate"># {tag.name}</span>
-                    </button>
-                  )
-                })
-              )}
+                        <span
+                          className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
+                            attached
+                              ? 'border-teal-600 bg-teal-600 text-white'
+                              : 'border-stone-400 dark:border-zinc-500'
+                          }`}
+                        >
+                          {attached && <Check className="h-2.5 w-2.5" />}
+                        </span>
+                        <span className="truncate"># {tag.name}</span>
+                      </button>
+                    )
+                  })
+                )}
+              </div>
             </div>
           )}
         </>
@@ -1174,6 +1265,12 @@ const EntryRow = memo(function EntryRow({
             <span>·</span>
             <span className="shrink-0">{formatRelativeTime(entry.published_at)}</span>
             {hasAudio && <Headphones className="h-3 w-3 shrink-0 text-teal-600" />}
+            {entry.is_read_later && (
+              <Bookmark className="h-3 w-3 shrink-0 fill-amber-500 text-amber-500" aria-label="已加入稍后阅读" />
+            )}
+            {entry.is_media_pinned && (
+              <Archive className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-label="已永久离线归档" />
+            )}
           </div>
 
           <h3 className="line-clamp-2 text-[14px] font-medium leading-snug text-stone-900 dark:text-zinc-100">
@@ -1192,6 +1289,22 @@ const EntryRow = memo(function EntryRow({
             >
               {entry.summary}
             </p>
+          )}
+          {entry.tags && entry.tags.length > 0 && (
+            <div className="mt-1.5 flex flex-wrap items-center gap-1">
+              {entry.tags.slice(0, 2).map((tag) => (
+                <span
+                  key={tag.id}
+                  className="inline-flex max-w-[110px] items-center gap-1 truncate rounded bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-600 dark:bg-zinc-800 dark:text-zinc-300"
+                >
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: tag.color }} />
+                  <span className="truncate">{tag.name}</span>
+                </span>
+              ))}
+              {entry.tags.length > 2 && (
+                <span className="text-[10px] text-stone-400">+{entry.tags.length - 2}</span>
+              )}
+            </div>
           )}
         </div>
 

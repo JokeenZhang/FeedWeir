@@ -58,6 +58,10 @@
   html.eink ::-webkit-scrollbar-thumb {
     background-color: #525252;
   }
+  :focus-visible {
+    outline: 2px solid var(--fw-accent, #0d9488);
+    outline-offset: 2px;
+  }
 }
 
 .feedweir-prose {
@@ -96,6 +100,9 @@
 }
 .feedweir-prose img {
   cursor: zoom-in;
+}
+.feedweir-prose a img {
+  cursor: pointer;
 }
 .feedweir-prose figure {
   margin: 1.2rem 0;
@@ -189,12 +196,14 @@ html.fw-theme-light:not(.dark):not(.eink) body {
   color: var(--fw-text);
 }
 html.fw-theme-light:not(.dark):not(.eink) .bg-white:not([data-theme-swatch]),
+html.fw-theme-light:not(.dark):not(.eink) .bg-white\/80:not([data-theme-swatch]),
 html.fw-theme-light:not(.dark):not(.eink) .bg-white\/95:not([data-theme-swatch]) {
   background-color: var(--fw-surface) !important;
 }
 html.fw-theme-light:not(.dark):not(.eink) .bg-stone-50:not([data-theme-swatch]),
 html.fw-theme-light:not(.dark):not(.eink) .bg-stone-50\/50:not([data-theme-swatch]),
-html.fw-theme-light:not(.dark):not(.eink) .bg-stone-50\/70:not([data-theme-swatch]) {
+html.fw-theme-light:not(.dark):not(.eink) .bg-stone-50\/70:not([data-theme-swatch]),
+html.fw-theme-light:not(.dark):not(.eink) .bg-stone-50\/80:not([data-theme-swatch]) {
   background-color: var(--fw-bg) !important;
 }
 html.fw-theme-light:not(.dark):not(.eink) .bg-stone-100:not([data-theme-swatch]),
@@ -222,8 +231,23 @@ html.fw-theme-light:not(.dark):not(.eink) .text-stone-800:not([data-theme-swatch
 }
 html.fw-theme-light:not(.dark):not(.eink) .text-stone-700:not([data-theme-swatch]),
 html.fw-theme-light:not(.dark):not(.eink) .text-stone-600:not([data-theme-swatch]),
-html.fw-theme-light:not(.dark):not(.eink) .text-stone-500:not([data-theme-swatch]) {
+html.fw-theme-light:not(.dark):not(.eink) .text-stone-500:not([data-theme-swatch]),
+html.fw-theme-light:not(.dark):not(.eink) .text-stone-400:not([data-theme-swatch]) {
   color: var(--fw-muted) !important;
+}
+html.fw-theme-light:not(.dark):not(.eink) .bg-teal-600:not([data-theme-swatch]) {
+  background-color: var(--fw-accent) !important;
+}
+html.fw-theme-light:not(.dark):not(.eink) .text-teal-600:not([data-theme-swatch]),
+html.fw-theme-light:not(.dark):not(.eink) .text-teal-700:not([data-theme-swatch]) {
+  color: var(--fw-accent) !important;
+}
+html.fw-theme-light:not(.dark):not(.eink) .border-teal-500:not([data-theme-swatch]),
+html.fw-theme-light:not(.dark):not(.eink) .border-teal-600:not([data-theme-swatch]) {
+  border-color: var(--fw-accent) !important;
+}
+html.fw-theme-light:not(.dark):not(.eink) .accent-teal-600:not([data-theme-swatch]) {
+  accent-color: var(--fw-accent) !important;
 }
 html.fw-theme-light:not(.dark):not(.eink) .feedweir-prose a {
   color: var(--fw-accent);
@@ -254,6 +278,7 @@ html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-900\/95:not([data-theme-swatch
   background-color: var(--fw-surface) !important;
 }
 html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-800:not([data-theme-swatch]),
+html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-800\/50:not([data-theme-swatch]),
 html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-800\/70:not([data-theme-swatch]),
 html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-800\/80:not([data-theme-swatch]),
 html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-700:not([data-theme-swatch]) {
@@ -262,6 +287,7 @@ html.fw-theme-dark.dark:not(.eink) .dark\:bg-zinc-700:not([data-theme-swatch]) {
 html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-900:hover:not([data-theme-swatch]),
 html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-900\/60:hover:not([data-theme-swatch]),
 html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-800:hover:not([data-theme-swatch]),
+html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-800\/50:hover:not([data-theme-swatch]),
 html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-800\/70:hover:not([data-theme-swatch]),
 html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-700:hover:not([data-theme-swatch]),
 html.fw-theme-dark.dark:not(.eink) .dark\:hover\:bg-zinc-700\/70:hover:not([data-theme-swatch]) {
@@ -279,6 +305,28 @@ html.fw-theme-dark.dark:not(.eink) .dark\:text-zinc-200:not([data-theme-swatch])
 html.fw-theme-dark.dark:not(.eink) .dark\:text-zinc-300:not([data-theme-swatch]),
 html.fw-theme-dark.dark:not(.eink) .dark\:text-zinc-400:not([data-theme-swatch]) {
   color: var(--fw-muted) !important;
+}
+html.fw-theme-dark.dark:not(.eink) .bg-teal-600:not([data-theme-swatch]) {
+  background-color: var(--fw-accent) !important;
+}
+html.fw-theme-dark.dark:not(.eink) .bg-teal-600.text-white:not([data-theme-swatch]) {
+  color: #09090b !important;
+}
+html.fw-theme-dark.dark:not(.eink) .text-teal-600:not([data-theme-swatch]),
+html.fw-theme-dark.dark:not(.eink) .text-teal-700:not([data-theme-swatch]),
+html.fw-theme-dark.dark:not(.eink) .dark\:text-teal-400:not([data-theme-swatch]) {
+  color: var(--fw-accent) !important;
+}
+html.fw-theme-dark.dark:not(.eink) .border-teal-500:not([data-theme-swatch]),
+html.fw-theme-dark.dark:not(.eink) .border-teal-600:not([data-theme-swatch]) {
+  border-color: var(--fw-accent) !important;
+}
+html.fw-theme-dark.dark:not(.eink) .accent-teal-600:not([data-theme-swatch]) {
+  accent-color: var(--fw-accent) !important;
+}
+/* Default dark mode contrast boost for bare text-stone-500 without dark:text-* override */
+html.dark:not(.eink) .text-stone-500:not([class*="dark:text-"]):not([data-theme-swatch]) {
+  color: #a1a1aa;
 }
 html.fw-theme-dark.dark:not(.eink) .feedweir-prose a {
   color: var(--fw-accent);
@@ -305,17 +353,31 @@ html.eink body {
   background-color: #ffffff !important;
   color: #000000 !important;
 }
+html.eink :focus-visible {
+  outline-color: #000000 !important;
+}
 html.eink .bg-white:not([data-theme-swatch]),
+html.eink .bg-white\/80:not([data-theme-swatch]),
 html.eink .bg-white\/95:not([data-theme-swatch]),
 html.eink .bg-stone-50:not([data-theme-swatch]),
 html.eink .bg-stone-50\/50:not([data-theme-swatch]),
 html.eink .bg-stone-50\/70:not([data-theme-swatch]),
+html.eink .bg-stone-50\/80:not([data-theme-swatch]),
 html.eink .bg-stone-100:not([data-theme-swatch]),
 html.eink .bg-stone-100\/70:not([data-theme-swatch]),
 html.eink .bg-stone-100\/80:not([data-theme-swatch]),
 html.eink .bg-stone-200\/70:not([data-theme-swatch]),
 html.eink .bg-stone-200\/80:not([data-theme-swatch]) {
   background-color: #ffffff !important;
+}
+html.eink .hover\:bg-stone-50:hover:not([data-theme-swatch]),
+html.eink .hover\:bg-stone-100:hover:not([data-theme-swatch]),
+html.eink .bg-teal-50:not([data-theme-swatch]),
+html.eink .bg-teal-50\/90:not([data-theme-swatch]),
+html.eink .bg-amber-50:not([data-theme-swatch]),
+html.eink .bg-amber-50\/70:not([data-theme-swatch]),
+html.eink .bg-red-50:not([data-theme-swatch]) {
+  background-color: #f3f3f3 !important;
 }
 html.eink .border-stone-200:not([data-theme-swatch]),
 html.eink .border-stone-200\/80:not([data-theme-swatch]),

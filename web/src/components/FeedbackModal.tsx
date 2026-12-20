@@ -1,7 +1,8 @@
 import { Bug, Check, Copy, Download, ExternalLink, HelpCircle, Lightbulb, MessageSquarePlus, X } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isDesktopApp, openExternalURL, readDesktopLogs, saveTextFile } from '../platform/bridge'
 import { formatClientLogsText, formatRecentErrorsSummary } from '../utils/logger'
+import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 
 interface Props {
   open: boolean
@@ -48,6 +49,8 @@ const KIND_OPTIONS: Array<{
 ]
 
 export function FeedbackModal({ open, onClose, theme = 'auto' }: Props) {
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  useModalFocusTrap(cardRef, open)
   const [kind, setKind] = useState<FeedbackKind>('bug')
   const [title, setTitle] = useState('')
   const [desc, setDesc] = useState('')
@@ -55,6 +58,21 @@ export function FeedbackModal({ open, onClose, theme = 'auto' }: Props) {
   const [includeErrors, setIncludeErrors] = useState(true)
   const [copiedEnv, setCopiedEnv] = useState(false)
   const [exportingLogs, setExportingLogs] = useState(false)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
+
+  useEffect(() => {
+    if (!open) setConfirmDiscard(false)
+  }, [open])
+
+  const isDirty = Boolean(title.trim() || desc.trim())
+  const requestClose = useCallback(() => {
+    if (isDirty && !confirmDiscard) {
+      setConfirmDiscard(true)
+      return
+    }
+    setConfirmDiscard(false)
+    onClose()
+  }, [isDirty, confirmDiscard, onClose])
 
   useEffect(() => {
     if (!open) return
@@ -62,12 +80,16 @@ export function FeedbackModal({ open, onClose, theme = 'auto' }: Props) {
       if (e.key === 'Escape' && !e.isComposing) {
         e.stopPropagation()
         e.stopImmediatePropagation()
-        onClose()
+        if (confirmDiscard) {
+          setConfirmDiscard(false)
+        } else {
+          requestClose()
+        }
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [open, onClose])
+  }, [open, confirmDiscard, requestClose])
 
   const envInfo = useMemo(() => {
     if (!open || typeof window === 'undefined' || typeof navigator === 'undefined') {
@@ -150,10 +172,11 @@ export function FeedbackModal({ open, onClose, theme = 'auto' }: Props) {
       aria-label="反馈与建议"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose()
+        if (e.target === e.currentTarget) requestClose()
       }}
     >
       <div
+        ref={cardRef}
         className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-stone-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
       >
         <div className="mb-4 flex items-center justify-between">
@@ -163,7 +186,7 @@ export function FeedbackModal({ open, onClose, theme = 'auto' }: Props) {
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestClose}
             aria-label="关闭反馈弹窗"
             className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
           >
@@ -269,6 +292,33 @@ export function FeedbackModal({ open, onClose, theme = 'auto' }: Props) {
             </div>
           </div>
 
+          {confirmDiscard && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+              <span>已输入反馈内容，确定放弃并关闭吗？</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDiscard(false)}
+                  className="rounded-md border border-amber-300 bg-white px-2 py-1 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-zinc-900 dark:text-amber-200 dark:hover:bg-amber-950/60"
+                >
+                  继续编辑
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDiscard(false)
+                    setTitle('')
+                    setDesc('')
+                    onClose()
+                  }}
+                  className="rounded-md bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-700"
+                >
+                  放弃并关闭
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <button
               type="button"
@@ -281,7 +331,7 @@ export function FeedbackModal({ open, onClose, theme = 'auto' }: Props) {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={onClose}
+                onClick={requestClose}
                 className="rounded-lg px-3.5 py-2 text-stone-600 hover:bg-stone-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
               >
                 取消

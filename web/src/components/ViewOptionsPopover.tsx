@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Feed, FeedDefaultView, ReadMode, ScopeState, ViewConfig } from '../types'
 import { FEED_DEFAULT_VIEW_LABELS, READ_MODE_LABELS } from '../utils/viewConfig'
 
@@ -29,6 +29,23 @@ export function ViewOptionsPopover({
   onResetToGlobal,
   onQuickUpdateFeedDefaultView,
 }: Props) {
+  const [draftSummaryLines, setDraftSummaryLines] = useState(config.summary_lines)
+  const sliderTimerRef = useRef<number | null>(null)
+  const latestRef = useRef({ config, isCustomFeed, onChange })
+  latestRef.current = { config, isCustomFeed, onChange }
+
+  useEffect(() => {
+    setDraftSummaryLines(config.summary_lines)
+  }, [config.summary_lines])
+
+  useEffect(() => {
+    return () => {
+      if (sliderTimerRef.current !== null) {
+        window.clearTimeout(sliderTimerRef.current)
+      }
+    }
+  }, [])
+
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
@@ -49,7 +66,7 @@ export function ViewOptionsPopover({
     <>
       <div className="fixed inset-0 z-30" onClick={onClose} />
       <div
-        className="absolute right-0 top-9 z-40 w-72 rounded-2xl border border-stone-200 bg-white p-4 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+        className="absolute right-0 top-9 z-40 w-72 max-w-[calc(100vw-24px)] rounded-2xl border border-stone-200 bg-white p-4 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-3 flex items-center justify-between">
@@ -131,13 +148,25 @@ export function ViewOptionsPopover({
             />
           </label>
           <div className="flex items-center justify-between">
-            <span>摘要行数 ({config.summary_lines})</span>
+            <span>摘要行数 ({draftSummaryLines})</span>
             <input
               type="range"
+              aria-label="摘要行数"
               min={0}
               max={5}
-              value={config.summary_lines}
-              onChange={(e) => onChange({ ...config, layout: 'magazine', summary_lines: Number(e.target.value) }, isCustomFeed)}
+              value={draftSummaryLines}
+              onChange={(e) => {
+                const nextLines = Number(e.target.value)
+                setDraftSummaryLines(nextLines)
+                if (sliderTimerRef.current !== null) {
+                  window.clearTimeout(sliderTimerRef.current)
+                }
+                sliderTimerRef.current = window.setTimeout(() => {
+                  sliderTimerRef.current = null
+                  const { config: curCfg, isCustomFeed: curCustom, onChange: curChange } = latestRef.current
+                  curChange({ ...curCfg, layout: 'magazine', summary_lines: nextLines }, curCustom)
+                }, 150)
+              }}
               className="w-28 accent-teal-600"
             />
           </div>

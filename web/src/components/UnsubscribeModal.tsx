@@ -2,6 +2,7 @@ import { AlertTriangle, Archive, Shield, Trash2, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { Feed, FeedCleanupMode } from '../types'
+import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 
 interface Props {
   feed: Feed | null
@@ -44,6 +45,8 @@ export function UnsubscribeModal({ feed, onClose, onCompleted }: Props) {
   const [cleanup, setCleanup] = useState<FeedCleanupMode>('none')
   const [submitting, setSubmitting] = useState(false)
   const submittingRef = useRef(false)
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  useModalFocusTrap(cardRef, Boolean(feed))
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -97,7 +100,10 @@ export function UnsubscribeModal({ feed, onClose, onCompleted }: Props) {
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
     >
-      <div className="w-full max-w-lg rounded-2xl border border-stone-200 bg-white p-6 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900">
+      <div
+        ref={cardRef}
+        className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-stone-200 bg-white p-6 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
+      >
         <div className="mb-3 flex items-start justify-between gap-3">
           <div className="min-w-0">
             <h2 className="text-base font-semibold text-stone-900 dark:text-zinc-100">

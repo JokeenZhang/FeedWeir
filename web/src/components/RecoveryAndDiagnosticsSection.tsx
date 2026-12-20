@@ -211,6 +211,7 @@ export function RecoveryAndDiagnosticsSection({
     }
   }
 
+  const [downloadingKey, setDownloadingKey] = useState('')
   const handleAdminDownload = async (
     e: React.MouseEvent<HTMLAnchorElement>,
     path: string,
@@ -218,10 +219,17 @@ export function RecoveryAndDiagnosticsSection({
   ) => {
     if (!isDesktopApp()) return
     e.preventDefault()
+    if (downloadingKey) return
+    setDownloadingKey(filename)
     try {
-      await downloadAuthenticatedFile(path, filename)
+      const saved = await downloadAuthenticatedFile(path, filename)
+      if (saved) {
+        onNotice('info', `已保存 ${filename}`)
+      }
     } catch (err) {
       onNotice('error', err instanceof Error ? err.message : '下载失败')
+    } finally {
+      setDownloadingKey('')
     }
   }
 

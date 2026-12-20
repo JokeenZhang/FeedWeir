@@ -54,6 +54,7 @@ import type {
   WebDAVMode,
 } from '../types'
 import { formatBytes } from '../utils/viewConfig'
+import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 
 export type SettingsSection = 'safety' | 'theme' | 'reader' | 'fetcher' | 'users' | 'account'
 
@@ -68,31 +69,19 @@ interface Props {
   onFeedsChanged?: () => void
   onLogout?: () => void
   onOpenFeedback?: () => void
+  desktopCloseToTray?: boolean
+  onToggleCloseToTray?: (next: boolean) => Promise<void> | void
 }
 
-const READER_SETTING_KEYS = [
-  'font_size',
-  'font_family',
-  'line_height',
-  'content_width',
-  'start_page',
-  'annotation_margin_notes',
-  'lazy_load_images',
-  'hide_toolbar_on_scroll',
-  'show_reading_progress',
-  'click_to_page',
-  'wrap_code_blocks',
-  'show_feed_icons',
-  'custom_css',
-  'default_read_mode',
-] as const
-
-const GLOBAL_SETTING_KEYS = [
+const GLOBAL_FETCHER_KEYS = [
   'proxy_url',
   'renderer_url',
   'renderer_token',
   'default_refresh_min',
   'initial_fetch_max_entries',
+] as const
+
+const GLOBAL_RETENTION_KEYS = [
   'retention_days',
   'unread_retention_days',
   'max_user_retention_days',
@@ -103,7 +92,11 @@ const GLOBAL_SETTING_KEYS = [
   'backup_keep_count',
 ] as const
 
+const GLOBAL_SETTING_KEYS = [...GLOBAL_FETCHER_KEYS, ...GLOBAL_RETENTION_KEYS] as const
+
 const USER_RETENTION_KEYS = ['user_retention_days', 'user_unread_retention_days'] as const
+
+const READER_CSS_KEYS = ['custom_css'] as const
 
 export function SettingsPage({
   user,
@@ -116,21 +109,31 @@ export function SettingsPage({
   onFeedsChanged,
   onLogout,
   onOpenFeedback,
+  desktopCloseToTray = true,
+  onToggleCloseToTray,
 }: Props) {
   const isAdmin = user.role === 'admin'
   const [section, setSection] = useState<SettingsSection>(initialSection)
   const [form, setForm] = useState<SettingsMap>(settings)
   const [saving, setSaving] = useState(false)
   const [savingTheme, setSavingTheme] = useState(false)
+  const [savingReader, setSavingReader] = useState(false)
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; message: string } | null>(null)
   const noticeTimerRef = useRef<number | null>(null)
+  const fontSizeTimerRef = useRef<number | null>(null)
   const [dialogConfig, setDialogConfig] = useState<ActionDialogConfig | null>(null)
   const themePatchSeqRef = useRef(0)
+  const readerPatchSeqRef = useRef(0)
+  const settingsFormMergeSeqRef = useRef(0)
+  const dialogCardRef = useRef<HTMLDivElement | null>(null)
+  const wdRestoreCardRef = useRef<HTMLDivElement | null>(null)
   const dirtyKeysRef = useRef<Set<string>>(new Set())
   const settingsRef = useRef(settings)
   settingsRef.current = settings
   const formRef = useRef(form)
   formRef.current = form
+
+  useModalFocusTrap(dialogCardRef, true)
 
   const clearNotice = useCallback(() => {
     if (noticeTimerRef.current !== null) {
@@ -166,6 +169,9 @@ export function SettingsPage({
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current)
       }
+      if (fontSizeTimerRef.current !== null) {
+        window.clearTimeout(fontSizeTimerRef.current)
+      }
     }
   }, [])
   const [backups, setBackups] = useState<BackupRecord[]>([])
@@ -192,6 +198,7 @@ export function SettingsPage({
   const [wdLastBackupAt, setWdLastBackupAt] = useState('')
   const [wdLastError, setWdLastError] = useState('')
   const [wdFiles, setWdFiles] = useState<WebDAVBackupFile[]>([])
+  const [wdFilesLoaded, setWdFilesLoaded] = useState(false)
   const [wdSaving, setWdSaving] = useState(false)
   const [wdTesting, setWdTesting] = useState(false)
   const [wdBackingUp, setWdBackingUp] = useState(false)
@@ -199,6 +206,7 @@ export function SettingsPage({
   const [wdRestoringFile, setWdRestoringFile] = useState<string | null>(null)
   const [wdRestoreTarget, setWdRestoreTarget] = useState<WebDAVBackupFile | null>(null)
   const [wdRestartNotice, setWdRestartNotice] = useState<string | null>(null)
+  useModalFocusTrap(wdRestoreCardRef, Boolean(wdRestoreTarget))
   const wdDirtyRef = useRef(false)
   const wdSavedRef = useRef<{
     enabled: boolean
@@ -242,18 +250,29 @@ export function SettingsPage({
 
   const [curPwd, setCurPwd] = useState('')
 
+  const [downloadingPath, setDownloadingPath] = useState('')
   const handleDesktopDownload = (e: React.MouseEvent, path: string, suggestedFilename: string) => {
     if (!isDesktopApp()) return
     e.preventDefault()
+    if (downloadingPath) return
+    setDownloadingPath(path)
+    showInfo(`正在保存 ${suggestedFilename}…`)
     void downloadAuthenticatedFile(path, suggestedFilename)
       .then((saved) => {
         if (saved) showInfo(`已保存 ${suggestedFilename}`)
       })
       .catch((err) => showError((err as Error).message))
+      .finally(() => setDownloadingPath(''))
   }
   const [newPwd, setNewPwd] = useState('')
+  const [confirmNewPwd, setConfirmNewPwd] = useState('')
+  const [changingPwd, setChangingPwd] = useState(false)
 
   const discardUnsavedChanges = useCallback(() => {
+    if (fontSizeTimerRef.current !== null) {
+      window.clearTimeout(fontSizeTimerRef.current)
+      fontSizeTimerRef.current = null
+    }
     dirtyKeysRef.current.clear()
     wdDirtyRef.current = false
     clashDirtyRef.current = false
@@ -405,6 +424,7 @@ export function SettingsPage({
   }, [isAdmin, loadSafetyData, loadUsers])
 
   const saveFormKeys = async (keys: readonly string[]) => {
+    const mergeSeq = ++settingsFormMergeSeqRef.current
     setSaving(true)
     clearNotice()
     try {
@@ -418,13 +438,15 @@ export function SettingsPage({
           dirtyKeysRef.current.delete(k)
         }
       }
-      setForm((prev) => {
-        const next: SettingsMap = { ...nextSettings }
-        dirtyKeysRef.current.forEach((k) => {
-          if (prev[k] !== undefined) next[k] = prev[k]
+      if (mergeSeq === settingsFormMergeSeqRef.current) {
+        setForm((prev) => {
+          const next: SettingsMap = { ...nextSettings }
+          dirtyKeysRef.current.forEach((k) => {
+            if (prev[k] !== undefined) next[k] = prev[k]
+          })
+          return next
         })
-        return next
-      })
+      }
       showInfo('配置已保存')
       if (keys === GLOBAL_SETTING_KEYS || keys === USER_RETENTION_KEYS) {
         await loadSafetyData()
@@ -436,22 +458,35 @@ export function SettingsPage({
     }
   }
 
-  const handleRunMyPruneNow = async () => {
-    setPruningMy(true)
-    clearNotice()
-    try {
-      const res = await api.runMyPrune()
-      showInfo(`已清理我的过期文章 ${res.pruned_entries} 篇，回收无引用图片 ${res.removed_assets} 个`)
-      if (res.retention_policy) {
-        setRetentionPolicy(res.retention_policy)
-      }
-      await loadSafetyData()
-      onFeedsChanged?.()
-    } catch (err) {
-      showError((err as Error).message || '执行个人清理失败')
-    } finally {
-      setPruningMy(false)
-    }
+  const handleRunMyPruneNow = () => {
+    const hasUnsaved = USER_RETENTION_KEYS.some((k) => dirtyKeysRef.current.has(k))
+    setDialogConfig({
+      kind: 'confirm',
+      title: '清理我的过期普通文章？',
+      description: `将按当前已保存的保留策略清理超期普通文章并回收无引用图片（稍后阅读、标签与永久归档文章始终免删）。${
+        hasUnsaved ? '注意：你修改的个人保留天数尚未保存，本次清理将按已保存策略执行。' : ''
+      }`,
+      confirmLabel: '立即清理',
+      danger: true,
+      onConfirm: async () => {
+        setPruningMy(true)
+        clearNotice()
+        try {
+          const res = await api.runMyPrune()
+          showInfo(`已清理我的过期文章 ${res.pruned_entries} 篇，回收无引用图片 ${res.removed_assets} 个`)
+          if (res.retention_policy) {
+            setRetentionPolicy(res.retention_policy)
+          }
+          await loadSafetyData()
+          onFeedsChanged?.()
+        } catch (err) {
+          showError((err as Error).message || '执行个人清理失败')
+          throw err
+        } finally {
+          setPruningMy(false)
+        }
+      },
+    })
   }
 
   const setFeedWorking = (id: number, busy: boolean) => {
@@ -544,19 +579,32 @@ export function SettingsPage({
     })
   }
 
-  const handleRunPruneNow = async () => {
-    setPruning(true)
-    clearNotice()
-    try {
-      const res = await api.runMaintenancePrune()
-      showInfo(`清理完成：清除过期文章 ${res.pruned_entries} 篇，回收无引用图片 ${res.removed_assets} 个`)
-      await loadSafetyData()
-      onFeedsChanged?.()
-    } catch (err) {
-      showError((err as Error).message || '执行清理失败')
-    } finally {
-      setPruning(false)
-    }
+  const handleRunPruneNow = () => {
+    const hasUnsaved = GLOBAL_RETENTION_KEYS.some((k) => dirtyKeysRef.current.has(k))
+    setDialogConfig({
+      kind: 'confirm',
+      title: '执行全站过期文章清理与图片回收？',
+      description: `将按当前已保存的全站及各用户保留策略清理超期普通文章并回收无引用图片（受保护文章始终免删）。${
+        hasUnsaved ? '注意：全站保留策略存在未保存更改，本次清理将按已保存策略执行。' : ''
+      }`,
+      confirmLabel: '立即清理',
+      danger: true,
+      onConfirm: async () => {
+        setPruning(true)
+        clearNotice()
+        try {
+          const res = await api.runMaintenancePrune()
+          showInfo(`清理完成：清除过期文章 ${res.pruned_entries} 篇，回收无引用图片 ${res.removed_assets} 个`)
+          await loadSafetyData()
+          onFeedsChanged?.()
+        } catch (err) {
+          showError((err as Error).message || '执行清理失败')
+          throw err
+        } finally {
+          setPruning(false)
+        }
+      },
+    })
   }
 
   const handleSaveWebDAVConfig = async (e: React.FormEvent) => {
@@ -676,6 +724,7 @@ export function SettingsPage({
     try {
       const res = await api.listWebDAVBackups()
       setWdFiles(res.files || [])
+      setWdFilesLoaded(true)
     } catch (err) {
       showError((err as Error).message || '读取 WebDAV 云端备份列表失败')
     } finally {
@@ -845,16 +894,27 @@ export function SettingsPage({
 
   const handleChangePwd = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (changingPwd) return
     clearNotice()
+    if (newPwd !== confirmNewPwd) {
+      showError('两次输入的新密码不一致')
+      return
+    }
+    setChangingPwd(true)
     try {
       await api.changePassword(curPwd, newPwd)
       setCurPwd('')
       setNewPwd('')
+      setConfirmNewPwd('')
       showInfo('密码修改成功')
     } catch (err) {
       showError((err as Error).message)
+    } finally {
+      setChangingPwd(false)
     }
   }
+
+  const hasDirtyKeys = (keys: readonly string[]) => keys.some((k) => dirtyKeysRef.current.has(k))
 
   const setVal = (key: string, value: string) => {
     dirtyKeysRef.current.add(key)
@@ -871,6 +931,7 @@ export function SettingsPage({
 
   const applyThemePatch = async (patch: SettingsMap, customNotice?: string) => {
     const seq = ++themePatchSeqRef.current
+    const mergeSeq = ++settingsFormMergeSeqRef.current
     const patchKeys = Object.keys(patch)
     for (const k of patchKeys) {
       dirtyKeysRef.current.delete(k)
@@ -881,13 +942,15 @@ export function SettingsPage({
     try {
       const nextSettings = await onCommitSettings(patch)
       if (seq !== themePatchSeqRef.current) return
-      setForm((prev) => {
-        const next: SettingsMap = { ...nextSettings }
-        dirtyKeysRef.current.forEach((k) => {
-          if (prev[k] !== undefined) next[k] = prev[k]
+      if (mergeSeq === settingsFormMergeSeqRef.current) {
+        setForm((prev) => {
+          const next: SettingsMap = { ...nextSettings }
+          dirtyKeysRef.current.forEach((k) => {
+            if (prev[k] !== undefined) next[k] = prev[k]
+          })
+          return next
         })
-        return next
-      })
+      }
       showInfo(customNotice || '外观主题已更新')
     } catch (err) {
       if (seq !== themePatchSeqRef.current) return
@@ -911,17 +974,110 @@ export function SettingsPage({
     }
   }
 
-  const navItems = [
-    { id: 'safety' as const, label: isAdmin ? '数据安全中心' : '个人数据与导出', Icon: ShieldCheck },
-    { id: 'theme' as const, label: '外观主题', Icon: Palette },
-    { id: 'reader' as const, label: '阅读与排版', Icon: BookOpen },
+  const commitReaderPatch = async (patch: SettingsMap, customNotice?: string) => {
+    const seq = ++readerPatchSeqRef.current
+    const mergeSeq = ++settingsFormMergeSeqRef.current
+    const patchKeys = Object.keys(patch)
+    for (const k of patchKeys) {
+      dirtyKeysRef.current.delete(k)
+    }
+    setForm((prev) => ({ ...prev, ...patch }))
+    setSavingReader(true)
+    clearNotice()
+    try {
+      const nextSettings = await onCommitSettings(patch)
+      if (seq !== readerPatchSeqRef.current) return
+      if (mergeSeq === settingsFormMergeSeqRef.current) {
+        setForm((prev) => {
+          const next: SettingsMap = { ...nextSettings }
+          dirtyKeysRef.current.forEach((k) => {
+            if (prev[k] !== undefined) next[k] = prev[k]
+          })
+          return next
+        })
+      }
+      showInfo(customNotice || '阅读设置已更新')
+    } catch (err) {
+      if (seq !== readerPatchSeqRef.current) return
+      setForm((prev) => {
+        const rolled = { ...prev }
+        const baseline = settingsRef.current
+        for (const k of patchKeys) {
+          if (baseline[k] !== undefined) {
+            rolled[k] = baseline[k]
+          } else {
+            delete rolled[k]
+          }
+        }
+        return rolled
+      })
+      showError((err as Error).message || '保存阅读设置失败')
+    } finally {
+      if (seq === readerPatchSeqRef.current) {
+        setSavingReader(false)
+      }
+    }
+  }
+
+  const handleFontSizeInput = (raw: string) => {
+    dirtyKeysRef.current.add('font_size')
+    setForm((prev) => ({ ...prev, font_size: raw }))
+    if (fontSizeTimerRef.current !== null) {
+      window.clearTimeout(fontSizeTimerRef.current)
+      fontSizeTimerRef.current = null
+    }
+    const parsed = Number(raw)
+    if (raw.trim() !== '' && Number.isInteger(parsed) && parsed >= 13 && parsed <= 28) {
+      fontSizeTimerRef.current = window.setTimeout(() => {
+        fontSizeTimerRef.current = null
+        if (String(parsed) !== (settingsRef.current.font_size ?? '17')) {
+          void commitReaderPatch({ font_size: String(parsed) }, '正文字号已更新')
+        } else {
+          dirtyKeysRef.current.delete('font_size')
+        }
+      }, 250)
+    }
+  }
+
+  const handleFontSizeBlur = () => {
+    if (fontSizeTimerRef.current !== null) {
+      window.clearTimeout(fontSizeTimerRef.current)
+      fontSizeTimerRef.current = null
+    }
+    const raw = (formRef.current.font_size ?? '').trim()
+    const parsed = Number(raw)
+    const fallback = Number(settingsRef.current.font_size ?? '17') || 17
+    const clamped = raw === '' || Number.isNaN(parsed) ? fallback : Math.max(13, Math.min(28, Math.round(parsed)))
+    const nextVal = String(clamped)
+    setForm((prev) => ({ ...prev, font_size: nextVal }))
+    if (nextVal !== (settingsRef.current.font_size ?? '17')) {
+      void commitReaderPatch({ font_size: nextVal }, '正文字号已更新')
+    } else {
+      dirtyKeysRef.current.delete('font_size')
+    }
+  }
+
+  const navGroups = [
+    {
+      heading: '个人设置',
+      items: [
+        { id: 'safety' as const, label: isAdmin ? '数据与备份' : '个人数据与导出', Icon: ShieldCheck },
+        { id: 'theme' as const, label: '外观主题', Icon: Palette },
+        { id: 'reader' as const, label: '阅读与排版', Icon: BookOpen },
+        { id: 'account' as const, label: '账号与客户端', Icon: KeyRound },
+      ],
+    },
     ...(isAdmin
       ? [
-          { id: 'users' as const, label: '用户管理', Icon: Users },
-          { id: 'fetcher' as const, label: '抓取与代理', Icon: RefreshCw },
+          {
+            heading: '系统管理',
+            items: [
+              { id: 'users' as const, label: '用户管理', Icon: Users },
+              { id: 'fetcher' as const, label: '抓取与代理', Icon: RefreshCw },
+            ],
+          },
         ]
       : []),
-    { id: 'account' as const, label: '账号密码', Icon: KeyRound },
   ]
 
   return (
@@ -935,6 +1091,7 @@ export function SettingsPage({
       className="fixed inset-0 z-[45] flex items-center justify-center bg-black/45 md:p-4 md:backdrop-blur-[2px]"
     >
       <div
+        ref={dialogCardRef}
         className="relative flex h-full w-full flex-col overflow-hidden bg-stone-50 dark:bg-zinc-950 md:h-[88vh] md:max-h-[860px] md:max-w-5xl md:rounded-2xl md:border md:border-stone-200 md:shadow-2xl md:dark:border-zinc-800"
       >
         <header
@@ -943,7 +1100,7 @@ export function SettingsPage({
             isMacDesktopApp() ? 'pl-[80px] md:pl-6' : ''
           }`}
         >
-          <div className="flex min-w-0 items-center gap-2.5">
+          <div className="pointer-events-none flex min-w-0 items-center gap-2.5">
             <h1 className="truncate text-base font-semibold">
               {isAdmin ? '系统设置与数据安全中心' : `个人设置 (${user.username})`}
             </h1>
@@ -999,30 +1156,42 @@ export function SettingsPage({
         <div className="mx-auto flex min-h-0 w-full flex-1 flex-col gap-5 overflow-y-auto p-4 md:flex-row md:gap-0 md:overflow-hidden md:p-0">
           {/* Left Nav */}
           <nav className="flex shrink-0 flex-wrap gap-1 md:h-full md:w-56 md:flex-col md:overflow-y-auto md:border-r md:border-stone-200/80 md:p-5 dark:md:border-zinc-800/80">
-            {navItems.map(({ id, label, Icon }) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => handleSelectSection(id)}
-                className={`flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition ${
-                  section === id
-                    ? 'bg-teal-600 text-white shadow-sm'
-                    : 'text-stone-600 hover:bg-stone-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800'
-                }`}
+            {navGroups.map((group, groupIdx) => (
+              <div
+                key={group.heading}
+                className={`contents md:flex md:flex-col md:gap-1 ${groupIdx > 0 ? 'md:mt-3 md:border-t md:border-stone-200/80 md:pt-3 dark:md:border-zinc-800/80' : ''}`}
               >
-                <Icon className="h-4 w-4" />
-                {label}
-              </button>
+                <div className="hidden px-3 pb-1 pt-0.5 text-[11px] font-semibold uppercase tracking-wider text-stone-400 md:block dark:text-zinc-500">
+                  {group.heading}
+                </div>
+                {group.items.map(({ id, label, Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => handleSelectSection(id)}
+                    className={`flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition ${
+                      section === id
+                        ? 'bg-teal-600 text-white shadow-sm'
+                        : 'text-stone-600 hover:bg-stone-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                    }`}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" />
+                    {label}
+                  </button>
+                ))}
+              </div>
             ))}
             {onOpenFeedback && (
-              <button
-                type="button"
-                onClick={onOpenFeedback}
-                className="flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium text-stone-600 transition hover:bg-stone-200/70 md:mt-auto dark:text-zinc-300 dark:hover:bg-zinc-800"
-              >
-                <MessageSquarePlus className="h-4 w-4 text-teal-600" />
-                反馈与建议
-              </button>
+              <div className="contents md:mt-auto md:block md:border-t md:border-stone-200/80 md:pt-3 dark:md:border-zinc-800/80">
+                <button
+                  type="button"
+                  onClick={onOpenFeedback}
+                  className="flex w-auto items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium text-stone-600 transition hover:bg-stone-200/70 md:w-full dark:text-zinc-300 dark:hover:bg-zinc-800"
+                >
+                  <MessageSquarePlus className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
+                  反馈与建议
+                </button>
+              </div>
             )}
           </nav>
 
@@ -1097,9 +1266,14 @@ export function SettingsPage({
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
-                    <h2 className="flex items-center gap-2 text-base font-semibold">
+                    <h2 className="flex flex-wrap items-center gap-2 text-base font-semibold">
                       <Cloud className="h-4 w-4 text-teal-600" />
                       WebDAV 个人云备份与恢复
+                      {wdDirtyRef.current && (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                          未保存更改
+                        </span>
+                      )}
                     </h2>
                     <p className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
                       支持将个人配置（阅读偏好、主题、视图与划线笔记）、订阅 OPML 与全量归档推送到自有 WebDAV 网盘（密码仅只写加密存储，不回显、不导出）。
@@ -1306,6 +1480,12 @@ export function SettingsPage({
                   </button>
                 </div>
 
+                {wdFilesLoaded && wdFiles.length === 0 && (
+                  <div className="mt-2 rounded-xl border border-dashed border-stone-200 px-3 py-4 text-center text-xs text-stone-400 dark:border-zinc-800 dark:text-zinc-500">
+                    云端暂无历史备份文件
+                  </div>
+                )}
+
                 {wdFiles.length > 0 && (
                   <div className="mt-2 divide-y divide-stone-100 rounded-xl border border-stone-200 text-xs dark:divide-zinc-800 dark:border-zinc-800">
                     {wdFiles.map((wf) => (
@@ -1349,9 +1529,14 @@ export function SettingsPage({
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
-                    <h2 className="flex items-center gap-2 text-base font-semibold">
+                    <h2 className="flex flex-wrap items-center gap-2 text-base font-semibold">
                       <Clock className="h-4 w-4 text-teal-600" />
                       个人文章缓存保留策略
+                      {hasDirtyKeys(USER_RETENTION_KEYS) && (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                          未保存更改
+                        </span>
+                      )}
                     </h2>
                     <p className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
                       留空跟随全站默认；填 <code className="rounded bg-stone-100 px-1 dark:bg-zinc-800">0</code> 表示不自动清理；或填 <code className="rounded bg-stone-100 px-1 dark:bg-zinc-800">3~3650</code> 天。受保护文章（稍后阅读 / 标签 / 永久离线归档）始终免删。
@@ -1500,7 +1685,14 @@ export function SettingsPage({
                     }}
                     className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900"
                   >
-                    <h2 className="text-base font-semibold">全站保留策略、图片内链与自动备份规则（管理员）</h2>
+                    <h2 className="flex flex-wrap items-center gap-2 text-base font-semibold">
+                      <span>全站保留策略、图片内链与自动备份规则（管理员）</span>
+                      {hasDirtyKeys(GLOBAL_RETENTION_KEYS) && (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                          未保存更改
+                        </span>
+                      )}
+                    </h2>
                     <div className="grid gap-4 text-sm sm:grid-cols-2">
                       <div>
                         <label className="mb-1 block text-xs text-stone-500">普通已读文章保留天数（0 = 不清理，最小 3 天，默认 180）</label>
@@ -1626,7 +1818,7 @@ export function SettingsPage({
                         type="button"
                         onClick={handleCreateBackup}
                         disabled={creatingBackup}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-stone-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-stone-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
                       >
                         {creatingBackup ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
                         立即备份
@@ -2027,17 +2219,23 @@ export function SettingsPage({
             <form
               onSubmit={(e) => {
                 e.preventDefault()
-                void saveFormKeys(READER_SETTING_KEYS)
+                void saveFormKeys(READER_CSS_KEYS)
               }}
               className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
             >
-              <h2 className="text-base font-semibold">阅读排版与交互设置</h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-semibold">阅读排版与交互设置</h2>
+                <span className="inline-flex items-center gap-1 rounded-full bg-stone-100 px-2.5 py-0.5 text-[11px] font-medium text-stone-500 dark:bg-zinc-800 dark:text-zinc-400">
+                  {savingReader && <Loader2 className="h-3 w-3 animate-spin" />}
+                  {savingReader ? '保存中…' : '自动保存'}
+                </span>
+              </div>
               <div className="grid gap-4 sm:grid-cols-3">
                 <div>
                   <label className="mb-1 block text-xs text-stone-500">默认阅读模式</label>
                   <select
                     value={form.default_read_mode ?? 'feed'}
-                    onChange={(e) => setVal('default_read_mode', e.target.value)}
+                    onChange={(e) => void commitReaderPatch({ default_read_mode: e.target.value })}
                     className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
                   >
                     <option value="feed">RSS 原文（默认）</option>
@@ -2060,7 +2258,7 @@ export function SettingsPage({
                   <label className="mb-1 block text-xs text-stone-500">正文字体</label>
                   <select
                     value={form.font_family ?? 'sans'}
-                    onChange={(e) => setVal('font_family', e.target.value)}
+                    onChange={(e) => void commitReaderPatch({ font_family: e.target.value })}
                     className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
                   >
                     <option value="sans">系统无衬线</option>
@@ -2075,7 +2273,8 @@ export function SettingsPage({
                     min={13}
                     max={28}
                     value={form.font_size ?? '17'}
-                    onChange={(e) => setVal('font_size', e.target.value)}
+                    onChange={(e) => handleFontSizeInput(e.target.value)}
+                    onBlur={handleFontSizeBlur}
                     className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
                   />
                 </div>
@@ -2083,7 +2282,7 @@ export function SettingsPage({
                   <label className="mb-1 block text-xs text-stone-500">行高</label>
                   <select
                     value={form.line_height ?? '1.78'}
-                    onChange={(e) => setVal('line_height', e.target.value)}
+                    onChange={(e) => void commitReaderPatch({ line_height: e.target.value })}
                     className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
                   >
                     <option value="1.5">紧凑 (1.5)</option>
@@ -2096,7 +2295,7 @@ export function SettingsPage({
                   <label className="mb-1 block text-xs text-stone-500">版心宽度 (px)</label>
                   <select
                     value={form.content_width ?? '720'}
-                    onChange={(e) => setVal('content_width', e.target.value)}
+                    onChange={(e) => void commitReaderPatch({ content_width: e.target.value })}
                     className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
                   >
                     <option value="620">窄版 (620px)</option>
@@ -2110,7 +2309,7 @@ export function SettingsPage({
                   <label className="mb-1 block text-xs text-stone-500">默认启动页</label>
                   <select
                     value={form.start_page ?? 'all'}
-                    onChange={(e) => setVal('start_page', e.target.value)}
+                    onChange={(e) => void commitReaderPatch({ start_page: e.target.value })}
                     className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
                   >
                     <option value="all">全部订阅源（无历史则默认）</option>
@@ -2128,7 +2327,7 @@ export function SettingsPage({
                   <input
                     type="checkbox"
                     checked={form.annotation_margin_notes !== 'false'}
-                    onChange={(e) => setVal('annotation_margin_notes', String(e.target.checked))}
+                    onChange={(e) => void commitReaderPatch({ annotation_margin_notes: String(e.target.checked) })}
                   />
                   <span>宽屏正文右侧显示划线边注栏（可在单个订阅源单独覆写）</span>
                 </label>
@@ -2136,7 +2335,7 @@ export function SettingsPage({
                   <input
                     type="checkbox"
                     checked={form.show_feed_icons !== 'false'}
-                    onChange={(e) => setVal('show_feed_icons', String(e.target.checked))}
+                    onChange={(e) => void commitReaderPatch({ show_feed_icons: String(e.target.checked) })}
                   />
                   <span>列表显示订阅源图标</span>
                 </label>
@@ -2144,7 +2343,7 @@ export function SettingsPage({
                   <input
                     type="checkbox"
                     checked={form.lazy_load_images !== 'false'}
-                    onChange={(e) => setVal('lazy_load_images', String(e.target.checked))}
+                    onChange={(e) => void commitReaderPatch({ lazy_load_images: String(e.target.checked) })}
                   />
                   <span>启用图像按需懒加载</span>
                 </label>
@@ -2152,7 +2351,7 @@ export function SettingsPage({
                   <input
                     type="checkbox"
                     checked={form.hide_toolbar_on_scroll !== 'false'}
-                    onChange={(e) => setVal('hide_toolbar_on_scroll', String(e.target.checked))}
+                    onChange={(e) => void commitReaderPatch({ hide_toolbar_on_scroll: String(e.target.checked) })}
                   />
                   <span>向下滚动正文时隐藏顶部工具栏</span>
                 </label>
@@ -2160,7 +2359,7 @@ export function SettingsPage({
                   <input
                     type="checkbox"
                     checked={form.show_reading_progress === 'true'}
-                    onChange={(e) => setVal('show_reading_progress', String(e.target.checked))}
+                    onChange={(e) => void commitReaderPatch({ show_reading_progress: String(e.target.checked) })}
                   />
                   <span>显示阅读器顶部进度条（中性灰）</span>
                 </label>
@@ -2168,7 +2367,7 @@ export function SettingsPage({
                   <input
                     type="checkbox"
                     checked={form.click_to_page === 'true'}
-                    onChange={(e) => setVal('click_to_page', String(e.target.checked))}
+                    onChange={(e) => void commitReaderPatch({ click_to_page: String(e.target.checked) })}
                   />
                   <span>单击页面翻页（墨水屏/电纸书推荐开启）</span>
                 </label>
@@ -2176,14 +2375,21 @@ export function SettingsPage({
                   <input
                     type="checkbox"
                     checked={form.wrap_code_blocks !== 'false'}
-                    onChange={(e) => setVal('wrap_code_blocks', String(e.target.checked))}
+                    onChange={(e) => void commitReaderPatch({ wrap_code_blocks: String(e.target.checked) })}
                   />
                   <span>代码块自动换行</span>
                 </label>
               </div>
 
               <div>
-                <label className="mb-1 block text-xs text-stone-500">自定义阅读区 CSS</label>
+                <div className="mb-1 flex items-center gap-2">
+                  <label className="block text-xs text-stone-500">自定义阅读区 CSS</label>
+                  {hasDirtyKeys(READER_CSS_KEYS) && (
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                      未保存更改
+                    </span>
+                  )}
+                </div>
                 <textarea
                   rows={5}
                   value={form.custom_css ?? ''}
@@ -2196,10 +2402,10 @@ export function SettingsPage({
               <button
                 type="submit"
                 disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 font-medium text-white hover:bg-teal-700"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 font-medium text-white hover:bg-teal-700 disabled:opacity-50"
               >
                 <Save className="h-4 w-4" />
-                保存阅读设置
+                保存自定义 CSS
               </button>
             </form>
           )}
@@ -2222,7 +2428,14 @@ export function SettingsPage({
                 }}
                 className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
               >
-              <h2 className="text-base font-semibold">全站抓取调度与代理设置（管理员）</h2>
+              <h2 className="flex flex-wrap items-center gap-2 text-base font-semibold">
+                <span>全站抓取调度与代理设置（管理员）</span>
+                {hasDirtyKeys(GLOBAL_FETCHER_KEYS) && (
+                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                    未保存更改
+                  </span>
+                )}
+              </h2>
               <div className="space-y-2.5">
                 <div>
                   <label className="mb-1 block text-xs text-stone-500">
@@ -2355,9 +2568,10 @@ export function SettingsPage({
                     <input
                       type="password"
                       required
+                      disabled={changingPwd}
                       value={curPwd}
                       onChange={(e) => setCurPwd(e.target.value)}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
                     />
                   </div>
                   <div>
@@ -2366,19 +2580,52 @@ export function SettingsPage({
                       type="password"
                       required
                       minLength={6}
+                      disabled={changingPwd}
                       value={newPwd}
                       onChange={(e) => setNewPwd(e.target.value)}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-stone-500">确认新密码</label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      disabled={changingPwd}
+                      value={confirmNewPwd}
+                      onChange={(e) => setConfirmNewPwd(e.target.value)}
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
                     />
                   </div>
                   <button
                     type="submit"
-                    className="rounded-xl bg-teal-600 px-4 py-2 font-medium text-white hover:bg-teal-700"
+                    disabled={changingPwd}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 font-medium text-white hover:bg-teal-700 disabled:opacity-50"
                   >
-                    更新密码
+                    {changingPwd && <Loader2 className="h-4 w-4 animate-spin" />}
+                    {changingPwd ? '更新中…' : '更新密码'}
                   </button>
                 </div>
               </form>
+
+              {isDesktopApp() && onToggleCloseToTray && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
+                  <div>
+                    <div className="font-semibold">关闭主窗口时最小化到托盘</div>
+                    <div className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
+                      开启后点击关闭按钮不会中断播客播放或退出程序，可从系统托盘或 Dock 图标随时恢复。
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="关闭主窗口时最小化到托盘"
+                    checked={desktopCloseToTray}
+                    onChange={(e) => void onToggleCloseToTray(e.target.checked)}
+                    className="h-4 w-4 accent-teal-600"
+                  />
+                </div>
+              )}
 
               {onLogout && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
@@ -2415,6 +2662,7 @@ export function SettingsPage({
         }}
       >
         <div
+          ref={wdRestoreCardRef}
           className="w-full max-w-md space-y-3 rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
         >
           <div className="flex items-center justify-between">
@@ -2423,6 +2671,7 @@ export function SettingsPage({
               type="button"
               disabled={Boolean(wdRestoringFile)}
               onClick={() => setWdRestoreTarget(null)}
+              aria-label="关闭恢复确认"
               className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
             >
               <X className="h-4 w-4" />

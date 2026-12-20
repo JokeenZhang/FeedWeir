@@ -20,11 +20,15 @@ import {
   type DesktopConfig,
   type ServerProfile,
   isDesktopApp,
+  isDesktopFullscreen,
+  isMacDesktopApp,
   loadDesktopConfig,
   normalizeServerURL,
   openExternalURL,
   probeServer,
   saveDesktopConfig,
+  setDesktopTransportFailoverHandler,
+  setDownloadUnauthorizedHandler,
   syncActiveConnection,
   syncNativeTheme,
   updateUnreadBadge,
@@ -133,6 +137,16 @@ function addBoundedSetItem(set: Set<number>, id: number, limit = AUX_SET_CACHE_L
   }
 }
 
+const SIDEBAR_COLLAPSED_KEY = 'feedweir.sidebar_collapsed'
+
+function loadSavedSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+
 function loadSavedPaneWidths(): { sidebarWidth: number; listWidth: number } {
   try {
     const raw = window.localStorage.getItem(PANE_WIDTHS_STORAGE_KEY)
@@ -178,7 +192,9 @@ export default function App() {
 
   const [pageMode, setPageMode] = useState<'reader' | 'settings'>('reader')
   const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSection>('safety')
+  const [windowWidth, setWindowWidth] = useState(() => window.innerWidth)
   const [isMobile, setIsMobile] = useState(() => window.innerWidth < 768)
+  const [macFullscreen, setMacFullscreen] = useState(false)
   const [prefersDark, setPrefersDark] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -196,7 +212,7 @@ export default function App() {
   const [annotationsCount, setAnnotationsCount] = useState(0)
   const annotationsCountRef = useRef(annotationsCount)
   annotationsCountRef.current = annotationsCount
-  const [focusFeedSeq, setFocusFeedSeq] = useState(0)
+  const [focusFeedRequest, setFocusFeedRequest] = useState<{ seq: number; feedId: number } | null>(null)
 
   const [scope, setScope] = useState<ScopeState>({ scope: 'all', targetId: 0, label: '全部订阅源' })
   const [searchQuery, setSearchQuery] = useState('')
@@ -213,6 +229,7 @@ export default function App() {
   const [annotationsQuery, setAnnotationsQuery] = useState('')
   const [debouncedAnnotationsQuery, setDebouncedAnnotationsQuery] = useState('')
   const [focusAnnotation, setFocusAnnotation] = useState<{ id: number; viewMode: 'feed' | 'fulltext'; seq: number } | null>(null)
+  const [selectedAnnotationId, setSelectedAnnotationId] = useState<number | null>(null)
   const focusAnnotationSeqRef = useRef(0)
   const annotationsReqSeqRef = useRef(0)
   const userAnnotationsRef = useRef<EntryAnnotationItem[]>(userAnnotations)
@@ -227,7 +244,7 @@ export default function App() {
   const resizeDragRef = useRef<{ pane: 'sidebar' | 'list'; startX: number; startWidth: number } | null>(null)
   const resizeRafRef = useRef<number | null>(null)
 
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => loadSavedSidebarCollapsed())
   const sidebarCollapsedRef = useRef(sidebarCollapsed)
   sidebarCollapsedRef.current = sidebarCollapsed
   const [fullscreen, setFullscreen] = useState(false)
@@ -240,10 +257,13 @@ export default function App() {
   const [readerOverlayOpen, setReaderOverlayOpen] = useState(false)
   const [actionDialog, setActionDialog] = useState<ActionDialogConfig | null>(null)
   const [ttsToggleSeq, setTtsToggleSeq] = useState(0)
+  const [focusSearchSeq, setFocusSearchSeq] = useState(0)
   const [loadingFulltext, setLoadingFulltext] = useState(false)
+  const [fulltextError, setFulltextError] = useState<{ entryId: number; message: string } | null>(null)
   const [loadingEntryDetail, setLoadingEntryDetail] = useState(false)
   const [archivingMedia, setArchivingMedia] = useState(false)
   const [activePodcast, setActivePodcast] = useState<PodcastTrack | null>(null)
+  const [activePodcastPlaying, setActivePodcastPlaying] = useState(false)
   const [podcastPlayTrigger, setPodcastPlayTrigger] = useState(0)
   const [toast, setToast] = useState<{ kind: 'error' | 'info'; message: string } | null>(null)
   const toastTimerRef = useRef<number | null>(null)
@@ -251,11 +271,28 @@ export default function App() {
   const desktopMode = isDesktopApp()
   const [desktopConfig, setDesktopConfig] = useState<DesktopConfig>({ activeProfileId: '', profiles: [] })
   const [connectedUrl, setConnectedUrl] = useState('')
+  const [connectionMeta, setConnectionMeta] = useState<{
+    source: 'local' | 'remote'
+    latencyMs: number
+    profileName: string
+  } | null>(null)
+  const [switchingServer, setSwitchingServer] = useState(false)
   const [probingServer, setProbingServer] = useState(false)
   const [desktopAuthNotice, setDesktopAuthNotice] = useState('')
   const desktopConfigRef = useRef<DesktopConfig>(desktopConfig)
   desktopConfigRef.current = desktopConfig
   const desktopConnectSeqRef = useRef(0)
+  const switchSnapshotRef = useRef<{
+    activeProfileId: string
+    connectedUrl: string
+    connectionMeta: {
+      source: 'local' | 'remote'
+      latencyMs: number
+      profileName: string
+    } | null
+    token: string
+  } | null>(null)
+  const unauthorizedHandlingRef = useRef(false)
 
   const updateDesktopConfig = useCallback(
     async (updater: (cur: DesktopConfig) => DesktopConfig, persist = true): Promise<DesktopConfig> => {
@@ -532,14 +569,17 @@ export default function App() {
     return () => setTokenUpdatedHandler(null)
   }, [desktopMode, updateDesktopConfig])
 
-  // Register global 401 handler
+  // Register global 401 handler (deduplicated across concurrent failed requests)
   useEffect(() => {
-    setUnauthorizedHandler(() => {
+    const handleUnauthorized = () => {
+      if (unauthorizedHandlingRef.current) return
+      unauthorizedHandlingRef.current = true
       resetSessionState(true)
       setUser(null)
       setHasUser(true)
+      setSwitchingServer(false)
+      setDesktopAuthNotice('登录会话已过期或服务端拒绝认证，请重新登录')
       if (desktopMode) {
-        setDesktopAuthNotice('登录凭证已失效或服务端拒绝认证，请重新登录')
         void updateDesktopConfig((cur) => ({
           ...cur,
           profiles: cur.profiles.map((p) =>
@@ -548,9 +588,66 @@ export default function App() {
         }))
         void syncActiveConnection(connectedUrl, '')
       }
-    })
-    return () => setUnauthorizedHandler(null)
+      window.setTimeout(() => {
+        unauthorizedHandlingRef.current = false
+      }, 300)
+    }
+    setUnauthorizedHandler(handleUnauthorized)
+    setDownloadUnauthorizedHandler(handleUnauthorized)
+    return () => {
+      setUnauthorizedHandler(null)
+      setDownloadUnauthorizedHandler(null)
+    }
   }, [resetSessionState, desktopMode, connectedUrl, updateDesktopConfig])
+
+  // Runtime LAN <-> Remote failover when active transport fails
+  useEffect(() => {
+    if (!desktopMode) return
+    setDesktopTransportFailoverHandler(async () => {
+      const cfg = desktopConfigRef.current
+      const active = cfg.profiles.find((p) => p.id === cfg.activeProfileId)
+      if (!active || !active.localUrl || !active.remoteUrl || !active.token) return false
+      const epoch = sessionEpochRef.current
+      const connectSeq = desktopConnectSeqRef.current
+      const activeId = active.id
+      const origLocal = active.localUrl
+      const origRemote = active.remoteUrl
+      const origActiveUrl = active.activeUrl
+      try {
+        const probed = await probeServer(origLocal, origRemote)
+        if (!probed.url || probed.url === origActiveUrl) return false
+        const latestCfg = desktopConfigRef.current
+        const latest = latestCfg.profiles.find((p) => p.id === activeId)
+        if (
+          sessionEpochRef.current !== epoch ||
+          desktopConnectSeqRef.current !== connectSeq ||
+          latestCfg.activeProfileId !== activeId ||
+          !latest ||
+          latest.localUrl !== origLocal ||
+          latest.remoteUrl !== origRemote ||
+          !latest.token
+        ) {
+          return false
+        }
+        await syncActiveConnection(probed.url, latest.token)
+        setConnectedUrl(probed.url)
+        setConnectionMeta({
+          source: probed.source,
+          latencyMs: probed.latencyMs,
+          profileName: latest.name || probed.url,
+        })
+        await updateDesktopConfig((cur) => ({
+          ...cur,
+          profiles: cur.profiles.map((p) => (p.id === activeId ? { ...p, activeUrl: probed.url } : p)),
+        }))
+        notifyInfo(`网络变化，已自动切换至${probed.source === 'local' ? '内网' : '外网'}线路 (${probed.latencyMs}ms)`)
+        return true
+      } catch {
+        return false
+      }
+    })
+    return () => setDesktopTransportFailoverHandler(null)
+  }, [desktopMode, updateDesktopConfig, notifyInfo])
 
   useEffect(() => {
     if (authReady && !user) {
@@ -654,12 +751,38 @@ export default function App() {
     }
   }, [resizingPane])
 
-  // Track responsive mobile vs desktop for independent view configs
+  // Persist sidebar collapsed state
   useEffect(() => {
-    const onResize = () => setIsMobile(window.innerWidth < 768)
+    try {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(sidebarCollapsed))
+    } catch {
+      // ignore storage failures
+    }
+  }, [sidebarCollapsed])
+
+  // Track responsive mobile vs desktop width and macOS native fullscreen state
+  useEffect(() => {
+    const syncNativeFullscreen = () => {
+      if (isMacDesktopApp()) {
+        void isDesktopFullscreen().then(setMacFullscreen)
+      }
+    }
+    syncNativeFullscreen()
+    const onResize = () => {
+      setWindowWidth(window.innerWidth)
+      setIsMobile(window.innerWidth < 768)
+      syncNativeFullscreen()
+    }
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
+
+  // Prevent blank-screen deadlock when mobile viewport leaves article pane in fullscreen
+  useEffect(() => {
+    if (isMobile && fullscreen && activePane !== 'article') {
+      setFullscreen(false)
+    }
+  }, [isMobile, fullscreen, activePane])
 
   // Theme application (32 light/dark presets + auto switch + e-ink mode)
   useEffect(() => {
@@ -691,18 +814,22 @@ export default function App() {
       if (seq !== desktopConnectSeqRef.current) return
       setHasUser(res.has_user)
       setAuthError('')
-      setDesktopAuthNotice('')
       if (res.authenticated && res.user) {
+        setDesktopAuthNotice('')
+        setSwitchingServer(false)
         setUser(res.user)
       } else {
         setUser(null)
         if (token) {
+          setDesktopAuthNotice('上次保存的登录凭证已过期，请重新登录')
           await updateDesktopConfig((cur) => ({
             ...cur,
             profiles: cur.profiles.map((p) => (p.id === profileId ? { ...p, token: '' } : p)),
           }))
           if (seq !== desktopConnectSeqRef.current) return
           await syncActiveConnection(probedUrl, '')
+        } else {
+          setDesktopAuthNotice('')
         }
       }
     },
@@ -729,6 +856,11 @@ export default function App() {
       try {
         const probed = await probeServer(profile.localUrl, profile.remoteUrl || profile.activeUrl)
         if (seq !== desktopConnectSeqRef.current) return
+        setConnectionMeta({
+          source: probed.source,
+          latencyMs: probed.latencyMs,
+          profileName: profile.name || probed.url,
+        })
         await updateDesktopConfig((cur) => ({
           ...cur,
           activeProfileId: profile.id,
@@ -850,6 +982,8 @@ export default function App() {
     () => resolveViewConfig(settings, scope, isMobile),
     [settings, scope, isMobile],
   )
+  const onlyUnreadRef = useRef(viewConfig.only_unread)
+  onlyUnreadRef.current = viewConfig.only_unread
 
   const loadEntries = useCallback(
     async (offset = 0, append = false) => {
@@ -1236,9 +1370,11 @@ export default function App() {
         autoFetchFailedIdsRef.current.delete(entry.id)
       }
       setLoadingFulltext(true)
+      setFulltextError((cur) => (cur?.entryId === entry.id ? null : cur))
       try {
         const updated = await fetchFulltextDeduped(entry.id, force)
         if (!userRef.current || sessionEpochRef.current !== epoch) return
+        setFulltextError((cur) => (cur?.entryId === entry.id ? null : cur))
         putEntryDetailCache(updated)
         const stripped = stripEntryContent(updated)
         entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? stripped : e))
@@ -1283,6 +1419,12 @@ export default function App() {
                 })
             }
           }
+        }
+        if (selectedEntryIdRef.current === entry.id && reqSeq === fulltextReqSeqRef.current) {
+          setFulltextError({
+            entryId: entry.id,
+            message: err instanceof Error ? err.message : String(err) || '提取全文失败',
+          })
         }
         notifyError(err)
       } finally {
@@ -1590,6 +1732,9 @@ export default function App() {
         entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...e, is_read: true } : e))
         setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, is_read: true } : e)))
         setTotalUnread((c) => Math.max(0, c - 1))
+        if (onlyUnreadRef.current) {
+          setTotalEntries((c) => Math.max(0, c - 1))
+        }
         setFeeds((prev) =>
           prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count - 1) } : f)),
         )
@@ -1609,6 +1754,9 @@ export default function App() {
           entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...e, is_read: false } : e))
           setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, is_read: false } : e)))
           setSelectedEntry((prev) => (prev && prev.id === entry.id ? { ...prev, is_read: false } : prev))
+          if (onlyUnreadRef.current) {
+            setTotalEntries((c) => c + 1)
+          }
           notifyError(err)
           void loadMetadata()
         }
@@ -1645,6 +1793,9 @@ export default function App() {
         if (syncEpochRef.current === syncAtStart && updated.is_read !== prevRead) {
           const delta = updated.is_read ? -1 : 1
           setTotalUnread((c) => Math.max(0, c + delta))
+          if (onlyUnreadRef.current) {
+            setTotalEntries((c) => Math.max(0, c + delta))
+          }
           setFeeds((prev) =>
             prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count + delta) } : f)),
           )
@@ -1843,22 +1994,29 @@ export default function App() {
         await Promise.all([loadEntries(0, false), loadMetadata()])
       } catch (err) {
         notifyError(err)
+        throw err
       }
     },
     [loadEntries, loadMetadata, notifyError, fetchEntryDetailDeduped, clearEntryDetailCache],
   )
 
+  const handleMarkScopeRead = useCallback(
+    (targetScope: ScopeState) => {
+      setActionDialog({
+        kind: 'confirm',
+        title: '全部标记为已读',
+        description: `确定将「${targetScope.label}」中的所有未读文章标记为已读吗？此操作不可撤销。`,
+        confirmLabel: '全部标已读',
+        danger: true,
+        onConfirm: () => executeMarkAllRead(targetScope),
+      })
+    },
+    [executeMarkAllRead],
+  )
+
   const handleMarkAllRead = useCallback(() => {
-    const targetScope = scopeRef.current
-    setActionDialog({
-      kind: 'confirm',
-      title: '全部标记为已读',
-      description: `确定将「${targetScope.label}」中的所有未读文章标记为已读吗？此操作不可撤销。`,
-      confirmLabel: '全部标已读',
-      danger: true,
-      onConfirm: () => executeMarkAllRead(targetScope),
-    })
-  }, [executeMarkAllRead])
+    handleMarkScopeRead(scopeRef.current)
+  }, [handleMarkScopeRead])
 
   const handleRefreshAll = useCallback(async () => {
     const epoch = sessionEpochRef.current
@@ -1949,8 +2107,35 @@ export default function App() {
       return
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement)?.isContentEditable) {
+      const target = e.target as HTMLElement | null
+      const tag = target?.tagName
+      const isEditable =
+        tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target?.isContentEditable)
+      const isInteractiveTarget = Boolean(
+        target?.closest('button, a, [role="button"], [role="menuitem"], summary'),
+      )
+
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        const lowerMeta = e.key.toLowerCase()
+        if (e.key === ',') {
+          e.preventDefault()
+          setSettingsInitialSection('safety')
+          setPageMode('settings')
+          return
+        }
+        if (lowerMeta === 'k' || lowerMeta === 'f') {
+          e.preventDefault()
+          setFocusSearchSeq((n) => n + 1)
+          return
+        }
+        if (desktopMode && lowerMeta === 'r') {
+          e.preventDefault()
+          void handleRefresh()
+          return
+        }
+      }
+
+      if (isEditable) {
         return
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return
@@ -1960,15 +2145,27 @@ export default function App() {
         setShortcutsOpen((v) => !v)
         return
       }
+      if (e.key === '/') {
+        e.preventDefault()
+        setFocusSearchSeq((n) => n + 1)
+        return
+      }
       if (e.key === 'Escape') {
-        setShortcutsOpen(false)
-        setAddFeedOpen(false)
+        if (fullscreen) {
+          e.preventDefault()
+          setFullscreen(false)
+        }
         return
       }
 
       const key = e.key.toLowerCase()
+      const inAnnotations = scopeRef.current.scope === 'annotations'
       if (key === 'h' || e.key === 'ArrowLeft') {
         e.preventDefault()
+        if (fullscreen) {
+          setFullscreen(false)
+          return
+        }
         if (activePane === 'article') {
           setActivePane('list')
         } else {
@@ -1980,19 +2177,22 @@ export default function App() {
         if (activePane === 'sidebar') {
           setActivePane('list')
         } else if (activePane === 'list') {
-          if (!selectedEntry && entries.length > 0) {
+          if (inAnnotations) {
+            if (selectedEntry) setActivePane('article')
+          } else if (!selectedEntry && entries.length > 0) {
             void selectAndOpenEntry(entries[0])
           } else {
             setActivePane('article')
           }
         }
-      } else if (key === 'j' || e.key === 'ArrowDown' || key === 'n') {
+      } else if (key === 'j' || key === 'n') {
         e.preventDefault()
         stepEntry(1)
-      } else if (key === 'k' || e.key === 'ArrowUp' || key === 'p') {
+      } else if (key === 'k' || key === 'p') {
         e.preventDefault()
         stepEntry(-1)
-      } else if (key === 'o' || e.key === 'Enter') {
+      } else if (key === 'o' || (e.key === 'Enter' && !isInteractiveTarget)) {
+        if (inAnnotations) return
         if (!selectedEntry && entries.length > 0) {
           e.preventDefault()
           void selectAndOpenEntry(entries[0])
@@ -2008,10 +2208,11 @@ export default function App() {
         e.preventDefault()
         void handleRefresh()
       } else if (key === 'b' && !e.shiftKey) {
+        if (inAnnotations) return
         e.preventDefault()
         void handleUpdateViewConfig({ ...viewConfig, only_unread: !viewConfig.only_unread }, isCustomFeed)
       } else if (key === 'm') {
-        if (scopeRef.current.scope === 'annotations') return
+        if (inAnnotations) return
         e.preventDefault()
         if (e.shiftKey) {
           void handleMarkAllRead()
@@ -2041,6 +2242,7 @@ export default function App() {
         }
       } else if (key === 'v') {
         if (e.shiftKey) {
+          if (inAnnotations) return
           e.preventDefault()
           entries
             .filter((en) => !en.is_read && safeExternalURL(en.url))
@@ -2052,9 +2254,18 @@ export default function App() {
         }
       } else if (key === 'c' && e.shiftKey && selectedEntry?.url) {
         e.preventDefault()
-        void navigator.clipboard?.writeText(selectedEntry.url)
+        const writeP = navigator.clipboard?.writeText(selectedEntry.url)
+        if (writeP) {
+          void writeP
+            .then(() => notifyInfo('已复制文章链接'))
+            .catch(() => notifyError(new Error('复制链接失败')))
+        }
       } else if (key === 'u') {
         e.preventDefault()
+        if (isMobile) {
+          if (!selectedEntry) return
+          setActivePane('article')
+        }
         setFullscreen((v) => !v)
       } else if (key === 's' && !e.shiftKey) {
         if (!isMobile) {
@@ -2086,6 +2297,8 @@ export default function App() {
     actionDialog,
     activePane,
     isMobile,
+    fullscreen,
+    desktopMode,
     sidebarCollapsed,
     stepEntry,
     selectedEntry,
@@ -2103,7 +2316,25 @@ export default function App() {
     handleChangeReadMode,
     readMode,
     handleChangeFontSize,
+    notifyInfo,
+    notifyError,
   ])
+
+  // Native desktop menu commands (Cmd+, settings, Cmd+R refresh)
+  useEffect(() => {
+    if (!desktopMode || !user || switchingServer) return
+    const onDesktopCmd = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail
+      if (detail === 'open-settings') {
+        setSettingsInitialSection('safety')
+        setPageMode('settings')
+      } else if (detail === 'refresh-all') {
+        void handleRefresh()
+      }
+    }
+    window.addEventListener('feedweir-desktop-cmd', onDesktopCmd)
+    return () => window.removeEventListener('feedweir-desktop-cmd', onDesktopCmd)
+  }, [desktopMode, user, switchingServer, handleRefresh])
 
   // Silent adjacent-entry detail & fulltext prefetch
   useEffect(() => {
@@ -2155,18 +2386,79 @@ export default function App() {
       desktopConnectSeqRef.current += 1
       await updateDesktopConfig((cur) => ({ ...cur, activeProfileId: '' }))
       setConnectedUrl('')
-      setUser(null)
+      if (!switchingServer) {
+        setUser(null)
+      }
       setAuthError('')
       await syncActiveConnection('', '')
       return
     }
     const nextCfg = await updateDesktopConfig((cur) => ({ ...cur, activeProfileId: id }))
+    if (switchingServer && userRef.current) {
+      const profile = nextCfg.profiles.find((p) => p.id === id)
+      if (!profile || (!profile.localUrl && !profile.remoteUrl && !profile.activeUrl)) {
+        setConnectedUrl('')
+        return
+      }
+      const seq = ++desktopConnectSeqRef.current
+      setProbingServer(true)
+      try {
+        const probed = await probeServer(profile.localUrl, profile.remoteUrl || profile.activeUrl)
+        if (seq !== desktopConnectSeqRef.current) return
+        setConnectionMeta({
+          source: probed.source,
+          latencyMs: probed.latencyMs,
+          profileName: profile.name || probed.url,
+        })
+        await updateDesktopConfig((cur) => ({
+          ...cur,
+          activeProfileId: profile.id,
+          profiles: cur.profiles.map((p) => (p.id === profile.id ? { ...p, activeUrl: probed.url } : p)),
+        }))
+        if (seq !== desktopConnectSeqRef.current) return
+        setConnectedUrl(probed.url)
+        await syncActiveConnection(probed.url, profile.token)
+        const res = await api.authStatus()
+        if (seq !== desktopConnectSeqRef.current) return
+        setHasUser(res.has_user)
+        if (res.authenticated && res.user) {
+          switchSnapshotRef.current = null
+          resetSessionState(true)
+          setSwitchingServer(false)
+          setUser(res.user)
+        } else if (profile.token) {
+          setDesktopAuthNotice('上次保存的登录凭证已过期，请重新登录')
+          await updateDesktopConfig((cur) => ({
+            ...cur,
+            profiles: cur.profiles.map((p) => (p.id === profile.id ? { ...p, token: '' } : p)),
+          }))
+          await syncActiveConnection(probed.url, '')
+        }
+      } catch (err) {
+        if (seq === desktopConnectSeqRef.current) {
+          setDesktopAuthNotice((err as Error).message || '无法连接到所选服务器')
+        }
+      } finally {
+        if (seq === desktopConnectSeqRef.current) {
+          setProbingServer(false)
+        }
+      }
+      return
+    }
     await connectDesktopProfile(nextCfg, id)
   }
 
   const handleSaveAndConnectDesktopProfile = async (draft: ServerProfile) => {
-    const localUrl = normalizeServerURL(draft.localUrl)
-    const remoteUrl = normalizeServerURL(draft.remoteUrl)
+    const rawLocal = draft.localUrl.trim()
+    const rawRemote = draft.remoteUrl.trim()
+    const localUrl = normalizeServerURL(rawLocal)
+    const remoteUrl = normalizeServerURL(rawRemote)
+    if (rawLocal && !localUrl) {
+      throw new Error('内网地址格式无效，请以 http:// 或 https:// 开头填写')
+    }
+    if (rawRemote && !remoteUrl) {
+      throw new Error('外网/反代地址格式无效，请以 http:// 或 https:// 开头填写')
+    }
     if (!localUrl && !remoteUrl) {
       throw new Error('请至少填写一个合法的 http:// 或 https:// 服务器地址')
     }
@@ -2176,10 +2468,14 @@ export default function App() {
     try {
       const probed = await probeServer(localUrl, remoteUrl)
       if (seq !== desktopConnectSeqRef.current) return
-      let nextProfileToken = draft.token || ''
+      let nextProfileToken = ''
+      let changedEndpoints = false
       await updateDesktopConfig((cur) => {
         const existing = cur.profiles.find((p) => p.id === draft.id)
-        nextProfileToken = existing?.token || draft.token || ''
+        changedEndpoints = Boolean(
+          existing && (existing.localUrl !== localUrl || existing.remoteUrl !== remoteUrl),
+        )
+        nextProfileToken = changedEndpoints ? '' : existing?.token || draft.token || ''
         const nextProfile: ServerProfile = {
           ...draft,
           name: draft.name.trim() || probed.url,
@@ -2193,11 +2489,21 @@ export default function App() {
           ? cur.profiles.map((p) => (p.id === nextProfile.id ? nextProfile : p))
           : [...cur.profiles, nextProfile]
         return {
+          ...cur,
           activeProfileId: nextProfile.id,
           profiles: nextProfiles,
         }
       })
       if (seq !== desktopConnectSeqRef.current) return
+      setConnectionMeta({
+        source: probed.source,
+        latencyMs: probed.latencyMs,
+        profileName: draft.name.trim() || probed.url,
+      })
+      if (changedEndpoints) {
+        resetSessionState(true)
+        setUser(null)
+      }
       await authenticateProbedProfile(seq, probed.url, draft.id, nextProfileToken)
     } finally {
       if (seq === desktopConnectSeqRef.current) {
@@ -2211,7 +2517,7 @@ export default function App() {
     const nextCfg = await updateDesktopConfig((cur) => {
       const nextProfiles = cur.profiles.filter((p) => p.id !== id)
       nextId = nextProfiles[0]?.id || ''
-      return { activeProfileId: nextId, profiles: nextProfiles }
+      return { ...cur, activeProfileId: nextId, profiles: nextProfiles }
     })
     if (!nextId) {
       desktopConnectSeqRef.current += 1
@@ -2425,11 +2731,13 @@ export default function App() {
         }
         setSelectedEntry((prev) => (prev && idSet.has(prev.id) ? { ...prev, is_read: true } : prev))
         await Promise.all([loadEntries(0, false), loadMetadata()])
+        notifyInfo(`已标记 ${entryIds.length} 篇文章为已读`)
       } catch (err) {
         notifyError(err)
+        throw err
       }
     },
-    [loadEntries, loadMetadata, notifyError],
+    [loadEntries, loadMetadata, notifyInfo, notifyError],
   )
 
   const handleBatchAttachTag = useCallback(
@@ -2452,11 +2760,13 @@ export default function App() {
             .catch(() => {})
         }
         await Promise.all([loadEntries(0, false), loadMetadata()])
+        notifyInfo(`已为 ${entryIds.length} 篇文章添加标签`)
       } catch (err) {
         notifyError(err)
+        throw err
       }
     },
-    [loadEntries, loadMetadata, notifyError, fetchEntryDetailDeduped, deleteEntryDetailCacheItem],
+    [loadEntries, loadMetadata, notifyInfo, notifyError, fetchEntryDetailDeduped, deleteEntryDetailCacheItem],
   )
 
   const handleLoadMore = useCallback(() => {
@@ -2473,6 +2783,7 @@ export default function App() {
   const handleSelectAnnotation = useCallback(
     async (item: EntryAnnotationItem) => {
       const seq = ++focusAnnotationSeqRef.current
+      setSelectedAnnotationId(item.id)
       if (selectedEntryRef.current?.id === item.entry_id) {
         setFocusAnnotation({ id: item.id, viewMode: item.view_mode, seq })
         setActivePane('article')
@@ -2504,25 +2815,31 @@ export default function App() {
   )
 
   const handleDeleteUserAnnotation = useCallback(
-    async (id: number) => {
-      const target = userAnnotationsRef.current.find((a) => a.id === id)
-      const epoch = sessionEpochRef.current
-      try {
-        await api.deleteAnnotation(id)
-        if (sessionEpochRef.current !== epoch) return
-        setUserAnnotations((prev) => prev.filter((a) => a.id !== id))
-        setUserAnnotationsTotal((prev) => Math.max(0, prev - 1))
-        setAnnotationsCount((prev) => Math.max(0, prev - 1))
-        if (target && selectedEntryRef.current?.id === target.entry_id) {
-          setAnnotationSyncVersion((v) => v + 1)
-        }
-      } catch (err) {
-        if (sessionEpochRef.current === epoch) {
-          notifyError(err)
-        }
-      }
+    (id: number) => {
+      setActionDialog({
+        kind: 'confirm',
+        title: '删除这条划线与笔记？',
+        description: '删除后将永久移除该条划线及关联评论，无法恢复。',
+        confirmLabel: '确认删除',
+        danger: true,
+        onConfirm: async () => {
+          const target = userAnnotationsRef.current.find((a) => a.id === id)
+          const epoch = sessionEpochRef.current
+          await api.deleteAnnotation(id)
+          if (sessionEpochRef.current === epoch) {
+            setUserAnnotations((prev) => prev.filter((a) => a.id !== id))
+            setUserAnnotationsTotal((prev) => Math.max(0, prev - 1))
+            setAnnotationsCount((prev) => Math.max(0, prev - 1))
+            setSelectedAnnotationId((cur) => (cur === id ? null : cur))
+            if (target && selectedEntryRef.current?.id === target.entry_id) {
+              setAnnotationSyncVersion((v) => v + 1)
+            }
+            notifyInfo('已删除划线与笔记')
+          }
+        },
+      })
     },
-    [notifyError],
+    [notifyInfo],
   )
 
   const handleAnnotationsChanged = useCallback(() => {
@@ -2549,9 +2866,13 @@ export default function App() {
       if (!isMobile) {
         setSidebarCollapsed(false)
       }
-      setFocusFeedSeq((n) => n + 1)
+      setFocusFeedRequest((prev) => ({ seq: (prev?.seq ?? 0) + 1, feedId: found.id }))
       startTransition(() => {
-        setScope({ scope: 'feed', targetId: found.id, label: found.title || feedTitle })
+        setScope((cur) =>
+          cur.scope === 'feed' && cur.targetId === found.id
+            ? cur
+            : { scope: 'feed', targetId: found.id, label: found.title || feedTitle },
+        )
         if (!keepEntry) {
           setSelectedEntry(null)
         }
@@ -2741,6 +3062,10 @@ export default function App() {
     entryDetailReqSeqRef.current += 1
     setLoadingEntryDetail(false)
     setFocusAnnotation(null)
+    setSelectedAnnotationId(null)
+    setFulltextError(null)
+    setSearchQuery('')
+    setDebouncedQuery('')
     startTransition(() => {
       setScope(s)
       setSelectedEntry(null)
@@ -2760,7 +3085,17 @@ export default function App() {
   const handleExpandSidebar = useCallback(() => setSidebarCollapsed(false), [])
   const handleMobileBackToSidebar = useCallback(() => setActivePane('sidebar'), [])
   const handleBackToList = useCallback(() => setActivePane('list'), [])
-  const handleToggleFullscreen = useCallback(() => setFullscreen((v) => !v), [])
+  const handleToggleFullscreen = useCallback(() => {
+    setFullscreen((v) => {
+      if (!v && isMobile && !selectedEntryRef.current) {
+        return false
+      }
+      if (!v && isMobile) {
+        setActivePane('article')
+      }
+      return !v
+    })
+  }, [isMobile])
   const handleOpenSettings = useCallback((section: SettingsSection = 'safety') => {
     setSettingsInitialSection(section)
     setPageMode('settings')
@@ -2845,6 +3180,9 @@ export default function App() {
       setSelectedEntry((prev) => (prev && idSet.has(prev.id) ? { ...prev, is_read: false } : prev))
       if (totalRestored > 0) {
         setTotalUnread((c) => c + totalRestored)
+        if (onlyUnreadRef.current) {
+          setTotalEntries((c) => c + totalRestored)
+        }
         setFeeds((prev) =>
           prev.map((f) => {
             const add = feedRestored.get(f.id)
@@ -2872,6 +3210,9 @@ export default function App() {
       setEntries((prev) => prev.map((e) => (e.id === entryId ? { ...e, is_read: true } : e)))
       setSelectedEntry((prev) => (prev && prev.id === entryId ? { ...prev, is_read: true } : prev))
       setTotalUnread((c) => Math.max(0, c - 1))
+      if (onlyUnreadRef.current) {
+        setTotalEntries((c) => Math.max(0, c - 1))
+      }
       setFeeds((prev) =>
         prev.map((f) => (f.id === target.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count - 1) } : f)),
       )
@@ -2889,14 +3230,28 @@ export default function App() {
     [flushScrollMarkQueue],
   )
   const handleSwitchServer = useCallback(() => {
-    desktopConnectSeqRef.current += 1
-    resetSessionState(true)
-    setUser(null)
-    setConnectedUrl('')
-    setAuthError('')
+    const cfg = desktopConfigRef.current
+    const active = cfg.profiles.find((p) => p.id === cfg.activeProfileId)
+    switchSnapshotRef.current = {
+      activeProfileId: cfg.activeProfileId,
+      connectedUrl,
+      connectionMeta,
+      token: active?.token || '',
+    }
     setDesktopAuthNotice('')
-    void syncActiveConnection('', '')
-  }, [resetSessionState])
+    setSwitchingServer(true)
+  }, [connectedUrl, connectionMeta])
+  const handleToggleCloseToTray = useCallback(
+    async (next: boolean) => {
+      try {
+        await updateDesktopConfig((cur) => ({ ...cur, closeToTray: next }))
+        notifyInfo(next ? '关闭主窗口将最小化到托盘' : '关闭主窗口将直接退出讯堰')
+      } catch (err) {
+        notifyError(err)
+      }
+    },
+    [updateDesktopConfig, notifyInfo, notifyError],
+  )
   const handleLogout = useCallback(async () => {
     try {
       await api.logout()
@@ -2959,22 +3314,26 @@ export default function App() {
   const canJumpFromReader = Boolean(
     selectedEntry &&
       selectedEntry.feed_id > 0 &&
-      !(scope.scope === 'feed' && scope.targetId === selectedEntry.feed_id) &&
       feeds.some((f) => f.id === selectedEntry.feed_id),
   )
 
   if (!authReady) {
     return (
-      <div className="flex h-screen items-center justify-center">
+      <div className="relative flex h-screen flex-col items-center justify-center gap-3 bg-stone-50 dark:bg-zinc-950">
+        {isMacDesktopApp() && <div data-tauri-drag-region className="fixed inset-x-0 top-0 h-10" />}
         <Loader2 className="h-6 w-6 animate-spin text-teal-600" />
+        <p className="text-xs text-stone-500 dark:text-zinc-400">
+          {desktopMode ? '正在探测并连接 FeedWeir 服务器…' : '正在加载讯堰…'}
+        </p>
       </div>
     )
   }
 
   if (authError) {
     return (
-      <div className="flex h-screen flex-col items-center justify-center gap-3 p-4 text-center">
-        <p className="text-sm text-red-600 dark:text-red-400">{authError}</p>
+      <div className="relative flex h-screen flex-col items-center justify-center gap-3 p-4 text-center">
+        {isMacDesktopApp() && <div data-tauri-drag-region className="fixed inset-x-0 top-0 h-10" />}
+        <p className="max-w-md whitespace-pre-line text-sm text-red-600 dark:text-red-400">{authError}</p>
         <div className="flex items-center gap-2">
           <button
             type="button"
@@ -2988,6 +3347,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setDesktopAuthNotice(authError)
                 setAuthError('')
                 setConnectedUrl('')
                 setUser(null)
@@ -3003,12 +3363,13 @@ export default function App() {
     )
   }
 
-  if (!user) {
+  if (!user || switchingServer) {
     return (
       <AuthPage
         hasUser={hasUser}
         onAuthenticated={(u) => {
           setHasUser(true)
+          setSwitchingServer(false)
           setUser(u)
           setDesktopAuthNotice('')
           if (desktopMode && desktopConfigRef.current.activeProfileId) {
@@ -3028,6 +3389,23 @@ export default function App() {
                 connectedUrl,
                 probing: probingServer,
                 initialError: desktopAuthNotice,
+                canCancel: Boolean(user && switchingServer),
+                onCancel: () => {
+                  const snap = switchSnapshotRef.current
+                  switchSnapshotRef.current = null
+                  desktopConnectSeqRef.current += 1
+                  setProbingServer(false)
+                  if (snap) {
+                    void updateDesktopConfig((cur) => ({ ...cur, activeProfileId: snap.activeProfileId }))
+                    setConnectedUrl(snap.connectedUrl)
+                    setConnectionMeta(snap.connectionMeta)
+                    if (snap.connectedUrl) {
+                      void syncActiveConnection(snap.connectedUrl, snap.token)
+                    }
+                  }
+                  setSwitchingServer(false)
+                  setDesktopAuthNotice('')
+                },
                 onSelectProfile: (id) => void handleSelectDesktopProfile(id),
                 onSaveAndConnectProfile: handleSaveAndConnectDesktopProfile,
                 onDeleteProfile: handleDeleteDesktopProfile,
@@ -3038,17 +3416,43 @@ export default function App() {
     )
   }
 
+  const macInsetActive = isMacDesktopApp() && !macFullscreen
+  let effectiveSidebarWidth = sidebarWidth
+  let effectiveListWidth = listWidth
+  if (!isMobile && !fullscreen) {
+    const minReader = windowWidth < 840 ? 280 : 320
+    const sUsed = sidebarCollapsed ? 0 : effectiveSidebarWidth
+    if (sUsed + effectiveListWidth > windowWidth - minReader) {
+      const budget = Math.max(260, windowWidth - minReader)
+      if (sidebarCollapsed) {
+        effectiveListWidth = Math.max(260, budget)
+      } else {
+        const nextList = Math.max(260, Math.min(effectiveListWidth, Math.round(budget * 0.6)))
+        const nextSidebar = Math.max(180, Math.min(effectiveSidebarWidth, budget - nextList))
+        effectiveListWidth = nextList
+        effectiveSidebarWidth = nextSidebar
+      }
+    }
+  }
+  const connectionLabel = connectionMeta
+    ? `${connectionMeta.profileName} · ${connectionMeta.source === 'local' ? '内网' : '外网'} ${connectionMeta.latencyMs}ms`
+    : ''
+
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden">
       {toast && (
         <button
           type="button"
+          role="status"
+          aria-live="polite"
           onClick={() => {
             clearToastTimer()
             setToast(null)
           }}
           title="点击关闭提示"
-          className={`fixed bottom-4 right-4 z-50 max-w-md rounded-xl px-4 py-2 text-left text-xs font-medium text-white shadow-lg ${
+          className={`fixed ${
+            activePodcast ? 'bottom-20' : 'bottom-4'
+          } right-4 z-50 max-w-md rounded-xl px-4 py-2 text-left text-xs font-medium text-white shadow-lg transition-all ${
             toast.kind === 'error' ? 'bg-red-600' : 'bg-teal-700 dark:bg-teal-600'
           }`}
         >
@@ -3059,8 +3463,8 @@ export default function App() {
       <div
         ref={shellRef}
         style={{
-          ['--fw-sidebar-w' as string]: `${sidebarWidth}px`,
-          ['--fw-list-w' as string]: `${listWidth}px`,
+          ['--fw-sidebar-w' as string]: `${effectiveSidebarWidth}px`,
+          ['--fw-list-w' as string]: `${effectiveListWidth}px`,
         }}
         className="flex min-h-0 flex-1 overflow-hidden"
       >
@@ -3094,6 +3498,7 @@ export default function App() {
             onUnsubscribeFeed={setUnsubscribingFeed}
             onTogglePinFeed={handleTogglePinFeed}
             onRefreshFeed={handleRefreshSingleFeed}
+            onMarkScopeRead={handleMarkScopeRead}
             onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
             onQuickUpdateFeedMarginNotes={handleQuickUpdateFeedMarginNotes}
             syncedCollapsedFolderIds={settings.collapsed_folder_ids}
@@ -3101,10 +3506,13 @@ export default function App() {
             globalDefaultReadMode={globalDefaultReadMode}
             onRefreshAll={handleRefreshAll}
             refreshBar={sidebarRefreshBar}
-            focusFeedSeq={focusFeedSeq}
+            focusFeedRequest={focusFeedRequest}
             desktopMode={desktopMode}
+            macInset={macInsetActive}
+            connectionLabel={connectionLabel}
             onSwitchServer={handleSwitchServer}
             onNotifyError={notifyError}
+            onNotifyInfo={notifyInfo}
             onLogout={handleLogout}
           />
         )}
@@ -3140,8 +3548,11 @@ export default function App() {
                 total={userAnnotationsTotal}
                 loading={loadingUserAnnotations}
                 searchQuery={annotationsQuery}
+                focusSearchSeq={focusSearchSeq}
                 sidebarCollapsed={sidebarCollapsed}
+                macInset={macInsetActive && (isMobile || sidebarCollapsed)}
                 selectedEntryId={selectedEntry?.id ?? null}
+                selectedAnnotationId={selectedAnnotationId}
                 onSearchChange={setAnnotationsQuery}
                 onExpandSidebar={handleExpandSidebar}
                 onMobileBack={handleMobileBackToSidebar}
@@ -3162,11 +3573,13 @@ export default function App() {
               loading={loadingEntries}
               selectedEntryId={selectedEntry?.id ?? null}
               searchQuery={searchQuery}
+              focusSearchSeq={focusSearchSeq}
               onSearchChange={setSearchQuery}
               viewConfig={viewConfig}
               isCustomFeed={isCustomFeed}
               deviceKey={deviceKey}
               sidebarCollapsed={sidebarCollapsed}
+              macInset={macInsetActive && (isMobile || sidebarCollapsed)}
               onExpandSidebar={handleExpandSidebar}
               onMobileBack={handleMobileBackToSidebar}
               onSelectEntry={selectAndOpenEntry}
@@ -3232,6 +3645,8 @@ export default function App() {
             hasPrev={scope.scope !== 'annotations' && selectedIndex > 0}
             hasNext={scope.scope !== 'annotations' && selectedIndex >= 0 && selectedIndex < entries.length - 1}
             loadingFulltext={loadingFulltext}
+            fulltextError={fulltextError}
+            onDismissFulltextError={() => setFulltextError(null)}
             loadingContent={loadingEntryDetail}
             archivingMedia={archivingMedia}
             isResizing={resizingPane !== null}
@@ -3239,6 +3654,8 @@ export default function App() {
             focusAnnotation={focusAnnotation}
             annotationSyncVersion={annotationSyncVersion}
             activePodcastEntryId={activePodcast?.entryId ?? null}
+            activePodcastPlaying={activePodcastPlaying}
+            macInset={macInsetActive && (isMobile || fullscreen)}
             canJumpToFeed={canJumpFromReader}
             onJumpToFeed={handleJumpToFeed}
             onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
@@ -3306,6 +3723,8 @@ export default function App() {
             }}
             onLogout={handleLogout}
             onOpenFeedback={handleOpenFeedback}
+            desktopCloseToTray={desktopConfig.closeToTray ?? true}
+            onToggleCloseToTray={desktopMode ? handleToggleCloseToTray : undefined}
           />
         </Suspense>
       )}
@@ -3314,6 +3733,7 @@ export default function App() {
         <GlobalPodcastBar
           track={activePodcast}
           playTrigger={podcastPlayTrigger}
+          onPlayingChange={setActivePodcastPlaying}
           onOpenEntry={(entryId) => {
             const existing = entries.find((e) => e.id === entryId)
             if (existing) {
