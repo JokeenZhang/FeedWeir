@@ -21,6 +21,7 @@ import { buildImmersiveTitleBarOptions, makeHdsMenuItem } from '../components/Hd
 import { PageHeader } from '../components/PageHeader';
 import { Entry, ReadingListSource, ScopeFilter } from '../model/Types';
 import { appController, AppController } from '../state/AppController';
+import { appLogger } from '../utils/AppLogger';
 import { ArticleReaderView } from '../views/ArticleReaderView';
 import { AuthView } from '../views/AuthView';
 import { EntryListView } from '../views/EntryListView';
@@ -82,8 +83,9 @@ struct Index {
   }
 
   private tryDismissSplash(): void {
-    if (this.controller.ready && this.splashMinElapsed) {
+    if (this.showSplash && this.controller.ready && this.splashMinElapsed) {
       this.showSplash = false;
+      appLogger.info('FeedWeirIndex', `splash dismissed hasUser=${Boolean(this.controller.user)} bp=${this.controller.breakpoint}`);
     }
   }
 

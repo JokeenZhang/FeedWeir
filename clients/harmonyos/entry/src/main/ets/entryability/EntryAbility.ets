@@ -1,10 +1,8 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
 import { UIContext, window } from '@kit.ArkUI';
 import { appController } from '../state/AppController';
 import { appLogger } from '../utils/AppLogger';
 
-const DOMAIN = 0x0000;
 const TAG = 'FeedWeirEntryAbility';
 
 export default class EntryAbility extends UIAbility {
@@ -23,8 +21,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    hilog.info(DOMAIN, TAG, 'EntryAbility onNewWant action=%{public}s reason=%{public}d',
-      want.action ?? '', launchParam.launchReason);
+    appLogger.info(TAG, `onNewWant action=${want.action ?? ''} reason=${launchParam.launchReason}`);
     appController.handleIncomingWant(want);
   }
 
@@ -37,8 +34,7 @@ export default class EntryAbility extends UIAbility {
   onWindowStageCreate(windowStage: window.WindowStage): void {
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
-        hilog.error(DOMAIN, TAG, 'Failed to load pages/Index code=%{public}d msg=%{public}s',
-          err.code, err.message);
+        appLogger.error(TAG, `Failed to load pages/Index code=${err.code} msg=${err.message}`);
         return;
       }
       void this.setupWindowImmersiveAndObservers(windowStage);
@@ -65,7 +61,7 @@ export default class EntryAbility extends UIAbility {
         return;
       }
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'syncSystemBar error: %{public}s', String(err));
+      appLogger.warn(TAG, `syncSystemBar error: ${String(err)}`);
     }
   }
 
@@ -96,7 +92,7 @@ export default class EntryAbility extends UIAbility {
       );
       appController.updateAvoidAreas(topVp, bottomVp, keyboardVp, leftVp, rightVp);
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'refreshAvoidAreas error: %{public}s', String(err));
+      appLogger.warn(TAG, `refreshAvoidAreas error: ${String(err)}`);
     }
   }
 
@@ -125,7 +121,7 @@ export default class EntryAbility extends UIAbility {
       this.avoidAreaCallback = avoidCb;
       win.on('avoidAreaChange', avoidCb);
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'setupWindowImmersiveAndObservers error: %{public}s', String(err));
+      appLogger.warn(TAG, `setupWindowImmersiveAndObservers error: ${String(err)}`);
     }
   }
 

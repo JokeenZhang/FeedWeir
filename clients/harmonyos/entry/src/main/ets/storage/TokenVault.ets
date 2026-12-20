@@ -2,11 +2,10 @@ import { huks } from '@kit.UniversalKeystoreKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
-import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
 import { VaultPayload } from '../model/Types';
+import { appLogger } from '../utils/AppLogger';
 
-const DOMAIN = 0x0000;
 const TAG = 'FeedWeirTokenVault';
 const KEY_ALIAS = 'feedweir_vault_aes256_v1';
 const PREF_NAME = 'feedweir_secure_vault_pref';
@@ -46,6 +45,7 @@ export class TokenVault {
       { tag: huks.HuksTag.HUKS_TAG_PADDING, value: huks.HuksKeyPadding.HUKS_PADDING_NONE }
     ];
     await huks.generateKeyItem(KEY_ALIAS, { properties: genProps });
+    appLogger.info(TAG, 'generated new HUKS vault key');
   }
 
   private async abortSafely(handle: number): Promise<void> {
@@ -139,10 +139,12 @@ export class TokenVault {
       const jsonStr = this.textDecoder.decodeToString(plainBytes);
       const parsed = JSON.parse(jsonStr) as VaultPayload;
       if (parsed && Array.isArray(parsed.profiles)) {
+        appLogger.info(TAG, `loaded vault profiles=${parsed.profiles.length} hasActive=${Boolean(parsed.activeProfileId)}`);
         return parsed;
       }
+      appLogger.warn(TAG, 'vault payload parsed without profiles array');
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'Failed to decrypt vault payload: %{public}s', String(err));
+      appLogger.error(TAG, `Failed to decrypt vault payload: ${String(err)}`);
     }
     return { activeProfileId: '', profiles: [] };
   }

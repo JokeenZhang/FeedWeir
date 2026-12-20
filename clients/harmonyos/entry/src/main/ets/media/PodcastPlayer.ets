@@ -2,10 +2,9 @@ import { media } from '@kit.MediaKit';
 import { avSession } from '@kit.AVSessionKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { common, wantAgent } from '@kit.AbilityKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
 import { PodcastTrack } from '../model/Types';
+import { appLogger } from '../utils/AppLogger';
 
-const DOMAIN = 0x0000;
 const TAG = 'FeedWeirPodcastPlayer';
 
 @ObservedV2
@@ -76,7 +75,7 @@ export class PodcastPlayer {
       );
       this.bgTaskRunning = true;
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'startBackgroundRunning skipped: %{public}s', String(err));
+      appLogger.warn(TAG, `startBackgroundRunning skipped: ${String(err)}`);
     }
   }
 
@@ -94,7 +93,7 @@ export class PodcastPlayer {
 
   private bindPlayerCallbacks(av: media.AVPlayer): void {
     av.on('stateChange', (state: string) => {
-      hilog.info(DOMAIN, TAG, 'AVPlayer stateChange: %{public}s', state);
+      appLogger.info(TAG, `AVPlayer stateChange: ${state}`);
       if (state === 'initialized') {
         void av.prepare();
       } else if (state === 'prepared') {
@@ -140,7 +139,7 @@ export class PodcastPlayer {
       this.isPlaying = false;
       this.isBuffering = false;
       void this.stopContinuousTask();
-      hilog.error(DOMAIN, TAG, 'AVPlayer error: %{public}s', err.message);
+      appLogger.error(TAG, `AVPlayer error: ${err.message}`);
     });
   }
 
@@ -164,7 +163,7 @@ export class PodcastPlayer {
     try {
       av.setSpeed(this.mapSpeedEnum(this.playbackRate));
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'setSpeed failed: %{public}s', String(err));
+      appLogger.warn(TAG, `setSpeed failed: ${String(err)}`);
     }
   }
 

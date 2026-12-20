@@ -60,6 +60,7 @@ export class SyncEngine {
     const mediaBackfilled = await this.db.getMeta('media_cols_backfilled');
     const phase5Backfilled = await this.db.getMeta('phase5_sync_backfilled');
     if (mediaBackfilled !== '1' || phase5Backfilled !== '1') {
+      appLogger.info('SyncEngine', `backfill triggered from seq=0 media=${mediaBackfilled} phase5=${phase5Backfilled}`);
       await this.pullChangesFrom(0, false);
       await this.db.setMeta('media_cols_backfilled', '1');
       await this.db.setMeta('phase5_sync_backfilled', '1');
@@ -135,9 +136,11 @@ export class SyncEngine {
   }
 
   private async pullChangesFrom(startSeq: number, allowResetRetry: boolean): Promise<void> {
+    const startedAt = Date.now();
     let cursorSeq = startSeq;
     let hasMore = true;
     let pages = 0;
+    let appliedEntries = 0;
     while (hasMore && pages < 100) {
       pages += 1;
       const changes = await this.api.syncChanges(cursorSeq, 200, false);
@@ -149,8 +152,13 @@ export class SyncEngine {
         return;
       }
       await this.db.applyChanges(changes);
+      appliedEntries += changes.entries?.length ?? 0;
       cursorSeq = changes.has_more ? changes.next_seq : changes.latest_seq;
       hasMore = Boolean(changes.has_more);
     }
+    appLogger.info(
+      'SyncEngine',
+      `pullChanges done start=${startSeq} end=${cursorSeq} pages=${pages} entries=${appliedEntries} has_more=${hasMore} (${Date.now() - startedAt}ms)`
+    );
   }
 }

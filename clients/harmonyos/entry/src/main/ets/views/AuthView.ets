@@ -1,3 +1,5 @@
+import { pasteboard } from '@kit.BasicServicesKit';
+import { PageHeader } from '../components/PageHeader';
 import { ServerProfile } from '../model/Types';
 import { normalizeServerUrl } from '../network/ServerProbe';
 import { AppController } from '../state/AppController';
@@ -35,6 +37,61 @@ export struct AuthView {
   @Local formError: string = '';
   @Local submitting: boolean = false;
   @Local showProfileEditor: boolean = false;
+  @Local private logSheetOpen: boolean = false;
+  @Local private logPreviewText: string = '';
+
+  private copyLogsToClipboard(): void {
+    try {
+      const content = this.controller.getDiagnosticLogsText(400);
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, content);
+      pasteboard.getSystemPasteboard().setDataSync(data);
+      this.controller.showToast('已复制客户端脱敏日志');
+    } catch (err) {
+      this.controller.showToast(`复制失败：${String(err)}`);
+    }
+  }
+
+  @Builder
+  private logPreviewSheetBuilder() {
+    Column({ space: 12 }) {
+      PageHeader({
+        title: '客户端运行日志',
+        subtitle: '已自动脱敏令牌、密码与查询参数',
+        titleSize: 18
+      })
+
+      Scroll() {
+        Text(this.logPreviewText || '（暂无日志记录）')
+          .fontSize(11)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+          .copyOption(CopyOptions.LocalDevice)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 160, maxHeight: 360 })
+      .padding(12)
+      .borderRadius(12)
+      .backgroundColor($r('app.color.surface_subtle'))
+
+      Button('复制全部')
+        .type(ButtonType.Normal)
+        .width('100%')
+        .height(40)
+        .fontSize(13)
+        .borderRadius(10)
+        .backgroundColor($r('app.color.accent_primary'))
+        .fontColor($r('app.color.on_accent_text'))
+        .stateStyles({
+          pressed: { .opacity(0.75) },
+          normal: { .opacity(1) }
+        })
+        .onClick(() => {
+          this.copyLogsToClipboard();
+        })
+    }
+    .width('100%')
+    .padding({ left: 20, right: 20, top: 12, bottom: this.controller.bottomAvoidVp + 24 })
+  }
 
   aboutToAppear(): void {
     const active = this.controller.profiles.find((p) => p.id === this.controller.activeProfileId);
@@ -479,6 +536,54 @@ export struct AuthView {
             .fontColor($r('app.color.danger_text'))
             .width('100%')
         }
+
+        // Subtle diagnostics entry so users can view or copy redacted logs before signing in.
+        Row({ space: 12 }) {
+          Button('查看诊断日志')
+            .type(ButtonType.Normal)
+            .height(40)
+            .fontSize(12)
+            .padding({ left: 12, right: 12 })
+            .borderRadius(8)
+            .backgroundColor(Color.Transparent)
+            .fontColor($r('app.color.text_muted'))
+            .stateStyles({
+              pressed: { .opacity(0.65) },
+              normal: { .opacity(1) }
+            })
+            .onClick(() => {
+              this.controller.refreshLogSize();
+              this.logPreviewText = this.controller.getDiagnosticLogsText(400);
+              this.logSheetOpen = true;
+            })
+
+          Button('复制日志')
+            .type(ButtonType.Normal)
+            .height(40)
+            .fontSize(12)
+            .padding({ left: 12, right: 12 })
+            .borderRadius(8)
+            .backgroundColor(Color.Transparent)
+            .fontColor($r('app.color.text_muted'))
+            .stateStyles({
+              pressed: { .opacity(0.65) },
+              normal: { .opacity(1) }
+            })
+            .onClick(() => {
+              this.copyLogsToClipboard();
+            })
+        }
+        .justifyContent(FlexAlign.Center)
+        .margin({ top: 4 })
+        .bindSheet(this.logSheetOpen, this.logPreviewSheetBuilder(), {
+          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          dragBar: true,
+          showClose: true,
+          backgroundColor: $r('app.color.page_background'),
+          onDisappear: () => {
+            this.logSheetOpen = false;
+          }
+        })
       }
       .width('100%')
       .constraintSize({ maxWidth: 480 })

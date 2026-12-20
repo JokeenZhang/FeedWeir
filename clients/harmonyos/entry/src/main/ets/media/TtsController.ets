@@ -1,7 +1,6 @@
 import { textToSpeech } from '@kit.CoreSpeechKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { appLogger } from '../utils/AppLogger';
 
-const DOMAIN = 0x0000;
 const TAG = 'FeedWeirTTS';
 
 @ObservedV2
@@ -43,7 +42,7 @@ export class TtsController {
       onError: (_requestId: string, errorCode: number, errorMessage: string) => {
         this.isSpeaking = false;
         this.speakingEntryId = 0;
-        hilog.warn(DOMAIN, TAG, 'TTS error %{public}d: %{public}s', errorCode, errorMessage);
+        appLogger.warn(TAG, `TTS error ${errorCode}: ${errorMessage}`);
       }
     };
     created.setListener(listener);

@@ -2,6 +2,7 @@ import { relationalStore, ValuesBucket } from '@kit.ArkData';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
+import { appLogger } from '../utils/AppLogger';
 import {
   AnnotationColor,
   AnnotationComment,
@@ -53,6 +54,7 @@ export class AccountDatabase {
       if (this.store && this.currentDbName === dbName) {
         return;
       }
+      const startedAt = Date.now();
       if (this.store) {
         await this.store.close();
         this.store = null;
@@ -65,15 +67,18 @@ export class AccountDatabase {
       this.store = await relationalStore.getRdbStore(context, config);
       this.currentDbName = dbName;
       await this.createSchema(this.store);
+      appLogger.info('AccountDB', `opened db=${dbName} (${Date.now() - startedAt}ms)`);
     });
   }
 
   close(): Promise<void> {
     return this.runSerialized(async (): Promise<void> => {
       if (this.store) {
+        const closedName = this.currentDbName;
         await this.store.close();
         this.store = null;
         this.currentDbName = '';
+        appLogger.info('AccountDB', `closed db=${closedName}`);
       }
     });
   }

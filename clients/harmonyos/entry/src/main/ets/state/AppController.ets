@@ -1,5 +1,4 @@
 import { common, Want } from '@kit.AbilityKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   AnnotationColor,
   BreakpointType,
@@ -41,7 +40,6 @@ import { TokenVault } from '../storage/TokenVault';
 import { SyncEngine } from '../sync/SyncEngine';
 import { appLogger } from '../utils/AppLogger';
 
-const DOMAIN = 0x0000;
 const TAG = 'FeedWeirController';
 
 interface ProfilePatch {
@@ -239,6 +237,8 @@ export class AppController {
   async init(context: common.UIAbilityContext): Promise<void> {
     this.appContext = context;
     appLogger.init(context);
+    let pendingProfileId = '';
+    let hasOptimisticSession = false;
     try {
       await this.vault.init(context);
       this.mediaCache.init(context);
@@ -255,13 +255,37 @@ export class AppController {
       this.activeProfileId = loaded.activeProfileId;
 
       if (this.activeProfileId) {
-        await this.connectProfile(this.activeProfileId);
+        pendingProfileId = this.activeProfileId;
+        const activeProfile = this.profiles.find((p) => p.id === this.activeProfileId);
+        if (activeProfile && activeProfile.token && activeProfile.username) {
+          try {
+            await this.db.openForAccount(context, activeProfile.id, activeProfile.username);
+            const cachedUrl = activeProfile.activeUrl || activeProfile.localUrl || activeProfile.remoteUrl;
+            this.connectedUrl = cachedUrl;
+            this.api.setConnection(cachedUrl, activeProfile.token);
+            this.user = { id: 0, username: activeProfile.username, role: activeProfile.role || 'user' };
+            await this.reloadFromLocalDb(false);
+            hasOptimisticSession = true;
+            appLogger.info(TAG, 'init hydrated cached local session');
+          } catch (dbErr) {
+            this.connectedUrl = '';
+            this.api.setConnection('', '');
+            this.user = null;
+            appLogger.warn(TAG, `init local cache hydrate failed: ${String(dbErr)}`);
+          }
+        }
       }
+      appLogger.info(TAG, `init ready profiles=${this.profiles.length} optimistic=${hasOptimisticSession}`);
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'AppController init failed: %{public}s', String(err));
+      appLogger.error(TAG, `AppController init failed: ${String(err)}`);
       this.authError = `初始化失败：${String(err)}`;
     } finally {
       this.ready = true;
+    }
+
+    // Probe server, validate token, and sync after dismissing splash so slow/offline networks never block startup.
+    if (pendingProfileId) {
+      void this.connectProfile(pendingProfileId, hasOptimisticSession);
     }
   }
 
@@ -340,10 +364,15 @@ export class AppController {
   }
 
   private async handleUnauthorized(): Promise<void> {
+    this.connectSeq += 1;
     const targetId = this.activeProfileId;
     if (targetId) {
       this.patchProfile(targetId, { role: '', token: '' });
-      await this.persistVault();
+      try {
+        await this.persistVault();
+      } catch (err) {
+        appLogger.warn(TAG, `handleUnauthorized persistVault failed: ${String(err)}`);
+      }
     }
     this.api.setConnection(this.connectedUrl, '');
     this.resetTransientSessionState();
@@ -413,13 +442,12 @@ export class AppController {
     await this.connectProfile(nextId);
   }
 
-  async connectProfile(profileId: string): Promise<void> {
-    const seq = ++this.connectSeq;
-    const profile = this.profiles.find((p) => p.id === profileId);
-    this.activeProfileId = profileId;
+  private async resetSessionData(clearConnection: boolean): Promise<void> {
     this.resetTransientSessionState();
-    this.authError = '';
-    this.connectedUrl = '';
+    if (clearConnection) {
+      this.connectedUrl = '';
+      this.api.setConnection('', '');
+    }
     this.user = null;
     this.selectedEntry = null;
     this.readingQueue = [];
@@ -438,10 +466,23 @@ export class AppController {
     this.entryCount = 0;
     this.readLaterListCount = 0;
     this.scopeEntryCount = 0;
-    this.api.setConnection('', '');
     this.ttsController.stop();
     await this.podcastPlayer.stop();
-    await this.db.close();
+    try {
+      await this.db.close();
+    } catch (err) {
+      appLogger.warn(TAG, `resetSessionData db.close failed: ${String(err)}`);
+    }
+  }
+
+  async connectProfile(profileId: string, preserveSessionWhileProbing: boolean = false): Promise<void> {
+    const seq = ++this.connectSeq;
+    const profile = this.profiles.find((p) => p.id === profileId);
+    this.activeProfileId = profileId;
+    this.authError = '';
+    if (!preserveSessionWhileProbing) {
+      await this.resetSessionData(true);
+    }
 
     if (seq !== this.connectSeq) {
       return;
@@ -452,22 +493,31 @@ export class AppController {
     }
 
     this.probing = true;
+    appLogger.info(TAG, `connectProfile start keepView=${preserveSessionWhileProbing}`);
     try {
       const probed = await probeServerEndpoints(profile.localUrl, profile.remoteUrl || profile.activeUrl);
       if (seq !== this.connectSeq) {
         return;
       }
       this.connectedUrl = probed.url;
-      this.patchProfile(profile.id, { activeUrl: probed.url });
-      await this.persistVault();
-      if (seq !== this.connectSeq) {
-        return;
+      if (profile.activeUrl !== probed.url) {
+        this.patchProfile(profile.id, { activeUrl: probed.url });
+        await this.persistVault();
+        if (seq !== this.connectSeq) {
+          return;
+        }
       }
 
       this.api.setConnection(probed.url, profile.token);
-      if (profile.token && profile.username && this.appContext) {
+      if (!preserveSessionWhileProbing && profile.token && profile.username && this.appContext) {
         await this.db.openForAccount(this.appContext, profile.id, profile.username);
+        if (seq !== this.connectSeq) {
+          return;
+        }
         await this.reloadFromLocalDb();
+        if (seq !== this.connectSeq) {
+          return;
+        }
       }
 
       const authRes = await this.api.authStatus();
@@ -476,19 +526,55 @@ export class AppController {
       }
       this.hasUser = authRes.has_user;
       if (authRes.authenticated && authRes.user) {
+        const sameHydratedAccount =
+          preserveSessionWhileProbing &&
+          profile.username.toLowerCase() === authRes.user.username.toLowerCase();
+        if (preserveSessionWhileProbing && !sameHydratedAccount) {
+          await this.resetSessionData(false);
+          if (seq !== this.connectSeq) {
+            return;
+          }
+        }
         this.user = authRes.user;
-        await this.openAccountAndSync(profile.id, authRes.user);
+        appLogger.info(TAG, 'connectProfile auth ok, starting sync');
+        await this.openAccountAndSync(profile.id, authRes.user, seq, sameHydratedAccount);
       } else {
-        this.user = null;
+        appLogger.warn(TAG, 'connectProfile session unauthenticated');
         if (profile.token) {
           this.patchProfile(profile.id, { role: '', token: '' });
-          await this.persistVault();
+          try {
+            await this.persistVault();
+          } catch (persistErr) {
+            appLogger.warn(TAG, `connectProfile clear token persist failed: ${String(persistErr)}`);
+          }
+          if (seq !== this.connectSeq) {
+            return;
+          }
           this.api.setConnection(probed.url, '');
+        }
+        if (preserveSessionWhileProbing) {
+          await this.resetSessionData(false);
+          if (seq !== this.connectSeq) {
+            return;
+          }
+          if (profile.token) {
+            this.showToast('登录凭证已过期，请重新登录');
+          }
+        } else {
+          this.user = null;
         }
       }
     } catch (err) {
       if (seq === this.connectSeq) {
+        const errMsg = (err as Error).message || '无法连接 FeedWeir 服务';
+        appLogger.warn(TAG, `connectProfile failed: ${errMsg}`);
         if (profile.token && profile.username && this.appContext) {
+          if (preserveSessionWhileProbing) {
+            this.connectedUrl = '';
+            this.api.setConnection('', '');
+            this.lastSyncError = errMsg || '离线模式（服务器暂不可达）';
+            return;
+          }
           try {
             await this.db.openForAccount(this.appContext, profile.id, profile.username);
             if (seq !== this.connectSeq) {
@@ -496,7 +582,7 @@ export class AppController {
             }
             this.user = { id: 0, username: profile.username, role: profile.role || 'user' };
             await this.reloadFromLocalDb(false);
-            this.lastSyncError = (err as Error).message || '离线模式（服务器暂不可达）';
+            this.lastSyncError = errMsg || '离线模式（服务器暂不可达）';
             return;
           } catch {
             // fall through to authError
@@ -504,7 +590,7 @@ export class AppController {
         }
         this.connectedUrl = '';
         this.user = null;
-        this.authError = (err as Error).message || '无法连接 FeedWeir 服务';
+        this.authError = errMsg;
       }
     } finally {
       if (seq === this.connectSeq) {
@@ -518,25 +604,40 @@ export class AppController {
     if (!profile || !this.connectedUrl) {
       throw new Error('请先配置并探通可用的服务器地址');
     }
+    const targetUrl = this.connectedUrl;
+    const seq = ++this.connectSeq;
+    const startedAt = Date.now();
+    this.probing = false;
+    appLogger.info(TAG, 'login start');
     const res = await this.api.login(username.trim(), password, 'FeedWeir HarmonyOS');
+    if (seq !== this.connectSeq) {
+      return;
+    }
     const nextToken = (res.token ?? '').trim();
     if (!nextToken) {
+      appLogger.warn(TAG, 'login failed: server returned empty token');
       throw new Error('服务端未返回客户端 Token，请确认服务端已升级到支持多端 Bearer 鉴权的版本');
     }
     this.patchProfile(profile.id, {
-      activeUrl: this.connectedUrl,
+      activeUrl: targetUrl,
       username: res.user.username,
       role: res.user.role,
       token: nextToken
     });
     await this.persistVault();
-    this.api.setConnection(this.connectedUrl, nextToken);
+    if (seq !== this.connectSeq) {
+      return;
+    }
+    this.api.setConnection(targetUrl, nextToken);
     this.user = res.user;
     this.hasUser = true;
-    await this.openAccountAndSync(profile.id, res.user);
+    appLogger.info(TAG, `login ok role=${res.user.role} (${Date.now() - startedAt}ms)`);
+    await this.openAccountAndSync(profile.id, res.user, seq);
   }
 
   async logout(): Promise<void> {
+    this.connectSeq += 1;
+    appLogger.info(TAG, 'logout start');
     try {
       if (this.connectedUrl && this.api.getToken()) {
         await this.api.logout();
@@ -568,13 +669,29 @@ export class AppController {
     this.scopeEntryCount = 0;
   }
 
-  private async openAccountAndSync(profileId: string, u: UserInfo): Promise<void> {
+  private async openAccountAndSync(
+    profileId: string,
+    u: UserInfo,
+    expectedSeq?: number,
+    skipInitialReload: boolean = false
+  ): Promise<void> {
     if (!this.appContext) {
       return;
     }
     await this.db.openForAccount(this.appContext, profileId, u.username);
-    await this.reloadFromLocalDb();
+    if (expectedSeq !== undefined && expectedSeq !== this.connectSeq) {
+      return;
+    }
+    if (!skipInitialReload) {
+      await this.reloadFromLocalDb();
+      if (expectedSeq !== undefined && expectedSeq !== this.connectSeq) {
+        return;
+      }
+    }
     await this.syncNow(false);
+    if (expectedSeq !== undefined && expectedSeq !== this.connectSeq) {
+      return;
+    }
     void this.checkInitialRefreshStatus();
   }
 
@@ -656,7 +773,7 @@ export class AppController {
       if (epoch === this.connectSeq) {
         this.lastSyncError = (err as Error).message || '同步失败';
       }
-      hilog.warn(DOMAIN, TAG, 'Sync failed: %{public}s', (err as Error).message || String(err));
+      appLogger.warn(TAG, `Sync failed: ${(err as Error).message || String(err)}`);
     } finally {
       if (epoch === this.connectSeq) {
         this.syncing = false;
@@ -968,7 +1085,7 @@ export class AppController {
         this.scopeDataSource.replaceAll(scopeEntries);
       }
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'reloadFromLocalDb error: %{public}s', String(err));
+      appLogger.error(TAG, `reloadFromLocalDb error: ${String(err)}`);
     }
   }
 
@@ -1186,7 +1303,7 @@ export class AppController {
           this.updateEntryAcrossSources(ftMerged);
         }
       } catch (err) {
-        hilog.warn(DOMAIN, TAG, 'Load entry content failed: %{public}s', String(err));
+        appLogger.warn(TAG, `Load entry content failed: ${String(err)}`);
       } finally {
         if (seq === this.entryDetailSeq) {
           this.loadingEntryDetail = false;
