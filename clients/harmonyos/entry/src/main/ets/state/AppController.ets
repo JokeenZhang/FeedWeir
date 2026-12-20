@@ -41,6 +41,7 @@ import { SyncEngine } from '../sync/SyncEngine';
 import { appLogger } from '../utils/AppLogger';
 
 const TAG = 'FeedWeirController';
+const SEARCH_DEBOUNCE_MS = 180;
 
 interface ProfilePatch {
   activeUrl?: string;
@@ -98,6 +99,7 @@ export class AppController {
   private readingQueue: Entry[] = [];
 
   @Trace selectedEntry: Entry | null = null;
+  @Trace hydratingSelectedEntry: boolean = false;
   @Trace loadingEntryDetail: boolean = false;
   @Trace loadingStatusText: string = '';
   @Trace syncing: boolean = false;
@@ -160,12 +162,8 @@ export class AppController {
   private mutationSeq: number = 0;
   private toastTimerId: number = -1;
   private deferredReloadTimerId: number = -1;
-  private mainSearchTimerId: number = -1;
-  private readLaterSearchTimerId: number = -1;
-  private subScopeSearchTimerId: number = -1;
-  private mainListReloadSeq: number = 0;
-  private readLaterListReloadSeq: number = 0;
-  private scopeListReloadSeq: number = 0;
+  private searchTimerIds: Map<ReadingListSource, number> = new Map();
+  private listReloadSeqs: Map<ReadingListSource, number> = new Map();
   private refreshPollTimerId: number = -1;
   private recoveryPollTimerId: number = -1;
   private recoveryPollFailures: number = 0;
@@ -203,29 +201,41 @@ export class AppController {
     }
   }
 
-  private cancelSearchDebounces(): void {
-    if (this.mainSearchTimerId >= 0) {
-      clearTimeout(this.mainSearchTimerId);
-      this.mainSearchTimerId = -1;
+  private nextListReloadSeq(source: ReadingListSource): number {
+    const next = (this.listReloadSeqs.get(source) ?? 0) + 1;
+    this.listReloadSeqs.set(source, next);
+    return next;
+  }
+
+  private isLatestListReloadSeq(source: ReadingListSource, seq: number): boolean {
+    return (this.listReloadSeqs.get(source) ?? 0) === seq;
+  }
+
+  private cancelSearchDebounce(source?: ReadingListSource): void {
+    if (source !== undefined) {
+      const id = this.searchTimerIds.get(source);
+      if (id !== undefined && id >= 0) {
+        clearTimeout(id);
+        this.searchTimerIds.delete(source);
+      }
+      return;
     }
-    if (this.readLaterSearchTimerId >= 0) {
-      clearTimeout(this.readLaterSearchTimerId);
-      this.readLaterSearchTimerId = -1;
-    }
-    if (this.subScopeSearchTimerId >= 0) {
-      clearTimeout(this.subScopeSearchTimerId);
-      this.subScopeSearchTimerId = -1;
-    }
+    this.searchTimerIds.forEach((id: number) => {
+      if (id >= 0) {
+        clearTimeout(id);
+      }
+    });
+    this.searchTimerIds.clear();
   }
 
   private resetTransientSessionState(): void {
     this.entryDetailSeq += 1;
     this.annotationsSeq += 1;
-    this.mainListReloadSeq += 1;
-    this.readLaterListReloadSeq += 1;
-    this.scopeListReloadSeq += 1;
+    this.nextListReloadSeq('main');
+    this.nextListReloadSeq('readlater');
+    this.nextListReloadSeq('scope');
     this.cancelDeferredReload();
-    this.cancelSearchDebounces();
+    this.cancelSearchDebounce();
     this.stopRefreshStatusPolling(true);
     this.stopRecoveryStatusPolling();
     this.recoveryRunning = false;
@@ -239,6 +249,7 @@ export class AppController {
     this.loadingAnnotations = false;
     this.collapsedFolderIds = [];
     this.highlightFeedId = 0;
+    this.hydratingSelectedEntry = false;
     this.loadingEntryDetail = false;
     this.loadingStatusText = '';
     this.lastUndoAction = null;
@@ -1069,9 +1080,9 @@ export class AppController {
 
   async reloadFromLocalDb(fromRemoteSync: boolean = false): Promise<void> {
     this.cancelDeferredReload();
-    const mainSeq = ++this.mainListReloadSeq;
-    const rlSeq = ++this.readLaterListReloadSeq;
-    const scopeSeq = ++this.scopeListReloadSeq;
+    const mainSeq = this.nextListReloadSeq('main');
+    const rlSeq = this.nextListReloadSeq('readlater');
+    const scopeSeq = this.nextListReloadSeq('scope');
     try {
       const folders = await this.db.listFolders();
       const feeds = await this.db.listFeeds();
@@ -1104,15 +1115,15 @@ export class AppController {
       this.totalUnread = counts.totalUnread;
       this.readLaterCount = counts.readLaterCount;
       this.totalEntries = counts.totalEntries;
-      if (mainSeq === this.mainListReloadSeq) {
+      if (this.isLatestListReloadSeq('main', mainSeq)) {
         this.entryCount = entries.length;
         this.entryDataSource.replaceAll(entries);
       }
-      if (rlSeq === this.readLaterListReloadSeq) {
+      if (this.isLatestListReloadSeq('readlater', rlSeq)) {
         this.readLaterListCount = readLaterEntries.length;
         this.readLaterDataSource.replaceAll(readLaterEntries);
       }
-      if (this.subScopeActive && scopeSeq === this.scopeListReloadSeq) {
+      if (this.subScopeActive && this.isLatestListReloadSeq('scope', scopeSeq)) {
         this.scopeEntryCount = scopeEntries.length;
         this.scopeDataSource.replaceAll(scopeEntries);
       }
@@ -1122,100 +1133,56 @@ export class AppController {
   }
 
   private async reloadListSource(source: ReadingListSource): Promise<void> {
+    if (source === 'scope' && !this.subScopeActive) {
+      return;
+    }
     try {
+      const seq = this.nextListReloadSeq(source);
+      const rows = source === 'readlater'
+        ? await this.db.queryEntries(
+            { scope: 'readlater', targetId: 0, label: '稍后阅读' },
+            this.readLaterSearchQuery,
+            false
+          )
+        : source === 'scope'
+          ? await this.db.queryEntries(this.subScope, this.subScopeSearchQuery, this.subScopeOnlyUnread)
+          : await this.db.queryEntries(this.scope, this.searchQuery, this.onlyUnread);
+      if (!this.isLatestListReloadSeq(source, seq)) {
+        return;
+      }
+      if (source === 'scope' && !this.subScopeActive) {
+        return;
+      }
       if (source === 'readlater') {
-        const seq = ++this.readLaterListReloadSeq;
-        const rows = await this.db.queryEntries(
-          { scope: 'readlater', targetId: 0, label: '稍后阅读' },
-          this.readLaterSearchQuery,
-          false
-        );
-        if (seq === this.readLaterListReloadSeq) {
-          this.readLaterListCount = rows.length;
-          this.readLaterDataSource.replaceAll(rows);
-        }
-        return;
-      }
-      if (source === 'scope') {
-        if (!this.subScopeActive) {
-          return;
-        }
-        const seq = ++this.scopeListReloadSeq;
-        const rows = await this.db.queryEntries(
-          this.subScope,
-          this.subScopeSearchQuery,
-          this.subScopeOnlyUnread
-        );
-        if (seq === this.scopeListReloadSeq && this.subScopeActive) {
-          this.scopeEntryCount = rows.length;
-          this.scopeDataSource.replaceAll(rows);
-        }
-        return;
-      }
-      const seq = ++this.mainListReloadSeq;
-      const rows = await this.db.queryEntries(this.scope, this.searchQuery, this.onlyUnread);
-      if (seq === this.mainListReloadSeq) {
+        this.readLaterListCount = rows.length;
+      } else if (source === 'scope') {
+        this.scopeEntryCount = rows.length;
+      } else {
         this.entryCount = rows.length;
-        this.entryDataSource.replaceAll(rows);
       }
+      this.getDataSourceFor(source).replaceAll(rows);
     } catch (err) {
       appLogger.warn(TAG, `reloadListSource(${source}) error: ${String(err)}`);
     }
   }
 
   private scheduleListSearch(source: ReadingListSource, rawQuery: string): void {
-    const clearImmediate = rawQuery.trim().length === 0;
-    if (source === 'readlater') {
-      if (this.readLaterSearchTimerId >= 0) {
-        clearTimeout(this.readLaterSearchTimerId);
-        this.readLaterSearchTimerId = -1;
-      }
-      if (clearImmediate) {
-        void this.reloadListSource('readlater');
-        return;
-      }
-      this.readLaterSearchTimerId = setTimeout(() => {
-        this.readLaterSearchTimerId = -1;
-        void this.reloadListSource('readlater');
-      }, 180);
+    this.cancelSearchDebounce(source);
+    if (rawQuery.trim().length === 0) {
+      void this.reloadListSource(source);
       return;
     }
-    if (source === 'scope') {
-      if (this.subScopeSearchTimerId >= 0) {
-        clearTimeout(this.subScopeSearchTimerId);
-        this.subScopeSearchTimerId = -1;
-      }
-      if (clearImmediate) {
-        void this.reloadListSource('scope');
-        return;
-      }
-      this.subScopeSearchTimerId = setTimeout(() => {
-        this.subScopeSearchTimerId = -1;
-        void this.reloadListSource('scope');
-      }, 180);
-      return;
-    }
-    if (this.mainSearchTimerId >= 0) {
-      clearTimeout(this.mainSearchTimerId);
-      this.mainSearchTimerId = -1;
-    }
-    if (clearImmediate) {
-      void this.reloadListSource('main');
-      return;
-    }
-    this.mainSearchTimerId = setTimeout(() => {
-      this.mainSearchTimerId = -1;
-      void this.reloadListSource('main');
-    }, 180);
+    const timerId = setTimeout(() => {
+      this.searchTimerIds.delete(source);
+      void this.reloadListSource(source);
+    }, SEARCH_DEBOUNCE_MS);
+    this.searchTimerIds.set(source, timerId);
   }
 
   async setScopeFilter(next: ScopeFilter): Promise<void> {
     this.hasUserNavigatedThisSession = true;
     this.scope = next;
-    if (this.mainSearchTimerId >= 0) {
-      clearTimeout(this.mainSearchTimerId);
-      this.mainSearchTimerId = -1;
-    }
+    this.cancelSearchDebounce('main');
     this.persistWorkspaceState(next, this.selectedEntry?.id ?? 0);
     await this.reloadListSource('main');
   }
@@ -1232,6 +1199,7 @@ export class AppController {
 
   async toggleOnlyUnread(): Promise<void> {
     this.onlyUnread = !this.onlyUnread;
+    this.cancelSearchDebounce('main');
     await this.reloadListSource('main');
   }
 
@@ -1243,10 +1211,7 @@ export class AppController {
     this.loadingSubScope = true;
     this.subScopeSearchQuery = '';
     this.subScopeOnlyUnread = false;
-    if (this.subScopeSearchTimerId >= 0) {
-      clearTimeout(this.subScopeSearchTimerId);
-      this.subScopeSearchTimerId = -1;
-    }
+    this.cancelSearchDebounce('scope');
     try {
       await this.reloadListSource('scope');
     } finally {
@@ -1258,11 +1223,8 @@ export class AppController {
 
   clearSubScope(): void {
     this.subScopeSeq += 1;
-    this.scopeListReloadSeq += 1;
-    if (this.subScopeSearchTimerId >= 0) {
-      clearTimeout(this.subScopeSearchTimerId);
-      this.subScopeSearchTimerId = -1;
-    }
+    this.nextListReloadSeq('scope');
+    this.cancelSearchDebounce('scope');
     this.loadingSubScope = false;
     this.subScopeActive = false;
     this.scopeDataSource.replaceAll([]);
@@ -1276,6 +1238,7 @@ export class AppController {
 
   async toggleSubScopeOnlyUnread(): Promise<void> {
     this.subScopeOnlyUnread = !this.subScopeOnlyUnread;
+    this.cancelSearchDebounce('scope');
     await this.reloadListSource('scope');
   }
 
@@ -1371,19 +1334,33 @@ export class AppController {
 
   private async loadSelectedEntry(entry: Entry): Promise<void> {
     const seq = ++this.entryDetailSeq;
+    const needsLocalHydrate = !entry.content_html && !entry.fulltext_html;
+    this.hydratingSelectedEntry = needsLocalHydrate;
     this.loadingEntryDetail = false;
     this.loadingStatusText = '';
     this.selectedEntry = entry;
     this.readMode = this.effectiveReadModeForEntry(entry);
     this.entryAnnotations = [];
 
-    const localCached = await this.db.getEntryById(entry.id);
+    let active = entry;
+    try {
+      const localCached = await this.db.getEntryById(entry.id);
+      if (seq !== this.entryDetailSeq) {
+        return;
+      }
+      active = localCached ?? entry;
+      this.selectedEntry = active;
+      this.readMode = this.effectiveReadModeForEntry(active);
+    } catch (err) {
+      appLogger.warn(TAG, `loadSelectedEntry local hydrate failed: ${String(err)}`);
+    } finally {
+      if (seq === this.entryDetailSeq) {
+        this.hydratingSelectedEntry = false;
+      }
+    }
     if (seq !== this.entryDetailSeq) {
       return;
     }
-    const active = localCached ?? entry;
-    this.selectedEntry = active;
-    this.readMode = this.effectiveReadModeForEntry(active);
 
     const cachedAnns = await this.db.listEntryAnnotations(active.id);
     if (seq !== this.entryDetailSeq) {
@@ -1453,6 +1430,21 @@ export class AppController {
     }
     const seq = this.entryDetailSeq;
     const targetId = cur.id;
+    if (!force && !cur.fulltext_html) {
+      try {
+        const local = await this.db.getEntryById(targetId);
+        if (seq !== this.entryDetailSeq || this.selectedEntry?.id !== targetId) {
+          return;
+        }
+        if (local && local.has_fulltext && local.fulltext_html) {
+          this.selectedEntry = local;
+          this.readMode = 'fulltext';
+          return;
+        }
+      } catch {
+        // fall through to remote fetch
+      }
+    }
     this.loadingEntryDetail = true;
     this.loadingStatusText = '正在提取网页全文...';
     try {
@@ -2208,7 +2200,7 @@ export class AppController {
 
   async destroy(): Promise<void> {
     this.cancelDeferredReload();
-    this.cancelSearchDebounces();
+    this.cancelSearchDebounce();
     this.stopRefreshStatusPolling(false);
     this.stopRecoveryStatusPolling();
     this.cancelPendingSettingsSync();

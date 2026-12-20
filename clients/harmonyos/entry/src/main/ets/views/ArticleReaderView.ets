@@ -157,6 +157,7 @@ export struct ArticleReaderView {
 
   @Monitor(
     'controller.selectedEntry',
+    'controller.hydratingSelectedEntry',
     'controller.readMode',
     'controller.readerTheme',
     'controller.fontSize',
@@ -540,6 +541,9 @@ export struct ArticleReaderView {
     const entry = this.controller.selectedEntry;
     if (!entry) {
       this.lastRenderedKey = '';
+      return;
+    }
+    if (this.controller.hydratingSelectedEntry && this.controller.readMode !== 'embed') {
       return;
     }
     const marginOn = this.controller.effectiveMarginNotesForEntry(entry);
