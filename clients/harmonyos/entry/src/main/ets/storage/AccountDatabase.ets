@@ -1035,11 +1035,12 @@ export class AccountDatabase {
       }
 
       const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+      // Omit heavy content_html/fulltext_html blobs from list queries; reader loads full row via getEntryById.
       const sql = `
         SELECT e.id, e.feed_id, COALESCE(NULLIF(e.feed_title, ''), f.title, ''),
                COALESCE(NULLIF(e.feed_icon_url, ''), f.icon_url, ''),
                e.title, e.url,
-               e.author, e.summary, e.content_html, e.fulltext_html, e.has_fulltext,
+               e.author, e.summary, '', '', e.has_fulltext,
                e.thumbnail_url, e.enclosure_url, e.enclosure_type, e.is_read, e.is_read_later,
                e.is_media_archived, e.is_media_pinned, e.published_at, e.created_at, e.updated_at, e.sync_seq
         FROM entries e

@@ -615,6 +615,7 @@ export struct EntryListView {
         }
         .width('100%')
         .height('100%')
+        .cachedCount(6)
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         .onDidScroll(() => {

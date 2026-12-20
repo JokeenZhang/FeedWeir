@@ -160,6 +160,12 @@ export class AppController {
   private mutationSeq: number = 0;
   private toastTimerId: number = -1;
   private deferredReloadTimerId: number = -1;
+  private mainSearchTimerId: number = -1;
+  private readLaterSearchTimerId: number = -1;
+  private subScopeSearchTimerId: number = -1;
+  private mainListReloadSeq: number = 0;
+  private readLaterListReloadSeq: number = 0;
+  private scopeListReloadSeq: number = 0;
   private refreshPollTimerId: number = -1;
   private recoveryPollTimerId: number = -1;
   private recoveryPollFailures: number = 0;
@@ -197,10 +203,29 @@ export class AppController {
     }
   }
 
+  private cancelSearchDebounces(): void {
+    if (this.mainSearchTimerId >= 0) {
+      clearTimeout(this.mainSearchTimerId);
+      this.mainSearchTimerId = -1;
+    }
+    if (this.readLaterSearchTimerId >= 0) {
+      clearTimeout(this.readLaterSearchTimerId);
+      this.readLaterSearchTimerId = -1;
+    }
+    if (this.subScopeSearchTimerId >= 0) {
+      clearTimeout(this.subScopeSearchTimerId);
+      this.subScopeSearchTimerId = -1;
+    }
+  }
+
   private resetTransientSessionState(): void {
     this.entryDetailSeq += 1;
     this.annotationsSeq += 1;
+    this.mainListReloadSeq += 1;
+    this.readLaterListReloadSeq += 1;
+    this.scopeListReloadSeq += 1;
     this.cancelDeferredReload();
+    this.cancelSearchDebounces();
     this.stopRefreshStatusPolling(true);
     this.stopRecoveryStatusPolling();
     this.recoveryRunning = false;
@@ -1044,6 +1069,9 @@ export class AppController {
 
   async reloadFromLocalDb(fromRemoteSync: boolean = false): Promise<void> {
     this.cancelDeferredReload();
+    const mainSeq = ++this.mainListReloadSeq;
+    const rlSeq = ++this.readLaterListReloadSeq;
+    const scopeSeq = ++this.scopeListReloadSeq;
     try {
       const folders = await this.db.listFolders();
       const feeds = await this.db.listFeeds();
@@ -1076,12 +1104,16 @@ export class AppController {
       this.totalUnread = counts.totalUnread;
       this.readLaterCount = counts.readLaterCount;
       this.totalEntries = counts.totalEntries;
-      this.entryCount = entries.length;
-      this.readLaterListCount = readLaterEntries.length;
-      this.scopeEntryCount = scopeEntries.length;
-      this.entryDataSource.replaceAll(entries);
-      this.readLaterDataSource.replaceAll(readLaterEntries);
-      if (this.subScopeActive) {
+      if (mainSeq === this.mainListReloadSeq) {
+        this.entryCount = entries.length;
+        this.entryDataSource.replaceAll(entries);
+      }
+      if (rlSeq === this.readLaterListReloadSeq) {
+        this.readLaterListCount = readLaterEntries.length;
+        this.readLaterDataSource.replaceAll(readLaterEntries);
+      }
+      if (this.subScopeActive && scopeSeq === this.scopeListReloadSeq) {
+        this.scopeEntryCount = scopeEntries.length;
         this.scopeDataSource.replaceAll(scopeEntries);
       }
     } catch (err) {
@@ -1089,26 +1121,118 @@ export class AppController {
     }
   }
 
+  private async reloadListSource(source: ReadingListSource): Promise<void> {
+    try {
+      if (source === 'readlater') {
+        const seq = ++this.readLaterListReloadSeq;
+        const rows = await this.db.queryEntries(
+          { scope: 'readlater', targetId: 0, label: '稍后阅读' },
+          this.readLaterSearchQuery,
+          false
+        );
+        if (seq === this.readLaterListReloadSeq) {
+          this.readLaterListCount = rows.length;
+          this.readLaterDataSource.replaceAll(rows);
+        }
+        return;
+      }
+      if (source === 'scope') {
+        if (!this.subScopeActive) {
+          return;
+        }
+        const seq = ++this.scopeListReloadSeq;
+        const rows = await this.db.queryEntries(
+          this.subScope,
+          this.subScopeSearchQuery,
+          this.subScopeOnlyUnread
+        );
+        if (seq === this.scopeListReloadSeq && this.subScopeActive) {
+          this.scopeEntryCount = rows.length;
+          this.scopeDataSource.replaceAll(rows);
+        }
+        return;
+      }
+      const seq = ++this.mainListReloadSeq;
+      const rows = await this.db.queryEntries(this.scope, this.searchQuery, this.onlyUnread);
+      if (seq === this.mainListReloadSeq) {
+        this.entryCount = rows.length;
+        this.entryDataSource.replaceAll(rows);
+      }
+    } catch (err) {
+      appLogger.warn(TAG, `reloadListSource(${source}) error: ${String(err)}`);
+    }
+  }
+
+  private scheduleListSearch(source: ReadingListSource, rawQuery: string): void {
+    const clearImmediate = rawQuery.trim().length === 0;
+    if (source === 'readlater') {
+      if (this.readLaterSearchTimerId >= 0) {
+        clearTimeout(this.readLaterSearchTimerId);
+        this.readLaterSearchTimerId = -1;
+      }
+      if (clearImmediate) {
+        void this.reloadListSource('readlater');
+        return;
+      }
+      this.readLaterSearchTimerId = setTimeout(() => {
+        this.readLaterSearchTimerId = -1;
+        void this.reloadListSource('readlater');
+      }, 180);
+      return;
+    }
+    if (source === 'scope') {
+      if (this.subScopeSearchTimerId >= 0) {
+        clearTimeout(this.subScopeSearchTimerId);
+        this.subScopeSearchTimerId = -1;
+      }
+      if (clearImmediate) {
+        void this.reloadListSource('scope');
+        return;
+      }
+      this.subScopeSearchTimerId = setTimeout(() => {
+        this.subScopeSearchTimerId = -1;
+        void this.reloadListSource('scope');
+      }, 180);
+      return;
+    }
+    if (this.mainSearchTimerId >= 0) {
+      clearTimeout(this.mainSearchTimerId);
+      this.mainSearchTimerId = -1;
+    }
+    if (clearImmediate) {
+      void this.reloadListSource('main');
+      return;
+    }
+    this.mainSearchTimerId = setTimeout(() => {
+      this.mainSearchTimerId = -1;
+      void this.reloadListSource('main');
+    }, 180);
+  }
+
   async setScopeFilter(next: ScopeFilter): Promise<void> {
     this.hasUserNavigatedThisSession = true;
     this.scope = next;
+    if (this.mainSearchTimerId >= 0) {
+      clearTimeout(this.mainSearchTimerId);
+      this.mainSearchTimerId = -1;
+    }
     this.persistWorkspaceState(next, this.selectedEntry?.id ?? 0);
-    await this.reloadFromLocalDb();
+    await this.reloadListSource('main');
   }
 
   async setSearch(q: string): Promise<void> {
     this.searchQuery = q;
-    await this.reloadFromLocalDb();
+    this.scheduleListSearch('main', q);
   }
 
   async setReadLaterSearch(q: string): Promise<void> {
     this.readLaterSearchQuery = q;
-    await this.reloadFromLocalDb();
+    this.scheduleListSearch('readlater', q);
   }
 
   async toggleOnlyUnread(): Promise<void> {
     this.onlyUnread = !this.onlyUnread;
-    await this.reloadFromLocalDb();
+    await this.reloadListSource('main');
   }
 
   async setSubScopeFilter(next: ScopeFilter): Promise<void> {
@@ -1119,8 +1243,12 @@ export class AppController {
     this.loadingSubScope = true;
     this.subScopeSearchQuery = '';
     this.subScopeOnlyUnread = false;
+    if (this.subScopeSearchTimerId >= 0) {
+      clearTimeout(this.subScopeSearchTimerId);
+      this.subScopeSearchTimerId = -1;
+    }
     try {
-      await this.reloadFromLocalDb();
+      await this.reloadListSource('scope');
     } finally {
       if (seq === this.subScopeSeq) {
         this.loadingSubScope = false;
@@ -1130,6 +1258,11 @@ export class AppController {
 
   clearSubScope(): void {
     this.subScopeSeq += 1;
+    this.scopeListReloadSeq += 1;
+    if (this.subScopeSearchTimerId >= 0) {
+      clearTimeout(this.subScopeSearchTimerId);
+      this.subScopeSearchTimerId = -1;
+    }
     this.loadingSubScope = false;
     this.subScopeActive = false;
     this.scopeDataSource.replaceAll([]);
@@ -1138,12 +1271,12 @@ export class AppController {
 
   async setSubScopeSearch(q: string): Promise<void> {
     this.subScopeSearchQuery = q;
-    await this.reloadFromLocalDb();
+    this.scheduleListSearch('scope', q);
   }
 
   async toggleSubScopeOnlyUnread(): Promise<void> {
     this.subScopeOnlyUnread = !this.subScopeOnlyUnread;
-    await this.reloadFromLocalDb();
+    await this.reloadListSource('scope');
   }
 
   private getDataSourceFor(source: ReadingListSource): EntryDataSource {
@@ -2075,6 +2208,7 @@ export class AppController {
 
   async destroy(): Promise<void> {
     this.cancelDeferredReload();
+    this.cancelSearchDebounces();
     this.stopRefreshStatusPolling(false);
     this.stopRecoveryStatusPolling();
     this.cancelPendingSettingsSync();
