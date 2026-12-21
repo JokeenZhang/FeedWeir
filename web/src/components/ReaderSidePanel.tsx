@@ -4,6 +4,7 @@ import { api } from '../api/client'
 import type { Entry, EntryAnnotation, EntryLinksResult, SimilarEntry } from '../types'
 import { ANNOTATION_COLORS } from '../utils/annotations'
 import type { TocItem } from '../utils/articleToc'
+import { clientLog } from '../utils/logger'
 import { formatRelativeTime } from '../utils/viewConfig'
 import { MentionText } from './MentionText'
 import { MentionTextarea } from './MentionTextarea'
@@ -278,6 +279,7 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
   const [linkQuery, setLinkQuery] = useState('')
   const [linkNote, setLinkNote] = useState('')
   const [linkCandidates, setLinkCandidates] = useState<Entry[]>([])
+  const [linkSearchErr, setLinkSearchErr] = useState('')
   const [searchingLinks, setSearchingLinks] = useState(false)
   const linkSearchSeqRef = useRef(0)
   const [similarExpanded, setSimilarExpanded] = useState(false)
@@ -306,6 +308,7 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
     setLinkQuery('')
     setLinkNote('')
     setLinkCandidates([])
+    setLinkSearchErr('')
     similarReqSeqRef.current += 1
     similarLoadedEntryIdRef.current = null
     setSimilarEntries([])
@@ -335,26 +338,29 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
     }
   }, [])
 
-  const effectiveTabForSimilar: ReaderSidePanelTab = tocEnabled ? activeTab : 'annotations'
+  const effectiveTab: ReaderSidePanelTab = tocEnabled ? activeTab : 'annotations'
   useEffect(() => {
-    if (!vectorAvailable || effectiveTabForSimilar !== 'annotations' || !similarExpanded) return
+    if (!vectorAvailable || effectiveTab !== 'annotations' || !similarExpanded) return
     if (similarLoadedEntryIdRef.current === entry.id) return
     void loadSimilarForEntry(entry.id)
-  }, [vectorAvailable, effectiveTabForSimilar, similarExpanded, entry.id, loadSimilarForEntry])
+  }, [vectorAvailable, effectiveTab, similarExpanded, entry.id, loadSimilarForEntry])
 
   useEffect(() => {
     if (!linkPickerOpen) {
       linkSearchSeqRef.current += 1
       setLinkCandidates([])
+      setLinkSearchErr('')
       setSearchingLinks(false)
       return
     }
     const seq = ++linkSearchSeqRef.current
     setSearchingLinks(true)
+    setLinkSearchErr('')
     const timer = window.setTimeout(() => {
       void api
         .listEntries({
           scope: 'all',
+          include_archived: true,
           q: linkQuery.trim() || undefined,
           limit: 8,
           omit_content: true,
@@ -362,10 +368,14 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
         .then((res) => {
           if (seq !== linkSearchSeqRef.current) return
           setLinkCandidates((res.entries || []).filter((item) => item.id !== entry.id))
+          setLinkSearchErr('')
         })
-        .catch(() => {
+        .catch((err) => {
           if (seq !== linkSearchSeqRef.current) return
+          const msg = (err as Error)?.message || '搜索候选文章失败'
+          clientLog.warn('links', `link candidate search failed: ${msg}`)
           setLinkCandidates([])
+          setLinkSearchErr(msg)
         })
         .finally(() => {
           if (seq === linkSearchSeqRef.current) {
@@ -393,8 +403,6 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [linkPickerOpen])
-
-  const effectiveTab: ReaderSidePanelTab = tocEnabled ? activeTab : 'annotations'
 
   useEffect(() => {
     if (effectiveTab !== 'toc' || !activeTocId || !tocListRef.current) return
@@ -721,6 +729,8 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
                           <Loader2 className="h-3 w-3 animate-spin" />
                           搜索文章…
                         </div>
+                      ) : linkSearchErr ? (
+                        <div className="px-2 py-2.5 text-center text-[11px] text-red-600 dark:text-red-400">{linkSearchErr}</div>
                       ) : linkCandidates.length === 0 ? (
                         <div className="py-2.5 text-center text-[11px] text-stone-400 dark:text-zinc-400">未找到可关联文章</div>
                       ) : (

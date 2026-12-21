@@ -31,21 +31,23 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request) {
 	}
 	targetID, _ := strconv.ParseInt(q.Get("target_id"), 10, 64)
 	onlyUnread := q.Get("only_unread") == "true" || q.Get("only_unread") == "1"
+	includeArchived := q.Get("include_archived") == "true" || q.Get("include_archived") == "1"
 	sortAsc := q.Get("sort_asc") == "true" || q.Get("sort_asc") == "1"
 	omitContent := q.Get("omit_content") == "true" || q.Get("omit_content") == "1"
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
 
 	entries, total, err := s.store.ListEntries(r.Context(), db.EntryFilter{
-		UserID:      user.ID,
-		Scope:       scope,
-		TargetID:    targetID,
-		OnlyUnread:  onlyUnread,
-		SortAsc:     sortAsc,
-		OmitContent: omitContent,
-		Query:       q.Get("q"),
-		Limit:       limit,
-		Offset:      offset,
+		UserID:          user.ID,
+		Scope:           scope,
+		TargetID:        targetID,
+		OnlyUnread:      onlyUnread,
+		IncludeArchived: includeArchived,
+		SortAsc:         sortAsc,
+		OmitContent:     omitContent,
+		Query:           q.Get("q"),
+		Limit:           limit,
+		Offset:          offset,
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

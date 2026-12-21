@@ -16,13 +16,14 @@ interface McpTokenItem {
 
 interface Props {
   mcpWriteEnabled: boolean
+  vectorAvailable?: boolean
   savingWriteFlag: boolean
   onToggleWriteEnabled: (next: boolean) => Promise<void>
   onNotifyInfo: (msg: string) => void
   onNotifyError: (msg: string) => void
 }
 
-const READ_TOOLS = [
+const BASE_READ_TOOLS = [
   { name: 'search_entries', desc: '按关键词、范围（全部/特别关注/归档/稍后阅读/源/文件夹/标签）与未读状态检索文章' },
   { name: 'get_entry', desc: '读取单篇文章完整元数据及 Markdown / 纯文本正文（自动截断保护上下文）' },
   { name: 'list_feeds', desc: '列示订阅源、所属文件夹、特别关注/归档状态与未读计数' },
@@ -32,6 +33,11 @@ const READ_TOOLS = [
   { name: 'get_reading_stats', desc: '获取个人订阅、文章、未读、收藏与批注总览统计' },
 ] as const
 
+const SEMANTIC_READ_TOOL = {
+  name: 'semantic_search',
+  desc: '基于向量的自然语言语义检索，按相似度召回相关文章（随向量服务自动开放）',
+} as const
+
 const WRITE_TOOLS = [
   { name: 'save_read_later', desc: '将文章加入或移出「稍后阅读」' },
   { name: 'link_entries', desc: '在两篇文章之间创建或更新手动关联与备注' },
@@ -40,11 +46,16 @@ const WRITE_TOOLS = [
 
 export function McpSettingsPanel({
   mcpWriteEnabled,
+  vectorAvailable = false,
   savingWriteFlag,
   onToggleWriteEnabled,
   onNotifyInfo,
   onNotifyError,
 }: Props) {
+  const readTools = useMemo(
+    () => (vectorAvailable ? [...BASE_READ_TOOLS, SEMANTIC_READ_TOOL] : [...BASE_READ_TOOLS]),
+    [vectorAvailable],
+  )
   const [tokens, setTokens] = useState<McpTokenItem[]>([])
   const [loadingTokens, setLoadingTokens] = useState(true)
   const [creatingToken, setCreatingToken] = useState(false)
@@ -228,7 +239,7 @@ export function McpSettingsPanel({
               </span>
             </div>
             <p className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
-              默认仅开放 7 个只读查询工具；开启后额外允许 AI 执行「加入/移出稍后阅读」「建立文章关联」「添加标签」，始终不开放任何删除操作。
+              默认仅开放 {readTools.length} 个只读查询工具；开启后额外允许 AI 执行「加入/移出稍后阅读」「建立文章关联」「添加标签」，始终不开放任何删除操作。
             </p>
           </div>
           <label className="inline-flex cursor-pointer items-center gap-2">
@@ -376,10 +387,10 @@ export function McpSettingsPanel({
       {/* Exposed Tools Reference */}
       <section className="space-y-3 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
         <h3 className="text-base font-semibold">
-          可用 MCP 工具（{mcpWriteEnabled ? READ_TOOLS.length + WRITE_TOOLS.length : READ_TOOLS.length} / {READ_TOOLS.length + WRITE_TOOLS.length} 已启用）
+          可用 MCP 工具（{mcpWriteEnabled ? readTools.length + WRITE_TOOLS.length : readTools.length} / {readTools.length + WRITE_TOOLS.length} 已启用）
         </h3>
         <div className="grid gap-2 sm:grid-cols-2">
-          {READ_TOOLS.map((t) => (
+          {readTools.map((t) => (
             <div key={t.name} className="rounded-xl border border-stone-200 bg-stone-50 p-3 dark:border-zinc-800 dark:bg-zinc-800/70">
               <div className="flex items-center justify-between gap-2">
                 <code className="font-mono text-xs font-semibold text-teal-700 dark:text-teal-300">{t.name}</code>

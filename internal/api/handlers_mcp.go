@@ -41,6 +41,11 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	srv := mcp.NewServerWithVector(s.store, s.vector)
+	srv.SetOnEntryProtected(func(entryID int64) {
+		if s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" {
+			s.triggerArchiveMediaAsync(entryID, false)
+		}
+	})
 
 	// Support JSON-RPC batch arrays as well as single request objects.
 	if trimmed[0] == '[' {

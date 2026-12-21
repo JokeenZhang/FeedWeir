@@ -53,11 +53,8 @@ export function findActiveTocId(
   if (!container || !scrollEl || items.length === 0) return null
 
   const maxScroll = scrollEl.scrollHeight - scrollEl.clientHeight
-  if (maxScroll > 16 && scrollEl.scrollTop >= maxScroll - 8) {
-    return items[items.length - 1].id
-  }
-
-  const threshold = scrollEl.getBoundingClientRect().top + topOffset
+  const scrollRect = scrollEl.getBoundingClientRect()
+  const threshold = scrollRect.top + topOffset
   let activeId: string | null = null
   for (const item of items) {
     const el = container.querySelector<HTMLElement>(`[data-fw-toc-id="${item.id}"]`)
@@ -66,6 +63,12 @@ export function findActiveTocId(
       activeId = item.id
     } else {
       break
+    }
+  }
+  if (maxScroll > 16 && scrollEl.scrollTop >= maxScroll - 8) {
+    const lastEl = container.querySelector<HTMLElement>(`[data-fw-toc-id="${items[items.length - 1].id}"]`)
+    if (lastEl && lastEl.getBoundingClientRect().top <= scrollRect.bottom) {
+      return items[items.length - 1].id
     }
   }
   return activeId ?? items[0].id

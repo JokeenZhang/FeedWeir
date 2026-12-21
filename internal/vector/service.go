@@ -23,10 +23,12 @@ import (
 )
 
 const (
-	embeddingBatchSize   = 16
-	maxEmbeddingRunes    = 2000
-	maxResponseBytes     = 16 << 20
-	embeddingHTTPTimeout = 45 * time.Second
+	embeddingBatchSize     = 16
+	reindexPageSize        = 64
+	maxEmbeddingRunes      = 2000
+	maxResponseBytes       = 16 << 20
+	embeddingHTTPTimeout   = 45 * time.Second
+	observedDimsSettingKey = "embedding_observed_dims"
 )
 
 // ErrNotConfigured indicates vector search is disabled or missing provider configuration.
@@ -120,6 +122,38 @@ func (s *Service) LoadConfig(ctx context.Context) Config {
 // IsReady reports whether vector embeddings are enabled and minimally configured.
 func (s *Service) IsReady(ctx context.Context) bool {
 	return s.LoadConfig(ctx).IsReady()
+}
+
+func observedDimsPrefix(baseURL, model string) string {
+	return strings.TrimRight(strings.TrimSpace(baseURL), "/") + "|" + strings.TrimSpace(model) + ":"
+}
+
+// EffectiveDimensions returns the explicitly configured dimension, or the provider's observed default dimension when cfg.Dimensions == 0.
+func (s *Service) EffectiveDimensions(ctx context.Context, cfg Config) int {
+	if cfg.Dimensions > 0 {
+		return cfg.Dimensions
+	}
+	prefix := observedDimsPrefix(cfg.BaseURL, cfg.Model)
+	raw := strings.TrimSpace(s.store.GetSetting(ctx, observedDimsSettingKey))
+	if !strings.HasPrefix(raw, prefix) {
+		return 0
+	}
+	dims, err := strconv.Atoi(strings.TrimPrefix(raw, prefix))
+	if err != nil || dims <= 0 || dims > 4096 {
+		return 0
+	}
+	return dims
+}
+
+func (s *Service) recordObservedDims(ctx context.Context, cfg Config, dims int) {
+	if cfg.Dimensions > 0 || dims <= 0 || dims > 4096 {
+		return
+	}
+	val := fmt.Sprintf("%s%d", observedDimsPrefix(cfg.BaseURL, cfg.Model), dims)
+	if s.store.GetSetting(ctx, observedDimsSettingKey) == val {
+		return
+	}
+	_ = s.store.SetInternalSetting(ctx, observedDimsSettingKey, val)
 }
 
 // NormalizeEmbeddingsURL resolves an OpenAI-compatible base URL to its /embeddings endpoint while preserving query parameters.
@@ -241,6 +275,9 @@ func (s *Service) EmbedTexts(ctx context.Context, cfg Config, texts []string) ([
 			return nil, fmt.Errorf("Embedding 缺失第 %d 项", i)
 		}
 	}
+	if len(out) > 0 && len(out[0]) > 0 {
+		s.recordObservedDims(ctx, cfg, len(out[0]))
+	}
 	return out, nil
 }
 
@@ -336,7 +373,8 @@ func (s *Service) FindSimilarEntries(ctx context.Context, userID, entryID int64,
 		return nil, cfg.Model, sql.ErrNoRows
 	}
 
-	vec, _, found, err := s.store.GetEntryEmbedding(ctx, userID, entryID, cfg.Model, cfg.Dimensions)
+	effectiveDims := s.EffectiveDimensions(ctx, cfg)
+	vec, _, found, err := s.store.GetEntryEmbedding(ctx, userID, entryID, cfg.Model, effectiveDims)
 	if err != nil {
 		return nil, cfg.Model, err
 	}
@@ -379,16 +417,20 @@ func (s *Service) GetUserJobStatus(userID int64) JobStatus {
 }
 
 // StartUserReindex launches a single-flight background embedding backfill job for userID.
+// When force is true and limit <= 0, all user entries are rebuilt across bounded cursor pages.
 func (s *Service) StartUserReindex(ctx context.Context, userID int64, limit int, force bool) (bool, JobStatus, error) {
 	cfg := s.LoadConfig(ctx)
 	if !cfg.IsReady() {
 		return false, JobStatus{}, ErrNotConfigured
 	}
-	if limit <= 0 {
+	if limit < 0 {
+		limit = 0
+	}
+	if !force && limit == 0 {
 		limit = 500
 	}
-	if limit > 5000 {
-		limit = 5000
+	if limit > 50000 {
+		limit = 50000
 	}
 
 	s.jobsMu.Lock()
@@ -438,16 +480,36 @@ func (s *Service) runUserReindex(userID int64, cfg Config, limit int, force bool
 		})
 	}()
 
-	candidates, err := s.store.ListEntriesNeedingEmbedding(s.baseCtx, userID, cfg.Model, cfg.Dimensions, limit, force)
+	effectiveDims := s.EffectiveDimensions(s.baseCtx, cfg)
+	if effectiveDims == 0 && !force {
+		if existingStats, sErr := s.store.GetVectorStatsForUser(s.baseCtx, userID, cfg.Model, 0); sErr == nil && existingStats != nil && existingStats.IndexedEntries > 0 {
+			// Probe provider default dimension so switching dimensions from an explicit value back to 0 detects mismatched vectors.
+			probeVecs, pErr := s.EmbedTexts(s.baseCtx, cfg, []string{"FeedWeir dimension probe"})
+			if pErr != nil {
+				errMsg := applog.RedactError(pErr)
+				applog.L("vector").Warn("vector reindex dimension probe failed", "user_id", userID, "model", cfg.Model, "error", errMsg)
+				updateJob(func(j *JobStatus) { j.LastError = errMsg })
+				return
+			}
+			if len(probeVecs) > 0 {
+				effectiveDims = len(probeVecs[0])
+			}
+		}
+	}
+
+	totalCount, err := s.store.CountEntriesNeedingEmbedding(s.baseCtx, userID, cfg.Model, effectiveDims, force)
 	if err != nil {
 		errMsg := applog.RedactError(err)
-		applog.L("vector").Error("vector reindex query failed", "user_id", userID, "error", errMsg)
+		applog.L("vector").Error("vector reindex count failed", "user_id", userID, "error", errMsg)
 		updateJob(func(j *JobStatus) { j.LastError = errMsg })
 		return
 	}
+	if limit > 0 && totalCount > limit {
+		totalCount = limit
+	}
 
-	updateJob(func(j *JobStatus) { j.Total = len(candidates) })
-	if len(candidates) == 0 {
+	updateJob(func(j *JobStatus) { j.Total = totalCount })
+	if totalCount == 0 {
 		applog.L("vector").Info("vector reindex finished: nothing to embed", "user_id", userID, "model", cfg.Model)
 		return
 	}
@@ -484,6 +546,9 @@ func (s *Service) runUserReindex(userID int64, cfg Config, limit int, force bool
 			batch = batch[:0]
 			return
 		}
+		if effectiveDims == 0 && len(vecs) > 0 && len(vecs[0]) > 0 {
+			effectiveDims = len(vecs[0])
+		}
 		var okCnt, failCnt int
 		var lastErr string
 		for i, item := range batch {
@@ -505,15 +570,56 @@ func (s *Service) runUserReindex(userID int64, cfg Config, limit int, force bool
 		batch = batch[:0]
 	}
 
-	for _, cand := range candidates {
+	var afterID int64
+	scanned := 0
+	for {
 		if s.baseCtx.Err() != nil {
 			updateJob(func(j *JobStatus) { j.LastError = "服务正在关闭，索引任务已中断" })
 			return
 		}
-		text, hash := BuildEntryEmbeddingInput(cand)
-		batch = append(batch, pendingItem{entryID: cand.ID, text: text, hash: hash})
-		if len(batch) >= embeddingBatchSize {
-			flushBatch()
+		pageLimit := reindexPageSize
+		if limit > 0 {
+			remaining := limit - scanned
+			if remaining <= 0 {
+				break
+			}
+			if remaining < pageLimit {
+				pageLimit = remaining
+			}
+		}
+		page, qErr := s.store.ListEntriesNeedingEmbeddingPage(s.baseCtx, userID, cfg.Model, effectiveDims, afterID, pageLimit, force)
+		if qErr != nil {
+			errMsg := applog.RedactError(qErr)
+			applog.L("vector").Error("vector reindex page query failed", "user_id", userID, "after_id", afterID, "error", errMsg)
+			updateJob(func(j *JobStatus) { j.LastError = errMsg })
+			break
+		}
+		if len(page) == 0 {
+			break
+		}
+		for _, cand := range page {
+			afterID = cand.ID
+			scanned++
+			if s.baseCtx.Err() != nil {
+				updateJob(func(j *JobStatus) { j.LastError = "服务正在关闭，索引任务已中断" })
+				return
+			}
+			text, hash := BuildEntryEmbeddingInput(cand)
+			if !force && cand.ExistingHash != "" && cand.ExistingHash == hash && (effectiveDims <= 0 || cand.ExistingDims == effectiveDims) {
+				_ = s.store.TouchEntryEmbeddingTimestamp(s.baseCtx, userID, cand.ID, cfg.Model)
+				updateJob(func(j *JobStatus) {
+					j.Processed++
+					j.Skipped++
+				})
+				continue
+			}
+			batch = append(batch, pendingItem{entryID: cand.ID, text: text, hash: hash})
+			if len(batch) >= embeddingBatchSize {
+				flushBatch()
+			}
+		}
+		if len(page) < pageLimit {
+			break
 		}
 	}
 	flushBatch()

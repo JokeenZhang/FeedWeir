@@ -284,6 +284,7 @@ export const api = {
     scope: string
     target_id?: number
     only_unread?: boolean
+    include_archived?: boolean
     sort_asc?: boolean
     omit_content?: boolean
     q?: string
@@ -294,6 +295,7 @@ export const api = {
     sp.set('scope', params.scope)
     if (params.target_id) sp.set('target_id', String(params.target_id))
     if (params.only_unread) sp.set('only_unread', 'true')
+    if (params.include_archived) sp.set('include_archived', 'true')
     if (params.sort_asc) sp.set('sort_asc', 'true')
     if (params.omit_content) sp.set('omit_content', 'true')
     if (params.q) sp.set('q', params.q)

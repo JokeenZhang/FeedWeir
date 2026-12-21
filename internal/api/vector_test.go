@@ -308,3 +308,196 @@ func TestVectorAPIReindexSemanticSearchSimilarAndMCP(t *testing.T) {
 	}
 	respCleared.Body.Close()
 }
+
+func TestVectorReviewFixesDimensionsCursorAndPartialFailure(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	cfg := &config.Config{
+		DataDir:           dir,
+		AssetsDir:         filepath.Join(dir, "assets"),
+		BackupsDir:        filepath.Join(dir, "backups"),
+		ExportsDir:        filepath.Join(dir, "exports"),
+		AllowPrivateFeeds: true,
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Mock server: returns requested dimensions when >0, or default 4 dims when omitted/0; fails batch containing "FAIL_BATCH_TOKEN".
+	mockEmbed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model      string   `json:"model"`
+			Input      []string `json:"input"`
+			Dimensions int      `json:"dimensions"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		dims := req.Dimensions
+		if dims <= 0 {
+			dims = 4
+		}
+		for _, txt := range req.Input {
+			if strings.Contains(txt, "FAIL_BATCH_TOKEN") {
+				http.Error(w, `{"error":{"message":"simulated upstream failure"}}`, http.StatusInternalServerError)
+				return
+			}
+		}
+		type item struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		data := make([]item, 0, len(req.Input))
+		for i := range req.Input {
+			vec := make([]float32, dims)
+			vec[0] = 1
+			data = append(data, item{Index: i, Embedding: vec})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer mockEmbed.Close()
+
+	authSvc := auth.NewService(store, false)
+	fetcherSvc := fetcher.NewService(store, "", true)
+	mediaSvc := media.NewService(store)
+	apiSrv := NewServer(cfg, store, authSvc, fetcherSvc, mediaSvc, webui.Handler())
+	defer apiSrv.Wait()
+
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	ctx := context.Background()
+	admin, err := authSvc.SetupUser(ctx, "admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	rLogin, err := client.Post(appSrv.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"admin","password":"password123"}`))
+	if err != nil || rLogin.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: %v %v", err, rLogin)
+	}
+	rLogin.Body.Close()
+
+	feedRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'VecFeed', 'https://vec.example.com/rss')`, admin.ID)
+	fid, _ := feedRes.LastInsertId()
+	seed := func(guid, title string) int64 {
+		r, e := store.DB.ExecContext(ctx, `
+			INSERT INTO entries(user_id, feed_id, feed_title_snapshot, guid, title, url, summary, content_html, published_at)
+			VALUES (?, ?, 'VecFeed', ?, ?, ?, 'sum', '<p>hello world</p>', ?)
+		`, admin.ID, fid, guid, title, "https://vec.example.com/"+guid, time.Now().UTC())
+		if e != nil {
+			t.Fatal(e)
+		}
+		id, _ := r.LastInsertId()
+		return id
+	}
+	e1 := seed("g1", "Alpha Article")
+	_ = seed("g2", "Beta Article")
+
+	// 1. Out-of-range dimensions on /api/admin/embedding/test must return 400 Bad Request.
+	for _, badBody := range []string{
+		fmt.Sprintf(`{"base_url":%q,"model":"m1","dimensions":-1}`, mockEmbed.URL+"/v1"),
+		fmt.Sprintf(`{"base_url":%q,"model":"m1","dimensions":5000}`, mockEmbed.URL+"/v1"),
+	} {
+		respBad, err := client.Post(appSrv.URL+"/api/admin/embedding/test", "application/json", strings.NewReader(badBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		respBad.Body.Close()
+		if respBad.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for out-of-range dimensions %s, got %d", badBody, respBad.StatusCode)
+		}
+	}
+
+	// 2. Index with explicit dimensions=2, then switch back to dimensions=0 (default=4).
+	putSettings := func(dims string) {
+		req, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(fmt.Sprintf(`{
+			"settings": {
+				"embedding_enabled": "true",
+				"embedding_base_url": %q,
+				"embedding_model": "m1",
+				"embedding_dimensions": %q
+			}
+		}`, mockEmbed.URL+"/v1", dims)))
+		req.Header.Set("Content-Type", "application/json")
+		resp, e := client.Do(req)
+		if e != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT settings dims=%s failed: %v %v", dims, e, resp)
+		}
+		resp.Body.Close()
+	}
+
+	putSettings("2")
+	r1, _ := client.Post(appSrv.URL+"/api/vector/reindex", "application/json", strings.NewReader(`{}`))
+	r1.Body.Close()
+	apiSrv.vector.Wait()
+
+	// Switch back to dims=0 (provider default is 4). Trigger incremental reindex without force:
+	// it must probe default dims=4, detect the 2-dim rows as mismatched, and rebuild them to 4 dims.
+	putSettings("0")
+	r2, _ := client.Post(appSrv.URL+"/api/vector/reindex", "application/json", strings.NewReader(`{"force":false}`))
+	r2.Body.Close()
+	apiSrv.vector.Wait()
+
+	rStat, _ := client.Get(appSrv.URL + "/api/vector/status")
+	var stat struct {
+		IndexedEntries    int `json:"indexed_entries"`
+		OtherModelEntries int `json:"other_model_entries"`
+		Job               struct {
+			Succeeded int `json:"succeeded"`
+			Skipped   int `json:"skipped"`
+			Failed    int `json:"failed"`
+		} `json:"job"`
+	}
+	_ = json.NewDecoder(rStat.Body).Decode(&stat)
+	rStat.Body.Close()
+	if stat.IndexedEntries != 2 || stat.OtherModelEntries != 0 || stat.Job.Succeeded != 2 {
+		t.Fatalf("expected 2 entries rebuilt to default dims=4, got %+v", stat)
+	}
+
+	// Semantic search must now match the rebuilt 4-dim vectors.
+	rSearch, err := client.Get(appSrv.URL + "/api/entries/semantic-search?q=alpha")
+	if err != nil || rSearch.StatusCode != http.StatusOK {
+		t.Fatalf("semantic search after dims=0 switch failed: %v %v", err, rSearch)
+	}
+	var searchRes struct {
+		Total int `json:"total"`
+	}
+	_ = json.NewDecoder(rSearch.Body).Decode(&searchRes)
+	rSearch.Body.Close()
+	if searchRes.Total != 2 {
+		t.Fatalf("expected 2 semantic hits after switching dims 2->0, got %d", searchRes.Total)
+	}
+
+	// 3. Metadata-only updated_at bump with unchanged content should skip embedding via ExistingHash.
+	if _, err := store.DB.ExecContext(ctx, `UPDATE entries SET updated_at = datetime('now', '+5 minutes') WHERE id = ?`, e1); err != nil {
+		t.Fatal(err)
+	}
+	rSkip, _ := client.Post(appSrv.URL+"/api/vector/reindex", "application/json", strings.NewReader(`{"force":false}`))
+	rSkip.Body.Close()
+	apiSrv.vector.Wait()
+	jobSkip := apiSrv.vector.GetUserJobStatus(admin.ID)
+	if jobSkip.Skipped != 1 || jobSkip.Succeeded != 0 {
+		t.Fatalf("expected unchanged updated_at entry to be skipped, got %+v", jobSkip)
+	}
+
+	// 4. Cursor-paginated force=true with limit=0 across >16 entries + partial batch failure.
+	for i := 0; i < 18; i++ {
+		seed(fmt.Sprintf("ok-%d", i), fmt.Sprintf("Normal Entry %d", i))
+	}
+	seed("fail-1", "FAIL_BATCH_TOKEN Entry")
+	rForce, err := client.Post(appSrv.URL+"/api/vector/reindex", "application/json", strings.NewReader(`{"force":true,"limit":0}`))
+	if err != nil || rForce.StatusCode != http.StatusAccepted {
+		t.Fatalf("force reindex failed: %v %v", err, rForce)
+	}
+	rForce.Body.Close()
+	apiSrv.vector.Wait()
+	jobForce := apiSrv.vector.GetUserJobStatus(admin.ID)
+	if jobForce.Total != 21 || jobForce.Processed != 21 || jobForce.Succeeded == 0 || jobForce.Failed == 0 {
+		t.Fatalf("expected partial batch failure + succeeded batches across 21 entries, got %+v", jobForce)
+	}
+}

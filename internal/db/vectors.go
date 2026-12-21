@@ -9,7 +9,6 @@ import (
 	"math"
 	"sort"
 	"strings"
-	"time"
 )
 
 // ErrInvalidVector indicates a malformed or zero-norm embedding vector.
@@ -40,6 +39,7 @@ type EntryForEmbedding struct {
 	FulltextHTML string
 	HasFulltext  bool
 	ExistingHash string
+	ExistingDims int
 }
 
 func (s *Store) ensureEntryEmbeddingsTable(ctx context.Context) error {
@@ -184,16 +184,39 @@ func (s *Store) GetEntryEmbedding(ctx context.Context, userID, entryID int64, mo
 	return vec, hash, true, nil
 }
 
-// ListEntriesNeedingEmbedding returns articles owned by userID that need vector generation for model and optional dims (>0).
-func (s *Store) ListEntriesNeedingEmbedding(ctx context.Context, userID int64, model string, dims int, limit int, force bool) ([]EntryForEmbedding, error) {
+// CountEntriesNeedingEmbedding returns the number of articles owned by userID that need vector generation or freshness verification.
+func (s *Store) CountEntriesNeedingEmbedding(ctx context.Context, userID int64, model string, dims int, force bool) (int, error) {
+	if userID <= 0 {
+		return 0, nil
+	}
+	model = strings.TrimSpace(model)
+	var total int
+	var err error
+	if force {
+		err = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ?`, userID).Scan(&total)
+	} else {
+		err = s.DB.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM entries e
+			LEFT JOIN entry_embeddings em ON em.entry_id = e.id AND em.model = ?
+			WHERE e.user_id = ?
+			  AND (em.entry_id IS NULL OR (? > 0 AND em.dims != ?) OR e.updated_at > em.updated_at)
+		`, model, userID, dims, dims).Scan(&total)
+	}
+	return total, err
+}
+
+// ListEntriesNeedingEmbeddingPage returns a bounded cursor-paginated page (ordered by e.id DESC) of entries needing vector generation.
+// Pass afterID <= 0 for the first page, then pass the last item's ID for subsequent pages.
+func (s *Store) ListEntriesNeedingEmbeddingPage(ctx context.Context, userID int64, model string, dims int, afterID int64, pageSize int, force bool) ([]EntryForEmbedding, error) {
 	if userID <= 0 {
 		return []EntryForEmbedding{}, nil
 	}
-	if limit <= 0 {
-		limit = 500
+	if pageSize <= 0 {
+		pageSize = 64
 	}
-	if limit > 5000 {
-		limit = 5000
+	if pageSize > 200 {
+		pageSize = 200
 	}
 	model = strings.TrimSpace(model)
 
@@ -205,26 +228,28 @@ func (s *Store) ListEntriesNeedingEmbedding(ctx context.Context, userID int64, m
 		rows, err = s.DB.QueryContext(ctx, `
 			SELECT e.id, e.user_id, e.title, COALESCE(f.title, e.feed_title_snapshot, ''),
 			       e.summary, e.content_html, e.fulltext_html, e.has_fulltext,
-			       COALESCE(em.content_hash, '')
+			       COALESCE(em.content_hash, ''), COALESCE(em.dims, 0)
 			FROM entries e
 			LEFT JOIN feeds f ON f.id = e.feed_id
 			LEFT JOIN entry_embeddings em ON em.entry_id = e.id AND em.model = ?
-			WHERE e.user_id = ?
-			ORDER BY (e.is_read_later = 1 OR e.is_media_pinned = 1) DESC, e.published_at DESC, e.id DESC
+			WHERE e.user_id = ? AND (? <= 0 OR e.id < ?)
+			ORDER BY e.id DESC
 			LIMIT ?
-		`, model, userID, limit)
+		`, model, userID, afterID, afterID, pageSize)
 	} else {
 		rows, err = s.DB.QueryContext(ctx, `
 			SELECT e.id, e.user_id, e.title, COALESCE(f.title, e.feed_title_snapshot, ''),
 			       e.summary, e.content_html, e.fulltext_html, e.has_fulltext,
-			       COALESCE(em.content_hash, '')
+			       COALESCE(em.content_hash, ''), COALESCE(em.dims, 0)
 			FROM entries e
 			LEFT JOIN feeds f ON f.id = e.feed_id
 			LEFT JOIN entry_embeddings em ON em.entry_id = e.id AND em.model = ?
-			WHERE e.user_id = ? AND (em.entry_id IS NULL OR (? > 0 AND em.dims != ?))
-			ORDER BY (e.is_read_later = 1 OR e.is_media_pinned = 1) DESC, e.published_at DESC, e.id DESC
+			WHERE e.user_id = ?
+			  AND (? <= 0 OR e.id < ?)
+			  AND (em.entry_id IS NULL OR (? > 0 AND em.dims != ?) OR e.updated_at > em.updated_at)
+			ORDER BY e.id DESC
 			LIMIT ?
-		`, model, userID, dims, dims, limit)
+		`, model, userID, afterID, afterID, dims, dims, pageSize)
 	}
 	if err != nil {
 		return nil, err
@@ -237,7 +262,8 @@ func (s *Store) ListEntriesNeedingEmbedding(ctx context.Context, userID int64, m
 		var hasFT int
 		if err := rows.Scan(
 			&item.ID, &item.UserID, &item.Title, &item.FeedTitle,
-			&item.Summary, &item.ContentHTML, &item.FulltextHTML, &hasFT, &item.ExistingHash,
+			&item.Summary, &item.ContentHTML, &item.FulltextHTML, &hasFT,
+			&item.ExistingHash, &item.ExistingDims,
 		); err != nil {
 			return nil, err
 		}
@@ -245,6 +271,19 @@ func (s *Store) ListEntriesNeedingEmbedding(ctx context.Context, userID int64, m
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+// TouchEntryEmbeddingTimestamp bumps updated_at on an unchanged embedding row so metadata-only entry edits do not re-trigger checks.
+func (s *Store) TouchEntryEmbeddingTimestamp(ctx context.Context, userID, entryID int64, model string) error {
+	if userID <= 0 || entryID <= 0 || strings.TrimSpace(model) == "" {
+		return nil
+	}
+	_, err := s.DB.ExecContext(ctx, `
+		UPDATE entry_embeddings
+		SET updated_at = CURRENT_TIMESTAMP
+		WHERE entry_id = ? AND user_id = ? AND model = ?
+	`, entryID, userID, strings.TrimSpace(model))
+	return err
 }
 
 // GetVectorStatsForUser returns vector coverage counts scoped strictly to userID, model, and optional dims (>0).
@@ -381,19 +420,3 @@ func (s *Store) SearchSimilarEmbeddings(
 	}
 	return out, nil
 }
-
-// DeleteEntryEmbeddingsForUser removes stored vectors owned by userID (optionally restricted to other models).
-func (s *Store) DeleteEntryEmbeddingsForUser(ctx context.Context, userID int64) (int64, error) {
-	if userID <= 0 {
-		return 0, nil
-	}
-	res, err := s.DB.ExecContext(ctx, `DELETE FROM entry_embeddings WHERE user_id = ?`, userID)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return n, nil
-}
-
-// Ensure time import is used cleanly for future timestamp formatting if needed.
-var _ = time.RFC3339

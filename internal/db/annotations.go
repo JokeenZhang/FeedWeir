@@ -384,7 +384,7 @@ func (s *Store) CreateEntryAnnotation(ctx context.Context, userID, entryID int64
 			return nil, err
 		}
 		commentID, _ := cRes.LastInsertId()
-		if err := syncCommentEntryMentionsTx(ctx, tx, userID, entryID, id, commentID, note); err != nil {
+		if err := SyncCommentEntryMentionsTx(ctx, tx, userID, entryID, id, commentID, note); err != nil {
 			return nil, err
 		}
 	}
@@ -487,7 +487,7 @@ func (s *Store) UpdateEntryAnnotation(ctx context.Context, userID, annotationID 
 				return nil, err
 			}
 			newCommentID, _ := cRes.LastInsertId()
-			if err := syncCommentEntryMentionsTx(ctx, tx, userID, entryID, annotationID, newCommentID, nextNote); err != nil {
+			if err := SyncCommentEntryMentionsTx(ctx, tx, userID, entryID, annotationID, newCommentID, nextNote); err != nil {
 				return nil, err
 			}
 		} else if qErr != nil {
@@ -498,7 +498,7 @@ func (s *Store) UpdateEntryAnnotation(ctx context.Context, userID, annotationID 
 			`, nextNote, latestCommentID, userID); err != nil {
 				return nil, err
 			}
-			if err := syncCommentEntryMentionsTx(ctx, tx, userID, entryID, annotationID, latestCommentID, nextNote); err != nil {
+			if err := SyncCommentEntryMentionsTx(ctx, tx, userID, entryID, annotationID, latestCommentID, nextNote); err != nil {
 				return nil, err
 			}
 		}
@@ -547,7 +547,7 @@ func (s *Store) CreateAnnotationComment(ctx context.Context, userID, annotationI
 		return nil, err
 	}
 	commentID, _ := cRes.LastInsertId()
-	if err := syncCommentEntryMentionsTx(ctx, tx, userID, entryID, annotationID, commentID, trimmed); err != nil {
+	if err := SyncCommentEntryMentionsTx(ctx, tx, userID, entryID, annotationID, commentID, trimmed); err != nil {
 		return nil, err
 	}
 
@@ -605,7 +605,7 @@ func (s *Store) UpdateAnnotationComment(ctx context.Context, userID, annotationI
 	`, trimmed, commentID, annotationID, userID); err != nil {
 		return nil, err
 	}
-	if err := syncCommentEntryMentionsTx(ctx, tx, userID, entryID, annotationID, commentID, trimmed); err != nil {
+	if err := SyncCommentEntryMentionsTx(ctx, tx, userID, entryID, annotationID, commentID, trimmed); err != nil {
 		return nil, err
 	}
 

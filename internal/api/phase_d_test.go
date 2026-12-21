@@ -821,8 +821,8 @@ func TestFeedMarginNotesAndWorkspaceSettingsSync(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&s0)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || s0.Settings["annotation_margin_notes"] != "true" {
-		t.Fatalf("expected initial settings with annotation_margin_notes=true, got status=%d %+v", resp.StatusCode, s0)
+	if resp.StatusCode != http.StatusOK || s0.Settings["annotation_margin_notes"] != "false" || s0.Settings["annotation_display_mode"] != "popup" {
+		t.Fatalf("expected initial settings with annotation_margin_notes=false and annotation_display_mode=popup, got status=%d %+v", resp.StatusCode, s0)
 	}
 
 	// Invalid Phase 2 settings must be rejected
@@ -846,7 +846,7 @@ func TestFeedMarginNotesAndWorkspaceSettingsSync(t *testing.T) {
 		"settings": map[string]string{
 			"content_width":            "0",
 			"start_page":               "last",
-			"annotation_margin_notes":  "false",
+			"annotation_margin_notes":  "true",
 			"annotations_panel_pinned": "true",
 			"annotations_panel_width":  "360",
 			"collapsed_folder_ids":     "[1,2]",
@@ -868,7 +868,8 @@ func TestFeedMarginNotesAndWorkspaceSettingsSync(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || s1.Settings == nil ||
 		s1.Settings["content_width"] != "0" ||
 		s1.Settings["start_page"] != "last" ||
-		s1.Settings["annotation_margin_notes"] != "false" ||
+		s1.Settings["annotation_margin_notes"] != "true" ||
+		s1.Settings["annotation_display_mode"] != "sidebar" ||
 		s1.Settings["annotations_panel_pinned"] != "true" ||
 		s1.Settings["annotations_panel_width"] != "360" ||
 		s1.Settings["collapsed_folder_ids"] != "[1,2]" {

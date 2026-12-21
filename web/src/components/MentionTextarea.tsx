@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom'
 import { api } from '../api/client'
 import type { Entry } from '../types'
+import { clientLog } from '../utils/logger'
 import { type ActiveMentionQuery, findActiveMentionQuery, formatEntryMention } from '../utils/mentions'
 import { formatRelativeTime } from '../utils/viewConfig'
 
@@ -40,6 +41,7 @@ export function MentionTextarea({
   const [mentionQuery, setMentionQuery] = useState<ActiveMentionQuery | null>(null)
   const [dismissedAt, setDismissedAt] = useState<number | null>(null)
   const [results, setResults] = useState<Entry[]>([])
+  const [searchError, setSearchError] = useState('')
   const [loading, setLoading] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
   const [coords, setCoords] = useState<DropdownCoords | null>(null)
@@ -122,16 +124,19 @@ export function MentionTextarea({
     if (!isOpen || !mentionQuery) {
       reqSeqRef.current += 1
       setResults([])
+      setSearchError('')
       setLoading(false)
       return
     }
     const seq = ++reqSeqRef.current
     const q = mentionQuery.query.trim()
     setLoading(true)
+    setSearchError('')
     const timer = window.setTimeout(() => {
       void api
         .listEntries({
           scope: 'all',
+          include_archived: true,
           q: q || undefined,
           limit: 8,
           omit_content: true,
@@ -140,11 +145,15 @@ export function MentionTextarea({
           if (seq !== reqSeqRef.current) return
           const filtered = (res.entries || []).filter((item) => item.id !== currentEntryId)
           setResults(filtered)
+          setSearchError('')
           setActiveIndex(0)
         })
-        .catch(() => {
+        .catch((err) => {
           if (seq !== reqSeqRef.current) return
+          const msg = (err as Error)?.message || '搜索候选文章失败'
+          clientLog.warn('mention', `mention candidate search failed: ${msg}`)
           setResults([])
+          setSearchError(msg)
         })
         .finally(() => {
           if (seq === reqSeqRef.current) {
@@ -236,6 +245,8 @@ export function MentionTextarea({
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
             搜索文章…
           </div>
+        ) : searchError ? (
+          <div className="px-2 py-3 text-center text-xs text-red-600 dark:text-red-400">{searchError}</div>
         ) : results.length === 0 ? (
           <div className="px-2 py-3 text-center text-xs text-stone-400 dark:text-zinc-400">未找到匹配的文章</div>
         ) : (

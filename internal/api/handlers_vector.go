@@ -19,7 +19,8 @@ func (s *Server) handleGetVectorStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.vector.LoadConfig(r.Context())
-	stats, err := s.store.GetVectorStatsForUser(r.Context(), user.ID, cfg.Model, cfg.Dimensions)
+	effectiveDims := s.vector.EffectiveDimensions(r.Context(), cfg)
+	stats, err := s.store.GetVectorStatsForUser(r.Context(), user.ID, cfg.Model, effectiveDims)
 	if err != nil {
 		applog.L("vector").Error("get vector stats failed",
 			"req_id", applog.RequestID(r.Context()),
@@ -195,9 +196,11 @@ func (s *Server) handleAdminTestEmbedding(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if body.Dimensions != nil {
-		if *body.Dimensions >= 0 && *body.Dimensions <= 4096 {
-			cfg.Dimensions = *body.Dimensions
+		if *body.Dimensions < 0 || *body.Dimensions > 4096 {
+			writeErr(w, http.StatusBadRequest, "dimensions 须为 0~4096 之间的整数")
+			return
 		}
+		cfg.Dimensions = *body.Dimensions
 	} else {
 		cfg.Dimensions = saved.Dimensions
 	}

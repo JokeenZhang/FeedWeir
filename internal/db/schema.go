@@ -1516,7 +1516,7 @@ func userSettingDefaults() map[string]string {
 		"view_desktop_global":      string(defaultViewDesktop),
 		"view_mobile_global":       string(defaultViewMobile),
 		"view_feed_overrides":      "{}",
-		"annotation_margin_notes":  "true",
+		"annotation_margin_notes":  "false",
 		"annotation_mark_style":    "underline",
 		"annotation_display_mode":  "popup",
 		"reader_toc_enabled":       "true",
@@ -1643,6 +1643,20 @@ func (s *Store) GetUserSettings(ctx context.Context, userID int64) (map[string]s
 			}
 		case "auto":
 			res["theme_mode"] = "auto"
+		}
+	}
+	// Keep annotation_display_mode and legacy annotation_margin_notes consistent when only one key was persisted.
+	if seen["annotation_display_mode"] && !seen["annotation_margin_notes"] {
+		if res["annotation_display_mode"] == "sidebar" {
+			res["annotation_margin_notes"] = "true"
+		} else {
+			res["annotation_margin_notes"] = "false"
+		}
+	} else if !seen["annotation_display_mode"] && seen["annotation_margin_notes"] {
+		if res["annotation_margin_notes"] == "true" {
+			res["annotation_display_mode"] = "sidebar"
+		} else {
+			res["annotation_display_mode"] = "popup"
 		}
 	}
 	return res, nil
@@ -1846,7 +1860,7 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 					return fmt.Errorf("%w: negative id in last_workspace_state", ErrInvalidSetting)
 				}
 				switch ws.Scope {
-				case "", "all", "read_later", "feed", "folder", "tag", "annotations":
+				case "", "all", "pinned", "archived", "read_later", "feed", "folder", "tag", "annotations":
 				default:
 					return fmt.Errorf("%w: invalid last_workspace_state scope %q", ErrInvalidSetting, ws.Scope)
 				}
@@ -2896,15 +2910,16 @@ type Entry struct {
 
 // EntryFilter specifies query filters for listing entries.
 type EntryFilter struct {
-	UserID      int64
-	Scope       string // "all", "read_later", "tag", "folder", "feed"
-	TargetID    int64
-	OnlyUnread  bool
-	SortAsc     bool
-	OmitContent bool
-	Query       string
-	Limit       int
-	Offset      int
+	UserID          int64
+	Scope           string // "all", "pinned", "archived", "read_later", "tag", "folder", "feed"
+	TargetID        int64
+	OnlyUnread      bool
+	IncludeArchived bool
+	SortAsc         bool
+	OmitContent     bool
+	Query           string
+	Limit           int
+	Offset          int
 }
 
 // ListEntries returns entries matching the filter along with total count.
@@ -2925,8 +2940,10 @@ func (s *Store) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, int, e
 
 	switch f.Scope {
 	case "all", "":
-		// Exclude archived feeds from the main stream (both all and unread views).
-		where = append(where, "(f.id IS NULL OR f.archived_at IS NULL)")
+		// Exclude archived feeds from the main stream unless callers explicitly opt in (e.g. link/mention candidate search).
+		if !f.IncludeArchived {
+			where = append(where, "(f.id IS NULL OR f.archived_at IS NULL)")
+		}
 	case "pinned":
 		where = append(where, "f.is_pinned = 1 AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL")
 	case "archived":

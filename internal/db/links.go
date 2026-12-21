@@ -136,10 +136,6 @@ func formatMentionExcerpt(content string, maxRunes int) string {
 
 // SyncCommentEntryMentionsTx synchronizes mention-type entry_links for a single annotation comment inside tx.
 func SyncCommentEntryMentionsTx(ctx context.Context, tx *sql.Tx, userID, sourceEntryID, annotationID, commentID int64, content string) error {
-	return syncCommentEntryMentionsTx(ctx, tx, userID, sourceEntryID, annotationID, commentID, content)
-}
-
-func syncCommentEntryMentionsTx(ctx context.Context, tx *sql.Tx, userID, sourceEntryID, annotationID, commentID int64, content string) error {
 	if userID <= 0 || sourceEntryID <= 0 || commentID <= 0 {
 		return nil
 	}
@@ -282,10 +278,7 @@ func (s *Store) CreateManualEntryLink(ctx context.Context, userID, sourceEntryID
 		return nil, err
 	}
 
-	var item EntryLink
-	var annID, commID sql.NullInt64
-	var pubAt sql.NullTime
-	if err := tx.QueryRowContext(ctx, `
+	item, err := scanEntryLinkRow(tx.QueryRowContext(ctx, `
 		SELECT l.id, l.user_id, l.source_entry_id, l.target_entry_id, l.relation_type,
 		       l.annotation_id, l.comment_id, l.note, l.created_at,
 		       e.id, e.title, COALESCE(f.title, e.feed_title_snapshot, ''), e.published_at
@@ -293,24 +286,9 @@ func (s *Store) CreateManualEntryLink(ctx context.Context, userID, sourceEntryID
 		JOIN entries e ON e.id = l.target_entry_id AND e.user_id = l.user_id
 		LEFT JOIN feeds f ON f.id = e.feed_id
 		WHERE l.user_id = ? AND l.source_entry_id = ? AND l.target_entry_id = ? AND l.relation_type = 'manual'
-	`, userID, sourceEntryID, targetEntryID).Scan(
-		&item.ID, &item.UserID, &item.SourceEntryID, &item.TargetEntryID, &item.RelationType,
-		&annID, &commID, &item.Note, &item.CreatedAt,
-		&item.PeerEntryID, &item.PeerTitle, &item.PeerFeedTitle, &pubAt,
-	); err != nil {
+	`, userID, sourceEntryID, targetEntryID))
+	if err != nil {
 		return nil, err
-	}
-	if annID.Valid {
-		v := annID.Int64
-		item.AnnotationID = &v
-	}
-	if commID.Valid {
-		v := commID.Int64
-		item.CommentID = &v
-	}
-	if pubAt.Valid {
-		t := pubAt.Time
-		item.PeerPublishedAt = &t
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -364,10 +342,14 @@ func (s *Store) ListAllManualEntryLinksForUser(ctx context.Context, userID int64
 }
 
 func scanEntryLinkWithPeer(rows *sql.Rows) (EntryLink, error) {
+	return scanEntryLinkRow(rows)
+}
+
+func scanEntryLinkRow(scanner interface{ Scan(dest ...any) error }) (EntryLink, error) {
 	var item EntryLink
 	var annID, commID sql.NullInt64
 	var pubAt sql.NullTime
-	if err := rows.Scan(
+	if err := scanner.Scan(
 		&item.ID, &item.UserID, &item.SourceEntryID, &item.TargetEntryID, &item.RelationType,
 		&annID, &commID, &item.Note, &item.CreatedAt,
 		&item.PeerEntryID, &item.PeerTitle, &item.PeerFeedTitle, &pubAt,

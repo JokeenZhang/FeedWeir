@@ -142,7 +142,7 @@ export function VectorSettingsCard({
     if (startingReindex || status?.job?.running) return
     setStartingReindex(true)
     try {
-      const res = await api.triggerVectorReindex({ limit: force ? 1000 : 500, force })
+      const res = await api.triggerVectorReindex(force ? { force: true } : { limit: 500, force: false })
       if (!mountedRef.current) return
       onNotifyInfo(res.already_running ? '已有向量索引任务正在后台运行' : force ? '已启动全量向量重建任务' : '已启动增量向量补齐任务')
       await loadStatus(true)

@@ -91,8 +91,9 @@ type ToolCallResult struct {
 
 // Server executes MCP JSON-RPC requests against a FeedWeir db.Store with strict per-user isolation.
 type Server struct {
-	store  *db.Store
-	vector *vector.Service
+	store            *db.Store
+	vector           *vector.Service
+	onEntryProtected func(entryID int64)
 }
 
 // NewServer constructs an embedded MCP Server backed by store.
@@ -103,6 +104,11 @@ func NewServer(store *db.Store) *Server {
 // NewServerWithVector constructs an embedded MCP Server with optional semantic vector search support.
 func NewServerWithVector(store *db.Store, vecSvc *vector.Service) *Server {
 	return &Server{store: store, vector: vecSvc}
+}
+
+// SetOnEntryProtected registers an optional callback invoked after an MCP write tool marks an entry protected (read-later or tagged).
+func (s *Server) SetOnEntryProtected(fn func(entryID int64)) {
+	s.onEntryProtected = fn
 }
 
 // HandleRequest processes a single JSON-RPC 2.0 request for userID.
@@ -1012,6 +1018,9 @@ func (s *Server) toolSaveReadLater(ctx context.Context, userID int64, rawArgs js
 	if err := tx.Commit(); err != nil {
 		return ToolCallResult{}, err
 	}
+	if want && s.onEntryProtected != nil {
+		s.onEntryProtected(args.EntryID)
+	}
 	return toolJSON(map[string]any{
 		"ok":            true,
 		"entry_id":      args.EntryID,
@@ -1093,6 +1102,9 @@ func (s *Server) toolAddEntryTag(ctx context.Context, userID int64, rawArgs json
 	}
 	if err := tx.Commit(); err != nil {
 		return ToolCallResult{}, err
+	}
+	if attached && s.onEntryProtected != nil {
+		s.onEntryProtected(args.EntryID)
 	}
 	return toolJSON(map[string]any{
 		"ok":             true,

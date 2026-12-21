@@ -2503,6 +2503,7 @@ export function SettingsPage({
               />
               <McpSettingsPanel
                 mcpWriteEnabled={form.mcp_write_enabled === 'true'}
+                vectorAvailable={form.vector_available === 'true'}
                 savingWriteFlag={savingMcpWrite}
                 onToggleWriteEnabled={async (next) => {
                   setSavingMcpWrite(true)

@@ -235,7 +235,15 @@ export const ArticleReader = memo(function ArticleReader({
   const tocItemsRef = useRef<TocItem[]>([])
   tocItemsRef.current = tocItems
   const [activeTocId, setActiveTocId] = useState<string | null>(null)
-  const tocJumpLockUntilRef = useRef(0)
+  const tocPinnedIdRef = useRef<string | null>(null)
+  const tocStabilizeCleanupRef = useRef<(() => void) | null>(null)
+  const cancelTocJumpStabilizer = useCallback((clearPin = false) => {
+    tocStabilizeCleanupRef.current?.()
+    tocStabilizeCleanupRef.current = null
+    if (clearPin) {
+      tocPinnedIdRef.current = null
+    }
+  }, [])
   const [hoverPopup, setHoverPopup] = useState<{
     annotationId: number
     anchorRect: PopupAnchorRect
@@ -347,7 +355,7 @@ export const ArticleReader = memo(function ArticleReader({
     }
     setTocItems([])
     setActiveTocId(null)
-    tocJumpLockUntilRef.current = 0
+    cancelTocJumpStabilizer(true)
     setNoteModal(null)
     setAnnotationErr('')
     setAnnotationsLoadErr('')
@@ -600,6 +608,7 @@ export const ArticleReader = memo(function ArticleReader({
 
   useEffect(() => {
     return () => {
+      cancelTocJumpStabilizer(true)
       window.speechSynthesis?.cancel()
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current)
@@ -832,6 +841,7 @@ export const ArticleReader = memo(function ArticleReader({
   }, [])
 
   useEffect(() => {
+    cancelTocJumpStabilizer(true)
     if (readMode === 'embed' || !renderedHTML) {
       setTocItems([])
       setActiveTocId(null)
@@ -845,12 +855,49 @@ export const ArticleReader = memo(function ArticleReader({
       setActiveTocId(findActiveTocId(container, scrollRef.current, nextToc))
     })
     return () => window.cancelAnimationFrame(rafId)
-  }, [renderedHTML, readMode, entry?.id])
+  }, [renderedHTML, readMode, entry?.id, cancelTocJumpStabilizer])
+
+  // Release TOC jump stabilizer & highlight pin as soon as the user scrolls manually.
+  useEffect(() => {
+    const scrollEl = scrollRef.current
+    if (!scrollEl || readMode === 'embed') return
+    const onManualScrollIntent = () => {
+      if (tocStabilizeCleanupRef.current || tocPinnedIdRef.current) {
+        cancelTocJumpStabilizer(true)
+      }
+    }
+    const onKeyScrollIntent = (e: KeyboardEvent) => {
+      if (!tocStabilizeCleanupRef.current && !tocPinnedIdRef.current) return
+      const target = e.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return
+      if (
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'PageDown' ||
+        e.key === 'PageUp' ||
+        e.key === 'Home' ||
+        e.key === 'End' ||
+        e.key === ' '
+      ) {
+        cancelTocJumpStabilizer(true)
+      }
+    }
+    scrollEl.addEventListener('wheel', onManualScrollIntent, { passive: true })
+    scrollEl.addEventListener('touchstart', onManualScrollIntent, { passive: true })
+    scrollEl.addEventListener('pointerdown', onManualScrollIntent, { passive: true })
+    window.addEventListener('keydown', onKeyScrollIntent)
+    return () => {
+      scrollEl.removeEventListener('wheel', onManualScrollIntent)
+      scrollEl.removeEventListener('touchstart', onManualScrollIntent)
+      scrollEl.removeEventListener('pointerdown', onManualScrollIntent)
+      window.removeEventListener('keydown', onKeyScrollIntent)
+    }
+  }, [entry?.id, readMode, cancelTocJumpStabilizer])
 
   // Immediately sync ScrollSpy active heading when opening or switching to the TOC tab.
   useEffect(() => {
     if (effectiveSidePanelTab !== 'toc' || readMode === 'embed' || tocItems.length === 0) return
-    if (Date.now() < tocJumpLockUntilRef.current) return
+    if (tocPinnedIdRef.current) return
     const nextActive = findActiveTocId(proseRef.current, scrollRef.current, tocItems)
     setActiveTocId((cur) => (cur === nextActive ? cur : nextActive))
   }, [effectiveSidePanelTab, readMode, tocItems])
@@ -907,7 +954,7 @@ export const ArticleReader = memo(function ArticleReader({
       if (
         sidePanelTabRef.current === 'toc' &&
         tocItemsRef.current.length > 0 &&
-        Date.now() >= tocJumpLockUntilRef.current
+        !tocPinnedIdRef.current
       ) {
         const nextActive = findActiveTocId(proseRef.current, el, tocItemsRef.current)
         setActiveTocId((cur) => (cur === nextActive ? cur : nextActive))
@@ -1471,17 +1518,90 @@ export const ArticleReader = memo(function ArticleReader({
 
   const handleSelectTocItem = useCallback(
     (item: TocItem) => {
-      const heading = proseRef.current?.querySelector<HTMLElement>(`[data-fw-toc-id="${item.id}"]`)
-      if (heading) {
-        tocJumpLockUntilRef.current = Date.now() + 480
+      cancelTocJumpStabilizer(false)
+      const container = proseRef.current
+      const scrollEl = scrollRef.current
+      const heading = container?.querySelector<HTMLElement>(`[data-fw-toc-id="${item.id}"]`)
+      if (heading && container && scrollEl) {
+        // Eager-load lazy images above and near the target heading so layout height settles before/during scroll.
+        const imgs = Array.from(container.querySelectorAll<HTMLImageElement>('img'))
+        let afterCount = 0
+        for (const img of imgs) {
+          const isBefore = Boolean(img.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING)
+          if (!isBefore) {
+            afterCount += 1
+            if (afterCount > 3) break
+          }
+          if (img.loading === 'lazy' || img.getAttribute('loading') === 'lazy') {
+            img.loading = 'eager'
+            img.removeAttribute('loading')
+          }
+        }
+
+        const headerOffset = 64
+        const computeTargetTop = () => {
+          const scrollRect = scrollEl.getBoundingClientRect()
+          const headingRect = heading.getBoundingClientRect()
+          const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
+          const rawTop = scrollEl.scrollTop + (headingRect.top - scrollRect.top) - headerOffset
+          return Math.max(0, Math.min(maxScroll, rawTop))
+        }
+
+        tocPinnedIdRef.current = item.id
         setActiveTocId(item.id)
-        heading.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        scrollEl.scrollTo({ top: computeTargetTop(), behavior: 'smooth' })
+
+        // Re-align target heading if lazy images or code highlighting shift layout height after the jump starts.
+        let rafId: number | null = null
+        let cleaned = false
+        const realign = () => {
+          if (cleaned || !heading.isConnected || !scrollEl.isConnected) return
+          const desiredTop = computeTargetTop()
+          if (Math.abs(scrollEl.scrollTop - desiredTop) > 4) {
+            scrollEl.scrollTo({ top: desiredTop, behavior: 'auto' })
+          }
+        }
+        const scheduleRealign = () => {
+          if (cleaned || rafId !== null) return
+          rafId = window.requestAnimationFrame(() => {
+            rafId = null
+            realign()
+          })
+        }
+        const onMediaSettle = (e: Event) => {
+          const target = e.target as HTMLElement | null
+          if (target?.tagName === 'IMG') {
+            scheduleRealign()
+          }
+        }
+        container.addEventListener('load', onMediaSettle, true)
+        container.addEventListener('error', onMediaSettle, true)
+        const resizeObs = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleRealign) : null
+        resizeObs?.observe(container)
+        const settleTimer = window.setTimeout(realign, 520)
+        const expireTimer = window.setTimeout(() => {
+          cancelTocJumpStabilizer(false)
+        }, 2200)
+
+        tocStabilizeCleanupRef.current = () => {
+          if (cleaned) return
+          cleaned = true
+          if (rafId !== null) {
+            window.cancelAnimationFrame(rafId)
+            rafId = null
+          }
+          window.clearTimeout(settleTimer)
+          window.clearTimeout(expireTimer)
+          resizeObs?.disconnect()
+          container.removeEventListener('load', onMediaSettle, true)
+          container.removeEventListener('error', onMediaSettle, true)
+        }
       }
       if (!isDockedPanel) {
         setSidePanelTab(null)
       }
     },
-    [isDockedPanel],
+    [isDockedPanel, cancelTocJumpStabilizer],
   )
 
   const recomputeMarginPositions = useCallback(() => {

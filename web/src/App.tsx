@@ -51,6 +51,7 @@ import type {
   User,
   ViewConfig,
 } from './types'
+import { clientLog } from './utils/logger'
 import { buildAppURL, parseAppURL } from './utils/urlSync'
 import {
   FEED_DEFAULT_VIEW_LABELS,
@@ -1213,19 +1214,22 @@ export default function App() {
             .map((e) => {
               const delta = deltaMap.get(e.id)
               if (!delta) return e
-              return stripEntryContent({
-                ...e,
-                feed_id: delta.feed_id,
-                feed_title: delta.feed_title || e.feed_title,
-                title: delta.title || e.title,
-                summary: delta.summary ?? e.summary,
-                is_read: delta.is_read,
-                is_read_later: delta.is_read_later,
-                has_fulltext: delta.has_fulltext,
-                is_media_archived: delta.is_media_archived,
-                is_media_pinned: delta.is_media_pinned,
-                tags: delta.tags,
-              })
+              return {
+                ...stripEntryContent({
+                  ...e,
+                  feed_id: delta.feed_id,
+                  feed_title: delta.feed_title || e.feed_title,
+                  title: delta.title || e.title,
+                  summary: delta.summary ?? e.summary,
+                  is_read: delta.is_read,
+                  is_read_later: delta.is_read_later,
+                  has_fulltext: delta.has_fulltext,
+                  is_media_archived: delta.is_media_archived,
+                  is_media_pinned: delta.is_media_pinned,
+                  tags: delta.tags,
+                }),
+                score: e.score,
+              }
             })
           entriesRef.current = nextList
           setEntries(nextList)
@@ -1982,8 +1986,8 @@ export default function App() {
           setSelectedEntry((prev) => (prev?.id === targetEntryId ? updated : prev))
         }
         const stripped = stripEntryContent(updated)
-        entriesRef.current = entriesRef.current.map((e) => (e.id === updated.id ? stripped : e))
-        setEntries((prev) => prev.map((e) => (e.id === updated.id ? stripped : e)))
+        entriesRef.current = entriesRef.current.map((e) => (e.id === updated.id ? { ...stripped, score: e.score } : e))
+        setEntries((prev) => prev.map((e) => (e.id === updated.id ? { ...stripped, score: e.score } : e)))
         if (syncEpochRef.current === syncAtStart) {
           const tagDelta = attached ? -1 : 1
           setTags((prev) =>
@@ -2454,7 +2458,7 @@ export default function App() {
           .then((updated) => {
             if (!userRef.current || sessionEpochRef.current !== epoch) return
             putEntryDetailCache(updated)
-            setEntries((prev) => prev.map((e) => (e.id === next.id ? stripEntryContent(updated) : e)))
+            setEntries((prev) => prev.map((e) => (e.id === next.id ? { ...stripEntryContent(updated), score: e.score } : e)))
             if (selectedEntryIdRef.current === next.id) {
               setSelectedEntry(updated)
             }
@@ -2763,8 +2767,8 @@ export default function App() {
             setSelectedEntry((prev) => (prev?.id === targetEntryId ? updated : prev))
           }
           const stripped = stripEntryContent(updated)
-          entriesRef.current = entriesRef.current.map((e) => (e.id === updated.id ? stripped : e))
-          setEntries((prev) => prev.map((e) => (e.id === updated.id ? stripped : e)))
+          entriesRef.current = entriesRef.current.map((e) => (e.id === updated.id ? { ...stripped, score: e.score } : e))
+          setEntries((prev) => prev.map((e) => (e.id === updated.id ? { ...stripped, score: e.score } : e)))
         }
         await loadMetadata()
       },
@@ -3205,7 +3209,12 @@ export default function App() {
           entry_id: selectedEntry?.id ?? 0,
           updated_at: Date.now(),
         }),
-      }).catch(() => {})
+      }).catch((err) => {
+        clientLog.warn('workspace', `save last_workspace_state failed: ${(err as Error)?.message || String(err)}`)
+        if (lastSavedWorkspaceKeyRef.current === key) {
+          lastSavedWorkspaceKeyRef.current = ''
+        }
+      })
     }, 800)
   }, [user, metadataReady, scope.scope, scope.targetId, selectedEntry?.id, pageMode, handleCommitSettings])
 

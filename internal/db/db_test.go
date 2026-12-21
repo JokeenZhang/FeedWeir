@@ -2055,8 +2055,8 @@ func TestReaderTocAndAnnotationModeSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetEffectiveSettings default: %v", err)
 	}
-	if eff["annotation_mark_style"] != "underline" || eff["annotation_display_mode"] != "popup" || eff["reader_toc_enabled"] != "true" {
-		t.Fatalf("unexpected defaults: style=%q mode=%q toc=%q", eff["annotation_mark_style"], eff["annotation_display_mode"], eff["reader_toc_enabled"])
+	if eff["annotation_mark_style"] != "underline" || eff["annotation_display_mode"] != "popup" || eff["annotation_margin_notes"] != "false" || eff["reader_toc_enabled"] != "true" {
+		t.Fatalf("unexpected defaults: style=%q mode=%q margin=%q toc=%q", eff["annotation_mark_style"], eff["annotation_display_mode"], eff["annotation_margin_notes"], eff["reader_toc_enabled"])
 	}
 
 	if err := store.UpdateSettingsForUser(ctx, userID, false, map[string]string{
@@ -2123,5 +2123,65 @@ func TestReaderTocAndAnnotationModeSettings(t *testing.T) {
 		if err := store.UpdateSettingsForUser(ctx, userID, false, invalid); err == nil {
 			t.Fatalf("expected invalid setting error for %+v", invalid)
 		}
+	}
+}
+
+func TestLastWorkspaceStateScopesAndLegacyAnnotationNormalization(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	res, err := store.DB.ExecContext(ctx, `INSERT INTO users(username, password_hash, role) VALUES ('ws_user', 'hash', 'user')`)
+	if err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	userID, _ := res.LastInsertId()
+
+	// pinned & archived must be accepted in last_workspace_state.
+	for _, scope := range []string{"pinned", "archived", "all", "read_later", "annotations"} {
+		payload := fmt.Sprintf(`{"scope":%q,"target_id":0,"entry_id":12,"updated_at":1700000000000}`, scope)
+		if err := store.UpdateSettingsForUser(ctx, userID, false, map[string]string{
+			"last_workspace_state": payload,
+		}); err != nil {
+			t.Fatalf("expected scope %q accepted in last_workspace_state, got %v", scope, err)
+		}
+	}
+	if err := store.UpdateSettingsForUser(ctx, userID, false, map[string]string{
+		"last_workspace_state": `{"scope":"unknown_scope","target_id":0,"entry_id":0}`,
+	}); !errors.Is(err, ErrInvalidSetting) {
+		t.Fatalf("expected ErrInvalidSetting for unknown scope, got %v", err)
+	}
+
+	// Legacy single-key row: only annotation_margin_notes='true' in DB must normalize annotation_display_mode='sidebar'.
+	if _, err := store.DB.ExecContext(ctx, `DELETE FROM user_settings WHERE user_id = ? AND key IN ('annotation_display_mode', 'annotation_margin_notes')`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.ExecContext(ctx, `INSERT INTO user_settings(user_id, key, value) VALUES (?, 'annotation_margin_notes', 'true')`, userID); err != nil {
+		t.Fatal(err)
+	}
+	sMap, err := store.GetUserSettings(ctx, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sMap["annotation_display_mode"] != "sidebar" || sMap["annotation_margin_notes"] != "true" {
+		t.Fatalf("expected legacy margin_notes=true to derive display_mode=sidebar, got mode=%q margin=%q", sMap["annotation_display_mode"], sMap["annotation_margin_notes"])
+	}
+
+	// Single-key row: only annotation_display_mode='sidebar' in DB must normalize annotation_margin_notes='true'.
+	if _, err := store.DB.ExecContext(ctx, `DELETE FROM user_settings WHERE user_id = ? AND key IN ('annotation_display_mode', 'annotation_margin_notes')`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.ExecContext(ctx, `INSERT INTO user_settings(user_id, key, value) VALUES (?, 'annotation_display_mode', 'sidebar')`, userID); err != nil {
+		t.Fatal(err)
+	}
+	sMap, err = store.GetUserSettings(ctx, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sMap["annotation_display_mode"] != "sidebar" || sMap["annotation_margin_notes"] != "true" {
+		t.Fatalf("expected display_mode=sidebar to derive margin_notes=true, got mode=%q margin=%q", sMap["annotation_display_mode"], sMap["annotation_margin_notes"])
 	}
 }

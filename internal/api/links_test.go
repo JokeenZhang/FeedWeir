@@ -176,4 +176,43 @@ func TestEntryLinksAPIAndMultiUserIsolation(t *testing.T) {
 		t.Fatalf("DELETE manual link failed: %v %v", err, respDel)
 	}
 	respDel.Body.Close()
+
+	// 6. Archived feed entries are hidden from scope=all by default, but returned when include_archived=true (used by @ mentions & manual link picker).
+	archFeedRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url, archived_at) VALUES (?, 'ArchivedFeed', 'https://arch.example.com/rss', CURRENT_TIMESTAMP)`, admin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archFeedID, _ := archFeedRes.LastInsertId()
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, feed_title_snapshot, guid, title, url, summary, content_html, published_at)
+		VALUES (?, ?, 'ArchivedFeed', 'arch-g1', 'ArchivedSpecialToken999', 'https://arch.example.com/1', 'sum', '<p>body</p>', ?)
+	`, admin.ID, archFeedID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	respNoArch, err := aliceClient.Get(appSrv.URL + "/api/entries?scope=all&q=ArchivedSpecialToken999")
+	if err != nil || respNoArch.StatusCode != http.StatusOK {
+		t.Fatalf("GET entries without include_archived failed: %v %v", err, respNoArch)
+	}
+	var outNoArch struct {
+		Total int `json:"total"`
+	}
+	_ = json.NewDecoder(respNoArch.Body).Decode(&outNoArch)
+	respNoArch.Body.Close()
+	if outNoArch.Total != 0 {
+		t.Fatalf("expected archived feed entry excluded by default, got total=%d", outNoArch.Total)
+	}
+
+	respWithArch, err := aliceClient.Get(appSrv.URL + "/api/entries?scope=all&include_archived=true&q=ArchivedSpecialToken999")
+	if err != nil || respWithArch.StatusCode != http.StatusOK {
+		t.Fatalf("GET entries with include_archived=true failed: %v %v", err, respWithArch)
+	}
+	var outWithArch struct {
+		Total int `json:"total"`
+	}
+	_ = json.NewDecoder(respWithArch.Body).Decode(&outWithArch)
+	respWithArch.Body.Close()
+	if outWithArch.Total != 1 {
+		t.Fatalf("expected archived feed entry included with include_archived=true, got total=%d", outWithArch.Total)
+	}
 }
