@@ -11,6 +11,7 @@ import {
   FileText,
   Globe,
   Highlighter,
+  ListTree,
   Loader2,
   Maximize2,
   MessageSquareText,
@@ -18,8 +19,6 @@ import {
   Minus,
   MoreVertical,
   Palette,
-  Pin,
-  PinOff,
   Plus,
   RefreshCw,
   Settings2,
@@ -44,20 +43,30 @@ import {
 } from '../platform/bridge'
 import type { AnnotationColor, Entry, EntryAnnotation, Feed, FeedDefaultView, FeedMarginNotesMode, PodcastTrack, ReadMode, SettingsMap, Tag } from '../types'
 import { ANNOTATION_COLORS, applyAnnotationsToDOM, captureSelectionAnchor, type SelectionAnchor } from '../utils/annotations'
+import { extractArticleToc, findActiveTocId, type TocItem } from '../utils/articleToc'
 import { highlightCodeBlocks } from '../utils/highlight'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 import {
+  ANNOTATION_DISPLAY_MODE_LABELS,
+  ANNOTATION_MARK_STYLE_LABELS,
+  type AnnotationDisplayMode,
+  type AnnotationMarkStyle,
   FEED_DEFAULT_VIEW_LABELS,
   FEED_MARGIN_NOTES_LABELS,
   formatRelativeTime,
+  getAnnotationDisplayMode,
+  getAnnotationMarkStyle,
   getEffectiveFeedReadMode,
   isMarginNotesEnabled,
+  isReaderTocEnabled,
   isSearchProxyURL,
   READ_MODE_LABELS,
   rewriteContentImages,
   safeEmbedURL,
   safeExternalURL,
 } from '../utils/viewConfig'
+import { AnnotationHoverPopup, type PopupAnchorRect } from './AnnotationHoverPopup'
+import { AnnotationCommentsSection, ReaderSidePanelBody, type ReaderSidePanelTab } from './ReaderSidePanel'
 
 interface Props {
   entry: Entry | null
@@ -213,7 +222,32 @@ export const ArticleReader = memo(function ArticleReader({
   const pulseTimerRef = useRef<number | null>(null)
   const [highlightVersion, setHighlightVersion] = useState(0)
   const [annotations, setAnnotations] = useState<EntryAnnotation[]>([])
-  const [annotationsDrawerOpen, setAnnotationsDrawerOpen] = useState(false)
+  const [sidePanelTab, setSidePanelTab] = useState<ReaderSidePanelTab | null>(null)
+  const sidePanelTabRef = useRef<ReaderSidePanelTab | null>(null)
+  const [tocItems, setTocItems] = useState<TocItem[]>([])
+  const tocItemsRef = useRef<TocItem[]>([])
+  tocItemsRef.current = tocItems
+  const [activeTocId, setActiveTocId] = useState<string | null>(null)
+  const tocJumpLockUntilRef = useRef(0)
+  const [hoverPopup, setHoverPopup] = useState<{
+    annotationId: number
+    anchorRect: PopupAnchorRect
+    touch: boolean
+  } | null>(null)
+  const hoverPopupRef = useRef(hoverPopup)
+  hoverPopupRef.current = hoverPopup
+  const hoverEnterTimerRef = useRef<number | null>(null)
+  const hoverLeaveTimerRef = useRef<number | null>(null)
+  const clearHoverTimers = useCallback(() => {
+    if (hoverEnterTimerRef.current !== null) {
+      window.clearTimeout(hoverEnterTimerRef.current)
+      hoverEnterTimerRef.current = null
+    }
+    if (hoverLeaveTimerRef.current !== null) {
+      window.clearTimeout(hoverLeaveTimerRef.current)
+      hoverLeaveTimerRef.current = null
+    }
+  }, [])
   const [selectionAnchor, setSelectionAnchor] = useState<SelectionAnchor | null>(null)
   const selectionAnchorRef = useRef<SelectionAnchor | null>(null)
   selectionAnchorRef.current = selectionAnchor
@@ -239,10 +273,20 @@ export const ArticleReader = memo(function ArticleReader({
   const isAdaptiveWidth = contentWidthRaw === '0' || Number(contentWidthRaw) === 0
   const contentWidth = isAdaptiveWidth ? 0 : Number(contentWidthRaw) || 720
   const isPanelPinned = settings.annotations_panel_pinned === 'true'
+  const isPanelPinnedRef = useRef(isPanelPinned)
+  isPanelPinnedRef.current = isPanelPinned
   const savedPanelWidth = Math.max(260, Math.min(480, Number(settings.annotations_panel_width || 320) || 320))
   const panelWidth = dragPanelWidth ?? savedPanelWidth
   const canPinPanel = readerWidth >= 760
   const canShowMarginRail = readerWidth >= 820
+  const annotationMarkStyle: AnnotationMarkStyle = getAnnotationMarkStyle(settings)
+  const annotationDisplayMode: AnnotationDisplayMode = getAnnotationDisplayMode(settings)
+  const tocEnabled = isReaderTocEnabled(settings)
+  const effectiveTocEnabled = tocEnabled && readMode !== 'embed'
+  const effectiveSidePanelTab: ReaderSidePanelTab | null =
+    sidePanelTab === 'toc' && !effectiveTocEnabled ? null : sidePanelTab
+  sidePanelTabRef.current = effectiveSidePanelTab
+  const isDockedPanel = Boolean(entry && effectiveSidePanelTab !== null && isPanelPinned && canPinPanel && readMode !== 'embed')
   const marginNotesEnabled = isMarginNotesEnabled(entryFeed, settings)
   const einkMode = settings.eink_mode === 'true'
   const currentThemeMode =
@@ -277,6 +321,21 @@ export const ArticleReader = memo(function ArticleReader({
     setLightboxURL(null)
     setLightboxError(false)
     setSelectionAnchor(null)
+    setHoverPopup(null)
+    if (hoverEnterTimerRef.current !== null) {
+      window.clearTimeout(hoverEnterTimerRef.current)
+      hoverEnterTimerRef.current = null
+    }
+    if (hoverLeaveTimerRef.current !== null) {
+      window.clearTimeout(hoverLeaveTimerRef.current)
+      hoverLeaveTimerRef.current = null
+    }
+    if (!isPanelPinnedRef.current) {
+      setSidePanelTab(null)
+    }
+    setTocItems([])
+    setActiveTocId(null)
+    tocJumpLockUntilRef.current = 0
     setNoteModal(null)
     setAnnotationErr('')
     setAnnotationsLoadErr('')
@@ -446,17 +505,46 @@ export const ArticleReader = memo(function ArticleReader({
   }, [anyHeaderMenuOpen, tagMenuOpen, styleMenuOpen, moreMenuOpen])
 
   useEffect(() => {
-    if (!annotationsDrawerOpen || noteModal || selectionAnchor || lightboxURL || anyHeaderMenuOpen) return
+    if (!hoverPopup && !effectiveSidePanelTab) return
+    if (noteModal || selectionAnchor || lightboxURL || anyHeaderMenuOpen) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing) {
+        if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
         e.stopPropagation()
         e.stopImmediatePropagation()
-        setAnnotationsDrawerOpen(false)
+        if (hoverPopupRef.current) {
+          clearHoverTimers()
+          setHoverPopup(null)
+        } else {
+          setSidePanelTab(null)
+        }
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [annotationsDrawerOpen, noteModal, selectionAnchor, lightboxURL, anyHeaderMenuOpen])
+  }, [hoverPopup, effectiveSidePanelTab, noteModal, selectionAnchor, lightboxURL, anyHeaderMenuOpen, clearHoverTimers])
+
+  useEffect(() => {
+    clearHoverTimers()
+    setHoverPopup(null)
+  }, [readMode, clearHoverTimers])
+
+  useEffect(() => {
+    if (!effectiveTocEnabled && sidePanelTab === 'toc') {
+      setSidePanelTab(null)
+    }
+  }, [effectiveTocEnabled, sidePanelTab])
+
+  useEffect(() => {
+    const container = proseRef.current
+    if (!container) return
+    const hoveredId = hoverPopup?.annotationId ?? null
+    const allMarks = container.querySelectorAll<HTMLElement>('mark.fw-hl[data-annotation-id]')
+    allMarks.forEach((el) => {
+      const isMatch = hoveredId !== null && Number(el.dataset.annotationId) === hoveredId
+      el.classList.toggle('fw-hl-hovered', isMatch)
+    })
+  }, [hoverPopup?.annotationId, highlightLayoutSeq])
 
   useEffect(() => {
     onOverlayStateChange?.(Boolean(noteModal || lightboxURL))
@@ -482,6 +570,12 @@ export const ArticleReader = memo(function ArticleReader({
       }
       if (pulseTimerRef.current !== null) {
         window.clearTimeout(pulseTimerRef.current)
+      }
+      if (hoverEnterTimerRef.current !== null) {
+        window.clearTimeout(hoverEnterTimerRef.current)
+      }
+      if (hoverLeaveTimerRef.current !== null) {
+        window.clearTimeout(hoverLeaveTimerRef.current)
       }
       if (scrollRafRef.current !== null) {
         window.cancelAnimationFrame(scrollRafRef.current)
@@ -549,6 +643,50 @@ export const ArticleReader = memo(function ArticleReader({
     if (readMode === 'embed') return []
     return annotations.filter((a) => a.view_mode === otherModeKey)
   }, [annotations, readMode, otherModeKey])
+
+  const showMarginRail = Boolean(
+    entry && readMode !== 'embed' && marginNotesEnabled && canShowMarginRail && !isDockedPanel && visibleAnnotations.length > 0,
+  )
+  const showMarginRailRef = useRef(showMarginRail)
+  showMarginRailRef.current = showMarginRail
+
+  // Dismiss hover popup on conflicting UI overlays or when switching to margin rail / floating drawer.
+  useEffect(() => {
+    if (
+      noteModal ||
+      selectionAnchor ||
+      lightboxURL ||
+      anyHeaderMenuOpen ||
+      showMarginRail ||
+      (effectiveSidePanelTab !== null && !isDockedPanel)
+    ) {
+      clearHoverTimers()
+      setHoverPopup(null)
+    }
+  }, [noteModal, selectionAnchor, lightboxURL, anyHeaderMenuOpen, showMarginRail, effectiveSidePanelTab, isDockedPanel, clearHoverTimers])
+
+  // Clear stale hover popup if its backing annotation is deleted or no longer in the active view mode.
+  useEffect(() => {
+    if (!hoverPopup) return
+    if (!visibleAnnotations.some((a) => a.id === hoverPopup.annotationId)) {
+      clearHoverTimers()
+      setHoverPopup(null)
+    }
+  }, [hoverPopup, visibleAnnotations, clearHoverTimers])
+
+  // Dismiss touch-triggered hover popup when tapping anywhere outside the popup or highlight marks.
+  useEffect(() => {
+    if (!hoverPopup?.touch) return
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null
+      if (!target) return
+      if (target.closest('[data-fw-hover-popup]') || target.closest('mark[data-annotation-id]')) return
+      clearHoverTimers()
+      setHoverPopup(null)
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    return () => window.removeEventListener('pointerdown', onPointerDown, true)
+  }, [hoverPopup?.touch, clearHoverTimers])
 
   useEffect(() => {
     if (!entry?.id || readMode === 'embed' || noteModal) return
@@ -652,10 +790,36 @@ export const ArticleReader = memo(function ArticleReader({
   }, [])
 
   useEffect(() => {
+    if (readMode === 'embed' || !renderedHTML) {
+      setTocItems([])
+      setActiveTocId(null)
+      return
+    }
     const container = proseRef.current
     if (!container) return
     const rafId = window.requestAnimationFrame(() => {
-      applyAnnotationsToDOM(container, visibleAnnotations)
+      const nextToc = extractArticleToc(container)
+      setTocItems(nextToc)
+      setActiveTocId(findActiveTocId(container, scrollRef.current, nextToc))
+    })
+    return () => window.cancelAnimationFrame(rafId)
+  }, [renderedHTML, readMode, entry?.id])
+
+  // Immediately sync ScrollSpy active heading when opening or switching to the TOC tab.
+  useEffect(() => {
+    if (effectiveSidePanelTab !== 'toc' || readMode === 'embed' || tocItems.length === 0) return
+    if (Date.now() < tocJumpLockUntilRef.current) return
+    const nextActive = findActiveTocId(proseRef.current, scrollRef.current, tocItems)
+    setActiveTocId((cur) => (cur === nextActive ? cur : nextActive))
+  }, [effectiveSidePanelTab, readMode, tocItems])
+
+  useEffect(() => {
+    const container = proseRef.current
+    if (!container) return
+    const rafId = window.requestAnimationFrame(() => {
+      applyAnnotationsToDOM(container, visibleAnnotations, {
+        suppressNativeTitle: !showMarginRail,
+      })
       setHighlightLayoutSeq((v) => v + 1)
       if (pendingJumpAnnotationIdRef.current) {
         const targetId = pendingJumpAnnotationIdRef.current
@@ -669,7 +833,7 @@ export const ArticleReader = memo(function ArticleReader({
       }
     })
     return () => window.cancelAnimationFrame(rafId)
-  }, [renderedHTML, readMode, visibleAnnotations, entry?.id, scrollAndPulseMark, highlightVersion])
+  }, [renderedHTML, readMode, visibleAnnotations, entry?.id, scrollAndPulseMark, highlightVersion, showMarginRail])
 
   useEffect(() => {
     if (!showReadingProgress || !scrollRef.current || !progressFillRef.current) return
@@ -694,6 +858,18 @@ export const ArticleReader = memo(function ArticleReader({
       if (selectionAnchorRef.current) {
         setSelectionAnchor(null)
       }
+      clearHoverTimers()
+      if (hoverPopupRef.current) {
+        setHoverPopup(null)
+      }
+      if (
+        sidePanelTabRef.current === 'toc' &&
+        tocItemsRef.current.length > 0 &&
+        Date.now() >= tocJumpLockUntilRef.current
+      ) {
+        const nextActive = findActiveTocId(proseRef.current, el, tocItemsRef.current)
+        setActiveTocId((cur) => (cur === nextActive ? cur : nextActive))
+      }
       if (!hideToolbarOnScroll || anyHeaderMenuOpenRef.current) return
       const st = el.scrollTop
       if (st > 80 && st > lastScrollTop.current + 12) {
@@ -709,7 +885,7 @@ export const ArticleReader = memo(function ArticleReader({
       }
       lastScrollTop.current = st
     })
-  }, [showReadingProgress, hideToolbarOnScroll])
+  }, [showReadingProgress, hideToolbarOnScroll, clearHoverTimers])
 
   const handleProseMouseUp = useCallback(() => {
     const container = proseRef.current
@@ -853,6 +1029,7 @@ export const ArticleReader = memo(function ArticleReader({
         if (currentEntryIdRef.current === targetEntryId) {
           setAnnotations((prev) => prev.filter((a) => a.id !== annId))
           setNoteModal((cur) => (cur?.annotationId === annId ? null : cur))
+          setHoverPopup((cur) => (cur?.annotationId === annId ? null : cur))
         }
         onAnnotationsChanged?.()
       } catch (err) {
@@ -950,6 +1127,33 @@ export const ArticleReader = memo(function ArticleReader({
     [entry, onAnnotationsChanged],
   )
 
+  const handleQuickChangeAnnotationColor = useCallback(
+    async (annId: number, color: AnnotationColor) => {
+      if (!entry || savingAnnotationRef.current) return
+      const existing = annotationsRef.current.find((a) => a.id === annId)
+      if (!existing || existing.color === color) return
+      savingAnnotationRef.current = true
+      setSavingAnnotation(true)
+      setAnnotationErr('')
+      const targetEntryId = entry.id
+      try {
+        const updated = await api.updateAnnotation(annId, { color })
+        if (currentEntryIdRef.current === targetEntryId) {
+          setAnnotations((prev) => prev.map((a) => (a.id === updated.id ? updated : a)))
+        }
+        onAnnotationsChanged?.()
+      } catch (err) {
+        if (currentEntryIdRef.current === targetEntryId) {
+          setAnnotationErr((err as Error).message || '更新划线颜色失败')
+        }
+      } finally {
+        savingAnnotationRef.current = false
+        setSavingAnnotation(false)
+      }
+    },
+    [entry, onAnnotationsChanged],
+  )
+
   const handleJumpToAnnotation = useCallback(
     (ann: EntryAnnotation) => {
       if (!entry) return
@@ -969,9 +1173,12 @@ export const ArticleReader = memo(function ArticleReader({
   )
 
   const handleInkClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!clickToPage || !scrollRef.current) return
     const target = e.target as HTMLElement
-    if (target.closest('a, button, audio, video, input, select, img')) return
+    if (hoverPopupRef.current && !target.closest('mark[data-annotation-id]')) {
+      setHoverPopup(null)
+    }
+    if (!clickToPage || !scrollRef.current) return
+    if (target.closest('a, button, audio, video, input, select, img, mark[data-annotation-id]')) return
     if (window.getSelection()?.toString()) return
 
     const rect = scrollRef.current.getBoundingClientRect()
@@ -1014,6 +1221,86 @@ export const ArticleReader = memo(function ArticleReader({
   const annotationsRef = useRef<EntryAnnotation[]>(annotations)
   annotationsRef.current = annotations
 
+  const scheduleCloseHoverPopup = useCallback(() => {
+    if (hoverEnterTimerRef.current !== null) {
+      window.clearTimeout(hoverEnterTimerRef.current)
+      hoverEnterTimerRef.current = null
+    }
+    if (hoverLeaveTimerRef.current !== null) {
+      window.clearTimeout(hoverLeaveTimerRef.current)
+    }
+    hoverLeaveTimerRef.current = window.setTimeout(() => {
+      hoverLeaveTimerRef.current = null
+      setHoverPopup((cur) => (cur && !cur.touch ? null : cur))
+    }, 220)
+  }, [])
+
+  const handleProseMouseOver = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (showMarginRailRef.current || selectionAnchorRef.current) return
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return
+    }
+    if (window.getSelection()?.toString().trim()) return
+    const target = e.target as HTMLElement | null
+    const mark = target?.closest<HTMLElement>('mark[data-annotation-id]')
+    if (!mark) return
+    const annId = Number(mark.dataset.annotationId)
+    if (!annId || !annotationsRef.current.some((a) => a.id === annId)) return
+    if (hoverLeaveTimerRef.current !== null) {
+      window.clearTimeout(hoverLeaveTimerRef.current)
+      hoverLeaveTimerRef.current = null
+    }
+    if (hoverPopupRef.current?.annotationId === annId) return
+    if (hoverEnterTimerRef.current !== null) {
+      window.clearTimeout(hoverEnterTimerRef.current)
+    }
+    hoverEnterTimerRef.current = window.setTimeout(() => {
+      hoverEnterTimerRef.current = null
+      if (showMarginRailRef.current || anyHeaderMenuOpenRef.current || selectionAnchorRef.current || window.getSelection()?.toString().trim()) return
+      if (!mark.isConnected) return
+      const rect = mark.getBoundingClientRect()
+      if (rect.width === 0 && rect.height === 0) return
+      setHoverPopup({
+        annotationId: annId,
+        anchorRect: {
+          top: rect.top,
+          bottom: rect.bottom,
+          left: rect.left,
+          width: rect.width,
+        },
+        touch: false,
+      })
+    }, 160)
+  }, [])
+
+  const handleProseMouseOut = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const fromMark = (e.target as HTMLElement | null)?.closest<HTMLElement>('mark[data-annotation-id]')
+      if (!fromMark) return
+      const toMark = (e.relatedTarget as HTMLElement | null)?.closest<HTMLElement>('mark[data-annotation-id]')
+      if (toMark && toMark.dataset.annotationId === fromMark.dataset.annotationId) return
+      scheduleCloseHoverPopup()
+    },
+    [scheduleCloseHoverPopup],
+  )
+
+  const openEditModalForAnnotation = useCallback((found: EntryAnnotation) => {
+    clearHoverTimers()
+    setHoverPopup(null)
+    setSelectionAnchor(null)
+    setAnnotationErr('')
+    setNoteModal({
+      mode: 'edit',
+      annotationId: found.id,
+      viewMode: found.view_mode,
+      quote_text: found.quote_text,
+      prefix_context: found.prefix_context,
+      suffix_context: found.suffix_context,
+      color: found.color,
+      note: '',
+    })
+  }, [clearHoverTimers])
+
   const handleProseClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement
     const mark = target.closest<HTMLElement>('mark[data-annotation-id]')
@@ -1023,18 +1310,27 @@ export const ArticleReader = memo(function ArticleReader({
       if (found) {
         e.stopPropagation()
         flashActiveAnnotation(found.id)
-        setSelectionAnchor(null)
-        setAnnotationErr('')
-        setNoteModal({
-          mode: 'edit',
-          annotationId: found.id,
-          viewMode: found.view_mode,
-          quote_text: found.quote_text,
-          prefix_context: found.prefix_context,
-          suffix_context: found.suffix_context,
-          color: found.color,
-          note: '',
-        })
+        const isFinePointer =
+          typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+            ? window.matchMedia('(hover: hover) and (pointer: fine)').matches
+            : true
+        if (!isFinePointer && hoverPopupRef.current?.annotationId !== found.id) {
+          clearHoverTimers()
+          setSelectionAnchor(null)
+          const rect = mark.getBoundingClientRect()
+          setHoverPopup({
+            annotationId: found.id,
+            anchorRect: {
+              top: rect.top,
+              bottom: rect.bottom,
+              left: rect.left,
+              width: rect.width,
+            },
+            touch: true,
+          })
+          return
+        }
+        openEditModalForAnnotation(found)
         return
       }
     }
@@ -1070,11 +1366,21 @@ export const ArticleReader = memo(function ArticleReader({
       setLightboxURL(img.currentSrc || img.src)
       setLightboxOrigURL(isInternalMediaProtocolURL(rawOrig) ? null : rawOrig)
     }
-  }, [flashActiveAnnotation])
+  }, [flashActiveAnnotation, clearHoverTimers, openEditModalForAnnotation])
 
-  const isDockedPanel = Boolean(entry && annotationsDrawerOpen && isPanelPinned && canPinPanel && readMode !== 'embed')
-  const showMarginRail = Boolean(
-    entry && readMode !== 'embed' && marginNotesEnabled && canShowMarginRail && !isDockedPanel && visibleAnnotations.length > 0,
+  const handleSelectTocItem = useCallback(
+    (item: TocItem) => {
+      const heading = proseRef.current?.querySelector<HTMLElement>(`[data-fw-toc-id="${item.id}"]`)
+      if (heading) {
+        tocJumpLockUntilRef.current = Date.now() + 480
+        setActiveTocId(item.id)
+        heading.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }
+      if (!isDockedPanel) {
+        setSidePanelTab(null)
+      }
+    },
+    [isDockedPanel],
   )
 
   const recomputeMarginPositions = useCallback(() => {
@@ -1411,12 +1717,37 @@ export const ArticleReader = memo(function ArticleReader({
             {archivingMedia ? <Loader2 className="h-4 w-4 animate-spin" /> : <Archive className="h-4 w-4" />}
           </button>
 
+          {tocEnabled && readMode !== 'embed' && (
+            <button
+              type="button"
+              onClick={() => setSidePanelTab((cur) => (cur === 'toc' ? null : 'toc'))}
+              title={tocItems.length > 0 ? `文章目录 (${tocItems.length})` : '文章目录（本文暂无章节标题）'}
+              aria-label="文章目录"
+              aria-pressed={effectiveSidePanelTab === 'toc'}
+              className={`hidden rounded-lg p-1.5 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800 ${
+                effectiveSidePanelTab === 'toc'
+                  ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
+                  : tocItems.length > 0
+                    ? 'text-stone-600 dark:text-zinc-300'
+                    : 'text-stone-400 dark:text-zinc-500'
+              }`}
+            >
+              <ListTree className="h-4 w-4" />
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={() => setAnnotationsDrawerOpen((v) => !v)}
+            onClick={() => setSidePanelTab((cur) => (cur === 'annotations' ? null : 'annotations'))}
             title={`划线与笔记 (${annotations.length})`}
+            aria-label="划线与笔记"
+            aria-pressed={effectiveSidePanelTab === 'annotations'}
             className={`relative hidden rounded-lg p-1.5 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800 ${
-              annotationsDrawerOpen || annotations.length > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-stone-500'
+              effectiveSidePanelTab === 'annotations'
+                ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
+                : annotations.length > 0
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-stone-500'
             }`}
           >
             <Highlighter className="h-4 w-4" />
@@ -1616,6 +1947,25 @@ export const ArticleReader = memo(function ArticleReader({
                           }`}
                         >
                           {w.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="mb-1.5 font-medium text-stone-500">批注标记形态</div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(['underline', 'highlight', 'wavy'] as const).map((style) => (
+                        <button
+                          key={style}
+                          type="button"
+                          onClick={() => onUpdateReadingStyle({ annotation_mark_style: style })}
+                          className={`rounded-lg border px-2 py-1 font-medium ${
+                            annotationMarkStyle === style
+                              ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
+                              : 'border-stone-200 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800'
+                          }`}
+                        >
+                          {ANNOTATION_MARK_STYLE_LABELS[style]}
                         </button>
                       ))}
                     </div>
@@ -1834,28 +2184,51 @@ export const ArticleReader = memo(function ArticleReader({
                   type="button"
                   onClick={() => {
                     setMoreMenuOpen(false)
+                    const nextMode: AnnotationDisplayMode = annotationDisplayMode === 'sidebar' ? 'popup' : 'sidebar'
                     onUpdateReadingStyle({
-                      annotation_margin_notes: settings.annotation_margin_notes === 'false' ? 'true' : 'false',
+                      annotation_display_mode: nextMode,
+                      annotation_margin_notes: nextMode === 'sidebar' ? 'true' : 'false',
                     })
                   }}
                   className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
                 >
                   <span className="inline-flex items-center gap-2">
                     <MessageSquareText className="h-3.5 w-3.5 text-teal-600" />
-                    全局宽屏边注
+                    批注展示方式
                   </span>
                   <span className="text-[11px] text-stone-500 dark:text-zinc-400">
-                    {settings.annotation_margin_notes === 'false' ? '已关' : '已开'}
+                    {ANNOTATION_DISPLAY_MODE_LABELS[annotationDisplayMode]}
                   </span>
                 </button>
+
+                {tocEnabled && readMode !== 'embed' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false)
+                      setSidePanelTab((cur) => (cur === 'toc' ? null : 'toc'))
+                    }}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 sm:hidden dark:hover:bg-zinc-800"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <ListTree className="h-3.5 w-3.5 text-teal-600" />
+                      文章目录
+                    </span>
+                    {tocItems.length > 0 && (
+                      <span className="rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-semibold text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
+                        {tocItems.length}
+                      </span>
+                    )}
+                  </button>
+                )}
 
                 <button
                   type="button"
                   onClick={() => {
                     setMoreMenuOpen(false)
-                    setAnnotationsDrawerOpen((v) => !v)
+                    setSidePanelTab((cur) => (cur === 'annotations' ? null : 'annotations'))
                   }}
-                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 xl:hidden dark:hover:bg-zinc-800"
+                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 sm:hidden dark:hover:bg-zinc-800"
                 >
                   <span className="inline-flex items-center gap-2">
                     <Highlighter className="h-3.5 w-3.5 text-amber-500" />
@@ -2192,9 +2565,12 @@ export const ArticleReader = memo(function ArticleReader({
               lineHeight={lineHeight}
               wrapCode={wrapCode}
               fontFamily={fontFamily}
+              markStyle={annotationMarkStyle}
               onMouseUp={handleProseMouseUp}
               onTouchEnd={handleProseMouseUp}
               onClick={handleProseClick}
+              onMouseOver={handleProseMouseOver}
+              onMouseOut={handleProseMouseOut}
             />
           ) : readMode === 'fulltext' && loadingFulltext && !entry.has_fulltext ? (
             <div className="flex items-center gap-2 py-8 text-sm text-teal-700 dark:text-teal-300">
@@ -2296,7 +2672,7 @@ export const ArticleReader = memo(function ArticleReader({
             </div>
           </div>
 
-          {isDockedPanel && (
+          {isDockedPanel && effectiveSidePanelTab && (
             <aside
               style={{ width: `${panelWidth}px` }}
               className={`relative flex h-full shrink-0 flex-col border-l border-stone-200 bg-white dark:border-zinc-800 dark:bg-zinc-900 ${
@@ -2306,7 +2682,7 @@ export const ArticleReader = memo(function ArticleReader({
               <div
                 role="separator"
                 aria-orientation="vertical"
-                aria-label="拖拽调整笔记栏宽度"
+                aria-label="拖拽调整侧栏宽度"
                 title="拖拽调整宽度（260~480px）"
                 onMouseDown={(e) => {
                   if (e.button !== 0) return
@@ -2355,7 +2731,12 @@ export const ArticleReader = memo(function ArticleReader({
                 }}
                 className="absolute bottom-0 left-0 top-12 z-10 w-1.5 -ml-0.5 cursor-col-resize select-none transition-colors hover:bg-teal-500/40"
               />
-              <NotesPanelBody
+              <ReaderSidePanelBody
+                activeTab={effectiveSidePanelTab}
+                tocEnabled={effectiveTocEnabled}
+                tocItems={tocItems}
+                activeTocId={activeTocId}
+                activeAnnotationId={activeAnnotationId}
                 entry={entry}
                 annotations={annotations}
                 annotationsLoadErr={annotationsLoadErr}
@@ -2364,6 +2745,8 @@ export const ArticleReader = memo(function ArticleReader({
                 savingAnnotation={savingAnnotation}
                 canPinPanel={canPinPanel}
                 isPanelPinned={isPanelPinned}
+                onSelectTab={setSidePanelTab}
+                onSelectTocItem={handleSelectTocItem}
                 onRetryLoad={() => loadAnnotationsForEntry(entry.id)}
                 onSwitchOtherMode={() => {
                   if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
@@ -2373,21 +2756,9 @@ export const ArticleReader = memo(function ArticleReader({
                   }
                 }}
                 onTogglePin={() => onUpdateReadingStyle({ annotations_panel_pinned: String(!isPanelPinned) })}
-                onClose={() => setAnnotationsDrawerOpen(false)}
+                onClose={() => setSidePanelTab(null)}
                 onJump={handleJumpToAnnotation}
-                onOpenEdit={(ann) => {
-                  setAnnotationErr('')
-                  setNoteModal({
-                    mode: 'edit',
-                    annotationId: ann.id,
-                    viewMode: ann.view_mode,
-                    quote_text: ann.quote_text,
-                    prefix_context: ann.prefix_context,
-                    suffix_context: ann.suffix_context,
-                    color: ann.color,
-                    note: '',
-                  })
-                }}
+                onOpenEdit={openEditModalForAnnotation}
                 onDelete={(annId) => void handleDeleteAnnotation(annId)}
                 onAddComment={handleAddAnnotationComment}
                 onUpdateComment={handleUpdateAnnotationComment}
@@ -2398,10 +2769,15 @@ export const ArticleReader = memo(function ArticleReader({
         </div>
       )}
 
-      {/* Annotations Floating Drawer */}
-      {annotationsDrawerOpen && !isDockedPanel && (
+      {/* Unified Floating Drawer (TOC / Annotations mutually exclusive) */}
+      {effectiveSidePanelTab && !isDockedPanel && (
         <aside className="absolute bottom-3 right-3 top-14 z-30 flex w-80 max-w-[calc(100vw-1.5rem)] flex-col rounded-2xl border border-stone-200 bg-white shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
-          <NotesPanelBody
+          <ReaderSidePanelBody
+            activeTab={effectiveSidePanelTab}
+            tocEnabled={effectiveTocEnabled}
+            tocItems={tocItems}
+            activeTocId={activeTocId}
+            activeAnnotationId={activeAnnotationId}
             entry={entry}
             annotations={annotations}
             annotationsLoadErr={annotationsLoadErr}
@@ -2410,6 +2786,8 @@ export const ArticleReader = memo(function ArticleReader({
             savingAnnotation={savingAnnotation}
             canPinPanel={canPinPanel && readMode !== 'embed'}
             isPanelPinned={isPanelPinned}
+            onSelectTab={setSidePanelTab}
+            onSelectTocItem={handleSelectTocItem}
             onRetryLoad={() => loadAnnotationsForEntry(entry.id)}
             onSwitchOtherMode={() => {
               if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
@@ -2419,21 +2797,9 @@ export const ArticleReader = memo(function ArticleReader({
               }
             }}
             onTogglePin={() => onUpdateReadingStyle({ annotations_panel_pinned: String(!isPanelPinned) })}
-            onClose={() => setAnnotationsDrawerOpen(false)}
+            onClose={() => setSidePanelTab(null)}
             onJump={handleJumpToAnnotation}
-            onOpenEdit={(ann) => {
-              setAnnotationErr('')
-              setNoteModal({
-                mode: 'edit',
-                annotationId: ann.id,
-                viewMode: ann.view_mode,
-                quote_text: ann.quote_text,
-                prefix_context: ann.prefix_context,
-                suffix_context: ann.suffix_context,
-                color: ann.color,
-                note: '',
-              })
-            }}
+            onOpenEdit={openEditModalForAnnotation}
             onDelete={(annId) => void handleDeleteAnnotation(annId)}
             onAddComment={handleAddAnnotationComment}
             onUpdateComment={handleUpdateAnnotationComment}
@@ -2441,6 +2807,37 @@ export const ArticleReader = memo(function ArticleReader({
           />
         </aside>
       )}
+
+      {/* Annotation Hover / Tap Preview Popup */}
+      {hoverPopup && !noteModal && !selectionAnchor && (() => {
+        const popupAnn = visibleAnnotations.find((a) => a.id === hoverPopup.annotationId)
+        if (!popupAnn) return null
+        return (
+          <AnnotationHoverPopup
+            annotation={popupAnn}
+            anchorRect={hoverPopup.anchorRect}
+            saving={savingAnnotation}
+            isTouchTriggered={hoverPopup.touch}
+            onMouseEnter={() => {
+              if (hoverLeaveTimerRef.current !== null) {
+                window.clearTimeout(hoverLeaveTimerRef.current)
+                hoverLeaveTimerRef.current = null
+              }
+            }}
+            onMouseLeave={scheduleCloseHoverPopup}
+            onClose={() => setHoverPopup(null)}
+            onChangeColor={(annId, color) => void handleQuickChangeAnnotationColor(annId, color)}
+            onOpenEdit={openEditModalForAnnotation}
+            onLocateInSidebar={(ann) => {
+              clearHoverTimers()
+              setHoverPopup(null)
+              flashActiveAnnotation(ann.id)
+              setSidePanelTab('annotations')
+            }}
+            onDelete={(annId) => void handleDeleteAnnotation(annId)}
+          />
+        )
+      })()}
 
       {/* Floating Selection Toolbar */}
       {selectionAnchor && !noteModal && (
@@ -2736,18 +3133,24 @@ const ArticleProse = memo(function ArticleProse({
   lineHeight,
   wrapCode,
   fontFamily,
+  markStyle,
   onMouseUp,
   onTouchEnd,
   onClick,
+  onMouseOver,
+  onMouseOut,
 }: {
   proseRef: React.RefObject<HTMLDivElement | null>
   proseHTMLObj: { __html: string }
   lineHeight: number
   wrapCode: boolean
   fontFamily: string
+  markStyle: AnnotationMarkStyle
   onMouseUp: () => void
   onTouchEnd: () => void
   onClick: (e: React.MouseEvent<HTMLDivElement>) => void
+  onMouseOver: (e: React.MouseEvent<HTMLDivElement>) => void
+  onMouseOut: (e: React.MouseEvent<HTMLDivElement>) => void
 }) {
   return (
     <div
@@ -2755,8 +3158,10 @@ const ArticleProse = memo(function ArticleProse({
       onMouseUp={onMouseUp}
       onTouchEnd={onTouchEnd}
       onClick={onClick}
+      onMouseOver={onMouseOver}
+      onMouseOut={onMouseOut}
       style={{ lineHeight }}
-      className={`feedweir-prose ${wrapCode ? 'wrap-code' : ''} ${
+      className={`feedweir-prose fw-hl-style-${markStyle} ${wrapCode ? 'wrap-code' : ''} ${
         fontFamily === 'serif' ? 'font-serif-reading' : fontFamily === 'mono' ? 'font-mono-reading' : ''
       }`}
       dangerouslySetInnerHTML={proseHTMLObj}
@@ -2764,359 +3169,3 @@ const ArticleProse = memo(function ArticleProse({
   )
 })
 
-function AnnotationCommentsSection({
-  ann,
-  saving,
-  showInlineAdd,
-  flushEditRef,
-  onAddComment,
-  onUpdateComment,
-  onDeleteComment,
-}: {
-  ann: EntryAnnotation
-  saving: boolean
-  showInlineAdd: boolean
-  flushEditRef?: React.MutableRefObject<(() => Promise<boolean>) | null>
-  onAddComment: (annId: number, content: string) => Promise<boolean>
-  onUpdateComment: (annId: number, commentId: number, content: string) => Promise<boolean>
-  onDeleteComment: (annId: number, commentId: number) => Promise<void>
-}) {
-  const [editingId, setEditingId] = useState<number | null>(null)
-  const [editDraft, setEditDraft] = useState('')
-  const [adding, setAdding] = useState(false)
-  const [addDraft, setAddDraft] = useState('')
-
-  useEffect(() => {
-    if (!flushEditRef) return
-    flushEditRef.current = async () => {
-      if (editingId && editDraft.trim()) {
-        const ok = await onUpdateComment(ann.id, editingId, editDraft)
-        if (ok) {
-          setEditingId(null)
-          setEditDraft('')
-        }
-        return ok
-      }
-      return true
-    }
-    return () => {
-      flushEditRef.current = null
-    }
-  }, [flushEditRef, editingId, editDraft, ann.id, onUpdateComment])
-
-  const comments = useMemo(() => {
-    if (ann.comments && ann.comments.length > 0) return ann.comments
-    if (ann.note) {
-      return [
-        {
-          id: 0,
-          user_id: ann.user_id,
-          annotation_id: ann.id,
-          content: ann.note,
-          created_at: ann.created_at,
-          updated_at: ann.updated_at,
-        },
-      ]
-    }
-    return []
-  }, [ann])
-
-  return (
-    <div className="mt-1.5 space-y-1.5">
-      {comments.map((c) => (
-        <div key={c.id || 'legacy'} className="rounded-lg bg-stone-50 px-2.5 py-1.5 text-xs text-stone-700 dark:bg-zinc-800/70 dark:text-zinc-300">
-          {editingId === c.id && c.id > 0 ? (
-            <div className="space-y-1.5">
-              <textarea
-                rows={2}
-                value={editDraft}
-                onChange={(e) => setEditDraft(e.target.value)}
-                className="w-full rounded-lg border border-stone-300 bg-white px-2 py-1 text-xs focus:border-teal-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
-              />
-              <div className="flex justify-end gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingId(null)
-                    setEditDraft('')
-                  }}
-                  className="rounded px-2 py-0.5 text-[11px] text-stone-500 hover:bg-stone-200/70 dark:hover:bg-zinc-700"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  disabled={saving || !editDraft.trim()}
-                  onClick={async () => {
-                    const ok = await onUpdateComment(ann.id, c.id, editDraft)
-                    if (ok) {
-                      setEditingId(null)
-                      setEditDraft('')
-                    }
-                  }}
-                  className="rounded bg-teal-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-                >
-                  保存
-                </button>
-              </div>
-            </div>
-          ) : (
-            <>
-              <div className="whitespace-pre-wrap leading-relaxed">{c.content}</div>
-              <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-stone-400 dark:text-zinc-500">
-                <span>{formatRelativeTime(c.created_at)}</span>
-                {c.id > 0 && (
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => {
-                        setEditingId(c.id)
-                        setEditDraft(c.content)
-                      }}
-                      className="hover:text-stone-700 dark:hover:text-zinc-200"
-                    >
-                      编辑
-                    </button>
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => void onDeleteComment(ann.id, c.id)}
-                      className="hover:text-red-600 dark:hover:text-red-400"
-                    >
-                      删除
-                    </button>
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-        </div>
-      ))}
-      {showInlineAdd && (
-        adding ? (
-          <div className="space-y-1.5 rounded-lg border border-stone-200 bg-stone-50/70 p-2 dark:border-zinc-700 dark:bg-zinc-800/50">
-            <textarea
-              rows={2}
-              value={addDraft}
-              onChange={(e) => setAddDraft(e.target.value)}
-              placeholder="追加新笔记…"
-              className="w-full rounded-lg border border-stone-300 bg-white px-2 py-1 text-xs focus:border-teal-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
-            />
-            <div className="flex justify-end gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setAdding(false)
-                  setAddDraft('')
-                }}
-                className="rounded px-2 py-0.5 text-[11px] text-stone-500 hover:bg-stone-200/70 dark:hover:bg-zinc-700"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={saving || !addDraft.trim()}
-                onClick={async () => {
-                  const ok = await onAddComment(ann.id, addDraft)
-                  if (ok) {
-                    setAdding(false)
-                    setAddDraft('')
-                  }
-                }}
-                className="rounded bg-teal-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-              >
-                追加
-              </button>
-            </div>
-          </div>
-        ) : (
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => setAdding(true)}
-            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-teal-700 hover:bg-teal-50 dark:text-teal-400 dark:hover:bg-teal-950/40"
-          >
-            <Plus className="h-3 w-3" />
-            追加笔记
-          </button>
-        )
-      )}
-    </div>
-  )
-}
-
-const NotesPanelBody = memo(function NotesPanelBody({
-  entry,
-  annotations,
-  annotationsLoadErr,
-  otherModeAnnotationsCount,
-  otherModeKey,
-  savingAnnotation,
-  canPinPanel,
-  isPanelPinned,
-  onRetryLoad,
-  onSwitchOtherMode,
-  onTogglePin,
-  onClose,
-  onJump,
-  onOpenEdit,
-  onDelete,
-  onAddComment,
-  onUpdateComment,
-  onDeleteComment,
-}: {
-  entry: Entry
-  annotations: EntryAnnotation[]
-  annotationsLoadErr: string
-  otherModeAnnotationsCount: number
-  otherModeKey: 'feed' | 'fulltext'
-  savingAnnotation: boolean
-  canPinPanel: boolean
-  isPanelPinned: boolean
-  onRetryLoad: () => void
-  onSwitchOtherMode: () => void
-  onTogglePin: () => void
-  onClose: () => void
-  onJump: (ann: EntryAnnotation) => void
-  onOpenEdit: (ann: EntryAnnotation) => void
-  onDelete: (annId: number) => void
-  onAddComment: (annId: number, content: string) => Promise<boolean>
-  onUpdateComment: (annId: number, commentId: number, content: string) => Promise<boolean>
-  onDeleteComment: (annId: number, commentId: number) => Promise<void>
-}) {
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
-  return (
-    <>
-      <div className="flex items-center justify-between border-b border-stone-200 px-4 py-2.5 dark:border-zinc-800">
-        <div className="flex items-center gap-1.5 text-sm font-semibold">
-          <Highlighter className="h-4 w-4 text-amber-500" />
-          划线与笔记 ({annotations.length})
-        </div>
-        <div className="flex items-center gap-1">
-          {canPinPanel && (
-            <button
-              type="button"
-              onClick={onTogglePin}
-              title={isPanelPinned ? '取消固定（改为浮层）' : '固定到右侧分栏'}
-              className={`rounded-lg p-1 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-                isPanelPinned ? 'text-teal-600 dark:text-teal-400' : 'text-stone-400'
-              }`}
-              aria-label={isPanelPinned ? '取消固定笔记栏' : '固定笔记栏到右侧'}
-            >
-              {isPanelPinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
-            aria-label="关闭笔记列表"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-      </div>
-      <div className="flex-1 space-y-2.5 overflow-y-auto p-3 text-xs">
-        {annotationsLoadErr && (
-          <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
-            <span className="truncate">{annotationsLoadErr}</span>
-            <button type="button" onClick={onRetryLoad} className="shrink-0 font-medium underline">
-              重试
-            </button>
-          </div>
-        )}
-        {otherModeAnnotationsCount > 0 && (
-          <button
-            type="button"
-            onClick={onSwitchOtherMode}
-            className="flex w-full items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-left text-[11px] font-medium text-amber-800 hover:bg-amber-100/80 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-950/70"
-          >
-            <span>另一视图（{otherModeKey === 'fulltext' ? '提取全文' : 'RSS原文'}）有 {otherModeAnnotationsCount} 条划线</span>
-            <span className="shrink-0 underline">切换</span>
-          </button>
-        )}
-        {annotations.length === 0 ? (
-          <div className="py-10 text-center text-stone-400 dark:text-zinc-500">
-            <p>暂无划线或笔记。</p>
-            <p className="mt-1">在正文中选中任意文字即可划线或写想法。</p>
-          </div>
-        ) : (
-          annotations.map((ann) => (
-            <div
-              key={`${entry.id}-${ann.id}`}
-              className="rounded-xl border border-stone-200 p-2.5 transition hover:border-teal-500/60 dark:border-zinc-800"
-            >
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-[11px] text-stone-500 dark:text-zinc-400">
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      ANNOTATION_COLORS.find((c) => c.id === ann.color)?.dotClass ?? 'bg-amber-400'
-                    }`}
-                  />
-                  {ann.view_mode === 'fulltext' ? '提取全文' : 'RSS原文'}
-                </span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => onOpenEdit(ann)}
-                    className="rounded px-1.5 py-0.5 text-[11px] text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
-                  >
-                    颜色/追记
-                  </button>
-                  {confirmDeleteId === ann.id ? (
-                    <div className="inline-flex items-center gap-1">
-                      <button
-                        type="button"
-                        disabled={savingAnnotation}
-                        onClick={() => {
-                          setConfirmDeleteId(null)
-                          onDelete(ann.id)
-                        }}
-                        className="rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-red-700 disabled:opacity-50"
-                      >
-                        确认删除
-                      </button>
-                      <button
-                        type="button"
-                        disabled={savingAnnotation}
-                        onClick={() => setConfirmDeleteId(null)}
-                        className="rounded border border-stone-200 px-1 py-0.5 text-[10px] text-stone-500 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                      >
-                        取消
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={savingAnnotation}
-                      onClick={() => setConfirmDeleteId(ann.id)}
-                      className="rounded p-1 text-stone-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30"
-                      title="删除划线"
-                      aria-label="删除划线"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
-                  )}
-                </div>
-              </div>
-              <button type="button" onClick={() => onJump(ann)} className="block w-full text-left">
-                <blockquote className="line-clamp-3 border-l-2 border-amber-400 pl-2 text-stone-800 dark:text-zinc-200">
-                  {ann.quote_text}
-                </blockquote>
-              </button>
-              <AnnotationCommentsSection
-                ann={ann}
-                saving={savingAnnotation}
-                showInlineAdd
-                onAddComment={onAddComment}
-                onUpdateComment={onUpdateComment}
-                onDeleteComment={onDeleteComment}
-              />
-            </div>
-          ))
-        )}
-      </div>
-    </>
-  )
-})

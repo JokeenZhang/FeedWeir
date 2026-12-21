@@ -219,7 +219,11 @@ function findBestMatch(
  * Re-renders highlight <mark> elements inside root for the given visible annotations without breaking HTML structure.
  * Supports both exact intra-block matches and whitespace-stripped cross-block (<p>/<br>) matches.
  */
-export function applyAnnotationsToDOM(root: HTMLElement, annotations: EntryAnnotation[]): void {
+export function applyAnnotationsToDOM(
+  root: HTMLElement,
+  annotations: EntryAnnotation[],
+  options?: { suppressNativeTitle?: boolean },
+): void {
   clearAnnotationMarks(root)
   if (annotations.length === 0) return
 
@@ -255,8 +259,10 @@ export function applyAnnotationsToDOM(root: HTMLElement, annotations: EntryAnnot
 
   // Apply from back to front so earlier text node offsets remain valid while splitting!
   matches.sort((a, b) => b.start - a.start)
+  const suppressTitle = Boolean(options?.suppressNativeTitle)
   for (const m of matches) {
-    wrapRangeInSegments(index.segments, m.start, m.end, m.ann.id, m.ann.color)
+    const hasNote = Boolean((m.ann.comments && m.ann.comments.length > 0) || m.ann.note?.trim())
+    wrapRangeInSegments(index.segments, m.start, m.end, m.ann.id, m.ann.color, hasNote, suppressTitle)
   }
 }
 
@@ -266,7 +272,10 @@ function wrapRangeInSegments(
   rangeEnd: number,
   annotationId: number,
   color: AnnotationColor,
+  hasNote: boolean,
+  suppressTitle: boolean,
 ): void {
+  let markedTail = false
   for (let i = segments.length - 1; i >= 0; i -= 1) {
     const seg = segments[i]
     if (seg.end <= rangeStart || seg.start >= rangeEnd) continue
@@ -287,7 +296,14 @@ function wrapRangeInSegments(
     const mark = document.createElement('mark')
     mark.className = `fw-hl fw-hl-${color}`
     mark.dataset.annotationId = String(annotationId)
-    mark.title = '点击查看/编辑划线与笔记'
+    mark.dataset.hasNote = hasNote ? '1' : '0'
+    if (!markedTail) {
+      mark.dataset.annTail = '1'
+      markedTail = true
+    }
+    if (!suppressTitle) {
+      mark.title = '点击查看/编辑划线与笔记'
+    }
     const parent = targetNode.parentNode
     if (!parent) continue
     parent.replaceChild(mark, targetNode)

@@ -86,11 +86,39 @@ export const FEED_MARGIN_NOTES_LABELS: Record<FeedMarginNotesMode, string> = {
   off: '关闭',
 }
 
+export type AnnotationMarkStyle = 'underline' | 'highlight' | 'wavy'
+export type AnnotationDisplayMode = 'popup' | 'sidebar'
+
+export const ANNOTATION_MARK_STYLE_LABELS: Record<AnnotationMarkStyle, string> = {
+  underline: '下划线',
+  highlight: '荧光高亮',
+  wavy: '波浪线',
+}
+
+export const ANNOTATION_DISPLAY_MODE_LABELS: Record<AnnotationDisplayMode, string> = {
+  popup: '悬停气泡',
+  sidebar: '侧栏边注',
+}
+
+export function getAnnotationMarkStyle(settings: SettingsMap): AnnotationMarkStyle {
+  const raw = settings.annotation_mark_style
+  if (raw === 'highlight' || raw === 'wavy') return raw
+  return 'underline'
+}
+
+export function getAnnotationDisplayMode(settings: SettingsMap): AnnotationDisplayMode {
+  return settings.annotation_display_mode === 'sidebar' ? 'sidebar' : 'popup'
+}
+
+export function isReaderTocEnabled(settings: SettingsMap): boolean {
+  return settings.reader_toc_enabled !== 'false'
+}
+
 export function isMarginNotesEnabled(feed: Feed | null | undefined, settings: SettingsMap): boolean {
   const mode = feed?.margin_notes_mode || 'global'
   if (mode === 'on') return true
   if (mode === 'off') return false
-  return settings.annotation_margin_notes !== 'false'
+  return getAnnotationDisplayMode(settings) === 'sidebar'
 }
 
 export function getEffectiveFeedReadMode(feed: Feed | null | undefined, globalDefaultReadMode: ReadMode): ReadMode {

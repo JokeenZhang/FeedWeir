@@ -60,7 +60,12 @@ import type {
   WebDAVBackupFile,
   WebDAVMode,
 } from '../types'
-import { formatBytes } from '../utils/viewConfig'
+import {
+  formatBytes,
+  getAnnotationDisplayMode,
+  getAnnotationMarkStyle,
+  isReaderTocEnabled,
+} from '../utils/viewConfig'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 
 export type SettingsSection = 'safety' | 'theme' | 'reader' | 'fetcher' | 'users' | 'account'
@@ -2349,14 +2354,46 @@ export function SettingsPage({
                 </div>
               </div>
 
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs text-stone-500">批注正文标记形态</label>
+                  <select
+                    value={getAnnotationMarkStyle(form)}
+                    onChange={(e) => void commitReaderPatch({ annotation_mark_style: e.target.value })}
+                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                  >
+                    <option value="underline">下划线（默认，沉浸无遮挡）</option>
+                    <option value="highlight">荧光高亮（色块 + 底线）</option>
+                    <option value="wavy">波浪下划线（手绘批注感）</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-stone-500">批注笔记展示方式（可按订阅源单独覆写）</label>
+                  <select
+                    value={getAnnotationDisplayMode(form)}
+                    onChange={(e) => {
+                      const nextMode = e.target.value === 'sidebar' ? 'sidebar' : 'popup'
+                      void commitReaderPatch({
+                        annotation_display_mode: nextMode,
+                        annotation_margin_notes: nextMode === 'sidebar' ? 'true' : 'false',
+                      })
+                    }}
+                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
+                  >
+                    <option value="popup">悬停气泡 Popup（默认，不占右侧版心）</option>
+                    <option value="sidebar">侧栏边注展示（宽屏随行排列）</option>
+                  </select>
+                </div>
+              </div>
+
               <div className="space-y-2.5 pt-1">
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
-                    checked={form.annotation_margin_notes !== 'false'}
-                    onChange={(e) => void commitReaderPatch({ annotation_margin_notes: String(e.target.checked) })}
+                    checked={isReaderTocEnabled(form)}
+                    onChange={(e) => void commitReaderPatch({ reader_toc_enabled: String(e.target.checked) })}
                   />
-                  <span>宽屏正文右侧显示划线边注栏（可在单个订阅源单独覆写）</span>
+                  <span>启用文章目录（在阅读器顶栏与右侧统一面板提供目录导航）</span>
                 </label>
                 <label className="flex cursor-pointer items-center gap-2">
                   <input

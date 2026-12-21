@@ -1484,6 +1484,9 @@ func userSettingDefaults() map[string]string {
 		"view_mobile_global":       string(defaultViewMobile),
 		"view_feed_overrides":      "{}",
 		"annotation_margin_notes":  "true",
+		"annotation_mark_style":    "underline",
+		"annotation_display_mode":  "popup",
+		"reader_toc_enabled":       "true",
 		"annotations_panel_pinned": "false",
 		"annotations_panel_width":  "320",
 		"collapsed_folder_ids":     "[]",
@@ -1741,8 +1744,14 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 				}
 			}
 		}
-		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge") && v != "true" && v != "false" {
+		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge" || k == "reader_toc_enabled") && v != "true" && v != "false" {
 			return fmt.Errorf("%w: invalid boolean setting %s=%q", ErrInvalidSetting, k, v)
+		}
+		if k == "annotation_mark_style" && v != "underline" && v != "highlight" && v != "wavy" {
+			return fmt.Errorf("%w: invalid annotation_mark_style %q", ErrInvalidSetting, v)
+		}
+		if k == "annotation_display_mode" && v != "popup" && v != "sidebar" {
+			return fmt.Errorf("%w: invalid annotation_display_mode %q", ErrInvalidSetting, v)
 		}
 		if k == "annotations_panel_width" {
 			pw, err := strconv.Atoi(strings.TrimSpace(v))
@@ -1991,6 +2000,22 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 			} else {
 				effectiveUpdates["theme"] = "light"
 			}
+		}
+	}
+	// Keep annotation_display_mode and legacy annotation_margin_notes mirrored across clients (Web/Desktop/HarmonyOS).
+	if displayMode, hasDisplayMode := updates["annotation_display_mode"]; hasDisplayMode {
+		if _, hasMargin := updates["annotation_margin_notes"]; !hasMargin {
+			if displayMode == "sidebar" {
+				effectiveUpdates["annotation_margin_notes"] = "true"
+			} else {
+				effectiveUpdates["annotation_margin_notes"] = "false"
+			}
+		}
+	} else if marginNotes, hasMargin := updates["annotation_margin_notes"]; hasMargin {
+		if marginNotes == "true" {
+			effectiveUpdates["annotation_display_mode"] = "sidebar"
+		} else {
+			effectiveUpdates["annotation_display_mode"] = "popup"
 		}
 	}
 

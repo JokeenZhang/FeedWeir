@@ -80,6 +80,7 @@
   margin-top: 1.55em;
   margin-bottom: 0.65em;
   line-height: 1.35;
+  scroll-margin-top: 64px;
 }
 .feedweir-prose h1 { font-size: 1.45em; }
 .feedweir-prose h2 { font-size: 1.25em; }
@@ -593,52 +594,121 @@ html.eink .fw-progress-fill {
   contain-intrinsic-size: auto 96px;
 }
 
-/* Text highlight annotations across Light, Dark, Custom Presets & E-Ink */
+/* Text highlight annotations across Light, Dark, Custom Presets & E-Ink (underline / highlight / wavy) */
 mark.fw-hl {
   color: inherit;
-  border-radius: 0.25rem;
-  padding: 0.05em 0.15em;
+  border-radius: 0.2rem;
+  padding: 0.03em 0.08em;
   cursor: pointer;
+  background-color: transparent;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
+  transition: background-color 140ms ease;
 }
 mark.fw-hl-yellow {
-  background-color: rgba(250, 204, 21, 0.34);
-  border-bottom: 2px solid rgba(202, 138, 4, 0.7);
+  --fw-hl-bg: rgba(250, 204, 21, 0.34);
+  --fw-hl-bg-hover: rgba(250, 204, 21, 0.22);
+  --fw-hl-line: rgba(202, 138, 4, 0.82);
 }
 mark.fw-hl-green {
-  background-color: rgba(52, 211, 153, 0.28);
-  border-bottom: 2px solid rgba(5, 150, 105, 0.7);
+  --fw-hl-bg: rgba(52, 211, 153, 0.28);
+  --fw-hl-bg-hover: rgba(52, 211, 153, 0.2);
+  --fw-hl-line: rgba(5, 150, 105, 0.82);
 }
 mark.fw-hl-blue {
-  background-color: rgba(56, 189, 248, 0.26);
-  border-bottom: 2px solid rgba(2, 132, 199, 0.7);
+  --fw-hl-bg: rgba(56, 189, 248, 0.26);
+  --fw-hl-bg-hover: rgba(56, 189, 248, 0.2);
+  --fw-hl-line: rgba(2, 132, 199, 0.82);
 }
 mark.fw-hl-pink {
-  background-color: rgba(251, 113, 133, 0.26);
-  border-bottom: 2px solid rgba(225, 29, 72, 0.7);
+  --fw-hl-bg: rgba(251, 113, 133, 0.26);
+  --fw-hl-bg-hover: rgba(251, 113, 133, 0.2);
+  --fw-hl-line: rgba(225, 29, 72, 0.82);
 }
 .dark mark.fw-hl-yellow {
-  background-color: rgba(234, 179, 8, 0.28);
-  border-bottom-color: rgba(250, 204, 21, 0.8);
+  --fw-hl-bg: rgba(234, 179, 8, 0.28);
+  --fw-hl-bg-hover: rgba(234, 179, 8, 0.2);
+  --fw-hl-line: rgba(250, 204, 21, 0.88);
 }
 .dark mark.fw-hl-green {
-  background-color: rgba(16, 185, 129, 0.26);
-  border-bottom-color: rgba(52, 211, 153, 0.8);
+  --fw-hl-bg: rgba(16, 185, 129, 0.26);
+  --fw-hl-bg-hover: rgba(16, 185, 129, 0.18);
+  --fw-hl-line: rgba(52, 211, 153, 0.88);
 }
 .dark mark.fw-hl-blue {
-  background-color: rgba(14, 165, 233, 0.26);
-  border-bottom-color: rgba(56, 189, 248, 0.8);
+  --fw-hl-bg: rgba(14, 165, 233, 0.26);
+  --fw-hl-bg-hover: rgba(14, 165, 233, 0.18);
+  --fw-hl-line: rgba(56, 189, 248, 0.88);
 }
 .dark mark.fw-hl-pink {
-  background-color: rgba(244, 63, 94, 0.26);
-  border-bottom-color: rgba(251, 113, 133, 0.8);
+  --fw-hl-bg: rgba(244, 63, 94, 0.26);
+  --fw-hl-bg-hover: rgba(244, 63, 94, 0.18);
+  --fw-hl-line: rgba(251, 113, 133, 0.88);
 }
+
+/* Default mode: clean underline (no background wash unless hovered/active) */
+.feedweir-prose.fw-hl-style-underline mark.fw-hl,
+.feedweir-prose:not(.fw-hl-style-highlight):not(.fw-hl-style-wavy) mark.fw-hl {
+  background-color: transparent;
+  border-bottom: 2px solid var(--fw-hl-line);
+}
+.feedweir-prose.fw-hl-style-underline mark.fw-hl:hover,
+.feedweir-prose.fw-hl-style-underline mark.fw-hl.fw-hl-hovered,
+.feedweir-prose:not(.fw-hl-style-highlight):not(.fw-hl-style-wavy) mark.fw-hl:hover,
+.feedweir-prose:not(.fw-hl-style-highlight):not(.fw-hl-style-wavy) mark.fw-hl.fw-hl-hovered {
+  background-color: var(--fw-hl-bg-hover);
+}
+
+/* Classic mode: full highlighter background + underline */
+.feedweir-prose.fw-hl-style-highlight mark.fw-hl {
+  background-color: var(--fw-hl-bg);
+  border-bottom: 2px solid var(--fw-hl-line);
+  padding: 0.05em 0.15em;
+  border-radius: 0.25rem;
+}
+
+/* Wavy underline mode: book-like hand-drawn annotation feel */
+.feedweir-prose.fw-hl-style-wavy mark.fw-hl {
+  background-color: transparent;
+  border-bottom: none;
+  text-decoration-line: underline;
+  text-decoration-style: wavy;
+  text-decoration-color: var(--fw-hl-line);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 4px;
+  text-decoration-skip-ink: none;
+}
+.feedweir-prose.fw-hl-style-wavy mark.fw-hl:hover,
+.feedweir-prose.fw-hl-style-wavy mark.fw-hl.fw-hl-hovered {
+  background-color: var(--fw-hl-bg-hover);
+}
+
+/* Subtle trailing dot cue when an annotation contains notes/comments */
+mark.fw-hl[data-has-note="1"][data-ann-tail="1"]::after {
+  content: "";
+  display: inline-block;
+  width: 0.34em;
+  height: 0.34em;
+  margin-left: 0.14em;
+  vertical-align: super;
+  border-radius: 9999px;
+  background-color: var(--fw-hl-line);
+}
+
 html.eink mark.fw-hl {
-  background-color: #ececec !important;
   color: #000000 !important;
-  border-bottom: 2px solid #000000 !important;
   border-radius: 0 !important;
+  background-color: transparent !important;
+  border-bottom: 2px solid #000000 !important;
+}
+html.eink .feedweir-prose.fw-hl-style-highlight mark.fw-hl {
+  background-color: #ececec !important;
+}
+html.eink .feedweir-prose.fw-hl-style-wavy mark.fw-hl {
+  border-bottom: none !important;
+  text-decoration-line: underline !important;
+  text-decoration-style: wavy !important;
+  text-decoration-color: #000000 !important;
 }
 html.eink mark.fw-hl-green {
   border-bottom-style: dashed !important;
@@ -649,8 +719,11 @@ html.eink mark.fw-hl-blue {
 html.eink mark.fw-hl-pink {
   border-bottom-style: double !important;
 }
+html.eink mark.fw-hl[data-has-note="1"][data-ann-tail="1"]::after {
+  background-color: #000000 !important;
+}
 mark.fw-hl-pulse {
-  outline: 2px solid #0d9488;
+  outline: 2px solid var(--fw-accent, #0d9488);
   outline-offset: 2px;
 }
 

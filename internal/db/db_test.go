@@ -2036,3 +2036,92 @@ func TestShowFailedFeedBadgeSetting(t *testing.T) {
 		t.Fatalf("expected invalid boolean error for show_failed_feed_badge=maybe")
 	}
 }
+
+func TestReaderTocAndAnnotationModeSettings(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	res, err := store.DB.ExecContext(ctx, `INSERT INTO users(username, password_hash, role) VALUES ('reader_mode_user', 'hash', 'user')`)
+	if err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	userID, _ := res.LastInsertId()
+
+	eff, err := store.GetEffectiveSettings(ctx, userID, false)
+	if err != nil {
+		t.Fatalf("GetEffectiveSettings default: %v", err)
+	}
+	if eff["annotation_mark_style"] != "underline" || eff["annotation_display_mode"] != "popup" || eff["reader_toc_enabled"] != "true" {
+		t.Fatalf("unexpected defaults: style=%q mode=%q toc=%q", eff["annotation_mark_style"], eff["annotation_display_mode"], eff["reader_toc_enabled"])
+	}
+
+	if err := store.UpdateSettingsForUser(ctx, userID, false, map[string]string{
+		"annotation_mark_style":   "wavy",
+		"annotation_display_mode": "sidebar",
+		"reader_toc_enabled":      "false",
+	}); err != nil {
+		t.Fatalf("UpdateSettingsForUser valid: %v", err)
+	}
+	eff, err = store.GetEffectiveSettings(ctx, userID, false)
+	if err != nil {
+		t.Fatalf("GetEffectiveSettings updated: %v", err)
+	}
+	if eff["annotation_mark_style"] != "wavy" || eff["annotation_display_mode"] != "sidebar" || eff["annotation_margin_notes"] != "true" || eff["reader_toc_enabled"] != "false" {
+		t.Fatalf("unexpected updated settings: style=%q mode=%q margin=%q toc=%q", eff["annotation_mark_style"], eff["annotation_display_mode"], eff["annotation_margin_notes"], eff["reader_toc_enabled"])
+	}
+
+	// Legacy HarmonyOS client toggling annotation_margin_notes should mirror annotation_display_mode.
+	if err := store.UpdateSettingsForUser(ctx, userID, false, map[string]string{
+		"annotation_margin_notes": "false",
+	}); err != nil {
+		t.Fatalf("UpdateSettingsForUser legacy margin false: %v", err)
+	}
+	eff, err = store.GetEffectiveSettings(ctx, userID, false)
+	if err != nil {
+		t.Fatalf("GetEffectiveSettings after legacy margin false: %v", err)
+	}
+	if eff["annotation_display_mode"] != "popup" || eff["annotation_margin_notes"] != "false" {
+		t.Fatalf("expected mirrored popup/false, got mode=%q margin=%q", eff["annotation_display_mode"], eff["annotation_margin_notes"])
+	}
+
+	if err := store.UpdateSettingsForUser(ctx, userID, false, map[string]string{
+		"annotation_margin_notes": "true",
+	}); err != nil {
+		t.Fatalf("UpdateSettingsForUser legacy margin true: %v", err)
+	}
+	eff, err = store.GetEffectiveSettings(ctx, userID, false)
+	if err != nil {
+		t.Fatalf("GetEffectiveSettings after legacy margin true: %v", err)
+	}
+	if eff["annotation_display_mode"] != "sidebar" || eff["annotation_margin_notes"] != "true" {
+		t.Fatalf("expected mirrored sidebar/true, got mode=%q margin=%q", eff["annotation_display_mode"], eff["annotation_margin_notes"])
+	}
+
+	// Web/Desktop updating only annotation_display_mode should mirror annotation_margin_notes.
+	if err := store.UpdateSettingsForUser(ctx, userID, false, map[string]string{
+		"annotation_display_mode": "popup",
+	}); err != nil {
+		t.Fatalf("UpdateSettingsForUser display mode popup: %v", err)
+	}
+	eff, err = store.GetEffectiveSettings(ctx, userID, false)
+	if err != nil {
+		t.Fatalf("GetEffectiveSettings after display mode popup: %v", err)
+	}
+	if eff["annotation_display_mode"] != "popup" || eff["annotation_margin_notes"] != "false" {
+		t.Fatalf("expected mirrored popup/false from display mode, got mode=%q margin=%q", eff["annotation_display_mode"], eff["annotation_margin_notes"])
+	}
+
+	for _, invalid := range []map[string]string{
+		{"annotation_mark_style": "dotted"},
+		{"annotation_display_mode": "inline"},
+		{"reader_toc_enabled": "yes"},
+	} {
+		if err := store.UpdateSettingsForUser(ctx, userID, false, invalid); err == nil {
+			t.Fatalf("expected invalid setting error for %+v", invalid)
+		}
+	}
+}
