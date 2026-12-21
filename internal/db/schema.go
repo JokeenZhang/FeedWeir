@@ -1510,6 +1510,7 @@ func userSettingDefaults() map[string]string {
 		"annotations_panel_width":  "320",
 		"collapsed_folder_ids":     "[]",
 		"last_workspace_state":     "",
+		"mcp_write_enabled":        "false",
 	}
 }
 
@@ -1763,7 +1764,7 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 				}
 			}
 		}
-		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge" || k == "reader_toc_enabled") && v != "true" && v != "false" {
+		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge" || k == "reader_toc_enabled" || k == "mcp_write_enabled") && v != "true" && v != "false" {
 			return fmt.Errorf("%w: invalid boolean setting %s=%q", ErrInvalidSetting, k, v)
 		}
 		if k == "annotation_mark_style" && v != "underline" && v != "highlight" && v != "wavy" {

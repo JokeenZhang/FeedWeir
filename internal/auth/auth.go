@@ -31,6 +31,7 @@ const (
 	ClientTypeHarmonyOS   = "harmonyos"
 	ClientTypeAndroid     = "android"
 	ClientTypeCLI         = "cli"
+	ClientTypeMCP         = "mcp"
 )
 
 var (
@@ -49,6 +50,7 @@ const (
 	userContextKey       contextKey = "auth_user"
 	authMethodContextKey contextKey = "auth_method"
 	tokenHashContextKey  contextKey = "auth_token_hash"
+	clientTypeContextKey contextKey = "auth_client_type"
 )
 
 // SessionInfo describes an active session or device token without exposing secrets.
@@ -65,7 +67,7 @@ type SessionInfo struct {
 // IsValidClientType reports whether t is a supported client_type value.
 func IsValidClientType(t string) bool {
 	switch t {
-	case "web", "desktop", "harmonyos", "android", "cli":
+	case "web", "desktop", "harmonyos", "android", "cli", "mcp":
 		return true
 	default:
 		return false
@@ -353,38 +355,44 @@ func (s *Service) IsUserActive(ctx context.Context, userID int64) (bool, error) 
 
 // Authenticate validates a raw session or bearer token and checks that the user is not disabled.
 func (s *Service) Authenticate(ctx context.Context, rawToken string) (*User, error) {
+	u, _, err := s.authenticateWithClientType(ctx, rawToken)
+	return u, err
+}
+
+func (s *Service) authenticateWithClientType(ctx context.Context, rawToken string) (*User, string, error) {
 	if strings.TrimSpace(rawToken) == "" {
-		return nil, ErrInvalidSession
+		return nil, "", ErrInvalidSession
 	}
 	tokenHash := hashToken(rawToken)
 	var u User
 	var sessionID int64
+	var clientType string
 	var disabled int
 	var expiresRaw string
 	var lastUsed sql.NullTime
 	err := s.store.DB.QueryRowContext(ctx, `
-		SELECT s.id, u.id, u.username, u.role, u.disabled, u.created_at, s.expires_at, s.last_used_at
+		SELECT s.id, s.client_type, u.id, u.username, u.role, u.disabled, u.created_at, s.expires_at, s.last_used_at
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ?
-	`, tokenHash).Scan(&sessionID, &u.ID, &u.Username, &u.Role, &disabled, &u.CreatedAt, &expiresRaw, &lastUsed)
+	`, tokenHash).Scan(&sessionID, &clientType, &u.ID, &u.Username, &u.Role, &disabled, &u.CreatedAt, &expiresRaw, &lastUsed)
 	if err != nil {
-		return nil, ErrInvalidSession
+		return nil, "", ErrInvalidSession
 	}
 	u.Disabled = disabled != 0
 	if u.Disabled {
 		_, _ = s.store.DB.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, u.ID)
-		return nil, ErrInvalidSession
+		return nil, "", ErrInvalidSession
 	}
 	expiresAt, err := parseTimestamp(expiresRaw)
 	if err != nil || time.Now().UTC().After(expiresAt) {
 		_, _ = s.store.DB.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
-		return nil, ErrInvalidSession
+		return nil, "", ErrInvalidSession
 	}
 	if !lastUsed.Valid || time.Since(lastUsed.Time.UTC()) >= sessionTouchInterval {
 		_, _ = s.store.DB.ExecContext(ctx, `UPDATE sessions SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?`, sessionID)
 	}
-	return &u, nil
+	return &u, clientType, nil
 }
 
 // Logout revokes the given session token.
@@ -635,44 +643,64 @@ func (s *Service) ClearSessionCookie(w http.ResponseWriter) {
 
 // RequireAuth blocks requests without a valid Bearer token or session cookie.
 // If an Authorization header is present, it is strictly validated as Bearer without falling back to cookies.
+// MCP-scoped tokens (client_type == "mcp") are strictly restricted to /api/mcp to prevent REST/Admin privilege escalation.
 func (s *Service) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, method, tokHash, ok := s.AuthenticateRequest(r)
+		user, method, tokHash, clientType, ok := s.authenticateRequestWithClientType(r)
 		if !ok {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		if clientType == ClientTypeMCP && r.URL.Path != "/api/mcp" {
+			applog.L("auth").Warn("mcp token blocked on non-mcp route",
+				"req_id", applog.RequestID(r.Context()),
+				"user_id", user.ID,
+				"path", r.URL.Path,
+			)
+			http.Error(w, `{"error":"forbidden: MCP tokens are restricted to /api/mcp"}`, http.StatusForbidden)
 			return
 		}
 		applog.SetRequestUser(r.Context(), user.ID, method)
 		ctx := context.WithValue(r.Context(), userContextKey, user)
 		ctx = context.WithValue(ctx, authMethodContextKey, method)
 		ctx = context.WithValue(ctx, tokenHashContextKey, tokHash)
+		ctx = context.WithValue(ctx, clientTypeContextKey, clientType)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
-// AuthenticateRequest resolves the user from Authorization: Bearer (strict if header present) or session cookie.
+// AuthenticateRequest resolves a full-access user session from Authorization: Bearer or session cookie.
+// MCP-scoped tokens are rejected here so non-MCP callers (such as media proxy and auth status) never accept them.
 func (s *Service) AuthenticateRequest(r *http.Request) (*User, string, string, bool) {
+	user, method, tokHash, clientType, ok := s.authenticateRequestWithClientType(r)
+	if !ok || clientType == ClientTypeMCP {
+		return nil, "", "", false
+	}
+	return user, method, tokHash, true
+}
+
+func (s *Service) authenticateRequestWithClientType(r *http.Request) (*User, string, string, string, bool) {
 	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
 		tok, ok := ExtractBearerToken(r)
 		if !ok {
-			return nil, "", "", false
+			return nil, "", "", "", false
 		}
-		user, err := s.Authenticate(r.Context(), tok)
+		user, clientType, err := s.authenticateWithClientType(r.Context(), tok)
 		if err != nil {
-			return nil, "", "", false
+			return nil, "", "", "", false
 		}
-		return user, AuthMethodBearer, hashToken(tok), true
+		return user, AuthMethodBearer, hashToken(tok), clientType, true
 	}
 
 	c, err := r.Cookie(SessionCookieName)
 	if err != nil {
-		return nil, "", "", false
+		return nil, "", "", "", false
 	}
-	user, err := s.Authenticate(r.Context(), c.Value)
+	user, clientType, err := s.authenticateWithClientType(r.Context(), c.Value)
 	if err != nil {
-		return nil, "", "", false
+		return nil, "", "", "", false
 	}
-	return user, AuthMethodCookie, hashToken(c.Value), true
+	return user, AuthMethodCookie, hashToken(c.Value), clientType, true
 }
 
 // RequireAdmin blocks non-admin users with 403 Forbidden.
@@ -707,6 +735,12 @@ func AuthMethodFromContext(ctx context.Context) string {
 func SessionTokenHashFromContext(ctx context.Context) string {
 	h, _ := ctx.Value(tokenHashContextKey).(string)
 	return h
+}
+
+// ClientTypeFromContext retrieves the session client_type attached by RequireAuth.
+func ClientTypeFromContext(ctx context.Context) string {
+	ct, _ := ctx.Value(clientTypeContextKey).(string)
+	return ct
 }
 
 func trimRunes(s string, max int) string {

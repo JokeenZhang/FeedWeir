@@ -6,8 +6,8 @@
 ## 1. 双轨鉴权（Cookie + Bearer 设备令牌）
 
 - **Web PWA**：继续使用同源 `feedweir_session` Cookie 会话。
-- **桌面端与鸿蒙原生端**：使用 `Authorization: Bearer <token>` 设备令牌（经 `POST /api/auth/login` 签发，经 `/api/auth/tokens` 管理个人设备会话）。
-- **统一撤销边界**：`users.disabled` 置位或用户改密时，必须同时使 Cookie 会话与 Bearer 设备令牌全部失效。
+- **桌面端、鸿蒙原生端与外部 MCP 客户端**：使用 `Authorization: Bearer <token>` 设备/个人令牌（客户端经 `POST /api/auth/login` 签发，MCP / CLI 令牌经 `POST /api/auth/tokens` 签发，支持 `client_type = "mcp"` 并在 `/api/auth/tokens` 独立吊销）。其中 `client_type = "mcp"` 令牌遵循最小权限原则，服务端严格限定仅可访问 `/api/mcp`，访问其他 REST / Admin / Media 路由均被拒绝（防止绕过 `mcp_write_enabled` 自我提权）。
+- **统一撤销边界**：`users.disabled` 置位或用户改密时，必须同时使 Cookie 会话与全部 Bearer 令牌（含 MCP 令牌）失效。
 
 ## 2. CSRF 豁免与 CORS 边界
 

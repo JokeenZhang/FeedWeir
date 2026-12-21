@@ -20,6 +20,7 @@ import {
   RotateCcw,
   Save,
   ShieldCheck,
+  Sparkles,
   Trash2,
   UploadCloud,
   UserPlus,
@@ -30,6 +31,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import { ActionDialog, type ActionDialogConfig } from '../components/ActionDialog'
 import { ClashProxyCard } from '../components/ClashProxyCard'
+import { McpSettingsPanel } from '../components/McpSettingsPanel'
 import { RecoveryAndDiagnosticsSection } from '../components/RecoveryAndDiagnosticsSection'
 import {
   type ClientVersionInfo,
@@ -68,7 +70,7 @@ import {
 } from '../utils/viewConfig'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 
-export type SettingsSection = 'safety' | 'theme' | 'reader' | 'fetcher' | 'users' | 'account'
+export type SettingsSection = 'safety' | 'theme' | 'reader' | 'ai' | 'fetcher' | 'users' | 'account'
 
 interface Props {
   user: User
@@ -137,6 +139,7 @@ export function SettingsPage({
   const [saving, setSaving] = useState(false)
   const [savingTheme, setSavingTheme] = useState(false)
   const [savingReader, setSavingReader] = useState(false)
+  const [savingMcpWrite, setSavingMcpWrite] = useState(false)
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; message: string } | null>(null)
   const noticeTimerRef = useRef<number | null>(null)
   const fontSizeTimerRef = useRef<number | null>(null)
@@ -1093,6 +1096,7 @@ export function SettingsPage({
         { id: 'safety' as const, label: isAdmin ? '数据与备份' : '个人数据与导出', Icon: ShieldCheck },
         { id: 'theme' as const, label: '外观主题', Icon: Palette },
         { id: 'reader' as const, label: '阅读与排版', Icon: BookOpen },
+        { id: 'ai' as const, label: 'AI 与 MCP', Icon: Sparkles },
         { id: 'account' as const, label: '账号与客户端', Icon: KeyRound },
       ],
     },
@@ -2481,6 +2485,28 @@ export function SettingsPage({
                 保存自定义 CSS
               </button>
             </form>
+          )}
+
+          {section === 'ai' && (
+            <McpSettingsPanel
+              mcpWriteEnabled={form.mcp_write_enabled === 'true'}
+              savingWriteFlag={savingMcpWrite}
+              onToggleWriteEnabled={async (next) => {
+                setSavingMcpWrite(true)
+                clearNotice()
+                try {
+                  const committed = await onCommitSettings({ mcp_write_enabled: String(next) })
+                  setForm((prev) => ({ ...prev, mcp_write_enabled: committed.mcp_write_enabled ?? String(next) }))
+                  showInfo(next ? '已开启 MCP 受控写入权限' : '已切换为 MCP 仅只读模式')
+                } catch (err) {
+                  showError((err as Error).message || '更新 MCP 权限失败')
+                } finally {
+                  setSavingMcpWrite(false)
+                }
+              }}
+              onNotifyInfo={showInfo}
+              onNotifyError={showError}
+            />
           )}
 
           {section === 'fetcher' && isAdmin && (

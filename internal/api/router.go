@@ -167,6 +167,10 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("GET /api/sync/changes", s.handleSyncChanges)
 	priv.HandleFunc("POST /api/sync/mutations", s.handleSyncMutations)
 
+	priv.HandleFunc("POST /api/mcp", s.handleMCPPost)
+	priv.HandleFunc("GET /api/mcp", s.handleMCPGet)
+	priv.HandleFunc("DELETE /api/mcp", s.handleMCPDelete)
+
 	// Admin-only routes
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("GET /api/admin/users", s.handleAdminListUsers)
