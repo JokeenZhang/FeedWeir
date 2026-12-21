@@ -136,7 +136,7 @@ func isValidFontFamily(v string) bool {
 }
 
 func isValidStartPage(v string) bool {
-	if v == "all" || v == "last" || v == "read_later" {
+	if v == "all" || v == "last" || v == "read_later" || v == "pinned" {
 		return true
 	}
 	for _, prefix := range []string{"feed:", "folder:", "tag:"} {
@@ -203,6 +203,7 @@ CREATE TABLE IF NOT EXISTS feeds (
 	scraper_selector TEXT NOT NULL DEFAULT '',
 	user_agent TEXT NOT NULL DEFAULT '',
 	request_cookie TEXT NOT NULL DEFAULT '',
+	archived_at DATETIME,
 	unsubscribed_at DATETIME,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -742,6 +743,7 @@ func (s *Store) ensureContentlessFTS(ctx context.Context) error {
 func (s *Store) ensurePerformanceIndexes(ctx context.Context) error {
 	stmts := []string{
 		`CREATE INDEX IF NOT EXISTS idx_feeds_user_unsub ON feeds(user_id, unsubscribed_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_feeds_user_archived ON feeds(user_id, archived_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_entries_user_unread_feed ON entries(user_id, feed_id) WHERE is_read = 0`,
 		`CREATE INDEX IF NOT EXISTS idx_entry_tags_tag_entry ON entry_tags(tag_id, entry_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)`,
@@ -1150,6 +1152,7 @@ func (s *Store) ensureFeedColumns(ctx context.Context) error {
 	hasScraperSelector := false
 	hasUserAgent := false
 	hasRequestCookie := false
+	hasArchivedAt := false
 	hasUnsubscribedAt := false
 	for rows.Next() {
 		var cid int
@@ -1172,6 +1175,8 @@ func (s *Store) ensureFeedColumns(ctx context.Context) error {
 				hasUserAgent = true
 			case "request_cookie":
 				hasRequestCookie = true
+			case "archived_at":
+				hasArchivedAt = true
 			case "unsubscribed_at":
 				hasUnsubscribedAt = true
 			}
@@ -1210,6 +1215,11 @@ func (s *Store) ensureFeedColumns(ctx context.Context) error {
 	}
 	if !hasRequestCookie {
 		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE feeds ADD COLUMN request_cookie TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !hasArchivedAt {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE feeds ADD COLUMN archived_at DATETIME`); err != nil {
 			return err
 		}
 	}
@@ -2353,6 +2363,7 @@ func (s *Store) UnsubscribeFeedKeepData(ctx context.Context, userID, feedID int6
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE feeds
 		SET unsubscribed_at = COALESCE(unsubscribed_at, CURRENT_TIMESTAMP),
+		    archived_at = NULL,
 		    is_pinned = 0,
 		    next_fetch_at = NULL,
 		    updated_at = CURRENT_TIMESTAMP
@@ -2381,6 +2392,7 @@ func (s *Store) RestoreUnsubscribedFeed(ctx context.Context, userID, feedID int6
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE feeds
 		SET unsubscribed_at = NULL,
+		    archived_at = NULL,
 		    next_fetch_at = NULL,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND user_id = ? AND unsubscribed_at IS NOT NULL
@@ -2739,6 +2751,8 @@ type Feed struct {
 	DefaultView        string     `json:"default_view"`
 	MarginNotesMode    string     `json:"margin_notes_mode"`
 	IsPinned           bool       `json:"is_pinned"`
+	IsArchived         bool       `json:"is_archived"`
+	ArchivedAt         *time.Time `json:"archived_at,omitempty"`
 	RefreshIntervalMin int        `json:"refresh_interval_min"`
 	LastFetchedAt      *time.Time `json:"last_fetched_at"`
 	NextFetchAt        *time.Time `json:"next_fetch_at"`
@@ -2826,13 +2840,20 @@ func (s *Store) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, int, e
 	args := []any{f.UserID}
 
 	switch f.Scope {
+	case "all", "":
+		// Exclude archived feeds from the main stream (both all and unread views).
+		where = append(where, "(f.id IS NULL OR f.archived_at IS NULL)")
+	case "pinned":
+		where = append(where, "f.is_pinned = 1 AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL")
+	case "archived":
+		where = append(where, "f.archived_at IS NOT NULL AND f.unsubscribed_at IS NULL")
 	case "read_later":
 		where = append(where, "e.is_read_later = 1")
 	case "tag":
 		where = append(where, "EXISTS (SELECT 1 FROM entry_tags et JOIN tags tg ON tg.id = et.tag_id WHERE et.entry_id = e.id AND et.tag_id = ? AND tg.user_id = e.user_id)")
 		args = append(args, f.TargetID)
 	case "folder":
-		where = append(where, "f.folder_id = ? AND f.unsubscribed_at IS NULL")
+		where = append(where, "f.folder_id = ? AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL")
 		args = append(args, f.TargetID)
 	case "feed":
 		where = append(where, "e.feed_id = ?")

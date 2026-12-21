@@ -159,20 +159,20 @@ func (s *Server) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) listFeedsForUser(ctx context.Context, userID int64) ([]db.Feed, int, int, error) {
+func (s *Server) listFeedsForUser(ctx context.Context, userID int64) ([]db.Feed, int, int, int, error) {
 	rows, err := s.store.DB.QueryContext(ctx, `
 		SELECT f.id, f.user_id, f.folder_id, f.title, f.feed_url, f.site_url, f.description, f.icon_url,
-		       f.auto_fulltext, f.use_proxy, f.default_view, f.margin_notes_mode, f.is_pinned, f.refresh_interval_min,
+		       f.auto_fulltext, f.use_proxy, f.default_view, f.margin_notes_mode, f.is_pinned, f.archived_at, f.refresh_interval_min,
 		       f.last_fetched_at, f.next_fetch_at, f.last_error, f.error_count,
 		       f.scraper_selector, f.user_agent, (CASE WHEN f.request_cookie != '' THEN 1 ELSE 0 END) AS has_cookie,
 		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0) AS unread_count,
 		       f.created_at, f.updated_at
 		FROM feeds f
 		WHERE f.user_id = ? AND f.unsubscribed_at IS NULL
-		ORDER BY f.is_pinned DESC, f.title COLLATE NOCASE ASC, f.id ASC
+		ORDER BY (f.archived_at IS NOT NULL) ASC, f.is_pinned DESC, f.title COLLATE NOCASE ASC, f.id ASC
 	`, userID)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 	defer rows.Close()
 	feeds := []db.Feed{}
@@ -181,26 +181,39 @@ func (s *Server) listFeedsForUser(ctx context.Context, userID int64) ([]db.Feed,
 		var autoFT, useProxy, isPinned, hasCookie int
 		if err := rows.Scan(
 			&f.ID, &f.UserID, &f.FolderID, &f.Title, &f.FeedURL, &f.SiteURL, &f.Description, &f.IconURL,
-			&autoFT, &useProxy, &f.DefaultView, &f.MarginNotesMode, &isPinned, &f.RefreshIntervalMin,
+			&autoFT, &useProxy, &f.DefaultView, &f.MarginNotesMode, &isPinned, &f.ArchivedAt, &f.RefreshIntervalMin,
 			&f.LastFetchedAt, &f.NextFetchAt, &f.LastError, &f.ErrorCount,
 			&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, 0, err
 		}
 		f.AutoFulltext = autoFT != 0
 		f.UseProxy = useProxy != 0
-		f.IsPinned = isPinned != 0
+		f.IsArchived = f.ArchivedAt != nil
+		f.IsPinned = isPinned != 0 && !f.IsArchived
 		f.HasCookie = hasCookie != 0
 		feeds = append(feeds, f)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 
-	var totalUnread, readLaterCount int
-	_ = s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND is_read = 0`, userID).Scan(&totalUnread)
+	var totalUnread, readLaterCount, pinnedUnread int
+	// Exclude archived feeds from the global unread counter.
+	_ = s.store.DB.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM entries e
+		LEFT JOIN feeds f ON f.id = e.feed_id
+		WHERE e.user_id = ? AND e.is_read = 0 AND (f.id IS NULL OR f.archived_at IS NULL)
+	`, userID).Scan(&totalUnread)
 	_ = s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND is_read_later = 1`, userID).Scan(&readLaterCount)
-	return feeds, totalUnread, readLaterCount, nil
+	_ = s.store.DB.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM entries e
+		JOIN feeds f ON f.id = e.feed_id
+		WHERE e.user_id = ? AND e.is_read = 0 AND f.is_pinned = 1 AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL
+	`, userID).Scan(&pinnedUnread)
+	return feeds, totalUnread, readLaterCount, pinnedUnread, nil
 }
 
 func (s *Server) handleListFeeds(w http.ResponseWriter, r *http.Request) {
@@ -208,7 +221,7 @@ func (s *Server) handleListFeeds(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	feeds, totalUnread, readLaterCount, err := s.listFeedsForUser(r.Context(), user.ID)
+	feeds, totalUnread, readLaterCount, pinnedUnread, err := s.listFeedsForUser(r.Context(), user.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -222,6 +235,7 @@ func (s *Server) handleListFeeds(w http.ResponseWriter, r *http.Request) {
 		"feeds":             feeds,
 		"total_unread":      totalUnread,
 		"read_later_count":  readLaterCount,
+		"pinned_unread":     pinnedUnread,
 		"annotations_count": annotationsCount,
 	})
 }
@@ -319,15 +333,15 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 		interval = 30
 	}
 
-	// Check canonical duplicate across active/unsubscribed feeds for this user (prefer active rows).
+	// Check canonical duplicate across active/archived/unsubscribed feeds for this user (prefer active rows).
 	canonKey := opml.CanonicalFeedURLKey(feedURL)
 	var existingID int64
-	var existingUnsub sql.NullTime
+	var existingArchived, existingUnsub sql.NullTime
 	existingRows, qErr := s.store.DB.QueryContext(r.Context(), `
-		SELECT id, feed_url, unsubscribed_at
+		SELECT id, feed_url, archived_at, unsubscribed_at
 		FROM feeds
 		WHERE user_id = ?
-		ORDER BY (unsubscribed_at IS NOT NULL) ASC, id ASC
+		ORDER BY (unsubscribed_at IS NOT NULL) ASC, (archived_at IS NOT NULL) ASC, id ASC
 	`, user.ID)
 	if qErr != nil {
 		writeErr(w, http.StatusInternalServerError, qErr.Error())
@@ -336,14 +350,15 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 	for existingRows.Next() {
 		var eid int64
 		var eurl string
-		var unsub sql.NullTime
-		if scanErr := existingRows.Scan(&eid, &eurl, &unsub); scanErr != nil {
+		var archived, unsub sql.NullTime
+		if scanErr := existingRows.Scan(&eid, &eurl, &archived, &unsub); scanErr != nil {
 			existingRows.Close()
 			writeErr(w, http.StatusInternalServerError, scanErr.Error())
 			return
 		}
 		if opml.CanonicalFeedURLKey(eurl) == canonKey {
 			existingID = eid
+			existingArchived = archived
 			existingUnsub = unsub
 			break
 		}
@@ -356,6 +371,10 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 
 	if existingID > 0 {
 		if !existingUnsub.Valid {
+			if existingArchived.Valid {
+				writeErr(w, http.StatusConflict, "该订阅源已在「归档订阅」中，可直接移出归档")
+				return
+			}
 			writeErr(w, http.StatusConflict, "该订阅源已存在")
 			return
 		}
@@ -368,6 +387,7 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 		if _, uErr := s.store.DB.ExecContext(r.Context(), `
 			UPDATE feeds
 			SET unsubscribed_at = NULL,
+			    archived_at = NULL,
 			    folder_id = COALESCE(?, folder_id),
 			    title = CASE WHEN ? != '' THEN ? ELSE title END,
 			    site_url = CASE WHEN ? != '' THEN ? ELSE site_url END,
@@ -449,6 +469,7 @@ func (s *Server) handleUpdateFeed(w http.ResponseWriter, r *http.Request) {
 		DefaultView        *string `json:"default_view"`
 		MarginNotesMode    *string `json:"margin_notes_mode"`
 		IsPinned           *bool   `json:"is_pinned"`
+		IsArchived         *bool   `json:"is_archived"`
 		RefreshIntervalMin *int    `json:"refresh_interval_min"`
 		ScraperSelector    *string `json:"scraper_selector"`
 		UserAgent          *string `json:"user_agent"`
@@ -536,9 +557,31 @@ func (s *Server) handleUpdateFeed(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.IsPinned != nil {
-		if _, err := tx.ExecContext(r.Context(), `UPDATE feeds SET is_pinned = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`, boolToInt(*body.IsPinned), id, user.ID); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
+		if *body.IsPinned {
+			// Pinning a feed automatically clears archived_at so pinned and archived remain mutually exclusive.
+			if _, err := tx.ExecContext(r.Context(), `UPDATE feeds SET is_pinned = 1, archived_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		} else {
+			if _, err := tx.ExecContext(r.Context(), `UPDATE feeds SET is_pinned = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+	}
+	if body.IsArchived != nil {
+		if *body.IsArchived {
+			// Archiving a feed clears is_pinned while preserving folder_id for effortless unarchiving.
+			if _, err := tx.ExecContext(r.Context(), `UPDATE feeds SET archived_at = COALESCE(archived_at, CURRENT_TIMESTAMP), is_pinned = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		} else {
+			if _, err := tx.ExecContext(r.Context(), `UPDATE feeds SET archived_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
 		}
 	}
 	if body.RefreshIntervalMin != nil && *body.RefreshIntervalMin > 0 {
@@ -1147,6 +1190,7 @@ func (s *Server) handleBatchResubscribeFeeds(w http.ResponseWriter, r *http.Requ
 			if _, uErr := tx.ExecContext(r.Context(), `
 				UPDATE feeds
 				SET unsubscribed_at = NULL,
+				    archived_at = NULL,
 				    folder_id = COALESCE(?, folder_id),
 				    next_fetch_at = NULL,
 				    updated_at = CURRENT_TIMESTAMP
@@ -1203,35 +1247,92 @@ func (s *Server) handleBatchResubscribeFeeds(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
-	user, ok := mustUser(w, r)
-	if !ok {
-		return
-	}
+func readOPMLUpload(w http.ResponseWriter, r *http.Request) (io.ReadCloser, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
-	var reader io.Reader
 	ct := r.Header.Get("Content-Type")
 	if strings.Contains(ct, "multipart/form-data") {
 		if err := r.ParseMultipartForm(10 << 20); err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) || strings.Contains(err.Error(), "request body too large") {
 				writeErr(w, http.StatusRequestEntityTooLarge, "上传文件过大（上限 10MB）")
-				return
+				return nil, false
 			}
 			writeErr(w, http.StatusBadRequest, "invalid multipart upload")
-			return
+			return nil, false
 		}
 		file, _, err := r.FormFile("file")
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "missing file field")
+			return nil, false
+		}
+		return file, true
+	}
+	return r.Body, true
+}
+
+func (s *Server) handlePreviewOPML(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	reader, ok := readOPMLUpload(w, r)
+	if !ok {
+		return
+	}
+	defer reader.Close()
+
+	res, err := opml.Preview(r.Context(), s.store, user.ID, reader)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) || strings.Contains(err.Error(), "request body too large") {
+			writeErr(w, http.StatusRequestEntityTooLarge, "上传文件过大（上限 10MB）")
 			return
 		}
-		defer file.Close()
-		reader = file
-	} else {
-		defer r.Body.Close()
-		reader = r.Body
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleImportSelectedOPML(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Items []opml.SelectedFeedInput `json:"items"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if len(body.Items) > 1000 {
+		writeErr(w, http.StatusBadRequest, "一次最多导入 1000 个订阅源")
+		return
+	}
+	res, err := opml.ImportSelected(r.Context(), s.store, user.ID, body.Items)
+	if err != nil {
+		if errors.Is(err, opml.ErrInvalidFeedURL) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.launchFeedsRefreshOrFallback(user.ID, res.NewFeedIDs)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	reader, ok := readOPMLUpload(w, r)
+	if !ok {
+		return
+	}
+	defer reader.Close()
 
 	deferParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("defer_unsubscribed")))
 	deferUnsubscribed := deferParam == "true" || deferParam == "1"
@@ -1272,7 +1373,7 @@ func (s *Server) getFeedByID(ctx context.Context, userID, id int64) (*db.Feed, e
 	var autoFT, useProxy, isPinned, hasCookie int
 	err := s.store.DB.QueryRowContext(ctx, `
 		SELECT f.id, f.user_id, f.folder_id, f.title, f.feed_url, f.site_url, f.description, f.icon_url,
-		       f.auto_fulltext, f.use_proxy, f.default_view, f.margin_notes_mode, f.is_pinned, f.refresh_interval_min,
+		       f.auto_fulltext, f.use_proxy, f.default_view, f.margin_notes_mode, f.is_pinned, f.archived_at, f.refresh_interval_min,
 		       f.last_fetched_at, f.next_fetch_at, f.last_error, f.error_count,
 		       f.scraper_selector, f.user_agent, (CASE WHEN f.request_cookie != '' THEN 1 ELSE 0 END) AS has_cookie,
 		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0) AS unread_count,
@@ -1280,7 +1381,7 @@ func (s *Server) getFeedByID(ctx context.Context, userID, id int64) (*db.Feed, e
 		FROM feeds f WHERE f.id = ? AND f.user_id = ?
 	`, id, userID).Scan(
 		&f.ID, &f.UserID, &f.FolderID, &f.Title, &f.FeedURL, &f.SiteURL, &f.Description, &f.IconURL,
-		&autoFT, &useProxy, &f.DefaultView, &f.MarginNotesMode, &isPinned, &f.RefreshIntervalMin,
+		&autoFT, &useProxy, &f.DefaultView, &f.MarginNotesMode, &isPinned, &f.ArchivedAt, &f.RefreshIntervalMin,
 		&f.LastFetchedAt, &f.NextFetchAt, &f.LastError, &f.ErrorCount,
 		&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.UnsubscribedAt, &f.CreatedAt, &f.UpdatedAt,
 	)
@@ -1289,7 +1390,8 @@ func (s *Server) getFeedByID(ctx context.Context, userID, id int64) (*db.Feed, e
 	}
 	f.AutoFulltext = autoFT != 0
 	f.UseProxy = useProxy != 0
-	f.IsPinned = isPinned != 0
+	f.IsArchived = f.ArchivedAt != nil
+	f.IsPinned = isPinned != 0 && !f.IsArchived
 	f.HasCookie = hasCookie != 0
 	return &f, nil
 }

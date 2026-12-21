@@ -327,6 +327,7 @@ export function rewriteContentImages(html: string, referer: string, lazyLoad: bo
 }
 
 export function serializeStartPage(scope: ScopeState): string {
+  if (scope.scope === 'pinned') return 'pinned'
   if (scope.scope === 'read_later') return 'read_later'
   if ((scope.scope === 'feed' || scope.scope === 'folder' || scope.scope === 'tag') && scope.targetId > 0) {
     return `${scope.scope}:${scope.targetId}`
@@ -338,6 +339,9 @@ export function parseStartPage(raw: string | undefined): ScopeState {
   const v = (raw || '').trim()
   if (v === 'last') {
     return { scope: 'all', targetId: 0, label: '全部订阅源' }
+  }
+  if (v === 'pinned') {
+    return { scope: 'pinned', targetId: 0, label: '特别关注' }
   }
   if (v === 'read_later') {
     return { scope: 'read_later', targetId: 0, label: '稍后阅读' }

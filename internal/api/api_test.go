@@ -1439,3 +1439,171 @@ func TestGzipAPIMiddlewareAndStaticCacheHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestFeedArchivePinnedScopeAndOPMLPreviewFlow(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"assets", "backups", "exports"} {
+		_ = os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	cfg := &config.Config{
+		DataDir:           dir,
+		AssetsDir:         filepath.Join(dir, "assets"),
+		BackupsDir:        filepath.Join(dir, "backups"),
+		ExportsDir:        filepath.Join(dir, "exports"),
+		AllowPrivateFeeds: true,
+	}
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	authSvc := auth.NewService(store, false)
+	fetcherSvc := fetcher.NewService(store, "", true)
+	mediaSvc := media.NewService(store)
+	apiSrv := NewServer(cfg, store, authSvc, fetcherSvc, mediaSvc, nil)
+	defer apiSrv.Wait()
+
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+
+	resp, err := client.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"owner","password":"strongpassword"}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup failed: %v %v", err, resp)
+	}
+	resp.Body.Close()
+
+	// Seed 1 folder + 2 feeds + 2 unread entries directly for deterministic assertions.
+	fRes, _ := store.DB.Exec(`INSERT INTO folders(user_id, name) VALUES (1, '技术')`)
+	folderID, _ := fRes.LastInsertId()
+	r1, _ := store.DB.Exec(`INSERT INTO feeds(user_id, folder_id, title, feed_url, is_pinned) VALUES (1, ?, 'PinnedBlog', 'https://pinned.example.com/rss', 1)`, folderID)
+	feed1ID, _ := r1.LastInsertId()
+	r2, _ := store.DB.Exec(`INSERT INTO feeds(user_id, folder_id, title, feed_url, is_pinned) VALUES (1, ?, 'QuietBlog', 'https://quiet.example.com/rss', 1)`, folderID)
+	feed2ID, _ := r2.LastInsertId()
+	_, _ = store.DB.Exec(`INSERT INTO entries(user_id, feed_id, guid, title, is_read) VALUES (1, ?, 'g1', 'PinnedPost', 0)`, feed1ID)
+	_, _ = store.DB.Exec(`INSERT INTO entries(user_id, feed_id, guid, title, is_read) VALUES (1, ?, 'g2', 'QuietPost', 0)`, feed2ID)
+
+	// Archive feed2 -> is_pinned must be cleared, folder_id preserved, total_unread excludes feed2, pinned_unread == 1.
+	reqArch, _ := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/feeds/%d", appSrv.URL, feed2ID), strings.NewReader(`{"is_archived":true}`))
+	reqArch.Header.Set("Content-Type", "application/json")
+	respArch, err := client.Do(reqArch)
+	if err != nil || respArch.StatusCode != http.StatusOK {
+		t.Fatalf("archive feed2 failed: err=%v resp=%v", err, respArch)
+	}
+	var updatedFeed2 db.Feed
+	_ = json.NewDecoder(respArch.Body).Decode(&updatedFeed2)
+	respArch.Body.Close()
+	if !updatedFeed2.IsArchived || updatedFeed2.IsPinned || updatedFeed2.FolderID == nil || *updatedFeed2.FolderID != folderID {
+		t.Fatalf("expected archived=true pinned=false folder=%d, got %+v", folderID, updatedFeed2)
+	}
+
+	// Verify GET /api/feeds unread counters.
+	respFeeds, _ := client.Get(appSrv.URL + "/api/feeds")
+	var feedsPayload struct {
+		Feeds        []db.Feed `json:"feeds"`
+		TotalUnread  int       `json:"total_unread"`
+		PinnedUnread int       `json:"pinned_unread"`
+	}
+	_ = json.NewDecoder(respFeeds.Body).Decode(&feedsPayload)
+	respFeeds.Body.Close()
+	if feedsPayload.TotalUnread != 1 || feedsPayload.PinnedUnread != 1 || len(feedsPayload.Feeds) != 2 {
+		t.Fatalf("unexpected feed unread counts: total=%d pinned=%d count=%d", feedsPayload.TotalUnread, feedsPayload.PinnedUnread, len(feedsPayload.Feeds))
+	}
+
+	// Verify scope=all & scope=folder exclude archived feed2, scope=pinned returns only feed1, scope=archived returns only feed2, scope=feed still opens feed2.
+	checkScope := func(qs string, wantTitles ...string) {
+		t.Helper()
+		r, err := client.Get(appSrv.URL + "/api/entries?" + qs)
+		if err != nil || r.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/entries?%s failed: %v %v", qs, err, r)
+		}
+		var out struct {
+			Entries []db.Entry `json:"entries"`
+			Total   int        `json:"total"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		r.Body.Close()
+		if out.Total != len(wantTitles) || len(out.Entries) != len(wantTitles) {
+			t.Fatalf("scope %s: want %v, got total=%d entries=%+v", qs, wantTitles, out.Total, out.Entries)
+		}
+		for i, want := range wantTitles {
+			if out.Entries[i].Title != want {
+				t.Fatalf("scope %s[%d]: want %q, got %q", qs, i, want, out.Entries[i].Title)
+			}
+		}
+	}
+	checkScope("scope=all", "PinnedPost")
+	checkScope("scope=all&only_unread=true", "PinnedPost")
+	checkScope(fmt.Sprintf("scope=folder&target_id=%d", folderID), "PinnedPost")
+	checkScope("scope=pinned", "PinnedPost")
+	checkScope("scope=archived", "QuietPost")
+	checkScope(fmt.Sprintf("scope=feed&target_id=%d", feed2ID), "QuietPost")
+
+	// Mark all as read must NOT touch archived feed2's unread entry.
+	respMarkAll, err := client.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(`{"scope":"all"}`))
+	if err != nil || respMarkAll.StatusCode != http.StatusOK {
+		t.Fatalf("mark-read all failed: %v %v", err, respMarkAll)
+	}
+	respMarkAll.Body.Close()
+	checkScope("scope=all&only_unread=true")
+	checkScope("scope=archived&only_unread=true", "QuietPost")
+
+	// start_page="pinned" must be accepted by PUT /api/settings.
+	reqStart, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(`{"settings":{"start_page":"pinned"}}`))
+	reqStart.Header.Set("Content-Type", "application/json")
+	respStart, err := client.Do(reqStart)
+	if err != nil || respStart.StatusCode != http.StatusOK {
+		t.Fatalf("PUT start_page=pinned failed: %v %v", err, respStart)
+	}
+	respStart.Body.Close()
+
+	// Test POST /api/opml/preview & POST /api/opml/import-selected.
+	opmlXML := `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><body>
+  <outline text="精选" title="精选">
+    <outline text="PinnedBlog" xmlUrl="https://pinned.example.com/rss" />
+    <outline text="QuietBlog" xmlUrl="https://quiet.example.com/rss" />
+    <outline text="FreshBlog" xmlUrl="https://fresh.example.com/rss" />
+  </outline>
+</body></opml>`
+	respPrev, err := client.Post(appSrv.URL+"/api/opml/preview", "application/xml", strings.NewReader(opmlXML))
+	if err != nil || respPrev.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/opml/preview failed: %v %v", err, respPrev)
+	}
+	var prevOut struct {
+		Summary struct {
+			Total         int `json:"total"`
+			NewCount      int `json:"new_count"`
+			ActiveCount   int `json:"active_count"`
+			ArchivedCount int `json:"archived_count"`
+		} `json:"summary"`
+	}
+	_ = json.NewDecoder(respPrev.Body).Decode(&prevOut)
+	respPrev.Body.Close()
+	if prevOut.Summary.Total != 3 || prevOut.Summary.ActiveCount != 1 || prevOut.Summary.ArchivedCount != 1 || prevOut.Summary.NewCount != 1 {
+		t.Fatalf("unexpected preview summary: %+v", prevOut.Summary)
+	}
+
+	// Confirm importing QuietBlog (unarchive) only; FreshBlog stays unimported.
+	respSel, err := client.Post(appSrv.URL+"/api/opml/import-selected", "application/json", strings.NewReader(`{
+		"items":[{"feed_url":"https://quiet.example.com/rss","title":"QuietBlog","folder_name":"精选"}]
+	}`))
+	if err != nil || respSel.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/opml/import-selected failed: %v %v", err, respSel)
+	}
+	var selOut struct {
+		ImportedFeeds   int `json:"imported_feeds"`
+		UnarchivedFeeds int `json:"unarchived_feeds"`
+		CreatedFolders  int `json:"created_folders"`
+	}
+	_ = json.NewDecoder(respSel.Body).Decode(&selOut)
+	respSel.Body.Close()
+	if selOut.UnarchivedFeeds != 1 || selOut.ImportedFeeds != 0 || selOut.CreatedFolders != 0 {
+		t.Fatalf("unexpected import-selected result (must not create orphan folder): %+v", selOut)
+	}
+	checkScope("scope=archived")
+	checkScope("scope=all&only_unread=true", "QuietPost")
+}

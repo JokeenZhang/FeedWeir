@@ -899,6 +899,16 @@ func restoreFeedsFromArchive(
 		if readability.ValidateHeaderValue(userAgent, 512) != nil {
 			userAgent = ""
 		}
+		var archivedAt any
+		isArchived := mf.IsArchived || mf.ArchivedAt != nil
+		if isArchived {
+			if mf.ArchivedAt != nil {
+				archivedAt = mf.ArchivedAt.UTC()
+			} else {
+				archivedAt = time.Now().UTC()
+			}
+		}
+		isPinnedVal := mf.IsPinned && !isArchived
 
 		if cur, ok := existingByCanon[canon]; ok {
 			nextFolder := cur.folderID
@@ -916,6 +926,7 @@ func restoreFeedsFromArchive(
 				    default_view = ?,
 				    margin_notes_mode = ?,
 				    is_pinned = ?,
+				    archived_at = ?,
 				    refresh_interval_min = ?,
 				    scraper_selector = ?,
 				    user_agent = ?,
@@ -924,7 +935,7 @@ func restoreFeedsFromArchive(
 				WHERE id = ? AND user_id = ?
 			`, nextFolder, siteURL, mf.Description, iconURL,
 				boolToInt(mf.AutoFulltext), boolToInt(mf.UseProxy), defaultView, marginMode,
-				boolToInt(mf.IsPinned), refreshMin, selector, userAgent, cur.id, userID,
+				boolToInt(isPinnedVal), archivedAt, refreshMin, selector, userAgent, cur.id, userID,
 			); uErr != nil {
 				return nil, uErr
 			}
@@ -941,12 +952,12 @@ func restoreFeedsFromArchive(
 		res, iErr := store.DB.ExecContext(ctx, `
 			INSERT INTO feeds(
 				user_id, folder_id, title, feed_url, site_url, description, icon_url,
-				auto_fulltext, use_proxy, default_view, margin_notes_mode, is_pinned,
+				auto_fulltext, use_proxy, default_view, margin_notes_mode, is_pinned, archived_at,
 				refresh_interval_min, scraper_selector, user_agent
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, userID, targetFolderID, title, safeFeedURL, siteURL, mf.Description, iconURL,
 			boolToInt(mf.AutoFulltext), boolToInt(mf.UseProxy), defaultView, marginMode,
-			boolToInt(mf.IsPinned), refreshMin, selector, userAgent,
+			boolToInt(isPinnedVal), archivedAt, refreshMin, selector, userAgent,
 		)
 		if iErr != nil {
 			return nil, iErr

@@ -117,6 +117,8 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("POST /api/recovery/run", s.handleRunRecovery)
 	priv.HandleFunc("GET /api/recovery/status", s.handleGetRecoveryStatus)
 
+	priv.HandleFunc("POST /api/opml/preview", s.handlePreviewOPML)
+	priv.HandleFunc("POST /api/opml/import-selected", s.handleImportSelectedOPML)
 	priv.HandleFunc("POST /api/opml/import", s.handleImportOPML)
 	priv.HandleFunc("GET /api/opml/export", s.handleExportOPML)
 

@@ -91,6 +91,8 @@ function parseWorkspaceState(raw: string | undefined): {
   const scope = parsed.scope
   if (
     scope !== 'all' &&
+    scope !== 'pinned' &&
+    scope !== 'archived' &&
     scope !== 'read_later' &&
     scope !== 'feed' &&
     scope !== 'folder' &&
@@ -208,6 +210,7 @@ export default function App() {
   const [feeds, setFeeds] = useState<Feed[]>([])
   const [tags, setTags] = useState<Tag[]>([])
   const [totalUnread, setTotalUnread] = useState(0)
+  const [pinnedUnread, setPinnedUnread] = useState(0)
   const [readLaterCount, setReadLaterCount] = useState(0)
   const [annotationsCount, setAnnotationsCount] = useState(0)
   const annotationsCountRef = useRef(annotationsCount)
@@ -492,6 +495,7 @@ export default function App() {
       setFeeds([])
       setTags([])
       setTotalUnread(0)
+      setPinnedUnread(0)
       setReadLaterCount(0)
       setAnnotationsCount(0)
       setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
@@ -952,6 +956,7 @@ export default function App() {
       setFolders(bootRes.folders)
       setFeeds(bootRes.feeds)
       setTotalUnread(bootRes.total_unread)
+      setPinnedUnread(bootRes.pinned_unread ?? 0)
       setReadLaterCount(bootRes.read_later_count)
       if (typeof bootRes.annotations_count === 'number') {
         setAnnotationsCount(bootRes.annotations_count)
@@ -1137,6 +1142,7 @@ export default function App() {
           setFeeds(res.feeds)
           setTags(res.tags)
           setTotalUnread(res.total_unread)
+          setPinnedUnread(res.pinned_unread ?? 0)
           setReadLaterCount(res.read_later_count)
           if (typeof res.annotations_count === 'number') {
             setAnnotationsCount(res.annotations_count)
@@ -1584,6 +1590,10 @@ export default function App() {
           if (ws) {
             if (ws.scope === 'all') {
               targetScope = { scope: 'all', targetId: 0, label: '全部订阅源' }
+            } else if (ws.scope === 'pinned') {
+              targetScope = { scope: 'pinned', targetId: 0, label: '特别关注' }
+            } else if (ws.scope === 'archived') {
+              targetScope = { scope: 'archived', targetId: 0, label: '归档订阅' }
             } else if (ws.scope === 'read_later') {
               targetScope = { scope: 'read_later', targetId: 0, label: '稍后阅读' }
             } else if (ws.scope === 'annotations') {
@@ -1761,7 +1771,13 @@ export default function App() {
         }
         entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...e, is_read: true } : e))
         setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, is_read: true } : e)))
-        setTotalUnread((c) => Math.max(0, c - 1))
+        const entryFeedMeta = feedsRef.current.find((f) => f.id === entry.feed_id)
+        if (!entryFeedMeta?.is_archived) {
+          setTotalUnread((c) => Math.max(0, c - 1))
+          if (entryFeedMeta?.is_pinned) {
+            setPinnedUnread((c) => Math.max(0, c - 1))
+          }
+        }
         if (onlyUnreadRef.current) {
           setTotalEntries((c) => Math.max(0, c - 1))
         }
@@ -1784,6 +1800,16 @@ export default function App() {
           entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...e, is_read: false } : e))
           setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, is_read: false } : e)))
           setSelectedEntry((prev) => (prev && prev.id === entry.id ? { ...prev, is_read: false } : prev))
+          const rollbackFeedMeta = feedsRef.current.find((f) => f.id === entry.feed_id)
+          if (!rollbackFeedMeta?.is_archived) {
+            setTotalUnread((c) => c + 1)
+            if (rollbackFeedMeta?.is_pinned) {
+              setPinnedUnread((c) => c + 1)
+            }
+          }
+          setFeeds((prev) =>
+            prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: f.unread_count + 1 } : f)),
+          )
           if (onlyUnreadRef.current) {
             setTotalEntries((c) => c + 1)
           }
@@ -1823,7 +1849,13 @@ export default function App() {
         }
         if (syncEpochRef.current === syncAtStart && updated.is_read !== prevRead) {
           const delta = updated.is_read ? -1 : 1
-          setTotalUnread((c) => Math.max(0, c + delta))
+          const entryFeedMeta = feedsRef.current.find((f) => f.id === entry.feed_id)
+          if (!entryFeedMeta?.is_archived) {
+            setTotalUnread((c) => Math.max(0, c + delta))
+            if (entryFeedMeta?.is_pinned) {
+              setPinnedUnread((c) => Math.max(0, c + delta))
+            }
+          }
           if (onlyUnreadRef.current) {
             setTotalEntries((c) => Math.max(0, c + delta))
           }
@@ -2574,16 +2606,44 @@ export default function App() {
   const handleTogglePinFeed = useCallback(
     async (feed: Feed) => {
       try {
-        await api.updateFeed(feed.id, { is_pinned: !feed.is_pinned })
+        const nextPinned = !feed.is_pinned
+        await api.updateFeed(feed.id, { is_pinned: nextPinned })
         await loadMetadata()
+        if (scopeRef.current.scope === 'pinned') {
+          void loadEntries(0, false)
+        }
+        notifyInfo(nextPinned ? `已将「${feed.title}」加入特别关注` : `已取消特别关注「${feed.title}」`)
       } catch (err) {
         notifyError(err)
       }
     },
-    [loadMetadata, notifyError],
+    [loadMetadata, loadEntries, notifyInfo, notifyError],
+  )
+
+  const handleToggleArchiveFeed = useCallback(
+    async (feed: Feed) => {
+      try {
+        const nextArchived = !feed.is_archived
+        await api.updateFeed(feed.id, { is_archived: nextArchived })
+        await loadMetadata()
+        const curScope = scopeRef.current.scope
+        if (curScope === 'all' || curScope === 'folder' || curScope === 'pinned' || curScope === 'archived') {
+          void loadEntries(0, false)
+        }
+        notifyInfo(
+          nextArchived
+            ? `已归档「${feed.title}」（不再计入全部与未读）`
+            : `已将「${feed.title}」移出归档，恢复正常订阅`,
+        )
+      } catch (err) {
+        notifyError(err)
+      }
+    },
+    [loadMetadata, loadEntries, notifyInfo, notifyError],
   )
 
   const handleSetStartPage = useCallback(async () => {
+    if (scope.scope === 'archived' || scope.scope === 'annotations') return
     const startPage = serializeStartPage(scope)
     try {
       await handleCommitSettings({ start_page: startPage })
@@ -3224,7 +3284,21 @@ export default function App() {
       setEntries((prev) => prev.map((e) => (idSet.has(e.id) ? { ...e, is_read: false } : e)))
       setSelectedEntry((prev) => (prev && idSet.has(prev.id) ? { ...prev, is_read: false } : prev))
       if (totalRestored > 0) {
-        setTotalUnread((c) => c + totalRestored)
+        let nonArchivedRestored = 0
+        let pinnedRestored = 0
+        for (const [fid, cnt] of feedRestored.entries()) {
+          const fm = feedsRef.current.find((f) => f.id === fid)
+          if (!fm?.is_archived) {
+            nonArchivedRestored += cnt
+            if (fm?.is_pinned) pinnedRestored += cnt
+          }
+        }
+        if (nonArchivedRestored > 0) {
+          setTotalUnread((c) => c + nonArchivedRestored)
+        }
+        if (pinnedRestored > 0) {
+          setPinnedUnread((c) => c + pinnedRestored)
+        }
         if (onlyUnreadRef.current) {
           setTotalEntries((c) => c + totalRestored)
         }
@@ -3254,7 +3328,13 @@ export default function App() {
       entriesRef.current = entriesRef.current.map((e) => (e.id === entryId ? { ...e, is_read: true } : e))
       setEntries((prev) => prev.map((e) => (e.id === entryId ? { ...e, is_read: true } : e)))
       setSelectedEntry((prev) => (prev && prev.id === entryId ? { ...prev, is_read: true } : prev))
-      setTotalUnread((c) => Math.max(0, c - 1))
+      const scrollFeedMeta = feedsRef.current.find((f) => f.id === target.feed_id)
+      if (!scrollFeedMeta?.is_archived) {
+        setTotalUnread((c) => Math.max(0, c - 1))
+        if (scrollFeedMeta?.is_pinned) {
+          setPinnedUnread((c) => Math.max(0, c - 1))
+        }
+      }
       if (onlyUnreadRef.current) {
         setTotalEntries((c) => Math.max(0, c - 1))
       }
@@ -3524,6 +3604,7 @@ export default function App() {
             feeds={feeds}
             tags={tags}
             totalUnread={totalUnread}
+            pinnedUnread={pinnedUnread}
             readLaterCount={readLaterCount}
             annotationsCount={annotationsCount}
             showFeedIcons={settings.show_feed_icons !== 'false'}
@@ -3544,6 +3625,7 @@ export default function App() {
             onEditFeed={setEditingFeed}
             onUnsubscribeFeed={setUnsubscribingFeed}
             onTogglePinFeed={handleTogglePinFeed}
+            onToggleArchiveFeed={handleToggleArchiveFeed}
             onRefreshFeed={handleRefreshSingleFeed}
             onMarkScopeRead={handleMarkScopeRead}
             onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
@@ -3651,6 +3733,7 @@ export default function App() {
               onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
               onEditFeed={setEditingFeed}
               onTogglePinFeed={handleTogglePinFeed}
+              onToggleArchiveFeed={handleToggleArchiveFeed}
               onUnsubscribeFeed={setUnsubscribingFeed}
             />
           )
@@ -3708,6 +3791,7 @@ export default function App() {
             onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
             onQuickUpdateFeedMarginNotes={handleQuickUpdateFeedMarginNotes}
             onEditFeed={setEditingFeed}
+            onTogglePinFeed={handleTogglePinFeed}
             onRefetchFulltext={handleRefetchFulltext}
             onAnnotationsChanged={handleAnnotationsChanged}
             onBackToList={handleBackToList}

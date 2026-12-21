@@ -188,7 +188,26 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 		var err error
 		switch scope {
 		case "all", "":
-			rows, err = tx.QueryContext(ctx, `SELECT id FROM entries WHERE user_id = ? AND is_read = 0`, userID)
+			rows, err = tx.QueryContext(ctx, `
+				SELECT e.id
+				FROM entries e
+				LEFT JOIN feeds f ON f.id = e.feed_id
+				WHERE e.user_id = ? AND e.is_read = 0 AND (f.id IS NULL OR f.archived_at IS NULL)
+			`, userID)
+		case "pinned":
+			rows, err = tx.QueryContext(ctx, `
+				SELECT e.id
+				FROM entries e
+				JOIN feeds f ON f.id = e.feed_id
+				WHERE e.user_id = ? AND e.is_read = 0 AND f.is_pinned = 1 AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL
+			`, userID)
+		case "archived":
+			rows, err = tx.QueryContext(ctx, `
+				SELECT e.id
+				FROM entries e
+				JOIN feeds f ON f.id = e.feed_id
+				WHERE e.user_id = ? AND e.is_read = 0 AND f.archived_at IS NOT NULL AND f.unsubscribed_at IS NULL
+			`, userID)
 		case "read_later":
 			rows, err = tx.QueryContext(ctx, `SELECT id FROM entries WHERE user_id = ? AND is_read_later = 1 AND is_read = 0`, userID)
 		case "feed":
@@ -196,7 +215,7 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 		case "folder":
 			rows, err = tx.QueryContext(ctx, `
 				SELECT id FROM entries
-				WHERE user_id = ? AND is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE user_id = ? AND folder_id = ? AND unsubscribed_at IS NULL)
+				WHERE user_id = ? AND is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE user_id = ? AND folder_id = ? AND unsubscribed_at IS NULL AND archived_at IS NULL)
 			`, userID, userID, targetID)
 		case "tag":
 			rows, err = tx.QueryContext(ctx, `

@@ -460,7 +460,7 @@ func loadFolders(ctx context.Context, store *db.Store, userID int64) ([]db.Folde
 func loadFeeds(ctx context.Context, store *db.Store, userID int64) ([]db.Feed, error) {
 	rows, err := store.DB.QueryContext(ctx, `
 		SELECT id, user_id, folder_id, title, feed_url, site_url, description, icon_url,
-		       auto_fulltext, use_proxy, default_view, margin_notes_mode, is_pinned, refresh_interval_min,
+		       auto_fulltext, use_proxy, default_view, margin_notes_mode, is_pinned, archived_at, refresh_interval_min,
 		       last_fetched_at, next_fetch_at, last_error, error_count,
 		       scraper_selector, user_agent, created_at, updated_at
 		FROM feeds WHERE user_id = ? AND unsubscribed_at IS NULL ORDER BY id ASC
@@ -476,7 +476,7 @@ func loadFeeds(ctx context.Context, store *db.Store, userID int64) ([]db.Feed, e
 		var folderID sql.NullInt64
 		if err := rows.Scan(
 			&f.ID, &f.UserID, &folderID, &f.Title, &f.FeedURL, &f.SiteURL, &f.Description, &f.IconURL,
-			&autoFT, &useProxy, &f.DefaultView, &f.MarginNotesMode, &isPinned, &f.RefreshIntervalMin,
+			&autoFT, &useProxy, &f.DefaultView, &f.MarginNotesMode, &isPinned, &f.ArchivedAt, &f.RefreshIntervalMin,
 			&f.LastFetchedAt, &f.NextFetchAt, &f.LastError, &f.ErrorCount,
 			&f.ScraperSelector, &f.UserAgent, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
@@ -488,7 +488,8 @@ func loadFeeds(ctx context.Context, store *db.Store, userID int64) ([]db.Feed, e
 		}
 		f.AutoFulltext = autoFT != 0
 		f.UseProxy = useProxy != 0
-		f.IsPinned = isPinned != 0
+		f.IsArchived = f.ArchivedAt != nil
+		f.IsPinned = isPinned != 0 && !f.IsArchived
 		out = append(out, f)
 	}
 	return out, rows.Err()

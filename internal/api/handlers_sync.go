@@ -34,7 +34,7 @@ func (s *Server) handleSyncBootstrap(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	feeds, totalUnread, readLaterCount, err := s.listFeedsForUser(ctx, user.ID)
+	feeds, totalUnread, readLaterCount, pinnedUnread, err := s.listFeedsForUser(ctx, user.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -61,6 +61,7 @@ func (s *Server) handleSyncBootstrap(w http.ResponseWriter, r *http.Request) {
 		"sync_seq":          syncSeq,
 		"total_unread":      totalUnread,
 		"read_later_count":  readLaterCount,
+		"pinned_unread":     pinnedUnread,
 		"annotations_count": annotationsCount,
 		"folders":           folders,
 		"feeds":             feeds,
@@ -107,7 +108,7 @@ func (s *Server) handleSyncChanges(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	feeds, totalUnread, readLaterCount, err := s.listFeedsForUser(ctx, user.ID)
+	feeds, totalUnread, readLaterCount, pinnedUnread, err := s.listFeedsForUser(ctx, user.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -134,6 +135,7 @@ func (s *Server) handleSyncChanges(w http.ResponseWriter, r *http.Request) {
 		"reset_required":         changes.ResetRequired,
 		"total_unread":           totalUnread,
 		"read_later_count":       readLaterCount,
+		"pinned_unread":          pinnedUnread,
 		"annotations_count":      annotationsCount,
 		"folders":                folders,
 		"feeds":                  feeds,
@@ -452,7 +454,7 @@ func (s *Server) handleSyncMutations(w http.ResponseWriter, r *http.Request) {
 
 		case "mark_scope_read":
 			switch m.Scope {
-			case "", "all", "read_later", "feed", "folder", "tag":
+			case "", "all", "pinned", "archived", "read_later", "feed", "folder", "tag":
 				seq, err := s.markReadTx(ctx, tx, user.ID, nil, m.Scope, m.TargetID)
 				if err != nil {
 					writeErr(w, http.StatusInternalServerError, err.Error())

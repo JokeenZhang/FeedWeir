@@ -24,6 +24,9 @@ import type {
   FeedMarginNotesMode,
   Folder,
   OPMLImportResult,
+  OPMLImportSelectedResult,
+  OPMLPreviewResult,
+  OPMLSelectedFeedInput,
   ProxyTestResult,
   RecoveryRequest,
   RecoveryStatus,
@@ -177,7 +180,10 @@ export const api = {
     request<Folder>(`/api/folders/${id}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
   deleteFolder: (id: number) => request<{ ok: boolean }>(`/api/folders/${id}`, { method: 'DELETE' }),
 
-  listFeeds: () => request<{ feeds: Feed[]; total_unread: number; read_later_count: number; annotations_count?: number }>('/api/feeds'),
+  listFeeds: () =>
+    request<{ feeds: Feed[]; total_unread: number; read_later_count: number; pinned_unread?: number; annotations_count?: number }>(
+      '/api/feeds',
+    ),
   listUnsubscribedFeeds: () => request<{ feeds: Feed[] }>('/api/feeds/unsubscribed'),
   discoverFeeds: (url: string, use_proxy = false) =>
     request<{ feeds: Array<{ title: string; feed_url: string; site_url: string; description: string }> }>(
@@ -206,6 +212,7 @@ export const api = {
       default_view?: FeedDefaultView
       margin_notes_mode?: FeedMarginNotesMode
       is_pinned?: boolean
+      is_archived?: boolean
       refresh_interval_min?: number
       scraper_selector?: string
       user_agent?: string
@@ -242,6 +249,21 @@ export const api = {
       '/api/feeds/resubscribe-batch',
       { method: 'POST', body: JSON.stringify({ items }) },
     ),
+
+  previewOPML: (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<OPMLPreviewResult>('/api/opml/preview', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+
+  importSelectedOPML: (items: OPMLSelectedFeedInput[]) =>
+    request<OPMLImportSelectedResult>('/api/opml/import-selected', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    }),
 
   importOPML: (file: File, deferUnsubscribed = true) => {
     const fd = new FormData()

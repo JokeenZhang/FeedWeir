@@ -42,6 +42,8 @@ export interface Feed {
   default_view: FeedDefaultView
   margin_notes_mode?: FeedMarginNotesMode
   is_pinned: boolean
+  is_archived?: boolean
+  archived_at?: string | null
   refresh_interval_min: number
   last_fetched_at: string | null
   next_fetch_at?: string | null
@@ -115,7 +117,7 @@ export interface ViewConfig {
 }
 
 export interface ScopeState {
-  scope: 'all' | 'read_later' | 'annotations' | 'tag' | 'folder' | 'feed'
+  scope: 'all' | 'pinned' | 'archived' | 'read_later' | 'annotations' | 'tag' | 'folder' | 'feed'
   targetId: number
   label: string
 }
@@ -235,6 +237,7 @@ export interface SyncBootstrapResponse {
   sync_seq: number
   total_unread: number
   read_later_count: number
+  pinned_unread?: number
   annotations_count?: number
   folders: Folder[]
   feeds: Feed[]
@@ -253,6 +256,7 @@ export interface SyncChangesResponse {
   reset_required: boolean
   total_unread: number
   read_later_count: number
+  pinned_unread?: number
   annotations_count?: number
   folders: Folder[]
   feeds: Feed[]
@@ -277,6 +281,54 @@ export interface OPMLImportResult {
   created_folders: number
   new_feed_ids?: number[]
   unsubscribed_candidates?: UnsubscribedCandidate[]
+}
+
+export type OPMLPreviewStatus = 'new' | 'active' | 'archived' | 'unsubscribed'
+
+export interface OPMLPreviewItem {
+  feed_url: string
+  canonical_url: string
+  title: string
+  site_url: string
+  folder_name?: string
+  status: OPMLPreviewStatus
+  existing_feed_id?: number
+  existing_title?: string
+  existing_folder_name?: string
+  archived_at?: string
+  unsubscribed_at?: string
+  cleanup_mode?: string
+}
+
+export interface OPMLPreviewSummary {
+  total: number
+  new_count: number
+  active_count: number
+  archived_count: number
+  unsubscribed_count: number
+  invalid_count: number
+  duplicate_in_file_count: number
+}
+
+export interface OPMLPreviewResult {
+  summary: OPMLPreviewSummary
+  items: OPMLPreviewItem[]
+}
+
+export interface OPMLSelectedFeedInput {
+  feed_url: string
+  title?: string
+  site_url?: string
+  folder_name?: string
+}
+
+export interface OPMLImportSelectedResult {
+  imported_feeds: number
+  restored_feeds: number
+  unarchived_feeds: number
+  skipped_feeds: number
+  created_folders: number
+  new_feed_ids: number[]
 }
 
 export interface RefreshStatus {

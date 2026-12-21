@@ -2346,6 +2346,7 @@ export function SettingsPage({
                   >
                     <option value="all">全部订阅源（无历史则默认）</option>
                     <option value="last">恢复上次阅读位置</option>
+                    <option value="pinned">特别关注（置顶订阅）</option>
                     <option value="read_later">稍后阅读</option>
                     {/^((feed|folder|tag):\d+)$/.test(form.start_page ?? '') && (
                       <option value={form.start_page}>固定视图 ({form.start_page})</option>

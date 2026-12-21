@@ -1,5 +1,7 @@
 import {
   AlertCircle,
+  Archive,
+  ArchiveRestore,
   Bookmark,
   CheckCheck,
   ChevronDown,
@@ -47,6 +49,7 @@ interface Props {
   feeds: Feed[]
   tags: Tag[]
   totalUnread: number
+  pinnedUnread?: number
   readLaterCount: number
   annotationsCount: number
   showFeedIcons: boolean
@@ -67,6 +70,7 @@ interface Props {
   onEditFeed: (feed: Feed) => void
   onUnsubscribeFeed: (feed: Feed) => void
   onTogglePinFeed: (feed: Feed) => void
+  onToggleArchiveFeed?: (feed: Feed) => void
   onRefreshFeed?: (feed: Feed) => void
   onMarkScopeRead?: (scope: ScopeState) => void
   onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
@@ -88,6 +92,19 @@ interface Props {
 
 const EXPANDED_FOLDERS_KEY = 'feedweir.expanded_folders'
 const ONLY_UNREAD_FEEDS_KEY = 'feedweir.only_unread_feeds'
+const PINNED_SECTION_EXPANDED_KEY = 'feedweir.pinned_section_expanded'
+const ARCHIVED_FOLDER_EXPANDED_KEY = 'feedweir.archived_folder_expanded'
+
+function loadBoolPref(key: string, defaultVal: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (raw === 'true') return true
+    if (raw === 'false') return false
+  } catch {
+    // ignore storage failures
+  }
+  return defaultVal
+}
 
 function loadExpandedFolders(): Record<number, boolean> {
   try {
@@ -119,6 +136,7 @@ type ContextMenuState =
   | { kind: 'feed'; feed: Feed; x: number; y: number }
   | { kind: 'folder'; folder: Folder; x: number; y: number }
   | { kind: 'tag'; tag: Tag; x: number; y: number }
+  | { kind: 'virtual'; scope: 'pinned' | 'archived'; label: string; x: number; y: number }
   | null
 
 function clampMenuPos(rawX: number, rawY: number, menuW: number, menuH: number): { x: number; y: number } {
@@ -193,6 +211,7 @@ export const Sidebar = memo(function Sidebar({
   feeds,
   tags,
   totalUnread,
+  pinnedUnread = 0,
   readLaterCount,
   annotationsCount,
   showFeedIcons,
@@ -213,6 +232,7 @@ export const Sidebar = memo(function Sidebar({
   onEditFeed,
   onUnsubscribeFeed,
   onTogglePinFeed,
+  onToggleArchiveFeed,
   onRefreshFeed,
   onMarkScopeRead,
   onQuickUpdateFeedDefaultView,
@@ -235,6 +255,8 @@ export const Sidebar = memo(function Sidebar({
   const [feedMenuOpen, setFeedMenuOpen] = useState(false)
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null)
   const [expandedFolders, setExpandedFolders] = useState<Record<number, boolean>>(() => loadExpandedFolders())
+  const [pinnedExpanded, setPinnedExpanded] = useState(() => loadBoolPref(PINNED_SECTION_EXPANDED_KEY, true))
+  const [archivedExpanded, setArchivedExpanded] = useState(() => loadBoolPref(ARCHIVED_FOLDER_EXPANDED_KEY, false))
   const [onlyUnreadFeeds, setOnlyUnreadFeeds] = useState(() => loadOnlyUnreadFeeds())
   const [feedFilterOpen, setFeedFilterOpen] = useState(false)
   const [feedFilterQuery, setFeedFilterQuery] = useState('')
@@ -294,6 +316,22 @@ export const Sidebar = memo(function Sidebar({
       // ignore storage failures
     }
   }, [onlyUnreadFeeds])
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PINNED_SECTION_EXPANDED_KEY, String(pinnedExpanded))
+    } catch {
+      // ignore storage failures
+    }
+  }, [pinnedExpanded])
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(ARCHIVED_FOLDER_EXPANDED_KEY, String(archivedExpanded))
+    } catch {
+      // ignore storage failures
+    }
+  }, [archivedExpanded])
 
   useEffect(() => {
     if (!feedMenuOpen && !settingsMenuOpen && !contextMenu) return
@@ -361,7 +399,9 @@ export const Sidebar = memo(function Sidebar({
       setFeedFilterQuery('')
       setFeedFilterOpen(false)
     }
-    if (targetFeed.folder_id) {
+    if (targetFeed.is_archived) {
+      setArchivedExpanded(true)
+    } else if (targetFeed.folder_id) {
       setExpandedFolders((prev) =>
         prev[targetFeed.folder_id!] === false ? { ...prev, [targetFeed.folder_id!]: true } : prev,
       )
@@ -406,7 +446,7 @@ export const Sidebar = memo(function Sidebar({
       })
     })
     return () => window.cancelAnimationFrame(raf)
-  }, [scope.scope, scope.targetId, focusFeedRequest, expandedFolders, feeds.length, collapsed, feedFilterQuery])
+  }, [scope.scope, scope.targetId, focusFeedRequest, expandedFolders, archivedExpanded, feeds.length, collapsed, feedFilterQuery])
 
   const handleSelectFeed = useCallback(
     (feed: Feed) => {
@@ -438,27 +478,53 @@ export const Sidebar = memo(function Sidebar({
     setContextMenu({ kind: 'tag', tag, x, y })
   }, [])
 
+  const openVirtualContextMenu = useCallback((vScope: 'pinned' | 'archived', label: string, rawX: number, rawY: number) => {
+    setFeedMenuOpen(false)
+    setSettingsMenuOpen(false)
+    const { x, y } = clampMenuPos(rawX, rawY, 176, 56)
+    setContextMenu({ kind: 'virtual', scope: vScope, label, x, y })
+  }, [])
+
   const normalizedFeedQuery = feedFilterQuery.trim().toLowerCase()
 
   const activeSelectedFeedId = scope.scope === 'feed' && scope.targetId > 0 ? scope.targetId : 0
 
-  const { folderFeedsMap, folderUnreadMap, unfolderedFeeds } = useMemo(() => {
-    const visible = feeds.filter((f) => {
+  const { activeFeeds, pinnedFeeds, visiblePinnedFeeds, archivedFeeds, visibleArchivedFeeds, folderFeedsMap, folderUnreadMap, unfolderedFeeds } = useMemo(() => {
+    const active: Feed[] = []
+    const pinned: Feed[] = []
+    const archived: Feed[] = []
+    for (const f of feeds) {
+      if (f.is_archived) {
+        archived.push(f)
+      } else {
+        active.push(f)
+        if (f.is_pinned) {
+          pinned.push(f)
+        }
+      }
+    }
+    const visibleActive = active.filter((f) => {
       if (normalizedFeedQuery) {
         return f.title.toLowerCase().includes(normalizedFeedQuery)
       }
       if (onlyUnreadFeeds && f.unread_count <= 0 && f.id !== activeSelectedFeedId) return false
       return true
     })
+    const visiblePinned = normalizedFeedQuery
+      ? pinned.filter((f) => f.title.toLowerCase().includes(normalizedFeedQuery))
+      : pinned
+    const visibleArch = normalizedFeedQuery
+      ? archived.filter((f) => f.title.toLowerCase().includes(normalizedFeedQuery))
+      : archived
     const byFolder = new Map<number, Feed[]>()
     const unreadByFolder = new Map<number, number>()
     const unfoldered: Feed[] = []
-    for (const f of feeds) {
+    for (const f of active) {
       if (f.folder_id) {
         unreadByFolder.set(f.folder_id, (unreadByFolder.get(f.folder_id) ?? 0) + f.unread_count)
       }
     }
-    for (const f of visible) {
+    for (const f of visibleActive) {
       if (f.folder_id) {
         let list = byFolder.get(f.folder_id)
         if (!list) {
@@ -470,12 +536,21 @@ export const Sidebar = memo(function Sidebar({
         unfoldered.push(f)
       }
     }
-    return { folderFeedsMap: byFolder, folderUnreadMap: unreadByFolder, unfolderedFeeds: unfoldered }
+    return {
+      activeFeeds: active,
+      pinnedFeeds: pinned,
+      visiblePinnedFeeds: visiblePinned,
+      archivedFeeds: archived,
+      visibleArchivedFeeds: visibleArch,
+      folderFeedsMap: byFolder,
+      folderUnreadMap: unreadByFolder,
+      unfolderedFeeds: unfoldered,
+    }
   }, [feeds, onlyUnreadFeeds, normalizedFeedQuery, activeSelectedFeedId])
 
   const failedFeedCount = useMemo(
-    () => feeds.filter((f) => f.error_count > 0 || Boolean(f.last_error)).length,
-    [feeds],
+    () => activeFeeds.filter((f) => f.error_count > 0 || Boolean(f.last_error)).length,
+    [activeFeeds],
   )
 
   const allFoldersExpanded = useMemo(
@@ -582,6 +657,65 @@ export const Sidebar = memo(function Sidebar({
             )}
           </button>
 
+          {pinnedFeeds.length > 0 && (!normalizedFeedQuery || visiblePinnedFeeds.length > 0) && (
+            <div>
+              <div
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  openVirtualContextMenu('pinned', '特别关注', e.clientX, e.clientY)
+                }}
+                {...bindLongPress((x, y) => openVirtualContextMenu('pinned', '特别关注', x, y))}
+                className={`group flex select-none items-center justify-between gap-1 rounded-lg py-1.5 pl-1.5 pr-2.5 transition ${
+                  isSelected('pinned')
+                    ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
+                    : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => setPinnedExpanded((v) => !v)}
+                  title={pinnedExpanded ? '收起特别关注列表' : '展开特别关注列表'}
+                  aria-label={pinnedExpanded ? '收起特别关注列表' : '展开特别关注列表'}
+                  className="rounded p-0.5 text-stone-400 hover:text-stone-700 dark:hover:text-zinc-200"
+                >
+                  {(normalizedFeedQuery ? true : pinnedExpanded) ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectScope({ scope: 'pinned', targetId: 0, label: '特别关注' })}
+                  className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                >
+                  <Pin className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+                  <span className="truncate">特别关注</span>
+                </button>
+                {pinnedUnread > 0 && (
+                  <span className="shrink-0 text-xs tabular-nums text-stone-500 dark:text-zinc-400">{pinnedUnread}</span>
+                )}
+              </div>
+              {(normalizedFeedQuery ? true : pinnedExpanded) && (
+                <div className="ml-4 mt-0.5 space-y-0.5 border-l border-stone-200/80 pl-1 dark:border-zinc-800">
+                  {visiblePinnedFeeds.map((feed) => (
+                    <FeedRow
+                      key={`pinned-${feed.id}`}
+                      feed={feed}
+                      selected={isSelected('feed', feed.id)}
+                      pulsing={false}
+                      isShortcut
+                      showIcon={showFeedIcons}
+                      onSelect={handleSelectFeed}
+                      onOpenMenu={openFeedContextMenu}
+                      onInspectError={onEditFeed}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <button
             type="button"
             onClick={() => onSelectScope({ scope: 'read_later', targetId: 0, label: '稍后阅读' })}
@@ -683,7 +817,7 @@ export const Sidebar = memo(function Sidebar({
         <div className="mt-4">
           <div className="relative mb-1 flex items-center justify-between gap-1 px-2.5 text-xs font-semibold text-stone-500 dark:text-zinc-400">
             <span className="inline-flex min-w-0 items-center gap-1.5">
-              <span className="truncate whitespace-nowrap">订阅源 ({feeds.length})</span>
+              <span className="truncate whitespace-nowrap">订阅源 ({activeFeeds.length})</span>
               {showFailedFeedBadge && failedFeedCount > 0 && (
                 <span className="inline-flex shrink-0 items-center overflow-hidden rounded-full bg-amber-100 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
                   <button
@@ -994,6 +1128,65 @@ export const Sidebar = memo(function Sidebar({
             )
           })}
 
+          {/* Fixed virtual Archived Feeds folder (placed right after normal folders, before unfoldered feeds; visible only when >= 1 archived feed exists) */}
+          {archivedFeeds.length > 0 && (!normalizedFeedQuery || visibleArchivedFeeds.length > 0) && (
+            <div className="mb-0.5">
+              <div
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  openVirtualContextMenu('archived', '归档订阅', e.clientX, e.clientY)
+                }}
+                {...bindLongPress((x, y) => openVirtualContextMenu('archived', '归档订阅', x, y))}
+                className={`group flex select-none items-center justify-between gap-1.5 rounded-lg py-1.5 pl-2 pr-2.5 transition ${
+                  isSelected('archived')
+                    ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
+                    : 'text-stone-600 hover:bg-stone-200/60 dark:text-zinc-400 dark:hover:bg-zinc-800/70'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => setArchivedExpanded((v) => !v)}
+                  title={archivedExpanded ? '收起归档订阅' : '展开归档订阅'}
+                  aria-label={archivedExpanded ? '收起归档订阅' : '展开归档订阅'}
+                  className="mr-1 rounded p-0.5 text-stone-400 hover:text-stone-700 dark:hover:text-zinc-200"
+                >
+                  {(normalizedFeedQuery ? true : archivedExpanded) ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectScope({ scope: 'archived', targetId: 0, label: '归档订阅' })}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                >
+                  <Archive className="h-3.5 w-3.5 shrink-0 text-stone-400 dark:text-zinc-400" />
+                  <span className="truncate font-medium">归档订阅</span>
+                </button>
+                <span className="shrink-0 rounded-full bg-stone-200/70 px-1.5 py-0.5 text-[10px] tabular-nums text-stone-500 dark:bg-zinc-800 dark:text-zinc-400">
+                  {archivedFeeds.length}
+                </span>
+              </div>
+              {(normalizedFeedQuery ? true : archivedExpanded) && (
+                <div className="ml-4 mt-0.5 space-y-0.5 border-l border-stone-200/80 pl-1 dark:border-zinc-800">
+                  {visibleArchivedFeeds.map((feed) => (
+                    <FeedRow
+                      key={feed.id}
+                      feed={feed}
+                      selected={isSelected('feed', feed.id)}
+                      pulsing={pulsingFeedId === feed.id}
+                      showIcon={showFeedIcons}
+                      onSelect={handleSelectFeed}
+                      onOpenMenu={openFeedContextMenu}
+                      onInspectError={onEditFeed}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Unfoldered feeds */}
           <div className="space-y-0.5">
             {unfolderedFeeds.map((feed) => (
@@ -1010,7 +1203,16 @@ export const Sidebar = memo(function Sidebar({
             ))}
           </div>
 
-          {feeds.length > 0 && folderFeedsMap.size === 0 && unfolderedFeeds.length === 0 && (
+          {((normalizedFeedQuery &&
+            (activeFeeds.length > 0 || archivedFeeds.length > 0) &&
+            folderFeedsMap.size === 0 &&
+            unfolderedFeeds.length === 0 &&
+            visibleArchivedFeeds.length === 0) ||
+            (!normalizedFeedQuery &&
+              onlyUnreadFeeds &&
+              activeFeeds.length > 0 &&
+              folderFeedsMap.size === 0 &&
+              unfolderedFeeds.length === 0)) && (
             <div className="mx-1.5 mt-2 rounded-xl border border-dashed border-stone-200 px-3 py-4 text-center text-xs text-stone-500 dark:border-zinc-800 dark:text-zinc-400">
               <p>{normalizedFeedQuery ? `没有匹配「${feedFilterQuery.trim()}」的订阅源` : '暂无未读订阅源'}</p>
               <div className="mt-2 flex flex-wrap justify-center gap-2">
@@ -1275,18 +1477,43 @@ export const Sidebar = memo(function Sidebar({
                     全部标记为已读
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    const targetFeed = contextMenu.feed
-                    setContextMenu(null)
-                    onTogglePinFeed(targetFeed)
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                >
-                  <Pin className={`h-3.5 w-3.5 ${contextMenu.feed.is_pinned ? 'text-teal-600' : ''}`} />
-                  {contextMenu.feed.is_pinned ? '取消置顶' : '置顶订阅源'}
-                </button>
+                {!contextMenu.feed.is_archived && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetFeed = contextMenu.feed
+                      setContextMenu(null)
+                      onTogglePinFeed(targetFeed)
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  >
+                    <Pin className={`h-3.5 w-3.5 ${contextMenu.feed.is_pinned ? 'text-teal-600' : ''}`} />
+                    {contextMenu.feed.is_pinned ? '取消特别关注' : '加入特别关注（置顶）'}
+                  </button>
+                )}
+                {onToggleArchiveFeed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetFeed = contextMenu.feed
+                      setContextMenu(null)
+                      onToggleArchiveFeed(targetFeed)
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  >
+                    {contextMenu.feed.is_archived ? (
+                      <>
+                        <ArchiveRestore className="h-3.5 w-3.5 text-teal-600" />
+                        移出归档（恢复订阅）
+                      </>
+                    ) : (
+                      <>
+                        <Archive className="h-3.5 w-3.5 text-stone-500" />
+                        归档此订阅源
+                      </>
+                    )}
+                  </button>
+                )}
                 <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
                 <button
                   type="button"
@@ -1374,6 +1601,21 @@ export const Sidebar = memo(function Sidebar({
                 </button>
               </>
             )}
+            {contextMenu.kind === 'virtual' && onMarkScopeRead && (
+              <button
+                type="button"
+                onClick={() => {
+                  const targetScope = contextMenu.scope
+                  const targetLabel = contextMenu.label
+                  setContextMenu(null)
+                  onMarkScopeRead({ scope: targetScope, targetId: 0, label: targetLabel })
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+              >
+                <CheckCheck className="h-3.5 w-3.5" />
+                全部标记为已读
+              </button>
+            )}
           </div>
         </>
       )}
@@ -1385,6 +1627,7 @@ const FeedRow = memo(function FeedRow({
   feed,
   selected,
   pulsing,
+  isShortcut = false,
   showIcon,
   onSelect,
   onOpenMenu,
@@ -1393,6 +1636,7 @@ const FeedRow = memo(function FeedRow({
   feed: Feed
   selected: boolean
   pulsing?: boolean
+  isShortcut?: boolean
   showIcon: boolean
   onSelect: (feed: Feed) => void
   onOpenMenu: (feed: Feed, x: number, y: number) => void
@@ -1401,7 +1645,8 @@ const FeedRow = memo(function FeedRow({
   const bindLongPress = useLongPressContextMenu()
   return (
     <div
-      data-sidebar-feed-id={feed.id}
+      data-sidebar-feed-id={isShortcut ? undefined : feed.id}
+      data-sidebar-pinned-feed-id={isShortcut ? feed.id : undefined}
       onContextMenu={(e) => {
         e.preventDefault()
         onOpenMenu(feed, e.clientX, e.clientY)
@@ -1433,7 +1678,7 @@ const FeedRow = memo(function FeedRow({
               <Rss className="h-3.5 w-3.5 shrink-0 text-stone-400" />
             ))}
           <span className="truncate">{feed.title}</span>
-          {feed.is_pinned && (
+          {feed.is_pinned && !isShortcut && (
             <Pin className="h-3 w-3 shrink-0 text-teal-600 dark:text-teal-400" />
           )}
         </button>

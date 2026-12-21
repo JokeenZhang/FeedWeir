@@ -19,6 +19,7 @@ import {
   Minus,
   MoreVertical,
   Palette,
+  Pin,
   Plus,
   RefreshCw,
   Settings2,
@@ -96,6 +97,7 @@ interface Props {
   onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
   onQuickUpdateFeedMarginNotes?: (feed: Feed, mode: FeedMarginNotesMode) => void
   onEditFeed?: (feed: Feed) => void
+  onTogglePinFeed?: (feed: Feed) => void
   onRefetchFulltext?: () => void
   onAnnotationsChanged?: () => void
   onBackToList: () => void
@@ -145,6 +147,7 @@ export const ArticleReader = memo(function ArticleReader({
   onQuickUpdateFeedDefaultView,
   onQuickUpdateFeedMarginNotes,
   onEditFeed,
+  onTogglePinFeed,
   onRefetchFulltext,
   onAnnotationsChanged,
   onBackToList,
@@ -2433,6 +2436,27 @@ export const ArticleReader = memo(function ArticleReader({
                   </button>
                 ) : (
                   <span className="font-medium text-teal-700 dark:text-teal-400">{entry.feed_title}</span>
+                )}
+                {entryFeed && !entryFeed.is_archived && onTogglePinFeed && (
+                  <button
+                    type="button"
+                    onClick={() => onTogglePinFeed(entryFeed)}
+                    title={entryFeed.is_pinned ? `取消特别关注「${entryFeed.title}」` : `将「${entryFeed.title}」加入特别关注（置顶）`}
+                    aria-label={entryFeed.is_pinned ? '取消特别关注此订阅源' : '加入特别关注此订阅源'}
+                    aria-pressed={entryFeed.is_pinned}
+                    className={`rounded p-0.5 transition hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+                      entryFeed.is_pinned
+                        ? 'text-teal-600 dark:text-teal-400'
+                        : 'text-stone-400 hover:text-teal-700 dark:hover:text-teal-300'
+                    }`}
+                  >
+                    <Pin className={`h-3.5 w-3.5 ${entryFeed.is_pinned ? 'fill-current' : ''}`} />
+                  </button>
+                )}
+                {entryFeed?.is_archived && (
+                  <span className="rounded bg-stone-200/80 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-zinc-800 dark:text-zinc-400">
+                    已归档源
+                  </span>
                 )}
                 {entryFeed && onEditFeed && (
                   <button

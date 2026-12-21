@@ -1,5 +1,6 @@
 import {
   Archive,
+  ArchiveRestore,
   Bookmark,
   Check,
   CheckCheck,
@@ -69,6 +70,7 @@ interface Props {
   onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
   onEditFeed?: (feed: Feed) => void
   onTogglePinFeed?: (feed: Feed) => void
+  onToggleArchiveFeed?: (feed: Feed) => void
   onUnsubscribeFeed?: (feed: Feed) => void
 }
 
@@ -188,6 +190,7 @@ export const EntryList = memo(function EntryList({
   onQuickUpdateFeedDefaultView,
   onEditFeed,
   onTogglePinFeed,
+  onToggleArchiveFeed,
   onUnsubscribeFeed,
 }: Props) {
   const [menuOpen, setMenuOpen] = useState(false)
@@ -702,7 +705,7 @@ export const EntryList = memo(function EntryList({
                           编辑订阅源设置…
                         </button>
                       )}
-                      {onTogglePinFeed && (
+                      {onTogglePinFeed && !activeFeed.is_archived && (
                         <button
                           type="button"
                           onClick={() => {
@@ -711,8 +714,30 @@ export const EntryList = memo(function EntryList({
                           }}
                           className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
                         >
-                          <Pin className="h-3.5 w-3.5" />
-                          {activeFeed.is_pinned ? '取消置顶' : '置顶订阅源'}
+                          <Pin className={`h-3.5 w-3.5 ${activeFeed.is_pinned ? 'text-teal-600' : ''}`} />
+                          {activeFeed.is_pinned ? '取消特别关注' : '加入特别关注（置顶）'}
+                        </button>
+                      )}
+                      {onToggleArchiveFeed && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false)
+                            onToggleArchiveFeed(activeFeed)
+                          }}
+                          className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                        >
+                          {activeFeed.is_archived ? (
+                            <>
+                              <ArchiveRestore className="h-3.5 w-3.5 text-teal-600" />
+                              移出归档（恢复订阅）
+                            </>
+                          ) : (
+                            <>
+                              <Archive className="h-3.5 w-3.5 text-stone-500" />
+                              归档此订阅源
+                            </>
+                          )}
                         </button>
                       )}
                       {onUnsubscribeFeed && (
@@ -753,17 +778,19 @@ export const EntryList = memo(function EntryList({
                     <CheckCheck className="h-3.5 w-3.5" />
                     全部标记为已读
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenuOpen(false)
-                      onSetStartPage()
-                    }}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                  >
-                    <Home className="h-3.5 w-3.5" />
-                    {isStartPage ? '当前为起始页 ✓' : '设为起始页'}
-                  </button>
+                  {scope.scope !== 'archived' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false)
+                        onSetStartPage()
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                    >
+                      <Home className="h-3.5 w-3.5" />
+                      {isStartPage ? '当前为起始页 ✓' : '设为起始页'}
+                    </button>
+                  )}
                 </div>
               </>
             )}

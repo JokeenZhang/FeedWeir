@@ -22,6 +22,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
   const [defaultView, setDefaultView] = useState<FeedDefaultView>('global')
   const [marginNotesMode, setMarginNotesMode] = useState<FeedMarginNotesMode>('global')
   const [isPinned, setIsPinned] = useState(false)
+  const [isArchived, setIsArchived] = useState(false)
   const [autoFulltext, setAutoFulltext] = useState(false)
   const [useProxy, setUseProxy] = useState(false)
   const [interval, setInterval] = useState(30)
@@ -43,6 +44,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
       setDefaultView(feed.default_view || 'global')
       setMarginNotesMode(feed.margin_notes_mode || 'global')
       setIsPinned(Boolean(feed.is_pinned))
+      setIsArchived(Boolean(feed.is_archived))
       setAutoFulltext(feed.auto_fulltext)
       setUseProxy(feed.use_proxy)
       setInterval(feed.refresh_interval_min || 30)
@@ -64,6 +66,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
         defaultView !== (feed.default_view || 'global') ||
         marginNotesMode !== (feed.margin_notes_mode || 'global') ||
         isPinned !== Boolean(feed.is_pinned) ||
+        isArchived !== Boolean(feed.is_archived) ||
         autoFulltext !== feed.auto_fulltext ||
         useProxy !== feed.use_proxy ||
         interval !== (feed.refresh_interval_min || 30) ||
@@ -113,7 +116,8 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
         clear_folder: !folderId,
         default_view: defaultView,
         margin_notes_mode: marginNotesMode,
-        is_pinned: isPinned,
+        is_pinned: isPinned && !isArchived,
+        is_archived: isArchived,
         auto_fulltext: autoFulltext,
         use_proxy: useProxy,
         refresh_interval_min: interval,
@@ -243,8 +247,28 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
           </div>
 
           <label className="flex cursor-pointer items-center gap-2 pt-1">
-            <input type="checkbox" checked={isPinned} onChange={(e) => setIsPinned(e.target.checked)} />
-            <span>置顶此订阅源</span>
+            <input
+              type="checkbox"
+              checked={isPinned}
+              onChange={(e) => {
+                const checked = e.target.checked
+                setIsPinned(checked)
+                if (checked) setIsArchived(false)
+              }}
+            />
+            <span>特别关注（置顶到顶部专区）</span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              checked={isArchived}
+              onChange={(e) => {
+                const checked = e.target.checked
+                setIsArchived(checked)
+                if (checked) setIsPinned(false)
+              }}
+            />
+            <span>归档此订阅源（继续收新，但不计入全部与未读）</span>
           </label>
           <label className="flex cursor-pointer items-center gap-2">
             <input type="checkbox" checked={autoFulltext} onChange={(e) => setAutoFulltext(e.target.checked)} />
