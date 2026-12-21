@@ -33,6 +33,7 @@ import { ActionDialog, type ActionDialogConfig } from '../components/ActionDialo
 import { ClashProxyCard } from '../components/ClashProxyCard'
 import { McpSettingsPanel } from '../components/McpSettingsPanel'
 import { RecoveryAndDiagnosticsSection } from '../components/RecoveryAndDiagnosticsSection'
+import { VectorSettingsCard } from '../components/VectorSettingsCard'
 import {
   type ClientVersionInfo,
   downloadAuthenticatedFile,
@@ -2488,25 +2489,38 @@ export function SettingsPage({
           )}
 
           {section === 'ai' && (
-            <McpSettingsPanel
-              mcpWriteEnabled={form.mcp_write_enabled === 'true'}
-              savingWriteFlag={savingMcpWrite}
-              onToggleWriteEnabled={async (next) => {
-                setSavingMcpWrite(true)
-                clearNotice()
-                try {
-                  const committed = await onCommitSettings({ mcp_write_enabled: String(next) })
-                  setForm((prev) => ({ ...prev, mcp_write_enabled: committed.mcp_write_enabled ?? String(next) }))
-                  showInfo(next ? '已开启 MCP 受控写入权限' : '已切换为 MCP 仅只读模式')
-                } catch (err) {
-                  showError((err as Error).message || '更新 MCP 权限失败')
-                } finally {
-                  setSavingMcpWrite(false)
-                }
-              }}
-              onNotifyInfo={showInfo}
-              onNotifyError={showError}
-            />
+            <div className="space-y-6">
+              <VectorSettingsCard
+                isAdmin={isAdmin}
+                settings={form}
+                onCommitSettings={async (patch) => {
+                  const committed = await onCommitSettings(patch)
+                  setForm((prev) => ({ ...prev, ...committed }))
+                  return committed
+                }}
+                onNotifyInfo={showInfo}
+                onNotifyError={showError}
+              />
+              <McpSettingsPanel
+                mcpWriteEnabled={form.mcp_write_enabled === 'true'}
+                savingWriteFlag={savingMcpWrite}
+                onToggleWriteEnabled={async (next) => {
+                  setSavingMcpWrite(true)
+                  clearNotice()
+                  try {
+                    const committed = await onCommitSettings({ mcp_write_enabled: String(next) })
+                    setForm((prev) => ({ ...prev, mcp_write_enabled: committed.mcp_write_enabled ?? String(next) }))
+                    showInfo(next ? '已开启 MCP 受控写入权限' : '已切换为 MCP 仅只读模式')
+                  } catch (err) {
+                    showError((err as Error).message || '更新 MCP 权限失败')
+                  } finally {
+                    setSavingMcpWrite(false)
+                  }
+                }}
+                onNotifyInfo={showInfo}
+                onNotifyError={showError}
+              />
+            </div>
           )}
 
           {section === 'fetcher' && isAdmin && (

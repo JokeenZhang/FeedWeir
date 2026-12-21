@@ -15,6 +15,7 @@ import type {
   BackupRecord,
   ClashMode,
   ClashStatus,
+  EmbeddingTestResult,
   Entry,
   EntryAnnotation,
   EntryAnnotationItem,
@@ -36,11 +37,14 @@ import type {
   RetentionPolicy,
   ServerLogLevel,
   SettingsMap,
+  SimilarEntry,
   StorageStats,
   SyncBootstrapResponse,
   SyncChangesResponse,
   Tag,
   User,
+  VectorJobStatus,
+  VectorStatus,
   WebDAVAssetScope,
   WebDAVBackupFile,
   WebDAVConfig,
@@ -364,6 +368,26 @@ export const api = {
   deleteEntryLink: (entryId: number, linkId: number) =>
     request<{ ok: boolean }>(`/api/entries/${entryId}/links/${linkId}`, {
       method: 'DELETE',
+    }),
+
+  getVectorStatus: () => request<VectorStatus>('/api/vector/status'),
+  triggerVectorReindex: (payload?: { limit?: number; force?: boolean }) =>
+    request<{ started: boolean; already_running: boolean; job: VectorJobStatus }>('/api/vector/reindex', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+  semanticSearchEntries: (q: string, limit = 25) => {
+    const sp = new URLSearchParams()
+    sp.set('q', q)
+    sp.set('limit', String(limit))
+    return request<{ model: string; total: number; entries: SimilarEntry[] }>(`/api/entries/semantic-search?${sp.toString()}`)
+  },
+  listSimilarEntries: (entryId: number, limit = 6) =>
+    request<{ entry_id: number; model: string; entries: SimilarEntry[] }>(`/api/entries/${entryId}/similar?limit=${limit}`),
+  testAdminEmbedding: (payload: { base_url?: string; model?: string; api_key?: string; clear_api_key?: boolean; dimensions?: number }) =>
+    request<EmbeddingTestResult>('/api/admin/embedding/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   listTags: () => request<{ tags: Tag[] }>('/api/tags'),

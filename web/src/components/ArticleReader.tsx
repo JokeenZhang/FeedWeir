@@ -2879,6 +2879,7 @@ export const ArticleReader = memo(function ArticleReader({
                 entryLinks={entryLinks}
                 linksLoadErr={linksLoadErr}
                 savingLink={savingLink}
+                vectorAvailable={settings.vector_available === 'true'}
                 otherModeAnnotationsCount={otherModeAnnotations.length}
                 otherModeKey={otherModeKey}
                 savingAnnotation={savingAnnotation}
@@ -2927,6 +2928,7 @@ export const ArticleReader = memo(function ArticleReader({
             entryLinks={entryLinks}
             linksLoadErr={linksLoadErr}
             savingLink={savingLink}
+            vectorAvailable={settings.vector_available === 'true'}
             otherModeAnnotationsCount={otherModeAnnotations.length}
             otherModeKey={otherModeKey}
             savingAnnotation={savingAnnotation}

@@ -221,6 +221,7 @@ export default function App() {
 
   const [scope, setScope] = useState<ScopeState>({ scope: 'all', targetId: 0, label: '全部订阅源' })
   const [searchQuery, setSearchQuery] = useState('')
+  const [searchMode, setSearchMode] = useState<'keyword' | 'semantic'>('keyword')
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [entries, setEntries] = useState<Entry[]>([])
   const [totalEntries, setTotalEntries] = useState(0)
@@ -993,12 +994,36 @@ export default function App() {
   const onlyUnreadRef = useRef(viewConfig.only_unread)
   onlyUnreadRef.current = viewConfig.only_unread
 
+  const vectorAvailable = settings.vector_available === 'true'
+  const isSemanticSearchActiveRef = useRef(false)
+  isSemanticSearchActiveRef.current = Boolean(vectorAvailable && searchMode === 'semantic' && debouncedQuery.trim() !== '')
+
+  useEffect(() => {
+    if (!vectorAvailable && searchMode === 'semantic') {
+      setSearchMode('keyword')
+    }
+  }, [vectorAvailable, searchMode])
+
   const loadEntries = useCallback(
     async (offset = 0, append = false) => {
       if (!user || scope.scope === 'annotations') return
       const seq = ++entryReqSeqRef.current
       setLoadingEntries(true)
       try {
+        const useSemantic = vectorAvailable && searchMode === 'semantic' && debouncedQuery.trim() !== ''
+        if (useSemantic) {
+          if (append) {
+            setLoadingEntries(false)
+            return
+          }
+          const semRes = await api.semanticSearchEntries(debouncedQuery.trim(), 30)
+          if (seq !== entryReqSeqRef.current) return
+          const nextRows = semRes.entries.map(stripEntryContent)
+          entriesRef.current = nextRows
+          setEntries(nextRows)
+          setTotalEntries(semRes.total)
+          return
+        }
         const res = await api.listEntries({
           scope: scope.scope,
           target_id: scope.targetId,
@@ -1049,7 +1074,7 @@ export default function App() {
         if (seq === entryReqSeqRef.current) setLoadingEntries(false)
       }
     },
-    [user, scope.scope, scope.targetId, viewConfig.only_unread, viewConfig.sort_asc, debouncedQuery, notifyError, loadMetadata],
+    [user, scope.scope, scope.targetId, viewConfig.only_unread, viewConfig.sort_asc, debouncedQuery, vectorAvailable, searchMode, notifyError, loadMetadata],
   )
 
   const loadUserAnnotations = useCallback(
@@ -1412,8 +1437,8 @@ export default function App() {
         setFulltextError((cur) => (cur?.entryId === entry.id ? null : cur))
         putEntryDetailCache(updated)
         const stripped = stripEntryContent(updated)
-        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? stripped : e))
-        setEntries((prev) => prev.map((e) => (e.id === entry.id ? stripped : e)))
+        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...stripped, score: e.score } : e))
+        setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...stripped, score: e.score } : e)))
         if (selectedEntryIdRef.current === entry.id && reqSeq === fulltextReqSeqRef.current) {
           entryDetailReqSeqRef.current += 1
           setLoadingEntryDetail(false)
@@ -1781,7 +1806,7 @@ export default function App() {
             setPinnedUnread((c) => Math.max(0, c - 1))
           }
         }
-        if (onlyUnreadRef.current) {
+        if (onlyUnreadRef.current && !isSemanticSearchActiveRef.current) {
           setTotalEntries((c) => Math.max(0, c - 1))
         }
         setFeeds((prev) =>
@@ -1813,7 +1838,7 @@ export default function App() {
           setFeeds((prev) =>
             prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: f.unread_count + 1 } : f)),
           )
-          if (onlyUnreadRef.current) {
+          if (onlyUnreadRef.current && !isSemanticSearchActiveRef.current) {
             setTotalEntries((c) => c + 1)
           }
           notifyError(err)
@@ -1841,8 +1866,8 @@ export default function App() {
           putEntryDetailCache(updated)
         }
         const stripped = stripEntryContent(updated)
-        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? stripped : e))
-        setEntries((prev) => prev.map((e) => (e.id === entry.id ? stripped : e)))
+        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...stripped, score: e.score } : e))
+        setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...stripped, score: e.score } : e)))
         if (selectedEntryIdRef.current === entry.id) {
           if (updated.content_html || updated.fulltext_html) {
             entryDetailReqSeqRef.current += 1
@@ -1859,7 +1884,7 @@ export default function App() {
               setPinnedUnread((c) => Math.max(0, c + delta))
             }
           }
-          if (onlyUnreadRef.current) {
+          if (onlyUnreadRef.current && !isSemanticSearchActiveRef.current) {
             setTotalEntries((c) => Math.max(0, c + delta))
           }
           setFeeds((prev) =>
@@ -1885,8 +1910,8 @@ export default function App() {
           putEntryDetailCache(updated)
         }
         const stripped = stripEntryContent(updated)
-        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? stripped : e))
-        setEntries((prev) => prev.map((e) => (e.id === entry.id ? stripped : e)))
+        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...stripped, score: e.score } : e))
+        setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...stripped, score: e.score } : e)))
         if (selectedEntryIdRef.current === entry.id) {
           if (updated.content_html || updated.fulltext_html) {
             entryDetailReqSeqRef.current += 1
@@ -1916,7 +1941,7 @@ export default function App() {
         if (entryDetailCacheRef.current.has(res.entry.id) || selectedEntryIdRef.current === res.entry.id) {
           putEntryDetailCache(res.entry)
         }
-        setEntries((prev) => prev.map((e) => (e.id === entry.id ? stripEntryContent(res.entry) : e)))
+        setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...stripEntryContent(res.entry), score: e.score } : e)))
         if (selectedEntryIdRef.current === entry.id) {
           entryDetailReqSeqRef.current += 1
           setLoadingEntryDetail(false)
@@ -3739,8 +3764,11 @@ export default function App() {
               loading={loadingEntries}
               selectedEntryId={selectedEntry?.id ?? null}
               searchQuery={searchQuery}
+              searchMode={searchMode}
+              vectorAvailable={vectorAvailable}
               focusSearchSeq={focusSearchSeq}
               onSearchChange={setSearchQuery}
+              onSearchModeChange={setSearchMode}
               viewConfig={viewConfig}
               isCustomFeed={isCustomFeed}
               deviceKey={deviceKey}

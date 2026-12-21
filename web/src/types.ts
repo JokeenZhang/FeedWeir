@@ -102,6 +102,42 @@ export interface Entry {
   is_media_pinned?: boolean
   created_at: string
   tags: Tag[]
+  score?: number
+}
+
+export interface SimilarEntry extends Entry {
+  score: number
+}
+
+export interface VectorJobStatus {
+  running: boolean
+  model?: string
+  total: number
+  processed: number
+  succeeded: number
+  failed: number
+  skipped: number
+  last_error?: string
+  started_at?: string
+  finished_at?: string
+}
+
+export interface VectorStatus {
+  enabled: boolean
+  configured: boolean
+  ready: boolean
+  model: string
+  total_entries: number
+  indexed_entries: number
+  other_model_entries: number
+  job: VectorJobStatus
+}
+
+export interface EmbeddingTestResult {
+  ok: boolean
+  model: string
+  dimensions: number
+  latency_ms: number
 }
 
 export type ViewLayout = 'list' | 'magazine' | 'columns' | 'grid'

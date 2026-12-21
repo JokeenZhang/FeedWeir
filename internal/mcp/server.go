@@ -14,6 +14,7 @@ import (
 	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/readability"
+	"github.com/feedweir/feedweir/internal/vector"
 )
 
 const (
@@ -90,12 +91,18 @@ type ToolCallResult struct {
 
 // Server executes MCP JSON-RPC requests against a FeedWeir db.Store with strict per-user isolation.
 type Server struct {
-	store *db.Store
+	store  *db.Store
+	vector *vector.Service
 }
 
 // NewServer constructs an embedded MCP Server backed by store.
 func NewServer(store *db.Store) *Server {
 	return &Server{store: store}
+}
+
+// NewServerWithVector constructs an embedded MCP Server with optional semantic vector search support.
+func NewServerWithVector(store *db.Store, vecSvc *vector.Service) *Server {
+	return &Server{store: store, vector: vecSvc}
 }
 
 // HandleRequest processes a single JSON-RPC 2.0 request for userID.
@@ -135,8 +142,9 @@ func (s *Server) HandleRequest(ctx context.Context, userID int64, req RPCRequest
 			)
 			return errorResponse(req.ID, CodeInternalError, "failed to load MCP permissions")
 		}
+		vectorReady := s.vector != nil && s.vector.IsReady(ctx)
 		return okResponse(req.ID, map[string]any{
-			"tools": s.listTools(writeEnabled),
+			"tools": s.listTools(writeEnabled, vectorReady),
 		})
 	case "tools/call":
 		if isNotification {
@@ -186,7 +194,7 @@ func (s *Server) isWriteEnabled(ctx context.Context, userID int64) (bool, error)
 	return settings["mcp_write_enabled"] == "true", nil
 }
 
-func (s *Server) listTools(writeEnabled bool) []ToolDefinition {
+func (s *Server) listTools(writeEnabled bool, vectorReady bool) []ToolDefinition {
 	readOnly := &ToolAnnotations{
 		ReadOnlyHint:    true,
 		DestructiveHint: false,
@@ -332,6 +340,28 @@ func (s *Server) listTools(writeEnabled bool) []ToolDefinition {
 		},
 	}
 
+	if vectorReady {
+		tools = append(tools, ToolDefinition{
+			Name:        "semantic_search",
+			Description: "Perform vector semantic similarity search across the user's indexed RSS articles using natural-language queries.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"query"},
+				"properties": map[string]any{
+					"query": map[string]any{
+						"type":        "string",
+						"description": "Natural-language question or topic to search semantically.",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Maximum items to return (1-30, default 10).",
+					},
+				},
+			},
+			Annotations: readOnly,
+		})
+	}
+
 	if writeEnabled {
 		lightWrite := &ToolAnnotations{
 			ReadOnlyHint:    false,
@@ -471,6 +501,8 @@ func (s *Server) handleToolCall(ctx context.Context, userID int64, id json.RawMe
 		res, err = s.toolListTags(ctx, userID)
 	case "get_reading_stats":
 		res, err = s.toolGetReadingStats(ctx, userID)
+	case "semantic_search":
+		res, err = s.toolSemanticSearch(ctx, userID, params.Arguments)
 	case "save_read_later":
 		res, err = s.toolSaveReadLater(ctx, userID, params.Arguments)
 	case "link_entries":
@@ -885,6 +917,59 @@ func (s *Server) toolGetReadingStats(ctx context.Context, userID int64) (ToolCal
 		"protected_count":      stats.ProtectedCount,
 		"media_archived_count": stats.MediaArchivedCount,
 		"annotations_count":    annCount,
+	}), nil
+}
+
+func (s *Server) toolSemanticSearch(ctx context.Context, userID int64, rawArgs json.RawMessage) (ToolCallResult, error) {
+	if s.vector == nil || !s.vector.IsReady(ctx) {
+		return toolError("向量语义搜索未启用：请由管理员在「设置 -> AI 与 MCP」中配置 Embedding 服务并开启向量功能。"), nil
+	}
+	var args struct {
+		Query string `json:"query"`
+		Limit int    `json:"limit"`
+	}
+	if err := decodeToolArgs(rawArgs, &args); err != nil || strings.TrimSpace(args.Query) == "" {
+		return toolError("query is required for semantic_search"), nil
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 30 {
+		limit = 30
+	}
+	results, model, err := s.vector.SearchEntries(ctx, userID, args.Query, limit)
+	if err != nil {
+		if errors.Is(err, vector.ErrNotConfigured) {
+			return toolError(err.Error()), nil
+		}
+		return ToolCallResult{}, err
+	}
+	type compactMatch struct {
+		ID          int64     `json:"id"`
+		FeedTitle   string    `json:"feed_title"`
+		Title       string    `json:"title"`
+		URL         string    `json:"url"`
+		Summary     string    `json:"summary,omitempty"`
+		PublishedAt time.Time `json:"published_at"`
+		Score       float64   `json:"score"`
+	}
+	items := make([]compactMatch, 0, len(results))
+	for _, r := range results {
+		items = append(items, compactMatch{
+			ID:          r.ID,
+			FeedTitle:   r.FeedTitle,
+			Title:       r.Title,
+			URL:         r.URL,
+			Summary:     truncateRunes(strings.TrimSpace(r.Summary), 240),
+			PublishedAt: r.PublishedAt,
+			Score:       r.Score,
+		})
+	}
+	return toolJSON(map[string]any{
+		"model":   model,
+		"total":   len(items),
+		"entries": items,
 	}), nil
 }
 

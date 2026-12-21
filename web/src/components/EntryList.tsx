@@ -20,6 +20,7 @@ import {
   Search,
   Settings2,
   SlidersHorizontal,
+  Sparkles,
   Tag as TagIcon,
   Trash2,
   X,
@@ -39,8 +40,11 @@ interface Props {
   loading: boolean
   selectedEntryId: number | null
   searchQuery: string
+  searchMode?: 'keyword' | 'semantic'
+  vectorAvailable?: boolean
   focusSearchSeq?: number
   onSearchChange: (q: string) => void
+  onSearchModeChange?: (mode: 'keyword' | 'semantic') => void
   viewConfig: ViewConfig
   isCustomFeed: boolean
   deviceKey: 'desktop' | 'mobile'
@@ -159,8 +163,11 @@ export const EntryList = memo(function EntryList({
   loading,
   selectedEntryId,
   searchQuery,
+  searchMode = 'keyword',
+  vectorAvailable = false,
   focusSearchSeq = 0,
   onSearchChange,
+  onSearchModeChange,
   viewConfig,
   isCustomFeed,
   deviceKey,
@@ -378,7 +385,7 @@ export const EntryList = memo(function EntryList({
         programmaticScrollRef.current = false
       })
     }
-  }, [scope.scope, scope.targetId, viewConfig.sort_asc, viewConfig.only_unread, searchQuery])
+  }, [scope.scope, scope.targetId, viewConfig.sort_asc, viewConfig.only_unread, searchQuery, searchMode])
 
   const markReadOnScrollRef = useRef(viewConfig.mark_read_on_scroll)
   markReadOnScrollRef.current = viewConfig.mark_read_on_scroll
@@ -553,9 +560,12 @@ export const EntryList = memo(function EntryList({
     return clampMenuPos(rawX, contextMenu.y + 112, subW, subH)
   }, [contextMenu, allTags.length])
 
-  const remainingToLoad = viewConfig.only_unread
-    ? Math.max(0, total - entries.filter((e) => !e.is_read).length)
-    : Math.max(0, total - entries.length)
+  const isSemanticActive = Boolean(vectorAvailable && searchMode === 'semantic' && searchQuery.trim() !== '')
+  const remainingToLoad = isSemanticActive
+    ? 0
+    : viewConfig.only_unread
+      ? Math.max(0, total - entries.filter((e) => !e.is_read).length)
+      : Math.max(0, total - entries.length)
   const hasSelectedInList = Boolean(selectedEntryId && entries.some((e) => e.id === selectedEntryId))
   const hasActiveViewFilter = Boolean(
     isCustomFeed ||
@@ -863,7 +873,11 @@ export const EntryList = memo(function EntryList({
       {/* Search bar */}
       {(searchOpen || searchQuery) && (
         <div className="flex items-center gap-2 border-b border-stone-200 bg-stone-50 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900">
-          <Search className="h-3.5 w-3.5 text-stone-400" />
+          {vectorAvailable && searchMode === 'semantic' ? (
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+          ) : (
+            <Search className="h-3.5 w-3.5 shrink-0 text-stone-400 dark:text-zinc-400" />
+          )}
           <input
             ref={searchInputRef}
             type="text"
@@ -883,10 +897,47 @@ export const EntryList = memo(function EntryList({
                 }
               }
             }}
-            placeholder="全文搜索标题、摘要与已存正文…"
+            placeholder={
+              vectorAvailable && searchMode === 'semantic'
+                ? '语义搜索：输入自然语言问题或主题…'
+                : '全文搜索标题、摘要与已存正文…'
+            }
             autoFocus
-            className="flex-1 bg-transparent text-sm outline-none"
+            className="min-w-0 flex-1 bg-transparent text-sm outline-none"
           />
+          {vectorAvailable && onSearchModeChange && (
+            <div
+              role="group"
+              aria-label="搜索模式切换"
+              className="inline-flex shrink-0 items-center rounded-lg border border-stone-200 bg-stone-100/80 p-0.5 text-[11px] dark:border-zinc-700 dark:bg-zinc-800"
+            >
+              <button
+                type="button"
+                aria-pressed={searchMode === 'keyword'}
+                onClick={() => onSearchModeChange('keyword')}
+                className={`rounded-md px-1.5 py-0.5 font-medium transition ${
+                  searchMode === 'keyword'
+                    ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
+                    : 'text-stone-500 hover:text-stone-800 dark:text-zinc-400 dark:hover:text-zinc-200'
+                }`}
+              >
+                关键词
+              </button>
+              <button
+                type="button"
+                aria-pressed={searchMode === 'semantic'}
+                onClick={() => onSearchModeChange('semantic')}
+                className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 font-medium transition ${
+                  searchMode === 'semantic'
+                    ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
+                    : 'text-stone-500 hover:text-stone-800 dark:text-zinc-400 dark:hover:text-zinc-200'
+                }`}
+              >
+                <Sparkles className="h-2.5 w-2.5" />
+                语义
+              </button>
+            </div>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -895,7 +946,7 @@ export const EntryList = memo(function EntryList({
             }}
             title="清空并收起搜索"
             aria-label="清空并收起搜索"
-            className="text-stone-400 hover:text-stone-600 dark:hover:text-zinc-200"
+            className="shrink-0 text-stone-400 hover:text-stone-600 dark:text-zinc-400 dark:hover:text-zinc-200"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -1297,6 +1348,14 @@ const EntryRow = memo(function EntryRow({
             )}
             {entry.is_media_pinned && (
               <Archive className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-label="已永久离线归档" />
+            )}
+            {typeof entry.score === 'number' && (
+              <span
+                title="语义相似度"
+                className="ml-auto shrink-0 rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-teal-700 dark:bg-teal-950/50 dark:text-teal-300"
+              >
+                {Math.round(entry.score * 100)}%
+              </span>
             )}
           </div>
 

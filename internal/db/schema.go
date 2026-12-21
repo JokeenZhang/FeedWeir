@@ -388,6 +388,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.ensureEntryLinksTable(ctx); err != nil {
 			return err
 		}
+		if err := s.ensureEntryEmbeddingsTable(ctx); err != nil {
+			return err
+		}
 		if err := s.ensureUserSecretsTable(ctx); err != nil {
 			return err
 		}
@@ -424,6 +427,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		if err := s.ensureEntryLinksTable(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureEntryEmbeddingsTable(ctx); err != nil {
 			return err
 		}
 		if err := s.ensureUserSecretsTable(ctx); err != nil {
@@ -666,6 +672,9 @@ func (s *Store) migrateV1ToV2(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureEntryLinksTable(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureEntryEmbeddingsTable(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureUserSecretsTable(ctx); err != nil {
@@ -1448,6 +1457,11 @@ func globalSettingDefaults() map[string]string {
 		"backup_enabled":          "true",
 		"backup_hour":             "3",
 		"backup_keep_count":       "14",
+		"embedding_enabled":       "false",
+		"embedding_base_url":      "",
+		"embedding_model":         "",
+		"embedding_api_key":       "",
+		"embedding_dimensions":    "",
 	}
 }
 
@@ -1580,7 +1594,17 @@ func (s *Store) GetGlobalSettings(ctx context.Context) (map[string]string, error
 			res[k] = v
 		}
 	}
-	return res, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Never return plaintext embedding_api_key via settings read APIs; expose boolean presence flag instead.
+	if strings.TrimSpace(res["embedding_api_key"]) != "" {
+		res["embedding_has_api_key"] = "true"
+	} else {
+		res["embedding_has_api_key"] = "false"
+	}
+	res["embedding_api_key"] = ""
+	return res, nil
 }
 
 // GetUserSettings returns per-user preferences merged with defaults.
@@ -1630,12 +1654,20 @@ func (s *Store) GetEffectiveSettings(ctx context.Context, userID int64, isAdmin 
 	if err != nil {
 		return nil, err
 	}
-	if !isAdmin {
-		return userMap, nil
-	}
 	globalMap, err := s.GetGlobalSettings(ctx)
 	if err != nil {
 		return nil, err
+	}
+	vecAvail := globalMap["embedding_enabled"] == "true" &&
+		strings.TrimSpace(globalMap["embedding_base_url"]) != "" &&
+		strings.TrimSpace(globalMap["embedding_model"]) != ""
+	if vecAvail {
+		userMap["vector_available"] = "true"
+	} else {
+		userMap["vector_available"] = "false"
+	}
+	if !isAdmin {
+		return userMap, nil
 	}
 	for k, v := range globalMap {
 		userMap[k] = v
@@ -1764,7 +1796,7 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 				}
 			}
 		}
-		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge" || k == "reader_toc_enabled" || k == "mcp_write_enabled") && v != "true" && v != "false" {
+		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge" || k == "reader_toc_enabled" || k == "mcp_write_enabled" || k == "embedding_enabled") && v != "true" && v != "false" {
 			return fmt.Errorf("%w: invalid boolean setting %s=%q", ErrInvalidSetting, k, v)
 		}
 		if k == "annotation_mark_style" && v != "underline" && v != "highlight" && v != "wavy" {
@@ -1912,6 +1944,42 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 		if k == "renderer_token" {
 			if len(v) > 512 || strings.ContainsAny(v, "\r\n\x00") {
 				return fmt.Errorf("%w: invalid renderer_token", ErrInvalidSetting)
+			}
+		}
+		if k == "embedding_base_url" {
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "" {
+				if len(trimmed) > 512 || strings.ContainsAny(trimmed, "\r\n\x00") {
+					return fmt.Errorf("%w: invalid embedding_base_url", ErrInvalidSetting)
+				}
+				u, uErr := url.Parse(trimmed)
+				scheme := ""
+				if u != nil {
+					scheme = strings.ToLower(u.Scheme)
+				}
+				if uErr != nil || (scheme != "http" && scheme != "https") || u.Host == "" {
+					return fmt.Errorf("%w: embedding_base_url 须为合法的 http:// 或 https:// 地址", ErrInvalidSetting)
+				}
+			}
+		}
+		if k == "embedding_model" {
+			trimmed := strings.TrimSpace(v)
+			if len(trimmed) > 128 || strings.ContainsAny(trimmed, "\r\n\x00") {
+				return fmt.Errorf("%w: invalid embedding_model", ErrInvalidSetting)
+			}
+		}
+		if k == "embedding_api_key" {
+			if len(v) > 512 || strings.ContainsAny(v, "\r\n\x00") {
+				return fmt.Errorf("%w: invalid embedding_api_key", ErrInvalidSetting)
+			}
+		}
+		if k == "embedding_dimensions" {
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "" {
+				d, dErr := strconv.Atoi(trimmed)
+				if dErr != nil || d < 0 || d > 4096 {
+					return fmt.Errorf("%w: embedding_dimensions 须为 0~4096 之间的整数", ErrInvalidSetting)
+				}
 			}
 		}
 		if k == "initial_fetch_max_entries" {

@@ -40,7 +40,7 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	srv := mcp.NewServer(s.store)
+	srv := mcp.NewServerWithVector(s.store, s.vector)
 
 	// Support JSON-RPC batch arrays as well as single request objects.
 	if trimmed[0] == '[' {

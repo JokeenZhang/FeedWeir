@@ -1,7 +1,7 @@
-import { ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, Highlighter, Link2, ListTree, Loader2, Pin, PinOff, Plus, Search, Trash2, X } from 'lucide-react'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, Highlighter, Link2, ListTree, Loader2, Pin, PinOff, Plus, RefreshCw, Search, Sparkles, Trash2, X } from 'lucide-react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
-import type { Entry, EntryAnnotation, EntryLinksResult } from '../types'
+import type { Entry, EntryAnnotation, EntryLinksResult, SimilarEntry } from '../types'
 import { ANNOTATION_COLORS } from '../utils/annotations'
 import type { TocItem } from '../utils/articleToc'
 import { formatRelativeTime } from '../utils/viewConfig'
@@ -213,6 +213,7 @@ interface ReaderSidePanelProps {
   entryLinks: EntryLinksResult
   linksLoadErr: string
   savingLink: boolean
+  vectorAvailable?: boolean
   otherModeAnnotationsCount: number
   otherModeKey: 'feed' | 'fulltext'
   savingAnnotation: boolean
@@ -248,6 +249,7 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
   entryLinks,
   linksLoadErr,
   savingLink,
+  vectorAvailable = false,
   otherModeAnnotationsCount,
   otherModeKey,
   savingAnnotation,
@@ -278,6 +280,13 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
   const [linkCandidates, setLinkCandidates] = useState<Entry[]>([])
   const [searchingLinks, setSearchingLinks] = useState(false)
   const linkSearchSeqRef = useRef(0)
+  const [similarExpanded, setSimilarExpanded] = useState(false)
+  const [similarEntries, setSimilarEntries] = useState<SimilarEntry[]>([])
+  const [similarLoadedEntryId, setSimilarLoadedEntryId] = useState<number | null>(null)
+  const similarLoadedEntryIdRef = useRef<number | null>(null)
+  const [loadingSimilar, setLoadingSimilar] = useState(false)
+  const [similarErr, setSimilarErr] = useState('')
+  const similarReqSeqRef = useRef(0)
   const tocListRef = useRef<HTMLDivElement | null>(null)
   const notesListRef = useRef<HTMLDivElement | null>(null)
 
@@ -297,7 +306,41 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
     setLinkQuery('')
     setLinkNote('')
     setLinkCandidates([])
+    similarReqSeqRef.current += 1
+    similarLoadedEntryIdRef.current = null
+    setSimilarEntries([])
+    setSimilarLoadedEntryId(null)
+    setSimilarErr('')
+    setLoadingSimilar(false)
   }, [entry.id])
+
+  const loadSimilarForEntry = useCallback(async (targetId: number) => {
+    const seq = ++similarReqSeqRef.current
+    similarLoadedEntryIdRef.current = targetId
+    setLoadingSimilar(true)
+    setSimilarErr('')
+    try {
+      const res = await api.listSimilarEntries(targetId, 6)
+      if (seq !== similarReqSeqRef.current) return
+      setSimilarEntries(res.entries || [])
+      setSimilarLoadedEntryId(targetId)
+    } catch (err) {
+      if (seq !== similarReqSeqRef.current) return
+      similarLoadedEntryIdRef.current = null
+      setSimilarErr((err as Error).message || '加载相似文章失败')
+    } finally {
+      if (seq === similarReqSeqRef.current) {
+        setLoadingSimilar(false)
+      }
+    }
+  }, [])
+
+  const effectiveTabForSimilar: ReaderSidePanelTab = tocEnabled ? activeTab : 'annotations'
+  useEffect(() => {
+    if (!vectorAvailable || effectiveTabForSimilar !== 'annotations' || !similarExpanded) return
+    if (similarLoadedEntryIdRef.current === entry.id) return
+    void loadSimilarForEntry(entry.id)
+  }, [vectorAvailable, effectiveTabForSimilar, similarExpanded, entry.id, loadSimilarForEntry])
 
   useEffect(() => {
     if (!linkPickerOpen) {
@@ -814,6 +857,104 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
               </div>
             )}
           </div>
+
+          {/* Collapsible Vector Similar Entries Recommendation (lazy-loaded on expand) */}
+          {vectorAvailable && (
+            <div className="mt-3 border-t border-stone-200 pt-3 dark:border-zinc-800">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSimilarExpanded((v) => !v)}
+                  className="inline-flex min-w-0 items-center gap-1.5 text-xs font-semibold text-stone-700 hover:text-stone-900 dark:text-zinc-200 dark:hover:text-zinc-100"
+                >
+                  {similarExpanded ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-stone-400 dark:text-zinc-400" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-stone-400 dark:text-zinc-400" />
+                  )}
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+                  <span>相似文章推荐</span>
+                  {similarLoadedEntryId === entry.id && similarEntries.length > 0 && (
+                    <span className="rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-teal-700 dark:bg-teal-950/50 dark:text-teal-300">
+                      {similarEntries.length}
+                    </span>
+                  )}
+                </button>
+                {similarExpanded && (
+                  <button
+                    type="button"
+                    disabled={loadingSimilar}
+                    onClick={() => void loadSimilarForEntry(entry.id)}
+                    title="重新计算相似文章"
+                    aria-label="重新计算相似文章"
+                    className="rounded p-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700 disabled:opacity-40 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loadingSimilar ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
+              </div>
+
+              {similarExpanded && (
+                <div className="mt-2 space-y-1.5">
+                  {similarErr && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
+                      <span className="truncate">{similarErr}</span>
+                      <button type="button" onClick={() => void loadSimilarForEntry(entry.id)} className="shrink-0 font-medium underline">
+                        重试
+                      </button>
+                    </div>
+                  )}
+                  {loadingSimilar ? (
+                    <div className="flex items-center justify-center gap-1.5 py-4 text-[11px] text-stone-400 dark:text-zinc-400">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      计算语义相似度…
+                    </div>
+                  ) : similarEntries.length === 0 && !similarErr ? (
+                    <p className="py-2 text-center text-[11px] text-stone-400 dark:text-zinc-400">
+                      暂无高相似度文章（可在「设置 → AI 与 MCP」补齐更多文章向量）
+                    </p>
+                  ) : (
+                    similarEntries.map((sim) => {
+                      const alreadyLinked = manualLinkedTargetIds.has(sim.id)
+                      return (
+                        <div
+                          key={`sim-${sim.id}`}
+                          className="rounded-xl border border-stone-200 bg-stone-50 p-2 transition hover:border-teal-500/70 dark:border-zinc-800 dark:bg-zinc-800/70"
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onOpenLinkedEntry?.(sim.id)}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <div className="line-clamp-2 text-xs font-medium text-stone-800 hover:text-teal-700 hover:underline dark:text-zinc-200 dark:hover:text-teal-300">
+                                {sim.title || `文章 #${sim.id}`}
+                              </div>
+                              <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-stone-400 dark:text-zinc-400">
+                                <span className="truncate">{sim.feed_title || '未知来源'}</span>
+                                <span>·</span>
+                                <span className="shrink-0 font-medium tabular-nums text-teal-700 dark:text-teal-300">
+                                  {Math.round(sim.score * 100)}%
+                                </span>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingLink || alreadyLinked}
+                              onClick={() => void onCreateLink(sim.id, '相似文章推荐')}
+                              className="shrink-0 rounded bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 hover:bg-teal-100 disabled:opacity-50 dark:bg-teal-950/50 dark:text-teal-300 dark:hover:bg-teal-950/80"
+                            >
+                              {alreadyLinked ? '已关联' : '+ 关联'}
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </>

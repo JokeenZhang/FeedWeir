@@ -25,6 +25,7 @@ import (
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/fetcher"
 	"github.com/feedweir/feedweir/internal/media"
+	"github.com/feedweir/feedweir/internal/vector"
 )
 
 // Server wires all REST API handlers, services, and static web UI fallback.
@@ -35,6 +36,7 @@ type Server struct {
 	fetcher        *fetcher.Service
 	media          *media.Service
 	clash          *clash.Service
+	vector         *vector.Service
 	ui             http.Handler
 	baseCtx        context.Context
 	bgWG           sync.WaitGroup
@@ -67,6 +69,7 @@ func NewServer(cfg *config.Config, store *db.Store, authSvc *auth.Service, fetch
 		auth:           authSvc,
 		fetcher:        fetcherSvc,
 		media:          mediaSvc,
+		vector:         vector.NewService(store, ctx),
 		ui:             uiHandler,
 		baseCtx:        ctx,
 		refreshJobs:    make(map[int64]*userRefreshStatus),
@@ -123,9 +126,11 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("GET /api/opml/export", s.handleExportOPML)
 
 	priv.HandleFunc("GET /api/entries", s.handleListEntries)
+	priv.HandleFunc("GET /api/entries/semantic-search", s.handleSemanticSearchEntries)
 	priv.HandleFunc("POST /api/entries/mark-read", s.handleMarkRead)
 	priv.HandleFunc("POST /api/entries/batch-tags", s.handleBatchAttachTag)
 	priv.HandleFunc("GET /api/entries/{id}", s.handleGetEntry)
+	priv.HandleFunc("GET /api/entries/{id}/similar", s.handleSimilarEntries)
 	priv.HandleFunc("PATCH /api/entries/{id}", s.handleUpdateEntry)
 	priv.HandleFunc("POST /api/entries/{id}/fulltext", s.handleFetchFulltext)
 	priv.HandleFunc("POST /api/entries/{id}/archive-media", s.handleArchiveEntryMedia)
@@ -171,6 +176,9 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("GET /api/mcp", s.handleMCPGet)
 	priv.HandleFunc("DELETE /api/mcp", s.handleMCPDelete)
 
+	priv.HandleFunc("GET /api/vector/status", s.handleGetVectorStatus)
+	priv.HandleFunc("POST /api/vector/reindex", s.handleTriggerVectorReindex)
+
 	// Admin-only routes
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("GET /api/admin/users", s.handleAdminListUsers)
@@ -192,6 +200,7 @@ func (s *Server) Handler() http.Handler {
 	adminMux.HandleFunc("GET /api/admin/diagnostics/logs", s.handleAdminDiagnosticsLogs)
 	adminMux.HandleFunc("PUT /api/admin/diagnostics/log-level", s.handleAdminSetLogLevel)
 	adminMux.HandleFunc("GET /api/admin/diagnostics/bundle", s.handleAdminDiagnosticsBundle)
+	adminMux.HandleFunc("POST /api/admin/embedding/test", s.handleAdminTestEmbedding)
 
 	adminProtected := s.auth.RequireAdmin(adminMux)
 	priv.Handle("/api/admin/", adminProtected)
@@ -369,6 +378,9 @@ func (s *Server) Wait() {
 		s.logLevelRevertTimer = nil
 	}
 	s.logLevelMu.Unlock()
+	if s.vector != nil {
+		s.vector.Wait()
+	}
 	s.bgWG.Wait()
 }
 
