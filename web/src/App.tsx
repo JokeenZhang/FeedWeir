@@ -1484,8 +1484,11 @@ export default function App() {
     setReadMode(mode)
   }, [])
 
+  const openLinkedEntrySeqRef = useRef(0)
+
   const openEntryWithDefaultMode = useCallback(
     (entry: Entry) => {
+      openLinkedEntrySeqRef.current += 1
       fulltextReqSeqRef.current += 1
       const detailSeq = ++entryDetailReqSeqRef.current
       setLoadingFulltext(false)
@@ -2871,6 +2874,37 @@ export default function App() {
     void loadUserAnnotations(userAnnotationsRef.current.length, true)
   }, [loadUserAnnotations])
 
+  const handleOpenEntryById = useCallback(
+    async (entryId: number) => {
+      if (!entryId || entryId <= 0) return
+      if (selectedEntryRef.current?.id === entryId) {
+        setActivePane('article')
+        return
+      }
+      const seq = ++openLinkedEntrySeqRef.current
+      const cached =
+        entryDetailCacheRef.current.get(entryId) ||
+        entriesRef.current.find((e) => e.id === entryId)
+      if (cached) {
+        void selectAndOpenEntry(cached)
+        return
+      }
+      const epoch = sessionEpochRef.current
+      try {
+        const detail = await fetchEntryDetailDeduped(entryId)
+        if (!userRef.current || sessionEpochRef.current !== epoch || seq !== openLinkedEntrySeqRef.current) {
+          return
+        }
+        void selectAndOpenEntry(detail)
+      } catch (err) {
+        if (sessionEpochRef.current === epoch && seq === openLinkedEntrySeqRef.current) {
+          notifyError(err)
+        }
+      }
+    },
+    [selectAndOpenEntry, fetchEntryDetailDeduped, notifyError],
+  )
+
   const handleSelectAnnotation = useCallback(
     async (item: EntryAnnotationItem) => {
       const seq = ++focusAnnotationSeqRef.current
@@ -3688,6 +3722,9 @@ export default function App() {
                 onSelectAnnotation={(item) => {
                   void handleSelectAnnotation(item)
                 }}
+                onOpenLinkedEntry={(entryId) => {
+                  void handleOpenEntryById(entryId)
+                }}
                 onJumpToFeed={handleJumpToFeed}
                 onDeleteAnnotation={handleDeleteUserAnnotation}
                 onLoadMore={handleLoadMoreAnnotations}
@@ -3794,6 +3831,7 @@ export default function App() {
             onTogglePinFeed={handleTogglePinFeed}
             onRefetchFulltext={handleRefetchFulltext}
             onAnnotationsChanged={handleAnnotationsChanged}
+            onOpenLinkedEntry={handleOpenEntryById}
             onBackToList={handleBackToList}
             onPrev={handlePrevEntry}
             onNext={handleNextEntry}

@@ -138,6 +138,9 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("POST /api/annotations/{id}/comments", s.handleCreateAnnotationComment)
 	priv.HandleFunc("PATCH /api/annotations/{id}/comments/{commentId}", s.handleUpdateAnnotationComment)
 	priv.HandleFunc("DELETE /api/annotations/{id}/comments/{commentId}", s.handleDeleteAnnotationComment)
+	priv.HandleFunc("GET /api/entries/{id}/links", s.handleListEntryLinks)
+	priv.HandleFunc("POST /api/entries/{id}/links", s.handleCreateEntryLink)
+	priv.HandleFunc("DELETE /api/entries/{id}/links/{linkId}", s.handleDeleteEntryLink)
 	priv.HandleFunc("POST /api/entries/{id}/tags", s.handleAttachEntryTag)
 	priv.HandleFunc("DELETE /api/entries/{id}/tags/{tagId}", s.handleDetachEntryTag)
 

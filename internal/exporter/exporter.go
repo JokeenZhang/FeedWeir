@@ -64,6 +64,7 @@ type PreparedArchive struct {
 	Tags        []db.Tag
 	Settings    map[string]string
 	Annotations []db.EntryAnnotation
+	EntryLinks  []db.EntryLink
 	entryIDs    []int64
 	AssetsDir   string
 	assetScope  AssetScope
@@ -111,6 +112,13 @@ func PrepareArchiveWithOptions(ctx context.Context, store *db.Store, userID int6
 	if annotations == nil {
 		annotations = []db.EntryAnnotation{}
 	}
+	entryLinks, err := store.ListAllManualEntryLinksForUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if entryLinks == nil {
+		entryLinks = []db.EntryLink{}
+	}
 
 	return &PreparedArchive{
 		ctx:         ctx,
@@ -123,6 +131,7 @@ func PrepareArchiveWithOptions(ctx context.Context, store *db.Store, userID int6
 		Tags:        tags,
 		Settings:    settings,
 		Annotations: annotations,
+		EntryLinks:  entryLinks,
 		entryIDs:    entryIDs,
 		AssetsDir:   store.AssetsDir,
 		assetScope:  NormalizeAssetScope(string(opts.AssetScope)),
@@ -164,8 +173,21 @@ func (p *PreparedArchive) WriteZIP(w io.Writer) error {
 	}
 
 	annByEntry := make(map[int64][]db.EntryAnnotation)
+	linkedEntryIDs := make(map[int64]bool)
 	for _, a := range p.Annotations {
 		annByEntry[a.EntryID] = append(annByEntry[a.EntryID], a)
+		for _, targetID := range db.ParseEntryMentionIDs(a.Note) {
+			linkedEntryIDs[targetID] = true
+		}
+		for _, c := range a.Comments {
+			for _, targetID := range db.ParseEntryMentionIDs(c.Content) {
+				linkedEntryIDs[targetID] = true
+			}
+		}
+	}
+	for _, l := range p.EntryLinks {
+		linkedEntryIDs[l.SourceEntryID] = true
+		linkedEntryIDs[l.TargetEntryID] = true
 	}
 
 	seenAssets := make(map[string]bool)
@@ -220,7 +242,7 @@ func (p *PreparedArchive) WriteZIP(w io.Writer) error {
 	totalEntries := 0
 	if err := p.forEachEntryBatch(ctx, p.entryIDs, exportEntryBatchSize, func(batch []db.Entry) error {
 		for _, e := range batch {
-			isProtected := e.IsReadLater || e.IsMediaPinned || len(e.Tags) > 0 || len(annByEntry[e.ID]) > 0
+			isProtected := e.IsReadLater || e.IsMediaPinned || len(e.Tags) > 0 || len(annByEntry[e.ID]) > 0 || linkedEntryIDs[e.ID]
 			if scope == AssetScopeAll || (scope == AssetScopeProtected && isProtected) {
 				collectAssets(e)
 			}
@@ -258,7 +280,10 @@ func (p *PreparedArchive) WriteZIP(w io.Writer) error {
 			return err
 		}
 	}
-	if err := writeIndentedJSONField(metaFile, "annotations", p.Annotations, false); err != nil {
+	if err := writeIndentedJSONField(metaFile, "annotations", p.Annotations, true); err != nil {
+		return err
+	}
+	if err := writeIndentedJSONField(metaFile, "entry_links", p.EntryLinks, false); err != nil {
 		return err
 	}
 	if _, err := io.WriteString(metaFile, "}\n"); err != nil {

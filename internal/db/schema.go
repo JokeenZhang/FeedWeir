@@ -385,6 +385,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.ensureAnnotationsTable(ctx); err != nil {
 			return err
 		}
+		if err := s.ensureEntryLinksTable(ctx); err != nil {
+			return err
+		}
 		if err := s.ensureUserSecretsTable(ctx); err != nil {
 			return err
 		}
@@ -418,6 +421,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		if err := s.ensureAnnotationsTable(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureEntryLinksTable(ctx); err != nil {
 			return err
 		}
 		if err := s.ensureUserSecretsTable(ctx); err != nil {
@@ -657,6 +663,9 @@ func (s *Store) migrateV1ToV2(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureAnnotationsTable(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureEntryLinksTable(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureUserSecretsTable(ctx); err != nil {
@@ -2244,6 +2253,8 @@ func (s *Store) DeleteFeedPreservingProtected(ctx context.Context, userID, feedI
 			OR is_media_pinned = 1
 			OR id IN (SELECT entry_id FROM entry_tags)
 			OR id IN (SELECT entry_id FROM entry_annotations)
+			OR id IN (SELECT source_entry_id FROM entry_links)
+			OR id IN (SELECT target_entry_id FROM entry_links)
 		  )
 		ORDER BY id ASC
 	`, feedID, userID)
@@ -2650,6 +2661,8 @@ func (s *Store) pruneOldEntriesFiltered(ctx context.Context, userID int64, readR
 		  AND is_media_pinned = 0
 		  AND id NOT IN (SELECT entry_id FROM entry_tags)
 		  AND id NOT IN (SELECT entry_id FROM entry_annotations)
+		  AND id NOT IN (SELECT source_entry_id FROM entry_links)
+		  AND id NOT IN (SELECT target_entry_id FROM entry_links)
 		  AND (%s)
 	`, userFilter, strings.Join(clauses, " OR "))
 
@@ -2697,6 +2710,8 @@ func (s *Store) pruneOldEntriesFiltered(ctx context.Context, userID int64, readR
 			  AND is_media_pinned = 0
 			  AND id NOT IN (SELECT entry_id FROM entry_tags)
 			  AND id NOT IN (SELECT entry_id FROM entry_annotations)
+			  AND id NOT IN (SELECT source_entry_id FROM entry_links)
+			  AND id NOT IN (SELECT target_entry_id FROM entry_links)
 		`, c.id)
 		if err != nil {
 			return 0, 0, err

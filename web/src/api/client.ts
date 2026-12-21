@@ -18,6 +18,8 @@ import type {
   Entry,
   EntryAnnotation,
   EntryAnnotationItem,
+  EntryLink,
+  EntryLinksResult,
   Feed,
   FeedCleanupMode,
   FeedDefaultView,
@@ -350,6 +352,17 @@ export const api = {
     }),
   deleteAnnotationComment: (annotationId: number, commentId: number) =>
     request<EntryAnnotation>(`/api/annotations/${annotationId}/comments/${commentId}`, {
+      method: 'DELETE',
+    }),
+  listEntryLinks: (entryId: number) =>
+    request<EntryLinksResult>(`/api/entries/${entryId}/links`),
+  createEntryLink: (entryId: number, payload: { target_entry_id: number; note?: string }) =>
+    request<EntryLink>(`/api/entries/${entryId}/links`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteEntryLink: (entryId: number, linkId: number) =>
+    request<{ ok: boolean }>(`/api/entries/${entryId}/links/${linkId}`, {
       method: 'DELETE',
     }),
 

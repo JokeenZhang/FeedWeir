@@ -42,7 +42,7 @@ import {
   openExternalURL,
   resolveMediaURL,
 } from '../platform/bridge'
-import type { AnnotationColor, Entry, EntryAnnotation, Feed, FeedDefaultView, FeedMarginNotesMode, PodcastTrack, ReadMode, SettingsMap, Tag } from '../types'
+import type { AnnotationColor, Entry, EntryAnnotation, EntryLinksResult, Feed, FeedDefaultView, FeedMarginNotesMode, PodcastTrack, ReadMode, SettingsMap, Tag } from '../types'
 import { ANNOTATION_COLORS, applyAnnotationsToDOM, captureSelectionAnchor, type SelectionAnchor } from '../utils/annotations'
 import { extractArticleToc, findActiveTocId, type TocItem } from '../utils/articleToc'
 import { highlightCodeBlocks } from '../utils/highlight'
@@ -67,6 +67,8 @@ import {
   safeExternalURL,
 } from '../utils/viewConfig'
 import { AnnotationHoverPopup, type PopupAnchorRect } from './AnnotationHoverPopup'
+import { MentionText } from './MentionText'
+import { MentionTextarea } from './MentionTextarea'
 import { AnnotationCommentsSection, ReaderSidePanelBody, type ReaderSidePanelTab } from './ReaderSidePanel'
 
 interface Props {
@@ -100,6 +102,7 @@ interface Props {
   onTogglePinFeed?: (feed: Feed) => void
   onRefetchFulltext?: () => void
   onAnnotationsChanged?: () => void
+  onOpenLinkedEntry?: (entryId: number) => void
   onBackToList: () => void
   onPrev: () => void
   onNext: () => void
@@ -150,6 +153,7 @@ export const ArticleReader = memo(function ArticleReader({
   onTogglePinFeed,
   onRefetchFulltext,
   onAnnotationsChanged,
+  onOpenLinkedEntry,
   onBackToList,
   onPrev,
   onNext,
@@ -267,6 +271,11 @@ export const ArticleReader = memo(function ArticleReader({
   const [savingAnnotation, setSavingAnnotation] = useState(false)
   const [annotationErr, setAnnotationErr] = useState('')
   const [annotationsLoadErr, setAnnotationsLoadErr] = useState('')
+  const [entryLinks, setEntryLinks] = useState<EntryLinksResult>({ outgoing: [], incoming: [] })
+  const [linksLoadErr, setLinksLoadErr] = useState('')
+  const [savingLink, setSavingLink] = useState(false)
+  const linksReqSeqRef = useRef(0)
+  const savingLinkRef = useRef(false)
   const selectionChangeTimerRef = useRef<number | null>(null)
 
   const fontSize = Number(settings.font_size || 17)
@@ -343,6 +352,8 @@ export const ArticleReader = memo(function ArticleReader({
     setAnnotationErr('')
     setAnnotationsLoadErr('')
     setAnnotations([])
+    setEntryLinks({ outgoing: [], incoming: [] })
+    setLinksLoadErr('')
     annotationsLoadedEntryIdRef.current = null
     pendingJumpAnnotationIdRef.current = null
     if (mouseupTimerRef.current !== null) {
@@ -424,10 +435,37 @@ export const ArticleReader = memo(function ArticleReader({
       })
   }, [])
 
-  // Load highlights & notes when entry switches or external annotation sync occurs
+  const loadLinksForEntry = useCallback((targetId: number | undefined) => {
+    const seq = ++linksReqSeqRef.current
+    if (!targetId) {
+      setLinksLoadErr('')
+      setEntryLinks({ outgoing: [], incoming: [] })
+      return
+    }
+    setLinksLoadErr('')
+    void api
+      .listEntryLinks(targetId)
+      .then((res) => {
+        if (seq === linksReqSeqRef.current) {
+          setLinksLoadErr('')
+          setEntryLinks({
+            outgoing: res.outgoing || [],
+            incoming: res.incoming || [],
+          })
+        }
+      })
+      .catch((err) => {
+        if (seq === linksReqSeqRef.current) {
+          setLinksLoadErr((err as Error).message || '加载文章关联失败')
+        }
+      })
+  }, [])
+
+  // Load highlights, notes, and article links when entry switches or external annotation sync occurs
   useEffect(() => {
     loadAnnotationsForEntry(entry?.id)
-  }, [entry?.id, annotationSyncVersion, loadAnnotationsForEntry])
+    loadLinksForEntry(entry?.id)
+  }, [entry?.id, annotationSyncVersion, loadAnnotationsForEntry, loadLinksForEntry])
 
   useEffect(() => {
     if (!focusAnnotation || !entry) return
@@ -460,6 +498,7 @@ export const ArticleReader = memo(function ArticleReader({
     if (!noteModal && !selectionAnchor) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing) {
+        if (document.querySelector('[data-fw-mention-open="1"]')) return
         e.stopPropagation()
         e.stopImmediatePropagation()
         setSelectionAnchor(null)
@@ -512,7 +551,7 @@ export const ArticleReader = memo(function ArticleReader({
     if (noteModal || selectionAnchor || lightboxURL || anyHeaderMenuOpen) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing) {
-        if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
+        if (document.querySelector('[role="dialog"][aria-modal="true"], [data-fw-mention-open="1"], [data-fw-link-picker-open="1"]')) return
         e.stopPropagation()
         e.stopImmediatePropagation()
         if (hoverPopupRef.current) {
@@ -978,6 +1017,7 @@ export const ArticleReader = memo(function ArticleReader({
           if (currentEntryIdRef.current === targetEntryId) {
             setAnnotations((prev) => [...prev, created])
             setNoteModal(null)
+            loadLinksForEntry(targetEntryId)
           }
           onAnnotationsChanged?.()
         } else if (noteModal.annotationId) {
@@ -1001,6 +1041,7 @@ export const ArticleReader = memo(function ArticleReader({
           if (currentEntryIdRef.current === targetEntryId) {
             if (latestUpdated) {
               setAnnotations((prev) => prev.map((a) => (a.id === latestUpdated!.id ? latestUpdated! : a)))
+              loadLinksForEntry(targetEntryId)
             }
             setNoteModal(null)
           }
@@ -1017,7 +1058,7 @@ export const ArticleReader = memo(function ArticleReader({
         setSavingAnnotation(false)
       }
     },
-    [entry, noteModal, onAnnotationsChanged],
+    [entry, noteModal, onAnnotationsChanged, loadLinksForEntry],
   )
 
   const handleDeleteAnnotation = useCallback(
@@ -1033,6 +1074,7 @@ export const ArticleReader = memo(function ArticleReader({
           setAnnotations((prev) => prev.filter((a) => a.id !== annId))
           setNoteModal((cur) => (cur?.annotationId === annId ? null : cur))
           setHoverPopup((cur) => (cur?.annotationId === annId ? null : cur))
+          loadLinksForEntry(targetEntryId)
         }
         onAnnotationsChanged?.()
       } catch (err) {
@@ -1044,7 +1086,7 @@ export const ArticleReader = memo(function ArticleReader({
         setSavingAnnotation(false)
       }
     },
-    [entry, onAnnotationsChanged],
+    [entry, onAnnotationsChanged, loadLinksForEntry],
   )
 
   const handleAddAnnotationComment = useCallback(
@@ -1060,6 +1102,7 @@ export const ArticleReader = memo(function ArticleReader({
         const updated = await api.createAnnotationComment(annId, trimmed)
         if (currentEntryIdRef.current === targetEntryId) {
           setAnnotations((prev) => prev.map((a) => (a.id === updated.id ? updated : a)))
+          loadLinksForEntry(targetEntryId)
         }
         onAnnotationsChanged?.()
         return true
@@ -1073,7 +1116,7 @@ export const ArticleReader = memo(function ArticleReader({
         setSavingAnnotation(false)
       }
     },
-    [entry, onAnnotationsChanged],
+    [entry, onAnnotationsChanged, loadLinksForEntry],
   )
 
   const handleUpdateAnnotationComment = useCallback(
@@ -1089,6 +1132,7 @@ export const ArticleReader = memo(function ArticleReader({
         const updated = await api.updateAnnotationComment(annId, commentId, trimmed)
         if (currentEntryIdRef.current === targetEntryId) {
           setAnnotations((prev) => prev.map((a) => (a.id === updated.id ? updated : a)))
+          loadLinksForEntry(targetEntryId)
         }
         onAnnotationsChanged?.()
         return true
@@ -1102,7 +1146,7 @@ export const ArticleReader = memo(function ArticleReader({
         setSavingAnnotation(false)
       }
     },
-    [entry, onAnnotationsChanged],
+    [entry, onAnnotationsChanged, loadLinksForEntry],
   )
 
   const handleDeleteAnnotationComment = useCallback(
@@ -1116,6 +1160,7 @@ export const ArticleReader = memo(function ArticleReader({
         const updated = await api.deleteAnnotationComment(annId, commentId)
         if (currentEntryIdRef.current === targetEntryId) {
           setAnnotations((prev) => prev.map((a) => (a.id === updated.id ? updated : a)))
+          loadLinksForEntry(targetEntryId)
         }
         onAnnotationsChanged?.()
       } catch (err) {
@@ -1127,7 +1172,60 @@ export const ArticleReader = memo(function ArticleReader({
         setSavingAnnotation(false)
       }
     },
-    [entry, onAnnotationsChanged],
+    [entry, onAnnotationsChanged, loadLinksForEntry],
+  )
+
+  const handleCreateEntryLink = useCallback(
+    async (targetEntryId: number, note: string): Promise<boolean> => {
+      if (!entry || savingLinkRef.current) return false
+      savingLinkRef.current = true
+      setSavingLink(true)
+      setLinksLoadErr('')
+      const sourceId = entry.id
+      try {
+        await api.createEntryLink(sourceId, { target_entry_id: targetEntryId, note: note.trim() })
+        if (currentEntryIdRef.current === sourceId) {
+          loadLinksForEntry(sourceId)
+        }
+        return true
+      } catch (err) {
+        if (currentEntryIdRef.current === sourceId) {
+          setLinksLoadErr((err as Error).message || '添加文章关联失败')
+        }
+        return false
+      } finally {
+        savingLinkRef.current = false
+        setSavingLink(false)
+      }
+    },
+    [entry, loadLinksForEntry],
+  )
+
+  const handleDeleteEntryLink = useCallback(
+    async (linkId: number): Promise<void> => {
+      if (!entry || savingLinkRef.current) return
+      savingLinkRef.current = true
+      setSavingLink(true)
+      setLinksLoadErr('')
+      const sourceId = entry.id
+      try {
+        await api.deleteEntryLink(sourceId, linkId)
+        if (currentEntryIdRef.current === sourceId) {
+          setEntryLinks((prev) => ({
+            outgoing: prev.outgoing.filter((l) => l.id !== linkId),
+            incoming: prev.incoming,
+          }))
+        }
+      } catch (err) {
+        if (currentEntryIdRef.current === sourceId) {
+          setLinksLoadErr((err as Error).message || '删除文章关联失败')
+        }
+      } finally {
+        savingLinkRef.current = false
+        setSavingLink(false)
+      }
+    },
+    [entry],
   )
 
   const handleQuickChangeAnnotationColor = useCallback(
@@ -1739,27 +1837,39 @@ export const ArticleReader = memo(function ArticleReader({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => setSidePanelTab((cur) => (cur === 'annotations' ? null : 'annotations'))}
-            title={`划线与笔记 (${annotations.length})`}
-            aria-label="划线与笔记"
-            aria-pressed={effectiveSidePanelTab === 'annotations'}
-            className={`relative hidden rounded-lg p-1.5 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800 ${
-              effectiveSidePanelTab === 'annotations'
-                ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                : annotations.length > 0
-                  ? 'text-amber-600 dark:text-amber-400'
-                  : 'text-stone-500'
-            }`}
-          >
-            <Highlighter className="h-4 w-4" />
-            {annotations.length > 0 && (
-              <span className="absolute -right-0.5 -top-0.5 min-w-[14px] rounded-full bg-amber-500 px-1 text-center text-[9px] font-bold leading-[14px] text-white">
-                {annotations.length}
-              </span>
-            )}
-          </button>
+          {(() => {
+            const linksTotal = entryLinks.outgoing.length + entryLinks.incoming.length
+            const badgeCount = annotations.length + linksTotal
+            return (
+              <button
+                type="button"
+                onClick={() => setSidePanelTab((cur) => (cur === 'annotations' ? null : 'annotations'))}
+                title={`划线、笔记与关联 (${annotations.length} 条批注 · ${linksTotal} 条关联)`}
+                aria-label="划线、笔记与关联"
+                aria-pressed={effectiveSidePanelTab === 'annotations'}
+                className={`relative hidden rounded-lg p-1.5 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800 ${
+                  effectiveSidePanelTab === 'annotations'
+                    ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
+                    : annotations.length > 0
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : linksTotal > 0
+                        ? 'text-teal-600 dark:text-teal-400'
+                        : 'text-stone-500'
+                }`}
+              >
+                <Highlighter className="h-4 w-4" />
+                {badgeCount > 0 && (
+                  <span
+                    className={`absolute -right-0.5 -top-0.5 min-w-[14px] rounded-full px-1 text-center text-[9px] font-bold leading-[14px] text-white ${
+                      annotations.length > 0 ? 'bg-amber-500' : 'bg-teal-600'
+                    }`}
+                  >
+                    {badgeCount}
+                  </span>
+                )}
+              </button>
+            )
+          })()}
 
           <button
             type="button"
@@ -2235,11 +2345,11 @@ export const ArticleReader = memo(function ArticleReader({
                 >
                   <span className="inline-flex items-center gap-2">
                     <Highlighter className="h-3.5 w-3.5 text-amber-500" />
-                    划线与笔记
+                    划线、笔记与关联
                   </span>
-                  {annotations.length > 0 && (
+                  {annotations.length + entryLinks.outgoing.length + entryLinks.incoming.length > 0 && (
                     <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-300">
-                      {annotations.length}
+                      {annotations.length + entryLinks.outgoing.length + entryLinks.incoming.length}
                     </span>
                   )}
                 </button>
@@ -2679,13 +2789,15 @@ export const ArticleReader = memo(function ArticleReader({
                                 key={c.id}
                                 className="rounded-md bg-stone-50 px-2 py-1 text-[11px] leading-snug text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-200"
                               >
-                                <div className="line-clamp-3 whitespace-pre-wrap">{c.content}</div>
+                                <div className="line-clamp-3 whitespace-pre-wrap">
+                                  <MentionText text={c.content} onOpenEntry={onOpenLinkedEntry} />
+                                </div>
                               </div>
                             ))}
                           </div>
                         ) : ann.note ? (
                           <div className="mt-1.5 line-clamp-3 rounded-md bg-stone-50 px-2 py-1 text-[11px] leading-snug text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-200">
-                            {ann.note}
+                            <MentionText text={ann.note} onOpenEntry={onOpenLinkedEntry} />
                           </div>
                         ) : null}
                       </div>
@@ -2764,6 +2876,9 @@ export const ArticleReader = memo(function ArticleReader({
                 entry={entry}
                 annotations={annotations}
                 annotationsLoadErr={annotationsLoadErr}
+                entryLinks={entryLinks}
+                linksLoadErr={linksLoadErr}
+                savingLink={savingLink}
                 otherModeAnnotationsCount={otherModeAnnotations.length}
                 otherModeKey={otherModeKey}
                 savingAnnotation={savingAnnotation}
@@ -2772,6 +2887,7 @@ export const ArticleReader = memo(function ArticleReader({
                 onSelectTab={setSidePanelTab}
                 onSelectTocItem={handleSelectTocItem}
                 onRetryLoad={() => loadAnnotationsForEntry(entry.id)}
+                onRetryLinks={() => loadLinksForEntry(entry.id)}
                 onSwitchOtherMode={() => {
                   if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
                     onFetchFulltext()
@@ -2787,6 +2903,9 @@ export const ArticleReader = memo(function ArticleReader({
                 onAddComment={handleAddAnnotationComment}
                 onUpdateComment={handleUpdateAnnotationComment}
                 onDeleteComment={handleDeleteAnnotationComment}
+                onCreateLink={handleCreateEntryLink}
+                onDeleteLink={handleDeleteEntryLink}
+                onOpenLinkedEntry={onOpenLinkedEntry}
               />
             </aside>
           )}
@@ -2805,6 +2924,9 @@ export const ArticleReader = memo(function ArticleReader({
             entry={entry}
             annotations={annotations}
             annotationsLoadErr={annotationsLoadErr}
+            entryLinks={entryLinks}
+            linksLoadErr={linksLoadErr}
+            savingLink={savingLink}
             otherModeAnnotationsCount={otherModeAnnotations.length}
             otherModeKey={otherModeKey}
             savingAnnotation={savingAnnotation}
@@ -2813,6 +2935,7 @@ export const ArticleReader = memo(function ArticleReader({
             onSelectTab={setSidePanelTab}
             onSelectTocItem={handleSelectTocItem}
             onRetryLoad={() => loadAnnotationsForEntry(entry.id)}
+            onRetryLinks={() => loadLinksForEntry(entry.id)}
             onSwitchOtherMode={() => {
               if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
                 onFetchFulltext()
@@ -2828,6 +2951,9 @@ export const ArticleReader = memo(function ArticleReader({
             onAddComment={handleAddAnnotationComment}
             onUpdateComment={handleUpdateAnnotationComment}
             onDeleteComment={handleDeleteAnnotationComment}
+            onCreateLink={handleCreateEntryLink}
+            onDeleteLink={handleDeleteEntryLink}
+            onOpenLinkedEntry={onOpenLinkedEntry}
           />
         </aside>
       )}
@@ -2859,6 +2985,11 @@ export const ArticleReader = memo(function ArticleReader({
               setSidePanelTab('annotations')
             }}
             onDelete={(annId) => void handleDeleteAnnotation(annId)}
+            onOpenLinkedEntry={(targetId) => {
+              clearHoverTimers()
+              setHoverPopup(null)
+              onOpenLinkedEntry?.(targetId)
+            }}
           />
         )
       })()}
@@ -2966,20 +3097,26 @@ export const ArticleReader = memo(function ArticleReader({
               {modalAnn && (
                 <AnnotationCommentsSection
                   ann={modalAnn}
+                  currentEntryId={entry.id}
                   saving={savingAnnotation}
                   showInlineAdd={false}
                   flushEditRef={flushCommentEditRef}
                   onAddComment={handleAddAnnotationComment}
                   onUpdateComment={handleUpdateAnnotationComment}
                   onDeleteComment={handleDeleteAnnotationComment}
+                  onOpenLinkedEntry={(targetId) => {
+                    setNoteModal(null)
+                    onOpenLinkedEntry?.(targetId)
+                  }}
                 />
               )}
               <div>
-                <textarea
+                <MentionTextarea
                   rows={modalAnn ? 3 : 4}
                   value={noteModal.note}
-                  onChange={(e) => setNoteModal((prev) => (prev ? { ...prev, note: e.target.value } : prev))}
-                  placeholder={modalAnn ? '追加一条新笔记（留空仅保存颜色调整）…' : '输入阅读笔记或想法（可留空仅保留划线）…'}
+                  onChange={(next) => setNoteModal((prev) => (prev ? { ...prev, note: next } : prev))}
+                  currentEntryId={entry.id}
+                  placeholder={modalAnn ? '追加一条新笔记（输入 @ 可引用其他文章，留空仅保存颜色）…' : '输入阅读笔记或想法（输入 @ 可引用其他文章，可留空仅保留划线）…'}
                   autoFocus
                   className="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
                 />

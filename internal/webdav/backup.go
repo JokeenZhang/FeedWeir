@@ -116,6 +116,7 @@ type RestoreSummary struct {
 	RestoredTags        int    `json:"restored_tags"`
 	RestoredEntries     int    `json:"restored_entries"`
 	RestoredAnnotations int    `json:"restored_annotations"`
+	RestoredLinks       int    `json:"restored_links,omitempty"`
 	RestoredAssets      int    `json:"restored_assets"`
 	RestartRequired     bool   `json:"restart_required,omitempty"`
 	StagedPath          string `json:"staged_path,omitempty"`
@@ -491,6 +492,7 @@ type fullArchiveMeta struct {
 	Tags        []db.Tag             `json:"tags"`
 	Entries     []db.Entry           `json:"entries"`
 	Annotations []db.EntryAnnotation `json:"annotations"`
+	EntryLinks  []db.EntryLink       `json:"entry_links,omitempty"`
 }
 
 func writeDBSnapshotZIP(dst io.Writer, snapPath string) error {
@@ -662,6 +664,9 @@ func restoreFullZIPArchive(ctx context.Context, store *db.Store, userID int64, c
 		return nil, err
 	}
 	if err := restoreAnnotationsFromArchive(ctx, store, userID, meta.Annotations, entryIDMap, summary); err != nil {
+		return nil, err
+	}
+	if err := restoreEntryLinksFromArchive(ctx, store, userID, meta.EntryLinks, entryIDMap, summary); err != nil {
 		return nil, err
 	}
 	if err := restoreAssetsFromZIP(ctx, store.AssetsDir, zr, allowedAssetRels, summary); err != nil {
@@ -1227,7 +1232,7 @@ func restoreAnnotationsFromArchive(
 		}
 		prefix := truncateRunes(ann.PrefixContext, 200)
 		suffix := truncateRunes(ann.SuffixContext, 200)
-		note := strings.TrimSpace(ann.Note)
+		note := db.RemapEntryMentions(strings.TrimSpace(ann.Note), entryIDMap)
 
 		var localAnnID int64
 		var currentNote string
@@ -1286,7 +1291,7 @@ func restoreAnnotationsFromArchive(
 		latestComment := currentNote
 		commentsChanged := false
 		for _, c := range ann.Comments {
-			cTxt := strings.TrimSpace(c.Content)
+			cTxt := db.RemapEntryMentions(strings.TrimSpace(c.Content), entryIDMap)
 			if cTxt == "" || existingComments[cTxt] {
 				continue
 			}
@@ -1298,11 +1303,17 @@ func restoreAnnotationsFromArchive(
 			if cUpdated.IsZero() {
 				cUpdated = cCreated
 			}
-			if _, insErr := tx.ExecContext(ctx, `
+			cRes, insErr := tx.ExecContext(ctx, `
 				INSERT INTO entry_annotation_comments(user_id, annotation_id, content, created_at, updated_at)
 				VALUES (?, ?, ?, ?, ?)
-			`, userID, localAnnID, cTxt, cCreated.UTC(), cUpdated.UTC()); insErr != nil {
+			`, userID, localAnnID, cTxt, cCreated.UTC(), cUpdated.UTC())
+			if insErr != nil {
 				return insErr
+			}
+			if commentID, idErr := cRes.LastInsertId(); idErr == nil && commentID > 0 {
+				if syncErr := db.SyncCommentEntryMentionsTx(ctx, tx, userID, newEntryID, localAnnID, commentID, cTxt); syncErr != nil {
+					return syncErr
+				}
 			}
 			existingComments[cTxt] = true
 			existingCount++
@@ -1310,11 +1321,17 @@ func restoreAnnotationsFromArchive(
 			commentsChanged = true
 		}
 		if len(ann.Comments) == 0 && note != "" && existingCount == 0 {
-			if _, insErr := tx.ExecContext(ctx, `
+			cRes, insErr := tx.ExecContext(ctx, `
 				INSERT INTO entry_annotation_comments(user_id, annotation_id, content)
 				VALUES (?, ?, ?)
-			`, userID, localAnnID, note); insErr != nil {
+			`, userID, localAnnID, note)
+			if insErr != nil {
 				return insErr
+			}
+			if commentID, idErr := cRes.LastInsertId(); idErr == nil && commentID > 0 {
+				if syncErr := db.SyncCommentEntryMentionsTx(ctx, tx, userID, newEntryID, localAnnID, commentID, note); syncErr != nil {
+					return syncErr
+				}
 			}
 			latestComment = note
 			commentsChanged = true
@@ -1340,6 +1357,62 @@ func restoreAnnotationsFromArchive(
 		}
 		if _, err := db.TouchEntriesSyncSeqTx(ctx, tx, ids); err != nil {
 			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func restoreEntryLinksFromArchive(
+	ctx context.Context,
+	store *db.Store,
+	userID int64,
+	links []db.EntryLink,
+	entryIDMap map[int64]int64,
+	summary *RestoreSummary,
+) error {
+	if len(links) == 0 {
+		return nil
+	}
+	tx, err := store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, l := range links {
+		if l.RelationType != "" && l.RelationType != "manual" {
+			continue
+		}
+		newSourceID := entryIDMap[l.SourceEntryID]
+		newTargetID := entryIDMap[l.TargetEntryID]
+		if newSourceID <= 0 || newTargetID <= 0 || newSourceID == newTargetID {
+			continue
+		}
+		note := truncateRunes(strings.TrimSpace(l.Note), 500)
+		createdAt := l.CreatedAt
+		if createdAt.IsZero() {
+			createdAt = time.Now().UTC()
+		}
+		// Idempotent merge: insert only if missing; never overwrite a user's locally edited note.
+		res, insErr := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO entry_links(user_id, source_entry_id, target_entry_id, relation_type, note, created_at)
+			SELECT ?, ?, ?, 'manual', ?, ?
+			WHERE EXISTS (SELECT 1 FROM entries WHERE id = ? AND user_id = ?)
+			  AND EXISTS (SELECT 1 FROM entries WHERE id = ? AND user_id = ?)
+		`, userID, newSourceID, newTargetID, note, createdAt.UTC(), newSourceID, userID, newTargetID, userID)
+		if insErr != nil {
+			return insErr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			summary.RestoredLinks++
+		} else if note != "" {
+			if _, updErr := tx.ExecContext(ctx, `
+				UPDATE entry_links
+				SET note = ?
+				WHERE user_id = ? AND source_entry_id = ? AND target_entry_id = ? AND relation_type = 'manual' AND note = ''
+			`, note, userID, newSourceID, newTargetID); updErr != nil {
+				return updErr
+			}
 		}
 	}
 	return tx.Commit()

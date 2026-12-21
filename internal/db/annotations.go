@@ -376,10 +376,15 @@ func (s *Store) CreateEntryAnnotation(ctx context.Context, userID, entryID int64
 	id, _ := res.LastInsertId()
 
 	if note != "" {
-		if _, err := tx.ExecContext(ctx, `
+		cRes, err := tx.ExecContext(ctx, `
 			INSERT INTO entry_annotation_comments(user_id, annotation_id, content)
 			VALUES (?, ?, ?)
-		`, userID, id, note); err != nil {
+		`, userID, id, note)
+		if err != nil {
+			return nil, err
+		}
+		commentID, _ := cRes.LastInsertId()
+		if err := syncCommentEntryMentionsTx(ctx, tx, userID, entryID, id, commentID, note); err != nil {
 			return nil, err
 		}
 	}
@@ -474,10 +479,15 @@ func (s *Store) UpdateEntryAnnotation(ctx context.Context, userID, annotationID 
 				return nil, qErr
 			}
 		} else if errors.Is(qErr, sql.ErrNoRows) {
-			if _, err := tx.ExecContext(ctx, `
+			cRes, err := tx.ExecContext(ctx, `
 				INSERT INTO entry_annotation_comments(user_id, annotation_id, content)
 				VALUES (?, ?, ?)
-			`, userID, annotationID, nextNote); err != nil {
+			`, userID, annotationID, nextNote)
+			if err != nil {
+				return nil, err
+			}
+			newCommentID, _ := cRes.LastInsertId()
+			if err := syncCommentEntryMentionsTx(ctx, tx, userID, entryID, annotationID, newCommentID, nextNote); err != nil {
 				return nil, err
 			}
 		} else if qErr != nil {
@@ -486,6 +496,9 @@ func (s *Store) UpdateEntryAnnotation(ctx context.Context, userID, annotationID 
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE entry_annotation_comments SET content = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?
 			`, nextNote, latestCommentID, userID); err != nil {
+				return nil, err
+			}
+			if err := syncCommentEntryMentionsTx(ctx, tx, userID, entryID, annotationID, latestCommentID, nextNote); err != nil {
 				return nil, err
 			}
 		}
@@ -526,10 +539,15 @@ func (s *Store) CreateAnnotationComment(ctx context.Context, userID, annotationI
 		return nil, err
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	cRes, err := tx.ExecContext(ctx, `
 		INSERT INTO entry_annotation_comments(user_id, annotation_id, content)
 		VALUES (?, ?, ?)
-	`, userID, annotationID, trimmed); err != nil {
+	`, userID, annotationID, trimmed)
+	if err != nil {
+		return nil, err
+	}
+	commentID, _ := cRes.LastInsertId()
+	if err := syncCommentEntryMentionsTx(ctx, tx, userID, entryID, annotationID, commentID, trimmed); err != nil {
 		return nil, err
 	}
 
@@ -585,6 +603,9 @@ func (s *Store) UpdateAnnotationComment(ctx context.Context, userID, annotationI
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE entry_annotation_comments SET content = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND annotation_id = ? AND user_id = ?
 	`, trimmed, commentID, annotationID, userID); err != nil {
+		return nil, err
+	}
+	if err := syncCommentEntryMentionsTx(ctx, tx, userID, entryID, annotationID, commentID, trimmed); err != nil {
 		return nil, err
 	}
 

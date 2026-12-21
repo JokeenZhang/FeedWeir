@@ -343,6 +343,8 @@ func (s *Store) GetStorageStats(ctx context.Context) (*StorageStats, error) {
 		   OR is_media_pinned = 1
 		   OR id IN (SELECT entry_id FROM entry_tags)
 		   OR id IN (SELECT entry_id FROM entry_annotations)
+		   OR id IN (SELECT source_entry_id FROM entry_links)
+		   OR id IN (SELECT target_entry_id FROM entry_links)
 	`).Scan(&stats.ProtectedCount)
 
 	return stats, nil
@@ -364,8 +366,10 @@ func (s *Store) GetUserStorageStats(ctx context.Context, userID int64) (*Storage
 			OR is_media_pinned = 1
 			OR id IN (SELECT entry_id FROM entry_tags)
 			OR id IN (SELECT entry_id FROM entry_annotations WHERE user_id = ?)
+			OR id IN (SELECT source_entry_id FROM entry_links WHERE user_id = ?)
+			OR id IN (SELECT target_entry_id FROM entry_links WHERE user_id = ?)
 		  )
-	`, userID, userID).Scan(&stats.ProtectedCount)
+	`, userID, userID, userID, userID).Scan(&stats.ProtectedCount)
 	return stats, nil
 }
 

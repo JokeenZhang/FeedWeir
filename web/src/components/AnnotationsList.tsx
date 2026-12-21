@@ -12,6 +12,7 @@ import { isMacDesktopApp } from '../platform/bridge'
 import type { EntryAnnotationItem } from '../types'
 import { ANNOTATION_COLORS } from '../utils/annotations'
 import { formatRelativeTime } from '../utils/viewConfig'
+import { MentionText } from './MentionText'
 
 interface Props {
   annotations: EntryAnnotationItem[]
@@ -28,6 +29,7 @@ interface Props {
   onExpandSidebar: () => void
   onMobileBack: () => void
   onSelectAnnotation: (item: EntryAnnotationItem) => void
+  onOpenLinkedEntry?: (entryId: number) => void
   onJumpToFeed?: (feedId: number, feedTitle: string) => void
   onDeleteAnnotation: (id: number) => Promise<void> | void
   onLoadMore: () => void
@@ -48,6 +50,7 @@ export const AnnotationsList = memo(function AnnotationsList({
   onExpandSidebar,
   onMobileBack,
   onSelectAnnotation,
+  onOpenLinkedEntry,
   onJumpToFeed,
   onDeleteAnnotation,
   onLoadMore,
@@ -231,7 +234,9 @@ export const AnnotationsList = memo(function AnnotationsList({
                           key={c.id}
                           className="rounded-lg bg-stone-100/80 px-2.5 py-1.5 text-xs leading-relaxed text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-300"
                         >
-                          <div className="whitespace-pre-wrap">{c.content}</div>
+                          <div className="whitespace-pre-wrap">
+                            <MentionText text={c.content} onOpenEntry={onOpenLinkedEntry} />
+                          </div>
                           {item.comments && item.comments.length > 1 && (
                             <div className="mt-0.5 text-[10px] text-stone-400 dark:text-zinc-500">
                               {formatRelativeTime(c.created_at)}
@@ -242,7 +247,7 @@ export const AnnotationsList = memo(function AnnotationsList({
                     </div>
                   ) : item.note ? (
                     <div className="mt-1.5 rounded-lg bg-stone-100/80 px-2.5 py-1.5 text-xs leading-relaxed text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-300">
-                      {item.note}
+                      <MentionText text={item.note} onOpenEntry={onOpenLinkedEntry} />
                     </div>
                   ) : null}
 

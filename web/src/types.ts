@@ -184,6 +184,29 @@ export interface EntryAnnotationItem extends EntryAnnotation {
   feed_title: string
 }
 
+export type EntryLinkRelationType = 'manual' | 'mention'
+
+export interface EntryLink {
+  id: number
+  user_id: number
+  source_entry_id: number
+  target_entry_id: number
+  relation_type: EntryLinkRelationType
+  annotation_id?: number
+  comment_id?: number
+  note: string
+  created_at: string
+  peer_entry_id: number
+  peer_title: string
+  peer_feed_title: string
+  peer_published_at?: string | null
+}
+
+export interface EntryLinksResult {
+  outgoing: EntryLink[]
+  incoming: EntryLink[]
+}
+
 export type WebDAVMode = 'profile' | 'full' | 'db'
 export type WebDAVAssetScope = 'protected' | 'none' | 'all'
 
@@ -218,6 +241,7 @@ export interface WebDAVRestoreSummary {
   restored_tags: number
   restored_entries?: number
   restored_annotations?: number
+  restored_links?: number
   restored_assets?: number
   restart_required?: boolean
   staged_path?: string

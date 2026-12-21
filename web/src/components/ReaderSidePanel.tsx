@@ -1,28 +1,35 @@
-import { Highlighter, ListTree, Pin, PinOff, Plus, Trash2, X } from 'lucide-react'
+import { ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, Highlighter, Link2, ListTree, Loader2, Pin, PinOff, Plus, Search, Trash2, X } from 'lucide-react'
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
-import type { Entry, EntryAnnotation } from '../types'
+import { api } from '../api/client'
+import type { Entry, EntryAnnotation, EntryLinksResult } from '../types'
 import { ANNOTATION_COLORS } from '../utils/annotations'
 import type { TocItem } from '../utils/articleToc'
 import { formatRelativeTime } from '../utils/viewConfig'
+import { MentionText } from './MentionText'
+import { MentionTextarea } from './MentionTextarea'
 
 export type ReaderSidePanelTab = 'toc' | 'annotations'
 
 export function AnnotationCommentsSection({
   ann,
+  currentEntryId,
   saving,
   showInlineAdd,
   flushEditRef,
   onAddComment,
   onUpdateComment,
   onDeleteComment,
+  onOpenLinkedEntry,
 }: {
   ann: EntryAnnotation
+  currentEntryId?: number
   saving: boolean
   showInlineAdd: boolean
   flushEditRef?: React.MutableRefObject<(() => Promise<boolean>) | null>
   onAddComment: (annId: number, content: string) => Promise<boolean>
   onUpdateComment: (annId: number, commentId: number, content: string) => Promise<boolean>
   onDeleteComment: (annId: number, commentId: number) => Promise<void>
+  onOpenLinkedEntry?: (entryId: number) => void
 }) {
   const [editingId, setEditingId] = useState<number | null>(null)
   const [editDraft, setEditDraft] = useState('')
@@ -70,10 +77,12 @@ export function AnnotationCommentsSection({
         <div key={c.id || 'legacy'} className="rounded-lg bg-stone-50 px-2.5 py-1.5 text-xs text-stone-700 dark:bg-zinc-800/70 dark:text-zinc-300">
           {editingId === c.id && c.id > 0 ? (
             <div className="space-y-1.5">
-              <textarea
+              <MentionTextarea
                 rows={2}
                 value={editDraft}
-                onChange={(e) => setEditDraft(e.target.value)}
+                onChange={setEditDraft}
+                currentEntryId={currentEntryId ?? ann.entry_id}
+                placeholder="编辑笔记（输入 @ 可引用其他文章）…"
                 className="w-full rounded-lg border border-stone-300 bg-white px-2 py-1 text-xs focus:border-teal-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
               />
               <div className="flex justify-end gap-1.5">
@@ -105,7 +114,9 @@ export function AnnotationCommentsSection({
             </div>
           ) : (
             <>
-              <div className="whitespace-pre-wrap leading-relaxed">{c.content}</div>
+              <div className="whitespace-pre-wrap leading-relaxed">
+                <MentionText text={c.content} onOpenEntry={onOpenLinkedEntry} />
+              </div>
               <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-stone-400 dark:text-zinc-500">
                 <span>{formatRelativeTime(c.created_at)}</span>
                 {c.id > 0 && (
@@ -139,11 +150,12 @@ export function AnnotationCommentsSection({
       {showInlineAdd && (
         adding ? (
           <div className="space-y-1.5 rounded-lg border border-stone-200 bg-stone-50/70 p-2 dark:border-zinc-700 dark:bg-zinc-800/50">
-            <textarea
+            <MentionTextarea
               rows={2}
               value={addDraft}
-              onChange={(e) => setAddDraft(e.target.value)}
-              placeholder="追加新笔记…"
+              onChange={setAddDraft}
+              currentEntryId={currentEntryId ?? ann.entry_id}
+              placeholder="追加新笔记（输入 @ 可引用其他文章）…"
               className="w-full rounded-lg border border-stone-300 bg-white px-2 py-1 text-xs focus:border-teal-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
             />
             <div className="flex justify-end gap-1.5">
@@ -198,6 +210,9 @@ interface ReaderSidePanelProps {
   entry: Entry
   annotations: EntryAnnotation[]
   annotationsLoadErr: string
+  entryLinks: EntryLinksResult
+  linksLoadErr: string
+  savingLink: boolean
   otherModeAnnotationsCount: number
   otherModeKey: 'feed' | 'fulltext'
   savingAnnotation: boolean
@@ -206,6 +221,7 @@ interface ReaderSidePanelProps {
   onSelectTab: (tab: ReaderSidePanelTab) => void
   onSelectTocItem: (item: TocItem) => void
   onRetryLoad: () => void
+  onRetryLinks: () => void
   onSwitchOtherMode: () => void
   onTogglePin: () => void
   onClose: () => void
@@ -215,6 +231,9 @@ interface ReaderSidePanelProps {
   onAddComment: (annId: number, content: string) => Promise<boolean>
   onUpdateComment: (annId: number, commentId: number, content: string) => Promise<boolean>
   onDeleteComment: (annId: number, commentId: number) => Promise<void>
+  onCreateLink: (targetEntryId: number, note: string) => Promise<boolean>
+  onDeleteLink: (linkId: number) => Promise<void>
+  onOpenLinkedEntry?: (entryId: number) => void
 }
 
 export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
@@ -226,6 +245,9 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
   entry,
   annotations,
   annotationsLoadErr,
+  entryLinks,
+  linksLoadErr,
+  savingLink,
   otherModeAnnotationsCount,
   otherModeKey,
   savingAnnotation,
@@ -234,6 +256,7 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
   onSelectTab,
   onSelectTocItem,
   onRetryLoad,
+  onRetryLinks,
   onSwitchOtherMode,
   onTogglePin,
   onClose,
@@ -243,10 +266,90 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
   onAddComment,
   onUpdateComment,
   onDeleteComment,
+  onCreateLink,
+  onDeleteLink,
+  onOpenLinkedEntry,
 }: ReaderSidePanelProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
+  const [linksExpanded, setLinksExpanded] = useState(true)
+  const [linkPickerOpen, setLinkPickerOpen] = useState(false)
+  const [linkQuery, setLinkQuery] = useState('')
+  const [linkNote, setLinkNote] = useState('')
+  const [linkCandidates, setLinkCandidates] = useState<Entry[]>([])
+  const [searchingLinks, setSearchingLinks] = useState(false)
+  const linkSearchSeqRef = useRef(0)
   const tocListRef = useRef<HTMLDivElement | null>(null)
   const notesListRef = useRef<HTMLDivElement | null>(null)
+
+  const linksTotal = entryLinks.outgoing.length + entryLinks.incoming.length
+  const manualLinkedTargetIds = useMemo(() => {
+    const set = new Set<number>()
+    for (const l of entryLinks.outgoing) {
+      if (l.relation_type === 'manual') {
+        set.add(l.peer_entry_id)
+      }
+    }
+    return set
+  }, [entryLinks.outgoing])
+
+  useEffect(() => {
+    setLinkPickerOpen(false)
+    setLinkQuery('')
+    setLinkNote('')
+    setLinkCandidates([])
+  }, [entry.id])
+
+  useEffect(() => {
+    if (!linkPickerOpen) {
+      linkSearchSeqRef.current += 1
+      setLinkCandidates([])
+      setSearchingLinks(false)
+      return
+    }
+    const seq = ++linkSearchSeqRef.current
+    setSearchingLinks(true)
+    const timer = window.setTimeout(() => {
+      void api
+        .listEntries({
+          scope: 'all',
+          q: linkQuery.trim() || undefined,
+          limit: 8,
+          omit_content: true,
+        })
+        .then((res) => {
+          if (seq !== linkSearchSeqRef.current) return
+          setLinkCandidates((res.entries || []).filter((item) => item.id !== entry.id))
+        })
+        .catch(() => {
+          if (seq !== linkSearchSeqRef.current) return
+          setLinkCandidates([])
+        })
+        .finally(() => {
+          if (seq === linkSearchSeqRef.current) {
+            setSearchingLinks(false)
+          }
+        })
+    }, 180)
+    return () => {
+      window.clearTimeout(timer)
+      linkSearchSeqRef.current += 1
+    }
+  }, [linkPickerOpen, linkQuery, entry.id])
+
+  // Close inline link picker on Escape from anywhere (including note input or unfocused picker) without leaking to reader/fullscreen.
+  useEffect(() => {
+    if (!linkPickerOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        setLinkPickerOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [linkPickerOpen])
 
   const effectiveTab: ReaderSidePanelTab = tocEnabled ? activeTab : 'annotations'
 
@@ -302,15 +405,17 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
             >
               <Highlighter className="h-3.5 w-3.5 shrink-0" />
               <span>批注</span>
-              {annotations.length > 0 && (
-                <span className="text-[10px] tabular-nums opacity-75">({annotations.length})</span>
+              {(annotations.length > 0 || linksTotal > 0) && (
+                <span className="text-[10px] tabular-nums opacity-75">
+                  ({annotations.length + linksTotal})
+                </span>
               )}
             </button>
           </div>
         ) : (
           <div className="flex items-center gap-1.5 pl-1 text-sm font-semibold">
             <Highlighter className="h-4 w-4 text-amber-500" />
-            划线与笔记 ({annotations.length})
+            划线与笔记 ({annotations.length + linksTotal})
           </div>
         )}
 
@@ -479,16 +584,236 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
                   </button>
                   <AnnotationCommentsSection
                     ann={ann}
+                    currentEntryId={entry.id}
                     saving={savingAnnotation}
                     showInlineAdd
                     onAddComment={onAddComment}
                     onUpdateComment={onUpdateComment}
                     onDeleteComment={onDeleteComment}
+                    onOpenLinkedEntry={onOpenLinkedEntry}
                   />
                 </div>
               )
             })
           )}
+
+          {/* Collapsible Article Links (Outgoing + Incoming Backlinks) */}
+          <div className="mt-3 border-t border-stone-200 pt-3 dark:border-zinc-800">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setLinksExpanded((v) => !v)}
+                className="inline-flex min-w-0 items-center gap-1.5 text-xs font-semibold text-stone-700 hover:text-stone-900 dark:text-zinc-200 dark:hover:text-zinc-100"
+              >
+                {linksExpanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-stone-400" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-stone-400" />}
+                <Link2 className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+                <span>文章关联</span>
+                {linksTotal > 0 && (
+                  <span className="rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-teal-700 dark:bg-teal-950/50 dark:text-teal-300">
+                    {linksTotal}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={savingLink}
+                onClick={() => {
+                  setLinksExpanded(true)
+                  setLinkPickerOpen((v) => !v)
+                }}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-teal-700 hover:bg-teal-50 disabled:opacity-50 dark:text-teal-400 dark:hover:bg-teal-950/40"
+              >
+                <Plus className="h-3 w-3" />
+                {linkPickerOpen ? '收起' : '关联'}
+              </button>
+            </div>
+
+            {linksExpanded && (
+              <div className="mt-2 space-y-2">
+                {linksLoadErr && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
+                    <span className="truncate">{linksLoadErr}</span>
+                    <button type="button" onClick={onRetryLinks} className="shrink-0 font-medium underline">
+                      重试
+                    </button>
+                  </div>
+                )}
+
+                {linkPickerOpen && (
+                  <div
+                    data-fw-link-picker-open="1"
+                    className="space-y-1.5 rounded-xl border border-stone-200 bg-stone-50 p-2 dark:border-zinc-700 dark:bg-zinc-800/70"
+                  >
+                    <div className="flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-2 py-1 dark:border-zinc-700 dark:bg-zinc-900">
+                      <Search className="h-3 w-3 shrink-0 text-stone-400 dark:text-zinc-400" />
+                      <input
+                        type="text"
+                        value={linkQuery}
+                        onChange={(e) => setLinkQuery(e.target.value)}
+                        placeholder="搜索要关联的文章标题…"
+                        autoFocus
+                        className="w-full bg-transparent text-xs outline-none"
+                      />
+                      {linkQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setLinkQuery('')}
+                          aria-label="清空搜索"
+                          className="text-stone-400 hover:text-stone-600 dark:text-zinc-400 dark:hover:text-zinc-200"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      value={linkNote}
+                      onChange={(e) => setLinkNote(e.target.value)}
+                      placeholder="关联说明（可选，例如：前置背景 / 反方观点）"
+                      className="w-full rounded-lg border border-stone-200 bg-white px-2 py-1 text-[11px] focus:border-teal-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
+                    />
+                    <div className="max-h-44 space-y-1 overflow-y-auto">
+                      {searchingLinks ? (
+                        <div className="flex items-center justify-center gap-1.5 py-3 text-[11px] text-stone-400 dark:text-zinc-400">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          搜索文章…
+                        </div>
+                      ) : linkCandidates.length === 0 ? (
+                        <div className="py-2.5 text-center text-[11px] text-stone-400 dark:text-zinc-400">未找到可关联文章</div>
+                      ) : (
+                        linkCandidates.map((cand) => {
+                          const alreadyLinked = manualLinkedTargetIds.has(cand.id)
+                          return (
+                            <button
+                              key={cand.id}
+                              type="button"
+                              disabled={savingLink}
+                              onClick={async () => {
+                                const ok = await onCreateLink(cand.id, linkNote)
+                                if (ok) {
+                                  setLinkNote('')
+                                  setLinkPickerOpen(false)
+                                }
+                              }}
+                              className="flex w-full items-center justify-between gap-2 rounded-lg bg-white px-2 py-1.5 text-left hover:bg-teal-50 disabled:opacity-50 dark:bg-zinc-900 dark:hover:bg-teal-950/40"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="line-clamp-1 text-[11px] font-medium text-stone-800 dark:text-zinc-200">
+                                  {cand.title || '（无标题）'}
+                                </div>
+                                <div className="truncate text-[10px] text-stone-400 dark:text-zinc-400">
+                                  {cand.feed_title || '未知来源'} · {formatRelativeTime(cand.published_at)}
+                                </div>
+                              </div>
+                              <span className="shrink-0 rounded bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:bg-teal-950/50 dark:text-teal-300">
+                                {alreadyLinked ? '更新' : '关联'}
+                              </span>
+                            </button>
+                          )
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {linksTotal === 0 && !linkPickerOpen ? (
+                  <p className="py-2 text-center text-[11px] text-stone-400 dark:text-zinc-400">
+                    暂无关联文章，点击右上「关联」或在笔记中输入 @ 引用其他文章
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {entryLinks.outgoing.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-1 text-[11px] font-medium text-stone-500 dark:text-zinc-400">
+                          <ArrowUpRight className="h-3 w-3 text-teal-600 dark:text-teal-400" />
+                          <span>出链 · 关联的文章 ({entryLinks.outgoing.length})</span>
+                        </div>
+                        {entryLinks.outgoing.map((link) => (
+                          <div
+                            key={`out-${link.id}`}
+                            className="rounded-xl border border-stone-200 bg-stone-50 p-2 transition hover:border-teal-500/70 dark:border-zinc-800 dark:bg-zinc-800/70"
+                          >
+                            <div className="flex items-start justify-between gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => onOpenLinkedEntry?.(link.peer_entry_id)}
+                                className="min-w-0 flex-1 text-left"
+                              >
+                                <div className="line-clamp-2 text-xs font-medium text-stone-800 hover:text-teal-700 hover:underline dark:text-zinc-200 dark:hover:text-teal-300">
+                                  {link.peer_title || `文章 #${link.peer_entry_id}`}
+                                </div>
+                                <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-stone-400 dark:text-zinc-400">
+                                  <span className="truncate">{link.peer_feed_title || '未知来源'}</span>
+                                  <span>·</span>
+                                  <span className="shrink-0 rounded bg-stone-100 px-1 py-0.5 text-[9px] text-stone-600 dark:bg-zinc-700 dark:text-zinc-300">
+                                    {link.relation_type === 'mention' ? '@ 引用' : '手动'}
+                                  </span>
+                                </div>
+                              </button>
+                              {link.relation_type === 'manual' && (
+                                <button
+                                  type="button"
+                                  disabled={savingLink}
+                                  onClick={() => void onDeleteLink(link.id)}
+                                  title="取消手动关联"
+                                  aria-label="取消手动关联"
+                                  className="shrink-0 rounded p-1 text-stone-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-40 dark:hover:bg-red-950/30 dark:hover:text-red-400"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                            {link.note && (
+                              <div className="mt-1.5 rounded-lg bg-white px-2 py-1 text-[11px] leading-relaxed text-stone-600 dark:bg-zinc-900 dark:text-zinc-300">
+                                <MentionText text={link.note} onOpenEntry={onOpenLinkedEntry} />
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {entryLinks.incoming.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-1 text-[11px] font-medium text-stone-500 dark:text-zinc-400">
+                          <ArrowDownLeft className="h-3 w-3 text-amber-600 dark:text-amber-400" />
+                          <span>反向链接 · 引用了本文 ({entryLinks.incoming.length})</span>
+                        </div>
+                        {entryLinks.incoming.map((link) => (
+                          <div
+                            key={`in-${link.id}`}
+                            className="rounded-xl border border-stone-200 bg-stone-50 p-2 transition hover:border-teal-500/70 dark:border-zinc-800 dark:bg-zinc-800/70"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onOpenLinkedEntry?.(link.peer_entry_id)}
+                              className="block w-full text-left"
+                            >
+                              <div className="line-clamp-2 text-xs font-medium text-stone-800 hover:text-teal-700 hover:underline dark:text-zinc-200 dark:hover:text-teal-300">
+                                {link.peer_title || `文章 #${link.peer_entry_id}`}
+                              </div>
+                              <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-stone-400 dark:text-zinc-400">
+                                <span className="truncate">{link.peer_feed_title || '未知来源'}</span>
+                                <span>·</span>
+                                <span className="shrink-0 rounded bg-stone-100 px-1 py-0.5 text-[9px] text-stone-600 dark:bg-zinc-700 dark:text-zinc-300">
+                                  {link.relation_type === 'mention' ? '@ 引用' : '手动'}
+                                </span>
+                              </div>
+                            </button>
+                            {link.note && (
+                              <div className="mt-1.5 rounded-lg bg-white px-2 py-1 text-[11px] leading-relaxed text-stone-600 dark:bg-zinc-900 dark:text-zinc-300">
+                                <MentionText text={link.note} onOpenEntry={onOpenLinkedEntry} />
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </>

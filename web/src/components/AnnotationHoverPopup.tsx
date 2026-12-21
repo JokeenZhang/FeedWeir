@@ -3,6 +3,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import type { AnnotationColor, EntryAnnotation } from '../types'
 import { ANNOTATION_COLORS } from '../utils/annotations'
 import { formatRelativeTime } from '../utils/viewConfig'
+import { MentionText } from './MentionText'
 
 export interface PopupAnchorRect {
   top: number
@@ -23,6 +24,7 @@ interface Props {
   onOpenEdit: (ann: EntryAnnotation) => void
   onLocateInSidebar: (ann: EntryAnnotation) => void
   onDelete: (annId: number) => void
+  onOpenLinkedEntry?: (entryId: number) => void
 }
 
 const POPUP_GAP = 8
@@ -41,6 +43,7 @@ export const AnnotationHoverPopup = memo(function AnnotationHoverPopup({
   onOpenEdit,
   onLocateInSidebar,
   onDelete,
+  onOpenLinkedEntry,
 }: Props) {
   const cardRef = useRef<HTMLDivElement | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -163,7 +166,9 @@ export const AnnotationHoverPopup = memo(function AnnotationHoverPopup({
               key={c.id || 'legacy'}
               className="rounded-xl bg-stone-50 px-2.5 py-2 leading-relaxed text-stone-800 dark:bg-zinc-800/80 dark:text-zinc-200"
             >
-              <div className="select-text whitespace-pre-wrap break-words">{c.content}</div>
+              <div className="select-text whitespace-pre-wrap break-words">
+                <MentionText text={c.content} onOpenEntry={onOpenLinkedEntry} />
+              </div>
               {comments.length > 1 && (
                 <div className="mt-1 text-[10px] text-stone-400 dark:text-zinc-500">
                   {formatRelativeTime(c.created_at)}
