@@ -50,6 +50,8 @@ interface Props {
   readLaterCount: number
   annotationsCount: number
   showFeedIcons: boolean
+  showFailedFeedBadge?: boolean
+  onToggleFailedFeedBadge?: (show: boolean) => void
   themeSummaryLabel: string
   onOpenThemeSettings: () => void
   onOpenSettings: (section?: 'safety' | 'theme' | 'reader' | 'fetcher' | 'users' | 'account') => void
@@ -194,6 +196,8 @@ export const Sidebar = memo(function Sidebar({
   readLaterCount,
   annotationsCount,
   showFeedIcons,
+  showFailedFeedBadge = true,
+  onToggleFailedFeedBadge,
   themeSummaryLabel,
   onOpenThemeSettings,
   onOpenSettings,
@@ -242,8 +246,10 @@ export const Sidebar = memo(function Sidebar({
   const lastReportedCollapsedRef = useRef<string | null>(null)
   const lastFocusedFeedIdRef = useRef<number>(0)
   const lastFocusSeqRef = useRef<number>(0)
-  const pendingLocateRef = useRef<{ feedId: number; mode: 'center' | 'nearest'; pulse: boolean } | null>(null)
+  const pendingLocateRef = useRef<{ feedId: number; pulse: boolean } | null>(null)
+  const treeScrollRef = useRef<HTMLDivElement | null>(null)
   const pulseTimerRef = useRef<number | null>(null)
+  const pulseReplayRafRef = useRef<number | null>(null)
   const [pulsingFeedId, setPulsingFeedId] = useState<number | null>(null)
   const bindLongPress = useLongPressContextMenu()
 
@@ -308,6 +314,9 @@ export const Sidebar = memo(function Sidebar({
       if (pulseTimerRef.current !== null) {
         window.clearTimeout(pulseTimerRef.current)
       }
+      if (pulseReplayRafRef.current !== null) {
+        window.cancelAnimationFrame(pulseReplayRafRef.current)
+      }
     }
   }, [])
 
@@ -341,8 +350,8 @@ export const Sidebar = memo(function Sidebar({
 
     lastFocusedFeedIdRef.current = scope.targetId
     pendingLocateRef.current = matchedRequest
-      ? { feedId: scope.targetId, mode: 'center', pulse: true }
-      : { feedId: scope.targetId, mode: 'nearest', pulse: false }
+      ? { feedId: scope.targetId, pulse: true }
+      : { feedId: scope.targetId, pulse: false }
 
     if (
       matchedRequest &&
@@ -363,21 +372,38 @@ export const Sidebar = memo(function Sidebar({
     if (collapsed || scope.scope !== 'feed' || scope.targetId <= 0) return
     const pending = pendingLocateRef.current
     if (!pending || pending.feedId !== scope.targetId) return
-    const { feedId: targetId, mode, pulse } = pending
+    const { feedId: targetId, pulse } = pending
     const raf = window.requestAnimationFrame(() => {
-      const el = document.querySelector(`[data-sidebar-feed-id="${targetId}"]`)
+      const container = treeScrollRef.current
+      const el = (container ?? document).querySelector(`[data-sidebar-feed-id="${targetId}"]`) as HTMLElement | null
       if (!el) return
       pendingLocateRef.current = null
-      el.scrollIntoView({ behavior: 'smooth', block: mode })
+      let alreadyVisible = false
+      if (container) {
+        const elRect = el.getBoundingClientRect()
+        const cRect = container.getBoundingClientRect()
+        alreadyVisible = elRect.top >= cRect.top + 4 && elRect.bottom <= cRect.bottom - 4
+      }
+      if (!alreadyVisible) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      }
       if (!pulse) return
-      setPulsingFeedId(targetId)
       if (pulseTimerRef.current !== null) {
         window.clearTimeout(pulseTimerRef.current)
       }
-      pulseTimerRef.current = window.setTimeout(() => {
-        pulseTimerRef.current = null
-        setPulsingFeedId((cur) => (cur === targetId ? null : cur))
-      }, 1400)
+      if (pulseReplayRafRef.current !== null) {
+        window.cancelAnimationFrame(pulseReplayRafRef.current)
+      }
+      // Reset before re-applying so repeated clicks on the same feed replay the flash animation.
+      setPulsingFeedId(null)
+      pulseReplayRafRef.current = window.requestAnimationFrame(() => {
+        pulseReplayRafRef.current = null
+        setPulsingFeedId(targetId)
+        pulseTimerRef.current = window.setTimeout(() => {
+          pulseTimerRef.current = null
+          setPulsingFeedId((cur) => (cur === targetId ? null : cur))
+        }, 1300)
+      })
     })
     return () => window.cancelAnimationFrame(raf)
   }, [scope.scope, scope.targetId, focusFeedRequest, expandedFolders, feeds.length, collapsed, feedFilterQuery])
@@ -531,6 +557,7 @@ export const Sidebar = memo(function Sidebar({
 
       {/* Scrollable tree */}
       <div
+        ref={treeScrollRef}
         onScroll={() => {
           if (contextMenu) setContextMenu(null)
         }}
@@ -627,7 +654,7 @@ export const Sidebar = memo(function Sidebar({
                 <TagIcon className="h-3.5 w-3.5 shrink-0" style={{ color: t.color }} />
                 <span className="truncate">{t.name}</span>
               </button>
-              <div className="relative flex shrink-0 items-center justify-end">
+              <div className="relative flex min-w-5 shrink-0 items-center justify-end">
                 {t.count > 0 && (
                   <span className="text-xs tabular-nums text-stone-500 transition-opacity [@media(hover:hover)]:group-hover:opacity-0 dark:text-zinc-400">
                     {t.count}
@@ -654,22 +681,40 @@ export const Sidebar = memo(function Sidebar({
 
         {/* Subscriptions */}
         <div className="mt-4">
-          <div className="relative mb-1 flex items-center justify-between px-2.5 text-xs font-semibold text-stone-500 dark:text-zinc-400">
-            <span className="inline-flex items-center gap-1.5">
-              <span>订阅源 ({feeds.length})</span>
-              {failedFeedCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => onOpenSettings('safety')}
-                  title={`${failedFeedCount} 个订阅源抓取异常，点击前往网络恢复`}
-                  className="inline-flex items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 hover:bg-amber-200 dark:bg-amber-900/50 dark:text-amber-300 dark:hover:bg-amber-900/80"
-                >
-                  <AlertCircle className="h-2.5 w-2.5" />
-                  {failedFeedCount} 异常
-                </button>
+          <div className="relative mb-1 flex items-center justify-between gap-1 px-2.5 text-xs font-semibold text-stone-500 dark:text-zinc-400">
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <span className="truncate whitespace-nowrap">订阅源 ({feeds.length})</span>
+              {showFailedFeedBadge && failedFeedCount > 0 && (
+                <span className="inline-flex shrink-0 items-center overflow-hidden rounded-full bg-amber-100 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
+                  <button
+                    type="button"
+                    onClick={() => onOpenSettings('safety')}
+                    title={`${failedFeedCount} 个订阅源抓取异常，点击前往网络恢复`}
+                    className={`inline-flex items-center gap-0.5 py-0.5 pl-1.5 hover:bg-amber-200 dark:hover:bg-amber-900/80 ${
+                      onToggleFailedFeedBadge ? 'pr-1' : 'pr-1.5'
+                    }`}
+                  >
+                    <AlertCircle className="h-2.5 w-2.5" />
+                    {failedFeedCount} 异常
+                  </button>
+                  {onToggleFailedFeedBadge && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onToggleFailedFeedBadge(false)
+                      }}
+                      title="隐藏异常订阅提示（可在右侧菜单或设置中重新开启）"
+                      aria-label="隐藏异常订阅提示"
+                      className="inline-flex items-center px-1 py-0.5 text-amber-700/80 hover:bg-amber-200 hover:text-amber-900 dark:text-amber-300/80 dark:hover:bg-amber-900/80"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  )}
+                </span>
               )}
             </span>
-            <div className="flex items-center gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
                 onClick={() => {
@@ -682,7 +727,7 @@ export const Sidebar = memo(function Sidebar({
                 }}
                 title={feedFilterOpen || feedFilterQuery ? '收起订阅源筛选' : '按名称筛选订阅源'}
                 className={`rounded p-0.5 hover:bg-stone-200 dark:hover:bg-zinc-800 ${
-                  feedFilterOpen || feedFilterQuery ? 'bg-teal-50 text-teal-600 dark:bg-teal-950/50 dark:text-teal-300' : ''
+                  feedFilterOpen || feedFilterQuery ? 'bg-teal-600/12 text-teal-700 dark:bg-teal-500/15 dark:text-teal-300' : ''
                 }`}
               >
                 <Search className="h-3.5 w-3.5" />
@@ -704,7 +749,7 @@ export const Sidebar = memo(function Sidebar({
                 }}
                 title="订阅源管理菜单"
                 className={`rounded p-0.5 hover:bg-stone-200 dark:hover:bg-zinc-800 ${
-                  onlyUnreadFeeds ? 'bg-teal-50 text-teal-600 dark:bg-teal-950/50 dark:text-teal-300' : ''
+                  onlyUnreadFeeds ? 'bg-teal-600/12 text-teal-700 dark:bg-teal-500/15 dark:text-teal-300' : ''
                 }`}
               >
                 <MoreHorizontal className="h-3.5 w-3.5" />
@@ -810,6 +855,16 @@ export const Sidebar = memo(function Sidebar({
                       onChange={(e) => setOnlyUnreadFeeds(e.target.checked)}
                     />
                   </label>
+                  {onToggleFailedFeedBadge && (
+                    <label className="flex cursor-pointer items-center justify-between px-3 py-1.5 text-xs hover:bg-stone-100 dark:hover:bg-zinc-800">
+                      <span>显示异常订阅提示</span>
+                      <input
+                        type="checkbox"
+                        checked={showFailedFeedBadge}
+                        onChange={(e) => onToggleFailedFeedBadge(e.target.checked)}
+                      />
+                    </label>
+                  )}
                 </div>
               </>
             )}
@@ -897,7 +952,7 @@ export const Sidebar = memo(function Sidebar({
                     <FolderIcon className="h-3.5 w-3.5 shrink-0 text-stone-500" />
                     <span className="truncate font-medium">{folder.name}</span>
                   </button>
-                  <div className="relative flex shrink-0 items-center justify-end">
+                  <div className="relative flex min-w-5 shrink-0 items-center justify-end">
                     {folderUnread > 0 && (
                       <span className="text-xs tabular-nums text-stone-500 transition-opacity [@media(hover:hover)]:group-hover:opacity-0 dark:text-zinc-400">
                         {folderUnread}
@@ -1354,7 +1409,7 @@ const FeedRow = memo(function FeedRow({
       {...bindLongPress((x, y) => onOpenMenu(feed, x, y))}
       className={`group flex select-none items-center justify-between gap-1.5 rounded-lg py-1.5 pl-2 pr-2.5 transition ${
         pulsing
-          ? 'bg-teal-500/20 font-medium text-teal-800 ring-2 ring-teal-500 dark:text-teal-200'
+          ? 'fw-feed-flash font-medium text-teal-800 dark:text-teal-200'
           : selected
             ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
             : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
@@ -1398,7 +1453,7 @@ const FeedRow = memo(function FeedRow({
           </button>
         )}
       </div>
-      <div className="relative flex shrink-0 items-center justify-end">
+      <div className="relative flex min-w-5 shrink-0 items-center justify-end">
         {feed.unread_count > 0 && (
           <span className="text-xs tabular-nums text-stone-500 transition-opacity [@media(hover:hover)]:group-hover:opacity-0 dark:text-zinc-400">
             {feed.unread_count}

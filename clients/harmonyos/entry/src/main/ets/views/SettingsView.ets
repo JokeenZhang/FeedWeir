@@ -1,9 +1,11 @@
+import { bundleManager } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { CircleIconButton, IconButtonMetrics } from '../components/CircleIconButton';
 import { HeaderGradientBlurOverlay } from '../components/HeaderGradientBlurOverlay';
 import { PageHeader } from '../components/PageHeader';
 import { ReaderTheme, ServerProfile, TokenSession } from '../model/Types';
 import { AppController } from '../state/AppController';
+import { appLogger } from '../utils/AppLogger';
 
 @ComponentV2
 export struct SettingsView {
@@ -25,6 +27,7 @@ export struct SettingsView {
   @Local private recoveryIgnoreCache: boolean = false;
   @Local private recoveryMedia: boolean = true;
   @Local private recoveryFulltext: boolean = true;
+  @Local private appVersionName: string = '';
   private readonly scroller: Scroller = new Scroller();
 
   private activeScroller(): Scroller {
@@ -32,9 +35,23 @@ export struct SettingsView {
   }
 
   aboutToAppear(): void {
+    this.loadAppVersion();
     void this.loadTokens();
     this.controller.refreshLogSize();
     void this.controller.refreshRecoveryStatusOnce();
+  }
+
+  private loadAppVersion(): void {
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT
+      );
+      if (info && info.versionName) {
+        this.appVersionName = info.versionName;
+      }
+    } catch (err) {
+      appLogger.debug('SettingsView', `loadAppVersion unavailable: ${String(err)}`);
+    }
   }
 
   private copyLogsToClipboard(): void {
@@ -796,6 +813,15 @@ export struct SettingsView {
           .borderRadius(16)
           .backgroundColor($r('app.color.surface_background'))
           .border({ width: 0.5, color: $r('app.color.card_border') })
+
+          if (this.appVersionName.length > 0) {
+            Text(`讯堰 FeedWeir · HarmonyOS v${this.appVersionName}`)
+              .fontSize(12)
+              .fontColor($r('app.color.text_muted'))
+              .width('100%')
+              .textAlign(TextAlign.Center)
+              .padding({ top: 4, bottom: 2 })
+          }
 
           Column()
             .width('100%')

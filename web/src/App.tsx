@@ -213,6 +213,8 @@ export default function App() {
   const annotationsCountRef = useRef(annotationsCount)
   annotationsCountRef.current = annotationsCount
   const [focusFeedRequest, setFocusFeedRequest] = useState<{ seq: number; feedId: number } | null>(null)
+  const pendingAutoOpenFeedIdRef = useRef<number | null>(null)
+  const selectAndOpenEntryRef = useRef<((entry: Entry) => Promise<void>) | null>(null)
 
   const [scope, setScope] = useState<ScopeState>({ scope: 'all', targetId: 0, label: '全部订阅源' })
   const [searchQuery, setSearchQuery] = useState('')
@@ -465,6 +467,7 @@ export default function App() {
       routeReqSeqRef.current += 1
       fulltextReqSeqRef.current += 1
       entryDetailReqSeqRef.current += 1
+      pendingAutoOpenFeedIdRef.current = null
       manualReadModeSeqRef.current = entryDetailReqSeqRef.current
       manualToggleCountRef.current += 1
       urlHydratedRef.current = false
@@ -1002,20 +1005,46 @@ export default function App() {
           offset,
         })
         if (seq !== entryReqSeqRef.current) return
+        const nextRows = res.entries.map(stripEntryContent)
         setEntries((prev) => {
-          const nextRows = res.entries.map(stripEntryContent)
-          if (!append) return nextRows
+          if (!append) {
+            entriesRef.current = nextRows
+            return nextRows
+          }
           const seen = new Set(prev.map((p) => p.id))
-          return [...prev, ...nextRows.filter((n) => !seen.has(n.id))]
+          const merged = [...prev, ...nextRows.filter((n) => !seen.has(n.id))]
+          entriesRef.current = merged
+          return merged
         })
         setTotalEntries(res.total)
+        if (
+          !append &&
+          pendingAutoOpenFeedIdRef.current !== null &&
+          scope.scope === 'feed' &&
+          scope.targetId === pendingAutoOpenFeedIdRef.current
+        ) {
+          pendingAutoOpenFeedIdRef.current = null
+          if (nextRows.length > 0 && !selectedEntryIdRef.current) {
+            void Promise.resolve(selectAndOpenEntryRef.current?.(nextRows[0])).finally(() => {
+              void loadMetadata()
+            })
+          } else {
+            void loadMetadata()
+          }
+        }
       } catch (err) {
-        if (seq === entryReqSeqRef.current) notifyError(err)
+        if (seq === entryReqSeqRef.current) {
+          if (pendingAutoOpenFeedIdRef.current !== null && scope.scope === 'feed' && scope.targetId === pendingAutoOpenFeedIdRef.current) {
+            pendingAutoOpenFeedIdRef.current = null
+            void loadMetadata()
+          }
+          notifyError(err)
+        }
       } finally {
         if (seq === entryReqSeqRef.current) setLoadingEntries(false)
       }
     },
-    [user, scope.scope, scope.targetId, viewConfig.only_unread, viewConfig.sort_asc, debouncedQuery, notifyError],
+    [user, scope.scope, scope.targetId, viewConfig.only_unread, viewConfig.sort_asc, debouncedQuery, notifyError, loadMetadata],
   )
 
   const loadUserAnnotations = useCallback(
@@ -1534,6 +1563,7 @@ export default function App() {
 
   const applyRouteFromLocation = useCallback(
     async (isInitial = false) => {
+      pendingAutoOpenFeedIdRef.current = null
       const reqSeq = ++routeReqSeqRef.current
       const parsed = parseAppURL(window.location.pathname, window.location.search)
       skipHistoryPushRef.current = true
@@ -1764,6 +1794,7 @@ export default function App() {
     },
     [openEntryWithDefaultMode, notifyError, loadMetadata],
   )
+  selectAndOpenEntryRef.current = selectAndOpenEntry
 
   const handleToggleRead = useCallback(
     async (entry: Entry) => {
@@ -2852,6 +2883,7 @@ export default function App() {
   const handleJumpToFeed = useCallback(
     (feedId: number, feedTitle: string, opts?: { keepEntry?: boolean }) => {
       if (feedId <= 0) return
+      pendingAutoOpenFeedIdRef.current = null
       const found = feedsRef.current.find((f) => f.id === feedId)
       if (!found) {
         notifyError(new Error('该订阅源已退订或不存在'))
@@ -3059,6 +3091,7 @@ export default function App() {
   }, [user, metadataReady, scope.scope, scope.targetId, selectedEntry?.id, pageMode, handleCommitSettings])
 
   const handleSelectScope = useCallback((s: ScopeState) => {
+    pendingAutoOpenFeedIdRef.current = null
     entryDetailReqSeqRef.current += 1
     setLoadingEntryDetail(false)
     setFocusAnnotation(null)
@@ -3083,6 +3116,18 @@ export default function App() {
 
   const handleToggleSidebarCollapse = useCallback(() => setSidebarCollapsed((v) => !v), [])
   const handleExpandSidebar = useCallback(() => setSidebarCollapsed(false), [])
+  const handleToggleFailedFeedBadge = useCallback(
+    (show: boolean) => {
+      void handleCommitSettings({ show_failed_feed_badge: String(show) })
+        .then(() => {
+          if (!show) {
+            notifyInfo('已隐藏异常订阅提示，可在订阅源菜单或设置中重新开启')
+          }
+        })
+        .catch(notifyError)
+    },
+    [handleCommitSettings, notifyInfo, notifyError],
+  )
   const handleMobileBackToSidebar = useCallback(() => setActivePane('sidebar'), [])
   const handleBackToList = useCallback(() => setActivePane('list'), [])
   const handleToggleFullscreen = useCallback(() => {
@@ -3482,6 +3527,8 @@ export default function App() {
             readLaterCount={readLaterCount}
             annotationsCount={annotationsCount}
             showFeedIcons={settings.show_feed_icons !== 'false'}
+            showFailedFeedBadge={settings.show_failed_feed_badge !== 'false'}
+            onToggleFailedFeedBadge={handleToggleFailedFeedBadge}
             themeSummaryLabel={themeState.summaryLabel}
             onOpenThemeSettings={handleOpenThemeSettings}
             onOpenSettings={handleOpenSettings}
@@ -3725,6 +3772,7 @@ export default function App() {
             onOpenFeedback={handleOpenFeedback}
             desktopCloseToTray={desktopConfig.closeToTray ?? true}
             onToggleCloseToTray={desktopMode ? handleToggleCloseToTray : undefined}
+            connectionLabel={connectionLabel}
           />
         </Suspense>
       )}
@@ -3771,6 +3819,40 @@ export default function App() {
             globalDefaultReadMode={globalDefaultReadMode}
             onClose={() => setAddFeedOpen(false)}
             onAdded={(opts) => {
+              if (opts?.createdFeed) {
+                const created = opts.createdFeed
+                setFeeds((prev) => {
+                  const next = prev.some((f) => f.id === created.id)
+                    ? prev.map((f) => (f.id === created.id ? created : f))
+                    : [...prev, created]
+                  feedsRef.current = next
+                  return next
+                })
+                const alreadyOnFeed = scopeRef.current.scope === 'feed' && scopeRef.current.targetId === created.id
+                entryDetailReqSeqRef.current += 1
+                setLoadingEntryDetail(false)
+                setFocusAnnotation(null)
+                setSelectedAnnotationId(null)
+                setFulltextError(null)
+                selectedEntryIdRef.current = null
+                pendingAutoOpenFeedIdRef.current = isMobile ? null : created.id
+                setFocusFeedRequest((prev) => ({ seq: (prev?.seq ?? 0) + 1, feedId: created.id }))
+                setFullscreen(false)
+                startTransition(() => {
+                  setSearchQuery('')
+                  setDebouncedQuery('')
+                  setScope({ scope: 'feed', targetId: created.id, label: created.title })
+                  setSelectedEntry(null)
+                  setActivePane('list')
+                })
+                if (alreadyOnFeed) {
+                  void loadEntries(0, false)
+                }
+                if (isMobile) {
+                  void loadMetadata()
+                }
+                return
+              }
               void loadMetadata()
               void loadEntries(0, false)
               if (opts?.isOpml && opts?.shouldPollRefresh) {
@@ -3851,6 +3933,9 @@ export default function App() {
             feed={unsubscribingFeed}
             onClose={() => setUnsubscribingFeed(null)}
             onCompleted={(removedFeed, cleanup) => {
+              if (pendingAutoOpenFeedIdRef.current === removedFeed.id) {
+                pendingAutoOpenFeedIdRef.current = null
+              }
               clearEntryDetailCache()
               if (scope.scope === 'feed' && scope.targetId === removedFeed.id) {
                 if (selectedEntryRef.current?.feed_id === removedFeed.id) {

@@ -1205,11 +1205,11 @@ const EntryRow = memo(function EntryRow({
       {...bindLongPress((x, y) => onOpenMenu(entry, x, y))}
       className={`group cursor-pointer select-none px-3.5 py-3 transition-colors ${
         selected && !batchMode
-          ? 'bg-teal-50/90 dark:bg-teal-950/35'
+          ? 'fw-entry-selected'
           : isChecked
             ? 'bg-teal-50/70 dark:bg-teal-950/30'
             : 'hover:bg-stone-50 dark:hover:bg-zinc-900/60'
-      } ${entry.is_read ? 'opacity-65' : ''}`}
+      } ${entry.is_read && !(selected && !batchMode) ? 'opacity-65' : ''}`}
     >
       <div className="flex items-start justify-between gap-2.5">
         {batchMode && (

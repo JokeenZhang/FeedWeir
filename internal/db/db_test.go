@@ -1993,3 +1993,46 @@ func TestContentlessFTSMigrationAndOperations(t *testing.T) {
 		t.Fatalf("expected db size to shrink after contentless FTS5 migration, before=%d after=%d", beforeInfo.Size(), afterInfo.Size())
 	}
 }
+
+func TestShowFailedFeedBadgeSetting(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	res, err := store.DB.ExecContext(ctx, `INSERT INTO users(username, password_hash, role) VALUES ('badge_user', 'hash', 'user')`)
+	if err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	userID, _ := res.LastInsertId()
+
+	eff, err := store.GetEffectiveSettings(ctx, userID, false)
+	if err != nil {
+		t.Fatalf("GetEffectiveSettings default: %v", err)
+	}
+	if eff["show_failed_feed_badge"] != "true" {
+		t.Fatalf("expected default show_failed_feed_badge=true, got %q", eff["show_failed_feed_badge"])
+	}
+
+	if err := store.UpdateSettingsForUser(ctx, userID, false, map[string]string{
+		"show_failed_feed_badge": "false",
+	}); err != nil {
+		t.Fatalf("UpdateSettingsForUser false: %v", err)
+	}
+	eff, err = store.GetEffectiveSettings(ctx, userID, false)
+	if err != nil {
+		t.Fatalf("GetEffectiveSettings after update: %v", err)
+	}
+	if eff["show_failed_feed_badge"] != "false" {
+		t.Fatalf("expected updated show_failed_feed_badge=false, got %q", eff["show_failed_feed_badge"])
+	}
+
+	err = store.UpdateSettingsForUser(ctx, userID, false, map[string]string{
+		"show_failed_feed_badge": "maybe",
+	})
+	if err == nil {
+		t.Fatalf("expected invalid boolean error for show_failed_feed_badge=maybe")
+	}
+}

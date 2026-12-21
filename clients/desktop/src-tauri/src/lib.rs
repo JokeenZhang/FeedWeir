@@ -1207,6 +1207,11 @@ fn desktop_is_fullscreen(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
+fn desktop_get_app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
 fn desktop_set_theme(app: AppHandle, theme: String) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
         let next = match theme.trim().to_ascii_lowercase().as_str() {
@@ -1753,6 +1758,7 @@ pub fn run() {
             desktop_open_external,
             desktop_set_badge,
             desktop_is_fullscreen,
+            desktop_get_app_version,
             desktop_set_theme,
             desktop_read_logs,
             desktop_save_text_file,

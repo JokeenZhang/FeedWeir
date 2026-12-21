@@ -31,7 +31,14 @@ import { api } from '../api/client'
 import { ActionDialog, type ActionDialogConfig } from '../components/ActionDialog'
 import { ClashProxyCard } from '../components/ClashProxyCard'
 import { RecoveryAndDiagnosticsSection } from '../components/RecoveryAndDiagnosticsSection'
-import { downloadAuthenticatedFile, isDesktopApp, isMacDesktopApp } from '../platform/bridge'
+import {
+  type ClientVersionInfo,
+  downloadAuthenticatedFile,
+  getClientVersionInfo,
+  getWebAppVersion,
+  isDesktopApp,
+  isMacDesktopApp,
+} from '../platform/bridge'
 import {
   DARK_THEME_PRESETS,
   DEFAULT_DARK_THEME_ID,
@@ -71,6 +78,7 @@ interface Props {
   onOpenFeedback?: () => void
   desktopCloseToTray?: boolean
   onToggleCloseToTray?: (next: boolean) => Promise<void> | void
+  connectionLabel?: string
 }
 
 const GLOBAL_FETCHER_KEYS = [
@@ -111,8 +119,14 @@ export function SettingsPage({
   onOpenFeedback,
   desktopCloseToTray = true,
   onToggleCloseToTray,
+  connectionLabel,
 }: Props) {
   const isAdmin = user.role === 'admin'
+  const [clientVersion, setClientVersion] = useState<ClientVersionInfo>(() => ({
+    platform: isDesktopApp() ? 'desktop' : 'web',
+    label: isDesktopApp() ? '桌面端' : 'Web 端',
+    version: getWebAppVersion(),
+  }))
   const [section, setSection] = useState<SettingsSection>(initialSection)
   const [form, setForm] = useState<SettingsMap>(settings)
   const [saving, setSaving] = useState(false)
@@ -163,6 +177,16 @@ export function SettingsPage({
     (kind: 'info' | 'error', msg: string) => showNotice(kind, msg),
     [showNotice],
   )
+
+  useEffect(() => {
+    let active = true
+    void getClientVersionInfo().then((info) => {
+      if (active) setClientVersion(info)
+    })
+    return () => {
+      active = false
+    }
+  }, [])
 
   useEffect(() => {
     return () => {
@@ -1181,8 +1205,8 @@ export function SettingsPage({
                 ))}
               </div>
             ))}
-            {onOpenFeedback && (
-              <div className="contents md:mt-auto md:block md:border-t md:border-stone-200/80 md:pt-3 dark:md:border-zinc-800/80">
+            <div className="contents md:mt-auto md:block md:border-t md:border-stone-200/80 md:pt-3 dark:md:border-zinc-800/80">
+              {onOpenFeedback && (
                 <button
                   type="button"
                   onClick={onOpenFeedback}
@@ -1191,8 +1215,11 @@ export function SettingsPage({
                   <MessageSquarePlus className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
                   反馈与建议
                 </button>
+              )}
+              <div className="mt-2 hidden px-3.5 text-[11px] text-stone-400 md:block dark:text-zinc-500">
+                FeedWeir {clientVersion.platform === 'desktop' ? 'Desktop' : 'Web'} v{clientVersion.version}
               </div>
-            )}
+            </div>
           </nav>
 
         {/* Right Panel */}
@@ -2342,6 +2369,14 @@ export function SettingsPage({
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
+                    checked={form.show_failed_feed_badge !== 'false'}
+                    onChange={(e) => void commitReaderPatch({ show_failed_feed_badge: String(e.target.checked) })}
+                  />
+                  <span>侧边栏显示订阅源异常计数标签</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
                     checked={form.lazy_load_images !== 'false'}
                     onChange={(e) => void commitReaderPatch({ lazy_load_images: String(e.target.checked) })}
                   />
@@ -2645,6 +2680,19 @@ export function SettingsPage({
                   </button>
                 </div>
               )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
+                <div>
+                  <div className="font-semibold text-stone-900 dark:text-zinc-100">关于讯堰 FeedWeir</div>
+                  <div className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
+                    当前版本：{clientVersion.label} v{clientVersion.version}
+                    {clientVersion.platform === 'desktop' && connectionLabel ? ` · ${connectionLabel}` : ''}
+                  </div>
+                </div>
+                <span className="rounded-lg bg-stone-100 px-2.5 py-1 font-mono text-xs text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
+                  v{clientVersion.version}
+                </span>
+              </div>
             </div>
           )}
         </div>

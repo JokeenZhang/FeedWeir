@@ -1467,6 +1467,7 @@ func userSettingDefaults() map[string]string {
 		"click_to_page":          "false",
 		"wrap_code_blocks":       "true",
 		"show_feed_icons":        "true",
+		"show_failed_feed_badge": "true",
 		"show_reading_progress":      "false",
 		"user_retention_days":        "",
 		"user_unread_retention_days": "",
@@ -1740,7 +1741,7 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 				}
 			}
 		}
-		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned") && v != "true" && v != "false" {
+		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge") && v != "true" && v != "false" {
 			return fmt.Errorf("%w: invalid boolean setting %s=%q", ErrInvalidSetting, k, v)
 		}
 		if k == "annotations_panel_width" {

@@ -406,3 +406,27 @@ export function syncNativeTheme(theme: string): void {
     })
   }
 }
+
+export interface ClientVersionInfo {
+  platform: 'web' | 'desktop'
+  label: string
+  version: string
+}
+
+export function getWebAppVersion(): string {
+  return typeof __APP_VERSION__ === 'string' && __APP_VERSION__.trim() ? __APP_VERSION__.trim() : '1.0.0'
+}
+
+export async function getClientVersionInfo(): Promise<ClientVersionInfo> {
+  const fallback = getWebAppVersion()
+  if (!isDesktopApp()) {
+    return { platform: 'web', label: 'Web 端', version: fallback }
+  }
+  try {
+    const nativeVersion = await invokeTauri<string>('desktop_get_app_version')
+    const cleaned = typeof nativeVersion === 'string' && nativeVersion.trim() ? nativeVersion.trim() : fallback
+    return { platform: 'desktop', label: '桌面端', version: cleaned }
+  } catch {
+    return { platform: 'desktop', label: '桌面端', version: fallback }
+  }
+}

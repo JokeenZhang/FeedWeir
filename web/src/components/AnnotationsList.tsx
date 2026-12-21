@@ -181,7 +181,7 @@ export const AnnotationsList = memo(function AnnotationsList({
                   onClick={() => onSelectAnnotation(item)}
                   className={`cursor-pointer px-3.5 py-3 transition ${
                     isSelected
-                      ? 'bg-teal-50/90 dark:bg-teal-950/35'
+                      ? 'fw-entry-selected'
                       : 'hover:bg-stone-50 dark:hover:bg-zinc-900/60'
                   }`}
                 >

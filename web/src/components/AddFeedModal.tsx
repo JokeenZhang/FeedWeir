@@ -1,7 +1,7 @@
 import { Loader2, Plus, Search, Upload, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
-import type { FeedDefaultView, Folder, ReadMode, UnsubscribedCandidate } from '../types'
+import type { Feed, FeedDefaultView, Folder, ReadMode, UnsubscribedCandidate } from '../types'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 import { READ_MODE_LABELS } from '../utils/viewConfig'
 
@@ -11,7 +11,7 @@ interface Props {
   folders: Folder[]
   globalDefaultReadMode?: ReadMode
   onClose: () => void
-  onAdded: (opts?: { isOpml?: boolean; shouldPollRefresh?: boolean }) => void
+  onAdded: (opts?: { createdFeed?: Feed; isOpml?: boolean; shouldPollRefresh?: boolean }) => void
 }
 
 export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefaultReadMode = 'feed', onClose, onAdded }: Props) {
@@ -101,7 +101,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
     setError('')
     setSubmitting(true)
     try {
-      await api.createFeed({
+      const createdFeed = await api.createFeed({
         feed_url: feedUrl,
         title: title.trim() || undefined,
         site_url: siteUrl.trim() || undefined,
@@ -119,7 +119,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
       setDefaultView('global')
       setAutoFulltext(false)
       setUseProxy(false)
-      onAdded()
+      onAdded({ createdFeed })
       onClose()
     } catch (e) {
       setError((e as Error).message)

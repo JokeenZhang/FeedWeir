@@ -19,16 +19,55 @@ interface TrapEntry {
   token: symbol
   prevFocused: HTMLElement | null
   fallbackFocused: HTMLElement | null
+  openedViaKeyboard: boolean
+  fallbackOpenedViaKeyboard: boolean
 }
 
 const activeTraps: TrapEntry[] = []
 
+// Track whether the most recent user interaction was keyboard-driven so
+// mouse-triggered modals do not leave a stale :focus-visible ring on icon buttons.
+let lastInputWasKeyboard = false
+let inputModalityListenersBound = false
+
+function ensureInputModalityTracking(): void {
+  if (inputModalityListenersBound || typeof document === 'undefined') return
+  inputModalityListenersBound = true
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') return
+      lastInputWasKeyboard = true
+    },
+    true,
+  )
+  const markPointer = () => {
+    lastInputWasKeyboard = false
+  }
+  document.addEventListener('pointerdown', markPointer, true)
+  document.addEventListener('mousedown', markPointer, true)
+}
+
 export function useModalFocusTrap(ref: RefObject<HTMLElement | null>, active: boolean): void {
   useEffect(() => {
+    ensureInputModalityTracking()
     if (!active) return
     const token = Symbol('modal-trap')
     const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    const entry: TrapEntry = { token, prevFocused, fallbackFocused: null }
+    let prevHadVisibleFocus = false
+    try {
+      prevHadVisibleFocus = Boolean(prevFocused?.matches(':focus-visible'))
+    } catch {
+      // ignore if :focus-visible selector is unsupported
+    }
+    const openedViaKeyboard = lastInputWasKeyboard || prevHadVisibleFocus
+    const entry: TrapEntry = {
+      token,
+      prevFocused,
+      fallbackFocused: null,
+      openedViaKeyboard,
+      fallbackOpenedViaKeyboard: false,
+    }
     activeTraps.push(entry)
     const container = ref.current
 
@@ -86,24 +125,32 @@ export function useModalFocusTrap(ref: RefObject<HTMLElement | null>, active: bo
         !activeEl ||
         activeEl === document.body ||
         Boolean(container && container.contains(activeEl))
-      const restoreTarget =
-        prevFocused && prevFocused.isConnected && container !== prevFocused
-          ? prevFocused
-          : entry.fallbackFocused && entry.fallbackFocused.isConnected && container !== entry.fallbackFocused
-            ? entry.fallbackFocused
-            : null
+      const usePrevTarget = Boolean(prevFocused && prevFocused.isConnected && container !== prevFocused)
+      const useFallbackTarget =
+        !usePrevTarget &&
+        Boolean(entry.fallbackFocused && entry.fallbackFocused.isConnected && container !== entry.fallbackFocused)
+      const restoreTarget = usePrevTarget ? prevFocused : useFallbackTarget ? entry.fallbackFocused : null
+      const effectiveOpenedViaKeyboard = usePrevTarget
+        ? entry.openedViaKeyboard
+        : useFallbackTarget
+          ? entry.fallbackOpenedViaKeyboard
+          : false
       if (!shouldRestore && activeTraps.length > 0 && restoreTarget) {
         const nextTop = activeTraps[activeTraps.length - 1]
         if (!nextTop.fallbackFocused) {
           nextTop.fallbackFocused = restoreTarget
+          nextTop.fallbackOpenedViaKeyboard = effectiveOpenedViaKeyboard
         }
       }
-      if (shouldRestore && restoreTarget) {
+      const allowFocusRestore = effectiveOpenedViaKeyboard && lastInputWasKeyboard
+      if (shouldRestore && restoreTarget && allowFocusRestore) {
         try {
           restoreTarget.focus()
         } catch {
           // ignore if element cannot receive focus
         }
+      } else if (restoreTarget && restoreTarget === document.activeElement) {
+        restoreTarget.blur()
       }
     }
   }, [ref, active])
