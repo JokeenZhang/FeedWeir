@@ -181,4 +181,24 @@ func TestSiYuanAPIAuthRedactionSyncAndAutoTrigger(t *testing.T) {
 	if bobSyncResp.StatusCode == http.StatusOK {
 		t.Fatal("expected bob blocked from syncing alice's entry")
 	}
+
+	// Regression: invalid PUT with clear_token=true and enabled=true (empty base_url) must return 400 and preserve token.
+	badPutReq, _ := http.NewRequest(
+		http.MethodPut,
+		appSrv.URL+"/api/siyuan/config",
+		strings.NewReader(`{"enabled":true,"base_url":"","clear_token":true,"notebook_id":"nb-1"}`),
+	)
+	badPutReq.Header.Set("Content-Type", "application/json")
+	badPutResp, err := aliceClient.Do(badPutReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPutResp.Body.Close()
+	if badPutResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid siyuan config update, got %d", badPutResp.StatusCode)
+	}
+	hasTok, _ := store.HasUserSecret(ctx, alice.ID, db.SecretSiYuanAPIToken)
+	if !hasTok {
+		t.Fatal("expected saved siyuan token preserved when config update returns 400")
+	}
 }

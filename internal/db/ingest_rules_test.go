@@ -37,6 +37,12 @@ func TestIngestRulesCRUDValidationAndEvaluation(t *testing.T) {
 	if _, err := store.CreateIngestRule(ctx, aliceID, IngestRule{ScopeType: "global", MatchField: "title", MatchType: "regex", Pattern: "[bad", ActionMarkRead: true}); !errors.Is(err, ErrInvalidIngestRule) {
 		t.Fatalf("expected ErrInvalidIngestRule for invalid regex, got %v", err)
 	}
+	if _, err := store.CreateIngestRule(ctx, aliceID, IngestRule{ScopeType: "global", MatchField: "title", MatchType: "contains", Pattern: "foo", ActionMarkRead: true, WebhookURL: "https://user:pass@hooks.example.com/h"}); !errors.Is(err, ErrInvalidIngestRule) {
+		t.Fatalf("expected ErrInvalidIngestRule for webhook url with embedded credentials, got %v", err)
+	}
+	if _, err := store.CreateIngestRule(ctx, aliceID, IngestRule{ScopeType: "global", MatchField: "title", MatchType: "contains", Pattern: "foo", ActionDrop: true, WebhookURL: "https://hooks.example.com/h"}); !errors.Is(err, ErrInvalidIngestRule) {
+		t.Fatalf("expected ErrInvalidIngestRule for combining drop with webhook, got %v", err)
+	}
 	// Cross-user folder scope must fail.
 	if _, err := store.CreateIngestRule(ctx, aliceID, IngestRule{ScopeType: "folder", ScopeID: bobFolderID, MatchField: "title", MatchType: "contains", Pattern: "foo", ActionMarkRead: true}); err == nil {
 		t.Fatal("expected error creating rule against another user's folder")

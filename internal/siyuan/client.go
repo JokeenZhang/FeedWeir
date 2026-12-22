@@ -86,6 +86,10 @@ func NewClient(baseURL, apiToken string, allowPrivate bool) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Do not follow redirects so Authorization: Token is never forwarded across hops or downgraded to HTTP.
+	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	return &Client{
 		baseURL:    trimmedURL,
 		apiToken:   strings.TrimSpace(apiToken),

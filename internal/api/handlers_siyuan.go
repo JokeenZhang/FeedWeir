@@ -108,20 +108,16 @@ func (s *Server) handleUpdateSiYuanConfig(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "API Token 格式非法")
 		return
 	}
-	if body.ClearToken {
-		if err := s.store.DeleteUserSecret(r.Context(), user.ID, db.SecretSiYuanAPIToken); err != nil {
-			applog.L("api").Error("clear siyuan token failed", "user_id", user.ID, "error", applog.RedactError(err))
-			writeErr(w, http.StatusInternalServerError, "清除思源 Token 失败")
-			return
-		}
-	} else if trimmedTok := strings.TrimSpace(body.APIToken); trimmedTok != "" {
-		if err := s.store.SetUserSecret(r.Context(), user.ID, db.SecretSiYuanAPIToken, trimmedTok); err != nil {
-			applog.L("api").Error("save siyuan token failed", "user_id", user.ID, "error", applog.RedactError(err))
-			writeErr(w, http.StatusInternalServerError, "保存思源 Token 失败")
-			return
-		}
-	}
 
+	// Check current token state and validate all prerequisites BEFORE mutating user_secrets.
+	existingHasTok, err := s.store.HasUserSecret(r.Context(), user.ID, db.SecretSiYuanAPIToken)
+	if err != nil {
+		applog.L("api").Error("check siyuan token failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(err))
+		writeErr(w, http.StatusInternalServerError, "校验思源 Token 状态失败")
+		return
+	}
+	trimmedTok := strings.TrimSpace(body.APIToken)
+	willHaveTok := !body.ClearToken && (trimmedTok != "" || existingHasTok)
 	if body.Enabled {
 		if baseURL == "" {
 			writeErr(w, http.StatusBadRequest, "启用自动同步前请填写思源服务地址")
@@ -131,9 +127,22 @@ func (s *Server) handleUpdateSiYuanConfig(w http.ResponseWriter, r *http.Request
 			writeErr(w, http.StatusBadRequest, "启用自动同步前请填写或选择目标笔记本")
 			return
 		}
-		hasTok, _ := s.store.HasUserSecret(r.Context(), user.ID, db.SecretSiYuanAPIToken)
-		if !hasTok {
+		if !willHaveTok {
 			writeErr(w, http.StatusBadRequest, "启用自动同步前请填写思源 API Token")
+			return
+		}
+	}
+
+	if body.ClearToken {
+		if err := s.store.DeleteUserSecret(r.Context(), user.ID, db.SecretSiYuanAPIToken); err != nil {
+			applog.L("api").Error("clear siyuan token failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(err))
+			writeErr(w, http.StatusInternalServerError, "清除思源 Token 失败")
+			return
+		}
+	} else if trimmedTok != "" {
+		if err := s.store.SetUserSecret(r.Context(), user.ID, db.SecretSiYuanAPIToken, trimmedTok); err != nil {
+			applog.L("api").Error("save siyuan token failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(err))
+			writeErr(w, http.StatusInternalServerError, "保存思源 Token 失败")
 			return
 		}
 	}
@@ -171,7 +180,12 @@ func (s *Server) handleTestSiYuan(w http.ResponseWriter, r *http.Request) {
 		BaseURL  string `json:"base_url"`
 		APIToken string `json:"api_token"`
 	}
-	_ = decodeJSON(r, &body)
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+	}
 
 	cfg, err := s.store.GetSiYuanConfig(r.Context(), user.ID)
 	if err != nil {
@@ -184,11 +198,16 @@ func (s *Server) handleTestSiYuan(w http.ResponseWriter, r *http.Request) {
 	}
 	token := strings.TrimSpace(body.APIToken)
 	if token == "" {
-		token, _ = s.store.GetUserSecret(r.Context(), user.ID, db.SecretSiYuanAPIToken)
+		token, err = s.store.GetUserSecret(r.Context(), user.ID, db.SecretSiYuanAPIToken)
+		if err != nil {
+			applog.L("siyuan").Error("load siyuan token failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(err))
+			writeErr(w, http.StatusInternalServerError, "读取思源 Token 失败")
+			return
+		}
 	}
 	client, err := siyuan.NewClient(baseURL, token, s.cfg.AllowPrivateFeeds)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeErr(w, http.StatusBadRequest, applog.RedactError(err))
 		return
 	}
 	notebooks, err := client.ListNotebooks(r.Context())
@@ -199,7 +218,7 @@ func (s *Server) handleTestSiYuan(w http.ResponseWriter, r *http.Request) {
 			"target_host", applog.RedactURL(baseURL),
 			"error", applog.RedactError(err),
 		)
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeErr(w, http.StatusBadGateway, "连接思源笔记失败，请检查地址、网络与 API Token")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -253,7 +272,13 @@ func (s *Server) handleSyncSiYuanEntry(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := siyuan.SyncEntry(r.Context(), s.store, s.cfg.AllowPrivateFeeds, user.ID, entryID, true)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		applog.L("siyuan").Warn("manual siyuan sync failed",
+			"req_id", applog.RequestID(r.Context()),
+			"user_id", user.ID,
+			"entry_id", entryID,
+			"error", applog.RedactError(err),
+		)
+		writeErr(w, http.StatusBadGateway, "同步到思源笔记失败，请检查配置与连接状态")
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -321,7 +346,7 @@ func (s *Server) triggerSiYuanSyncAsync(userID, entryID int64, trigger, tagName 
 					"user_id", userID,
 					"entry_id", entryID,
 					"panic", rec,
-					"stack", string(debug.Stack()),
+					"stack", applog.RedactStack(string(debug.Stack())),
 				)
 			}
 		}()
@@ -330,7 +355,11 @@ func (s *Server) triggerSiYuanSyncAsync(userID, entryID int64, trigger, tagName 
 			ctx = context.Background()
 		}
 		cfg, err := s.store.GetSiYuanConfig(ctx, userID)
-		if err != nil || !cfg.Enabled || strings.TrimSpace(cfg.BaseURL) == "" || strings.TrimSpace(cfg.NotebookID) == "" {
+		if err != nil {
+			applog.L("siyuan").Warn("load siyuan config for async sync failed", "user_id", userID, "entry_id", entryID, "error", applog.RedactError(err))
+			return
+		}
+		if !cfg.Enabled || strings.TrimSpace(cfg.BaseURL) == "" || strings.TrimSpace(cfg.NotebookID) == "" {
 			return
 		}
 		matched := false
@@ -348,15 +377,27 @@ func (s *Server) triggerSiYuanSyncAsync(userID, entryID int64, trigger, tagName 
 			return
 		}
 		hasTok, err := s.store.HasUserSecret(ctx, userID, db.SecretSiYuanAPIToken)
-		if err != nil || !hasTok {
+		if err != nil {
+			applog.L("siyuan").Warn("check siyuan token for async sync failed", "user_id", userID, "entry_id", entryID, "error", applog.RedactError(err))
 			return
 		}
+		if !hasTok {
+			return
+		}
+		// Use a dedicated semaphore so slow/unreachable SiYuan instances never starve media archiving.
 		select {
-		case s.archiveSem <- struct{}{}:
-			defer func() { <-s.archiveSem }()
+		case s.siyuanSem <- struct{}{}:
+			defer func() { <-s.siyuanSem }()
 		case <-ctx.Done():
 			return
 		}
-		_, _ = siyuan.SyncEntry(ctx, s.store, s.cfg.AllowPrivateFeeds, userID, entryID, false)
+		if _, sErr := siyuan.SyncEntry(ctx, s.store, s.cfg.AllowPrivateFeeds, userID, entryID, false); sErr != nil {
+			applog.L("siyuan").Warn("async siyuan sync finished with error",
+				"user_id", userID,
+				"entry_id", entryID,
+				"trigger", trigger,
+				"error", applog.RedactError(sErr),
+			)
+		}
 	}()
 }

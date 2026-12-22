@@ -24,6 +24,7 @@
 ## 4. 按用户隔离的增量同步契约
 
 - `entries` 维护 `updated_at` 与单调递增 `sync_seq`；所有文章写入、删除、归档与过期清理路径须在同一事务内原子推进 `sync_seq`。
+- 例外：`PATCH /api/entries/{id}` 仅传入 `opened: true` 记录首次打开时间 `entries.opened_at`（用于订阅源健康度统计）时，刻意不推进 `sync_seq` 与 `updated_at`，避免触发客户端多余增量拉取。
 - `sync_meta` 与 `deleted_entries` 墓碑表严格按 `user_id` 隔离。
 - 同步接口入口：`/api/sync/bootstrap`、`/api/sync/changes`、`/api/sync/mutations` 与轻量列表 `GET /api/entries?omit_content=true`。
 

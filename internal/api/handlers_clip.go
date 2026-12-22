@@ -333,7 +333,7 @@ func (s *Server) handleClipArticle(w http.ResponseWriter, r *http.Request) {
 		}
 		affected, _ := insRes.RowsAffected()
 		if affected == 0 {
-			alreadyExists = true
+			// Another request inserted the same normalized URL concurrently; keep winner content/FTS intact.
 			if qErr := tx.QueryRowContext(r.Context(), `
 				SELECT id FROM entries WHERE user_id = ? AND feed_id = ? AND guid = ?
 			`, user.ID, feedID, normalizedURL).Scan(&entryID); qErr != nil {
@@ -341,13 +341,19 @@ func (s *Server) handleClipArticle(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusInternalServerError, "保存剪藏文章失败")
 				return
 			}
-		} else {
-			entryID, err = insRes.LastInsertId()
-			if err != nil {
-				applog.L("api").Error("clip last insert id failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(err))
-				writeErr(w, http.StatusInternalServerError, "保存剪藏文章失败")
-				return
-			}
+			_ = tx.Rollback()
+			entry, _ := s.store.GetEntryForUser(r.Context(), user.ID, entryID)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"entry":     entry,
+				"duplicate": true,
+			})
+			return
+		}
+		entryID, err = insRes.LastInsertId()
+		if err != nil {
+			applog.L("api").Error("clip last insert id failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(err))
+			writeErr(w, http.StatusInternalServerError, "保存剪藏文章失败")
+			return
 		}
 	}
 

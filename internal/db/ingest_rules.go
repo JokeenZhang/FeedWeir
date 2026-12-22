@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/readability"
 )
 
@@ -348,9 +349,13 @@ func ValidateAndNormalizeIngestRule(r *IngestRule) error {
 			return fmt.Errorf("%w: Webhook 地址非法", ErrInvalidIngestRule)
 		}
 		u, err := url.Parse(r.WebhookURL)
-		if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || strings.TrimSpace(u.Host) == "" {
-			return fmt.Errorf("%w: Webhook 地址必须是有效的 http/https URL", ErrInvalidIngestRule)
+		if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || strings.TrimSpace(u.Host) == "" || u.User != nil {
+			return fmt.Errorf("%w: Webhook 地址必须是有效的 http/https URL（禁止内嵌账号密码）", ErrInvalidIngestRule)
 		}
+	}
+
+	if r.ActionDrop && r.WebhookURL != "" {
+		return fmt.Errorf("%w: 「直接丢弃」规则不支持同时触发 Webhook 推送", ErrInvalidIngestRule)
 	}
 
 	// Protected actions (read_later / pin_media) always supersede archive folding.
@@ -429,7 +434,9 @@ func scanIngestRule(scanner interface{ Scan(dest ...any) error }) (IngestRule, e
 	r.CreatedAt = r.CreatedAt.UTC()
 	r.UpdatedAt = r.UpdatedAt.UTC()
 	if strings.TrimSpace(tagsJSON) != "" {
-		_ = json.Unmarshal([]byte(tagsJSON), &r.ActionTags)
+		if uErr := json.Unmarshal([]byte(tagsJSON), &r.ActionTags); uErr != nil {
+			applog.L("db").Warn("failed to unmarshal ingest rule tags", "rule_id", r.ID, "error", applog.RedactError(uErr))
+		}
 	}
 	if r.ActionTags == nil {
 		r.ActionTags = []string{}

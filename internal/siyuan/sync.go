@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
@@ -20,7 +21,22 @@ import (
 var (
 	localAssetPattern  = regexp.MustCompile(`/api/media/asset/([a-zA-Z0-9_-]+)/([a-zA-Z0-9._-]+)`)
 	unsafeDocNameChars = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]+`)
+	entrySyncLocksMu   sync.Mutex
+	entrySyncLocks     = make(map[string]*sync.Mutex)
 )
+
+func lockEntrySync(userID, entryID int64) func() {
+	key := fmt.Sprintf("%d:%d", userID, entryID)
+	entrySyncLocksMu.Lock()
+	mu, ok := entrySyncLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		entrySyncLocks[key] = mu
+	}
+	entrySyncLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
 
 // SyncResult describes the outcome of syncing a single FeedWeir entry to SiYuan Note.
 type SyncResult struct {
@@ -181,6 +197,30 @@ func uploadAndRewriteLocalAssets(ctx context.Context, client *Client, assetsDir,
 
 // SyncEntry syncs a single FeedWeir entry (and its annotations) to the user's configured SiYuan Note instance.
 func SyncEntry(ctx context.Context, store *db.Store, allowPrivate bool, userID, entryID int64, force bool) (*SyncResult, error) {
+	// Serialize concurrent sync attempts per (userID, entryID) to prevent duplicate SiYuan documents.
+	unlock := lockEntrySync(userID, entryID)
+	defer unlock()
+
+	recordFailure := func(targetURL string, syncErr error) {
+		msg := applog.RedactError(syncErr)
+		if uErr := store.UpsertSiYuanSyncEntry(ctx, db.SiYuanSyncEntry{
+			UserID:    userID,
+			EntryID:   entryID,
+			LastError: msg,
+		}); uErr != nil {
+			applog.L("siyuan").Warn("persist siyuan entry error failed", "user_id", userID, "entry_id", entryID, "error", applog.RedactError(uErr))
+		}
+		if sErr := store.RecordSiYuanLastStatus(ctx, userID, msg); sErr != nil {
+			applog.L("siyuan").Warn("persist siyuan config error failed", "user_id", userID, "error", applog.RedactError(sErr))
+		}
+		applog.L("siyuan").Warn("siyuan entry sync failed",
+			"user_id", userID,
+			"entry_id", entryID,
+			"target_host", applog.RedactURL(targetURL),
+			"error", msg,
+		)
+	}
+
 	cfg, err := store.GetSiYuanConfig(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -190,14 +230,17 @@ func SyncEntry(ctx context.Context, store *db.Store, allowPrivate bool, userID, 
 	}
 	token, err := store.GetUserSecret(ctx, userID, db.SecretSiYuanAPIToken)
 	if err != nil {
+		recordFailure(cfg.BaseURL, err)
 		return nil, err
 	}
 	client, err := NewClient(cfg.BaseURL, token, allowPrivate)
 	if err != nil {
+		recordFailure(cfg.BaseURL, err)
 		return nil, err
 	}
 	prefix, err := NormalizePathPrefix(cfg.PathPrefix)
 	if err != nil {
+		recordFailure(cfg.BaseURL, err)
 		return nil, err
 	}
 
@@ -229,47 +272,42 @@ func SyncEntry(ctx context.Context, store *db.Store, allowPrivate bool, userID, 
 	}
 
 	now := time.Now().UTC()
-	recordFailure := func(syncErr error) {
-		msg := applog.RedactError(syncErr)
-		_ = store.UpsertSiYuanSyncEntry(ctx, db.SiYuanSyncEntry{
-			UserID:    userID,
-			EntryID:   entryID,
-			LastError: msg,
-		})
-		_ = store.RecordSiYuanLastStatus(ctx, userID, msg)
-		applog.L("siyuan").Warn("siyuan entry sync failed",
-			"user_id", userID,
-			"entry_id", entryID,
-			"target_host", applog.RedactURL(cfg.BaseURL),
-			"error", msg,
-		)
-	}
 
-	// Incremental update: if the mapped SiYuan document still exists, append a timestamped update block
-	// so existing edits, highlights, and backlinks in SiYuan are preserved.
+	// Incremental update: if the mapped SiYuan document still exists, skip redundant appends when
+	// contentHash matches, or append a timestamped snapshot preserving user edits and backlinks.
 	if existing != nil && existing.SiYuanDocID != "" {
 		exists, exErr := client.BlockExists(ctx, existing.SiYuanDocID)
 		if exErr != nil {
-			recordFailure(exErr)
+			recordFailure(cfg.BaseURL, exErr)
 			return nil, exErr
 		}
 		if exists {
+			if existing.ContentHash == contentHash && existing.LastError == "" {
+				return &SyncResult{
+					DocID:  existing.SiYuanDocID,
+					Path:   existing.SiYuanPath,
+					Status: "unchanged",
+				}, nil
+			}
 			var inc strings.Builder
 			inc.WriteString(fmt.Sprintf("\n---\n\n> FeedWeir 增量同步更新（%s UTC）\n\n", now.Format("2006-01-02 15:04")))
-			if annMd := renderAnnotationsMarkdown(anns); annMd != "" {
-				inc.WriteString(annMd)
-			} else {
-				inc.WriteString(fmt.Sprintf("- 当前标题：%s\n", strings.TrimSpace(entry.Title)))
-				if len(entry.Tags) > 0 {
-					names := make([]string, 0, len(entry.Tags))
-					for _, t := range entry.Tags {
-						names = append(names, t.Name)
+			inc.WriteString(fmt.Sprintf("- 当前标题：%s\n", strings.TrimSpace(entry.Title)))
+			if len(entry.Tags) > 0 {
+				names := make([]string, 0, len(entry.Tags))
+				for _, t := range entry.Tags {
+					if n := strings.TrimSpace(t.Name); n != "" {
+						names = append(names, n)
 					}
+				}
+				if len(names) > 0 {
 					inc.WriteString("- 标签：" + strings.Join(names, ", ") + "\n")
 				}
 			}
+			if annMd := renderAnnotationsMarkdown(anns); annMd != "" {
+				inc.WriteString("\n" + annMd)
+			}
 			if err := client.AppendBlock(ctx, existing.SiYuanDocID, inc.String()); err != nil {
-				recordFailure(err)
+				recordFailure(cfg.BaseURL, err)
 				return nil, err
 			}
 			if err := store.UpsertSiYuanSyncEntry(ctx, db.SiYuanSyncEntry{
@@ -283,7 +321,9 @@ func SyncEntry(ctx context.Context, store *db.Store, allowPrivate bool, userID, 
 			}); err != nil {
 				return nil, err
 			}
-			_ = store.RecordSiYuanLastStatus(ctx, userID, "")
+			if sErr := store.RecordSiYuanLastStatus(ctx, userID, ""); sErr != nil {
+				applog.L("siyuan").Warn("update siyuan last status failed", "user_id", userID, "error", applog.RedactError(sErr))
+			}
 			applog.L("siyuan").Info("siyuan entry incrementally updated",
 				"user_id", userID,
 				"entry_id", entryID,
@@ -309,7 +349,7 @@ func SyncEntry(ctx context.Context, store *db.Store, allowPrivate bool, userID, 
 	docPath := fmt.Sprintf("%s/%s/%s-%d", prefix, monthBucket, sanitizeDocTitle(entry.Title), entry.ID)
 	docID, err := client.CreateDocWithMd(ctx, cfg.NotebookID, docPath, md)
 	if err != nil {
-		recordFailure(err)
+		recordFailure(cfg.BaseURL, err)
 		return nil, err
 	}
 
@@ -332,9 +372,17 @@ func SyncEntry(ctx context.Context, store *db.Store, allowPrivate bool, userID, 
 		SyncedAt:    &now,
 		LastError:   "",
 	}); err != nil {
+		applog.L("siyuan").Error("created siyuan doc but failed to persist mapping",
+			"user_id", userID,
+			"entry_id", entryID,
+			"doc_id", docID,
+			"error", applog.RedactError(err),
+		)
 		return nil, err
 	}
-	_ = store.RecordSiYuanLastStatus(ctx, userID, "")
+	if sErr := store.RecordSiYuanLastStatus(ctx, userID, ""); sErr != nil {
+		applog.L("siyuan").Warn("update siyuan last status failed", "user_id", userID, "error", applog.RedactError(sErr))
+	}
 	applog.L("siyuan").Info("siyuan entry created",
 		"user_id", userID,
 		"entry_id", entryID,

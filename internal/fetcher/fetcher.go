@@ -869,17 +869,20 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 			entryID, _ = res.LastInsertId()
 			for _, tagName := range ruleRes.Tags {
 				if _, tErr := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tags(user_id, name, color) VALUES (?, ?, '#0d9488')`, feed.UserID, tagName); tErr != nil {
+					applog.L("fetcher").Warn("failed to ensure ingest rule tag", "feed_id", feed.ID, "user_id", feed.UserID, "error", applog.RedactError(tErr))
 					_ = tx.Rollback()
 					entryID = 0
 					break
 				}
 				var tagID int64
 				if tErr := tx.QueryRowContext(ctx, `SELECT id FROM tags WHERE user_id = ? AND name = ?`, feed.UserID, tagName).Scan(&tagID); tErr != nil {
+					applog.L("fetcher").Warn("failed to query ingest rule tag", "feed_id", feed.ID, "user_id", feed.UserID, "error", applog.RedactError(tErr))
 					_ = tx.Rollback()
 					entryID = 0
 					break
 				}
 				if _, tErr := tx.ExecContext(ctx, `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, entryID, tagID); tErr != nil {
+					applog.L("fetcher").Warn("failed to attach ingest rule tag", "feed_id", feed.ID, "user_id", feed.UserID, "error", applog.RedactError(tErr))
 					_ = tx.Rollback()
 					entryID = 0
 					break

@@ -175,8 +175,20 @@ func TestSyncEntryCreateUnchangedIncrementalUpdateAndRecreate(t *testing.T) {
 	mu.Lock()
 	appList := appended[res1.DocID]
 	mu.Unlock()
-	if len(appList) != 1 || !strings.Contains(appList[0], "这条很关键") {
-		t.Fatalf("expected appended annotation block, got %+v", appList)
+	if len(appList) != 1 || !strings.Contains(appList[0], "这条很关键") || !strings.Contains(appList[0], "SQLite 笔记") {
+		t.Fatalf("expected appended block containing both title metadata and annotation, got %+v", appList)
+	}
+
+	// 3b. Calling force=true when remote doc exists and contentHash matches must return unchanged without duplicating block.
+	res3b, err := SyncEntry(ctx, store, true, aliceID, entryID, true)
+	if err != nil || res3b.Status != "unchanged" {
+		t.Fatalf("expected force sync on unchanged existing doc to return unchanged, got %+v err=%v", res3b, err)
+	}
+	mu.Lock()
+	appLenAfterForce := len(appended[res1.DocID])
+	mu.Unlock()
+	if appLenAfterForce != 1 {
+		t.Fatalf("expected no duplicate append block, got %d", appLenAfterForce)
 	}
 
 	// 4. Deleting the remote doc causes next sync to recreate cleanly.

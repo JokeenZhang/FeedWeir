@@ -49,6 +49,7 @@ type Server struct {
 	archiveSem          chan struct{}
 	archiveMu           sync.Mutex
 	archiveActive       map[int64]bool
+	siyuanSem           chan struct{}
 	siyuanMu            sync.Mutex
 	siyuanBatchActive   map[int64]bool
 	rateMu              sync.Mutex
@@ -79,6 +80,7 @@ func NewServer(cfg *config.Config, store *db.Store, authSvc *auth.Service, fetch
 		backfillActive: make(map[int64]bool),
 		archiveSem:     make(chan struct{}, 3),
 		archiveActive:  make(map[int64]bool),
+		siyuanSem:         make(chan struct{}, 2),
 		siyuanBatchActive: make(map[int64]bool),
 		rateAttempts:   make(map[string][]time.Time),
 		startedAt:      time.Now().UTC(),

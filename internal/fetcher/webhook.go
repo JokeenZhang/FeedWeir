@@ -114,6 +114,10 @@ func (s *Service) SendWebhook(ctx context.Context, rawURL, format string, payloa
 	if err != nil {
 		return err
 	}
+	// Do not follow redirects on POST webhooks so request bodies are never converted to GET.
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, webhookTimeout)
 	defer cancel()
 
