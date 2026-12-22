@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/feedweir/feedweir/internal/applog"
+	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/fetcher"
 	"github.com/feedweir/feedweir/internal/media"
 )
@@ -226,7 +227,7 @@ func (s *Server) runRecoveryJob(
 		job.Phase = "feeds"
 		s.recoveryMu.Unlock()
 
-		query := `SELECT id, title FROM feeds WHERE user_id = ? AND unsubscribed_at IS NULL AND feed_url NOT LIKE 'feedweir://%'`
+		query := `SELECT id, title FROM feeds WHERE user_id = ? AND unsubscribed_at IS NULL AND ` + db.ExcludeVirtualFeedSQL
 		if feedScope == "failed" {
 			query += ` AND (error_count > 0 OR last_error != '')`
 		}
@@ -254,12 +255,12 @@ func (s *Server) runRecoveryJob(
 		if len(feedIDs) > 0 {
 			if feedScope == "failed" {
 				_, _ = s.store.DB.ExecContext(ctx,
-					`UPDATE feeds SET next_fetch_at = NULL WHERE user_id = ? AND unsubscribed_at IS NULL AND feed_url NOT LIKE 'feedweir://%' AND (error_count > 0 OR last_error != '')`,
+					`UPDATE feeds SET next_fetch_at = NULL WHERE user_id = ? AND unsubscribed_at IS NULL AND `+db.ExcludeVirtualFeedSQL+` AND (error_count > 0 OR last_error != '')`,
 					userID,
 				)
 			} else {
 				_, _ = s.store.DB.ExecContext(ctx,
-					`UPDATE feeds SET next_fetch_at = NULL WHERE user_id = ? AND unsubscribed_at IS NULL AND feed_url NOT LIKE 'feedweir://%'`,
+					`UPDATE feeds SET next_fetch_at = NULL WHERE user_id = ? AND unsubscribed_at IS NULL AND `+db.ExcludeVirtualFeedSQL,
 					userID,
 				)
 			}

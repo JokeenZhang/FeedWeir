@@ -212,3 +212,97 @@ func TestNormalizePathPrefix(t *testing.T) {
 		t.Fatal("expected traversal rejected")
 	}
 }
+
+func TestSyncEntryConcurrentAndNoRedirect(t *testing.T) {
+	var mu sync.Mutex
+	createCalls := 0
+	docs := make(map[string]string)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/filetree/createDocWithMd":
+			time.Sleep(80 * time.Millisecond)
+			mu.Lock()
+			createCalls++
+			id := "doc-once"
+			docs[id] = "md"
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "", "data": id})
+		case "/api/attr/setBlockAttrs":
+			_, _ = w.Write([]byte(`{"code":0,"msg":"","data":null}`))
+		case "/api/attr/getBlockAttrs":
+			mu.Lock()
+			_, ok := docs["doc-once"]
+			mu.Unlock()
+			if ok {
+				_, _ = w.Write([]byte(`{"code":0,"msg":"","data":{}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"code":-1,"msg":"not found","data":null}`))
+			}
+		case "/redirect":
+			http.Redirect(w, r, "/api/notebook/lsNotebooks", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	store, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(username, password_hash, role) VALUES ('alice', 'h', 'admin')`)
+	var aliceID int64
+	_ = store.DB.QueryRowContext(ctx, `SELECT id FROM users WHERE username = 'alice'`).Scan(&aliceID)
+	_, _ = store.SaveSiYuanConfig(ctx, aliceID, db.SiYuanConfig{
+		Enabled:    true,
+		BaseURL:    srv.URL,
+		NotebookID: "nb-1",
+		PathPrefix: "/FeedWeir",
+	})
+	_ = store.SetUserSecret(ctx, aliceID, db.SecretSiYuanAPIToken, "tok")
+	fRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'Blog', 'https://blog.example.com/rss')`, aliceID)
+	feedID, _ := fRes.LastInsertId()
+	eRes, _ := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html, published_at, is_read_later) VALUES (?, ?, 'c1', 'Concurrent', '<p>hi</p>', ?, 1)`, aliceID, feedID, time.Now().UTC())
+	entryID, _ := eRes.LastInsertId()
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	results := make([]*SyncResult, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = SyncEntry(ctx, store, true, aliceID, entryID, false)
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < 2; i++ {
+		if errs[i] != nil {
+			t.Fatalf("concurrent sync %d failed: %v", i, errs[i])
+		}
+	}
+	mu.Lock()
+	gotCalls := createCalls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("expected exactly 1 CreateDocWithMd call under concurrency, got %d (results=%+v, %+v)", gotCalls, results[0], results[1])
+	}
+
+	// Verify 302 redirects are not followed by SiYuan client.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/api/notebook/lsNotebooks", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	redirClient, err := NewClient(redirSrv.URL, "tok", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := redirClient.ListNotebooks(ctx); err == nil {
+		t.Fatal("expected SiYuan client not to follow 302 redirect")
+	}
+}

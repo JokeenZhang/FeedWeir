@@ -28,6 +28,11 @@ func TestNormalizeClipURL(t *testing.T) {
 			want:  "https://example.com/clean",
 		},
 		{
+			name:  "preserve semantic from param",
+			input: "https://example.com/archive?from=2026-01-01&utm_source=x",
+			want:  "https://example.com/archive?from=2026-01-01",
+		},
+		{
 			name:    "reject javascript scheme",
 			input:   "javascript:alert(1)",
 			wantErr: true,

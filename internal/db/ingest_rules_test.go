@@ -47,6 +47,14 @@ func TestIngestRulesCRUDValidationAndEvaluation(t *testing.T) {
 	if _, err := store.CreateIngestRule(ctx, aliceID, IngestRule{ScopeType: "folder", ScopeID: bobFolderID, MatchField: "title", MatchType: "contains", Pattern: "foo", ActionMarkRead: true}); err == nil {
 		t.Fatal("expected error creating rule against another user's folder")
 	}
+	// Scoping a single-feed ingest rule to the virtual clipper feed must fail.
+	clipFeedID, err := store.EnsureClipperFeed(ctx, aliceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateIngestRule(ctx, aliceID, IngestRule{ScopeType: "feed", ScopeID: clipFeedID, MatchField: "title", MatchType: "contains", Pattern: "foo", ActionMarkRead: true}); err == nil {
+		t.Fatal("expected error creating ingest rule scoped to virtual clipper feed")
+	}
 
 	// Create drop rule (priority 10), protect+tag rule (priority 20), and folder exclude rule (priority 30).
 	dropRule, err := store.CreateIngestRule(ctx, aliceID, IngestRule{

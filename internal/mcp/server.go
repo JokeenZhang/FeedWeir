@@ -798,7 +798,7 @@ func (s *Server) toolListFeeds(ctx context.Context, userID int64, rawArgs json.R
 
 	var conds []string
 	var qArgs []any
-	conds = append(conds, "f.user_id = ?", "f.unsubscribed_at IS NULL")
+	conds = append(conds, "f.user_id = ?", "f.unsubscribed_at IS NULL", db.ExcludeVirtualFeedAliasSQL)
 	qArgs = append(qArgs, userID)
 	if !args.IncludeArchived {
 		conds = append(conds, "f.archived_at IS NULL")

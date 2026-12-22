@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -56,33 +55,6 @@ func buildClipSummary(plainText string) string {
 		return collapsed
 	}
 	return string([]rune(collapsed)[:clipSummaryRunes]) + "…"
-}
-
-func attachClipTagsTx(ctx context.Context, tx *sql.Tx, userID, entryID int64, tagNames []string) (bool, error) {
-	attached := false
-	for _, name := range tagNames {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO tags(user_id, name, color) VALUES (?, ?, '#0d9488')
-		`, userID, name); err != nil {
-			return false, err
-		}
-		var tagID int64
-		if err := tx.QueryRowContext(ctx, `
-			SELECT id FROM tags WHERE user_id = ? AND name = ?
-		`, userID, name).Scan(&tagID); err != nil {
-			return false, err
-		}
-		res, err := tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)
-		`, entryID, tagID)
-		if err != nil {
-			return false, err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			attached = true
-		}
-	}
-	return attached, nil
 }
 
 func formatClipFetchError(err error) string {
@@ -195,7 +167,7 @@ func (s *Server) handleClipArticle(w http.ResponseWriter, r *http.Request) {
 		attachedTags := false
 		if len(tags) > 0 {
 			var tErr error
-			attachedTags, tErr = attachClipTagsTx(r.Context(), tx, user.ID, existingID, tags)
+			attachedTags, tErr = db.AttachTagsTx(r.Context(), tx, user.ID, existingID, tags)
 			if tErr != nil {
 				applog.L("api").Error("clip duplicate attach tags failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(tErr))
 				writeErr(w, http.StatusInternalServerError, "更新剪藏标签失败")
@@ -358,7 +330,7 @@ func (s *Server) handleClipArticle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(tags) > 0 {
-		if _, tErr := attachClipTagsTx(r.Context(), tx, user.ID, entryID, tags); tErr != nil {
+		if _, tErr := db.AttachTagsTx(r.Context(), tx, user.ID, entryID, tags); tErr != nil {
 			applog.L("api").Error("clip attach tags failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(tErr))
 			writeErr(w, http.StatusInternalServerError, "保存剪藏标签失败")
 			return

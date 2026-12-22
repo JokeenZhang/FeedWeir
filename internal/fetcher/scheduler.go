@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/feedweir/feedweir/internal/applog"
+	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/httputil"
 	"github.com/feedweir/feedweir/internal/readability"
 )
@@ -70,7 +71,7 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 		SELECT f.id, f.refresh_interval_min, f.last_fetched_at, f.next_fetch_at
 		FROM feeds f
 		JOIN users u ON u.id = f.user_id
-		WHERE u.disabled = 0 AND f.unsubscribed_at IS NULL AND f.feed_url NOT LIKE 'feedweir://%'
+		WHERE u.disabled = 0 AND f.unsubscribed_at IS NULL AND ` + db.ExcludeVirtualFeedAliasSQL + `
 	`)
 	if err != nil {
 		applog.L("scheduler").Error("query due feeds failed", "error", applog.RedactError(err))

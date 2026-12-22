@@ -153,4 +153,17 @@ func TestFetcherIngestRulesNormalizationAndWebhook(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected loopback webhook blocked when allowPrivate=false")
 	}
+
+	// Verify 302 redirects are not followed on POST webhooks.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, webhookSrv.URL+"/hook", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	if err := svc.SendWebhook(ctx, redirSrv.URL, "json", WebhookEntryPayload{
+		Event:       "rule.test",
+		Title:       "test",
+		PublishedAt: time.Now().UTC(),
+	}); err == nil {
+		t.Fatal("expected webhook POST not to follow 302 redirect")
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/feedweir/feedweir/internal/applog"
+	"github.com/feedweir/feedweir/internal/db"
 )
 
 func (s *Server) handleAdminDiagnosticsLogs(w http.ResponseWriter, r *http.Request) {
@@ -145,7 +146,7 @@ func (s *Server) handleAdminDiagnosticsBundle(w http.ResponseWriter, r *http.Req
 	rows, err := s.store.DB.QueryContext(ctx, `
 		SELECT id, title, feed_url, error_count, last_error, last_fetched_at, next_fetch_at
 		FROM feeds
-		WHERE unsubscribed_at IS NULL AND (error_count > 0 OR last_error != '')
+		WHERE unsubscribed_at IS NULL AND `+db.ExcludeVirtualFeedSQL+` AND (error_count > 0 OR last_error != '')
 		ORDER BY error_count DESC, id ASC
 		LIMIT 200
 	`)
@@ -173,7 +174,7 @@ func (s *Server) handleAdminDiagnosticsBundle(w http.ResponseWriter, r *http.Req
 	}
 
 	var totalFeeds int
-	_ = s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM feeds WHERE unsubscribed_at IS NULL`).Scan(&totalFeeds)
+	_ = s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM feeds WHERE unsubscribed_at IS NULL AND `+db.ExcludeVirtualFeedSQL).Scan(&totalFeeds)
 
 	stats, _ := s.store.GetStorageStats(ctx)
 	var clashSummary map[string]any

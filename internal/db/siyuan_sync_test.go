@@ -91,4 +91,26 @@ func TestSiYuanConfigAndProtectedQueueIsolation(t *testing.T) {
 	if len(pendingBob) != 0 {
 		t.Fatalf("expected 0 pending for bob, got %v", pendingBob)
 	}
+
+	// Adding an annotation newer than synced_at must re-queue protID for batch sync.
+	later := now.Add(2 * time.Minute).Format("2006-01-02 15:04:05")
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO entry_annotations(user_id, entry_id, view_mode, quote_text, note, created_at, updated_at)
+		VALUES (?, ?, 'feed', 'quote', 'new note', ?, ?)
+	`, aliceID, protID, later, later); err != nil {
+		t.Fatal(err)
+	}
+	requeued, err := store.ListUnsyncedProtectedEntryIDs(ctx, aliceID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundProt := false
+	for _, id := range requeued {
+		if id == protID {
+			foundProt = true
+		}
+	}
+	if !foundProt {
+		t.Fatalf("expected entry %d re-queued after newer annotation, got %v", protID, requeued)
+	}
 }

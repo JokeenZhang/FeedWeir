@@ -332,7 +332,7 @@ func (s *Store) GetStorageStats(ctx context.Context) (*StorageStats, error) {
 	stats.BackupsBytes, backupsCount = dirSizeAndCount(s.BackupsDir)
 	stats.BackupsCount = int(backupsCount)
 
-	_ = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM feeds WHERE unsubscribed_at IS NULL`).Scan(&stats.FeedCount)
+	_ = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM feeds WHERE unsubscribed_at IS NULL AND `+ExcludeVirtualFeedSQL).Scan(&stats.FeedCount)
 	_ = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries`).Scan(&stats.EntryCount)
 	_ = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE is_read = 0`).Scan(&stats.UnreadCount)
 	_ = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE is_read_later = 1`).Scan(&stats.ReadLaterCount)
@@ -353,7 +353,7 @@ func (s *Store) GetStorageStats(ctx context.Context) (*StorageStats, error) {
 // GetUserStorageStats returns entry and subscription counts scoped to a single user.
 func (s *Store) GetUserStorageStats(ctx context.Context, userID int64) (*StorageStats, error) {
 	stats := &StorageStats{}
-	_ = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM feeds WHERE user_id = ? AND unsubscribed_at IS NULL`, userID).Scan(&stats.FeedCount)
+	_ = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM feeds WHERE user_id = ? AND unsubscribed_at IS NULL AND `+ExcludeVirtualFeedSQL, userID).Scan(&stats.FeedCount)
 	_ = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ?`, userID).Scan(&stats.EntryCount)
 	_ = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND is_read = 0`, userID).Scan(&stats.UnreadCount)
 	_ = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND is_read_later = 1`, userID).Scan(&stats.ReadLaterCount)

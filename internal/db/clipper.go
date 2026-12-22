@@ -13,6 +13,10 @@ const (
 	ClipperFeedURL = "feedweir://clipper"
 	// ClipperFeedTitle is the default display name of the virtual web clipper feed.
 	ClipperFeedTitle = "网页剪藏"
+	// ExcludeVirtualFeedSQL excludes internal virtual feeds (feedweir://) from RSS queries and stats.
+	ExcludeVirtualFeedSQL = "feed_url NOT LIKE 'feedweir://%'"
+	// ExcludeVirtualFeedAliasSQL is the table-alias variant (f) of ExcludeVirtualFeedSQL.
+	ExcludeVirtualFeedAliasSQL = "f.feed_url NOT LIKE 'feedweir://%'"
 )
 
 // ErrInvalidClipURL indicates a clip URL failed basic HTTP(S) validation.
@@ -22,7 +26,6 @@ var trackingQueryParams = map[string]bool{
 	"fbclid":         true,
 	"gclid":          true,
 	"spm":            true,
-	"from":           true,
 	"isappinstalled": true,
 	"share_source":   true,
 	"igshid":         true,
@@ -127,4 +130,33 @@ func (s *Store) EnsureClipperFeed(ctx context.Context, userID int64) (int64, err
 		return 0, err
 	}
 	return feedID, nil
+}
+
+// AttachTagsTx finds or creates each tag name for userID and attaches it to entryID within tx.
+// It returns true if at least one new entry_tags link was created.
+func AttachTagsTx(ctx context.Context, tx *sql.Tx, userID, entryID int64, tagNames []string) (bool, error) {
+	attached := false
+	for _, name := range tagNames {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO tags(user_id, name, color) VALUES (?, ?, '#0d9488')
+		`, userID, name); err != nil {
+			return false, err
+		}
+		var tagID int64
+		if err := tx.QueryRowContext(ctx, `
+			SELECT id FROM tags WHERE user_id = ? AND name = ?
+		`, userID, name).Scan(&tagID); err != nil {
+			return false, err
+		}
+		res, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)
+		`, entryID, tagID)
+		if err != nil {
+			return false, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			attached = true
+		}
+	}
+	return attached, nil
 }

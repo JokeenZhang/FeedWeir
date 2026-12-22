@@ -169,10 +169,8 @@ func (r IngestRule) ToView() IngestRuleView {
 	host := ""
 	hasWebhook := strings.TrimSpace(r.WebhookURL) != ""
 	if hasWebhook {
-		if u, err := url.Parse(strings.TrimSpace(r.WebhookURL)); err == nil && u.Scheme != "" && u.Host != "" {
-			// Expose only scheme + host so secret bot tokens in path/query never leak back to the UI.
-			host = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
-		}
+		// Expose only scheme + host so secret bot tokens in path/query never leak back to the UI.
+		host = applog.RedactURL(r.WebhookURL)
 	}
 	return IngestRuleView{
 		ID:              r.ID,
@@ -385,7 +383,7 @@ func (s *Store) verifyIngestRuleScopeOwner(ctx context.Context, userID int64, sc
 		return nil
 	case "feed":
 		var count int
-		if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM feeds WHERE id = ? AND user_id = ? AND unsubscribed_at IS NULL`, scopeID, userID).Scan(&count); err != nil {
+		if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM feeds WHERE id = ? AND user_id = ? AND unsubscribed_at IS NULL AND `+ExcludeVirtualFeedSQL, scopeID, userID).Scan(&count); err != nil {
 			return err
 		}
 		if count == 0 {

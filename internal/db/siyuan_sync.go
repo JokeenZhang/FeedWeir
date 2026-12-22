@@ -261,7 +261,18 @@ func (s *Store) ListUnsyncedProtectedEntryIDs(ctx context.Context, userID int64,
 			OR EXISTS (SELECT 1 FROM entry_annotations ea WHERE ea.entry_id = e.id AND ea.user_id = e.user_id)
 			OR EXISTS (SELECT 1 FROM entry_links el WHERE el.user_id = e.user_id AND (el.source_entry_id = e.id OR el.target_entry_id = e.id))
 		  )
-		  AND (se.entry_id IS NULL OR se.siyuan_doc_id = '' OR se.last_error != '')
+		  AND (
+			se.entry_id IS NULL
+			OR se.siyuan_doc_id = ''
+			OR se.last_error != ''
+			OR (e.updated_at IS NOT NULL AND se.synced_at IS NOT NULL AND replace(substr(e.updated_at, 1, 19), 'T', ' ') > replace(substr(se.synced_at, 1, 19), 'T', ' '))
+			OR EXISTS (
+				SELECT 1 FROM entry_annotations ea
+				WHERE ea.entry_id = e.id AND ea.user_id = e.user_id
+				  AND se.synced_at IS NOT NULL
+				  AND replace(substr(ea.updated_at, 1, 19), 'T', ' ') > replace(substr(se.synced_at, 1, 19), 'T', ' ')
+			)
+		  )
 		ORDER BY e.published_at DESC, e.id DESC
 		LIMIT ?
 	`, userID, limit)
