@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,7 +20,7 @@ import (
 )
 
 var (
-	localAssetPattern  = regexp.MustCompile(`/api/media/asset/([a-zA-Z0-9_-]+)/([a-zA-Z0-9._-]+)`)
+	localAssetPattern  = regexp.MustCompile(`/api/media/asset/([^/\s)"'>]+)/([a-zA-Z0-9._%-]+)`)
 	unsafeDocNameChars = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]+`)
 	entrySyncLocksMu   sync.Mutex
 	entrySyncLocks     = make(map[string]*sync.Mutex)
@@ -146,6 +147,22 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// safeUploadAssetName produces an ASCII-safe multipart filename for SiYuan /api/asset/upload.
+func safeUploadAssetName(prefix, file string) string {
+	isPureASCII := true
+	for i := 0; i < len(prefix); i++ {
+		c := prefix[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			isPureASCII = false
+			break
+		}
+	}
+	if isPureASCII && prefix != "" {
+		return prefix + "-" + file
+	}
+	return "asset-" + sha256Hex(prefix)[:8] + "-" + file
+}
+
 func uploadAndRewriteLocalAssets(ctx context.Context, client *Client, assetsDir, md string) (string, int) {
 	if strings.TrimSpace(assetsDir) == "" {
 		return md, 0
@@ -166,8 +183,14 @@ func uploadAndRewriteLocalAssets(ctx context.Context, client *Client, assetsDir,
 		if _, done := replaced[orig]; done {
 			continue
 		}
-		prefix, file := m[1], m[2]
-		if strings.Contains(file, "..") || strings.Contains(prefix, "..") {
+		prefix, pErr := url.PathUnescape(m[1])
+		file, fErr := url.PathUnescape(m[2])
+		if pErr != nil || fErr != nil || prefix == "" || file == "" {
+			continue
+		}
+		if strings.Contains(prefix, "..") || strings.Contains(file, "..") ||
+			strings.ContainsAny(prefix, `/\`) || strings.ContainsAny(file, `/\`) ||
+			strings.ContainsRune(prefix, 0) || strings.ContainsRune(file, 0) {
 			continue
 		}
 		candidate := filepath.Join(absBase, prefix, file)
@@ -179,7 +202,7 @@ func uploadAndRewriteLocalAssets(ctx context.Context, client *Client, assetsDir,
 		if readErr != nil || len(data) == 0 {
 			continue
 		}
-		uploadName := prefix + "-" + file
+		uploadName := safeUploadAssetName(prefix, file)
 		remotePath, upErr := client.UploadAsset(ctx, uploadName, data)
 		if upErr != nil {
 			applog.L("siyuan").Warn("upload local asset to siyuan failed", "file", uploadName, "error", applog.RedactError(upErr))

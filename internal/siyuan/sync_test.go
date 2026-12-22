@@ -306,3 +306,116 @@ func TestSyncEntryConcurrentAndNoRedirect(t *testing.T) {
 		t.Fatal("expected SiYuan client not to follow 302 redirect")
 	}
 }
+
+func TestSyncEntryUploadsPercentEncodedUnicodeFeedAssets(t *testing.T) {
+	var mu sync.Mutex
+	var uploadedNames []string
+	var createdMarkdown string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/asset/upload":
+			if err := r.ParseMultipartForm(4 << 20); err != nil {
+				_, _ = w.Write([]byte(`{"code":-1,"msg":"bad multipart"}`))
+				return
+			}
+			fhs := r.MultipartForm.File["file[]"]
+			if len(fhs) == 0 {
+				_, _ = w.Write([]byte(`{"code":-1,"msg":"no file"}`))
+				return
+			}
+			name := fhs[0].Filename
+			mu.Lock()
+			uploadedNames = append(uploadedNames, name)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"msg":  "",
+				"data": map[string]any{
+					"succMap": map[string]string{name: "assets/" + name},
+				},
+			})
+		case "/api/filetree/createDocWithMd":
+			var body struct {
+				Markdown string `json:"markdown"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			createdMarkdown = body.Markdown
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "", "data": "doc-unicode-1"})
+		case "/api/attr/setBlockAttrs":
+			_, _ = w.Write([]byte(`{"code":0,"msg":"","data":null}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	store, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const unicodeDir = "feed-1_网页剪藏"
+	const imgFile = "120b27e97f944521ef2e6c510f3c54e46ec33357ae09295a0e02104c719c5745.png"
+	assetDir := filepath.Join(store.AssetsDir, unicodeDir)
+	if err := os.MkdirAll(assetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetDir, imgFile), []byte("fakepngdata"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(username, password_hash, role) VALUES ('alice', 'h', 'admin')`)
+	var aliceID int64
+	_ = store.DB.QueryRowContext(ctx, `SELECT id FROM users WHERE username = 'alice'`).Scan(&aliceID)
+	_, _ = store.SaveSiYuanConfig(ctx, aliceID, db.SiYuanConfig{
+		Enabled:      true,
+		BaseURL:      srv.URL,
+		NotebookID:   "nb-1",
+		PathPrefix:   "/FeedWeir",
+		UploadAssets: true,
+	})
+	_ = store.SetUserSecret(ctx, aliceID, db.SecretSiYuanAPIToken, "tok")
+	fRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, '网页剪藏', 'feedweir://clipper')`, aliceID)
+	feedID, _ := fRes.LastInsertId()
+
+	// Include both a valid Unicode feed asset path (percent-encoded by html-to-markdown/v2) and a traversal attempt.
+	html := `<p><img src="/api/media/asset/` + unicodeDir + `/` + imgFile + `" alt="图1"/></p>` +
+		`<p><img src="/api/media/asset/..%2F..%2Fetc/passwd" alt="bad"/></p>`
+	eRes, _ := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, content_html, published_at, is_read_later)
+		VALUES (?, ?, 'u1', 'Unicode Asset', ?, ?, 1)
+	`, aliceID, feedID, html, time.Now().UTC())
+	entryID, _ := eRes.LastInsertId()
+
+	res, err := SyncEntry(ctx, store, true, aliceID, entryID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.UploadedAssets != 1 {
+		t.Fatalf("expected exactly 1 uploaded asset, got %+v", res)
+	}
+	mu.Lock()
+	names := append([]string(nil), uploadedNames...)
+	md := createdMarkdown
+	mu.Unlock()
+	if len(names) != 1 {
+		t.Fatalf("expected 1 upload call, got %v", names)
+	}
+	for i := 0; i < len(names[0]); i++ {
+		if names[0][i] > 127 {
+			t.Fatalf("expected pure ASCII upload filename, got %q", names[0])
+		}
+	}
+	if !strings.Contains(md, "assets/"+names[0]) {
+		t.Fatalf("expected rewritten SiYuan asset link assets/%s, got markdown=%q", names[0], md)
+	}
+	if strings.Contains(md, "/api/media/asset/feed-1_") {
+		t.Fatalf("expected no remaining /api/media/asset/feed-1_ link, got markdown=%q", md)
+	}
+}
