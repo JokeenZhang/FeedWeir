@@ -106,6 +106,7 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("DELETE /api/folders/{id}", s.handleDeleteFolder)
 
 	priv.HandleFunc("GET /api/feeds", s.handleListFeeds)
+	priv.HandleFunc("GET /api/feeds/health", s.handleGetFeedHealth)
 	priv.HandleFunc("GET /api/feeds/unsubscribed", s.handleListUnsubscribedFeeds)
 	priv.HandleFunc("POST /api/feeds/discover", s.handleDiscoverFeeds)
 	priv.HandleFunc("POST /api/feeds", s.handleCreateFeed)

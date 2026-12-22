@@ -100,6 +100,7 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 		IsRead      *bool `json:"is_read"`
 		IsReadLater *bool `json:"is_read_later"`
 		IsArchived  *bool `json:"is_archived"`
+		Opened      *bool `json:"opened"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -151,6 +152,13 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		changed = true
+	}
+	// Record opened_at without bumping sync_seq so HarmonyOS incremental sync stays quiet.
+	if body.Opened != nil && *body.Opened {
+		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET opened_at = COALESCE(opened_at, ?) WHERE id = ? AND user_id = ?`, now, id, user.ID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	if changed {
 		if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{id}); err != nil {

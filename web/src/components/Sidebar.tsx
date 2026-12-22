@@ -1,4 +1,5 @@
 import {
+  Activity,
   AlertCircle,
   Archive,
   ArchiveRestore,
@@ -59,6 +60,7 @@ interface Props {
   themeSummaryLabel: string
   onOpenThemeSettings: () => void
   onOpenSettings: (section?: 'safety' | 'theme' | 'reader' | 'fetcher' | 'users' | 'account') => void
+  onOpenFeedHealth?: () => void
   onOpenGlobalSearch?: () => void
   onOpenShortcuts: () => void
   onOpenFeedback: () => void
@@ -223,6 +225,7 @@ export const Sidebar = memo(function Sidebar({
   themeSummaryLabel,
   onOpenThemeSettings,
   onOpenSettings,
+  onOpenFeedHealth,
   onOpenGlobalSearch,
   onOpenShortcuts,
   onOpenFeedback,
@@ -1042,6 +1045,19 @@ export const Sidebar = memo(function Sidebar({
                       </span>
                     )}
                   </button>
+                  {onOpenFeedHealth && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFeedMenuOpen(false)
+                        onOpenFeedHealth()
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
+                    >
+                      <Activity className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                      订阅源健康度体检…
+                    </button>
+                  )}
                   <label className="flex cursor-pointer items-center justify-between px-3 py-1.5 text-xs hover:bg-stone-100 dark:hover:bg-zinc-800">
                     <span>仅显示未读源</span>
                     <input

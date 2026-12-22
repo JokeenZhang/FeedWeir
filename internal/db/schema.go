@@ -234,6 +234,7 @@ CREATE TABLE IF NOT EXISTS entries (
 	is_media_archived INTEGER NOT NULL DEFAULT 0,
 	is_media_pinned INTEGER NOT NULL DEFAULT 0,
 	archived_at DATETIME,
+	opened_at DATETIME,
 	sync_seq INTEGER NOT NULL DEFAULT 0,
 	read_updated_at DATETIME,
 	read_later_updated_at DATETIME,
@@ -1008,6 +1009,7 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 	hasReadUpdatedAt := false
 	hasReadLaterUpdatedAt := false
 	hasArchivedAt := false
+	hasOpenedAt := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
@@ -1029,6 +1031,8 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 				hasReadLaterUpdatedAt = true
 			case "archived_at":
 				hasArchivedAt = true
+			case "opened_at":
+				hasOpenedAt = true
 			}
 		}
 	}
@@ -1079,6 +1083,11 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 	}
 	if !hasArchivedAt {
 		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN archived_at DATETIME`); err != nil {
+			return err
+		}
+	}
+	if !hasOpenedAt {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN opened_at DATETIME`); err != nil {
 			return err
 		}
 	}
@@ -1594,6 +1603,14 @@ func (s *Store) ensureDefaultSettings(ctx context.Context) error {
 		if _, err := s.DB.ExecContext(ctx, `INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)`, k, v); err != nil {
 			return err
 		}
+	}
+	// Record when entry open tracking started so legacy entries with opened_at IS NULL
+	// do not trigger day-one false positives in feed health low-signal checks.
+	if _, err := s.DB.ExecContext(ctx,
+		`INSERT OR IGNORE INTO settings(key, value) VALUES ('open_tracking_started_at', ?)`,
+		time.Now().UTC().Format(time.RFC3339),
+	); err != nil {
+		return err
 	}
 	return nil
 }

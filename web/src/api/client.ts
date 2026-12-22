@@ -28,6 +28,7 @@ import type {
   FeedArchiveRule,
   FeedCleanupMode,
   FeedDefaultView,
+  FeedHealthReport,
   FeedMarginNotesMode,
   Folder,
   OPMLImportResult,
@@ -248,6 +249,14 @@ export const api = {
     request<BackfillFulltextResult>(`/api/feeds/${id}/backfill-fulltext?limit=${limit}`, { method: 'POST' }),
   listFeedArchiveRules: (feedId: number) =>
     request<{ rules: FeedArchiveRule[] }>(`/api/feeds/${feedId}/archive-rules`),
+  getFeedHealth: (params?: { window_days?: number; stale_days?: number; include_archived?: boolean }) => {
+    const sp = new URLSearchParams()
+    if (params?.window_days) sp.set('window_days', String(params.window_days))
+    if (params?.stale_days) sp.set('stale_days', String(params.stale_days))
+    if (params?.include_archived) sp.set('include_archived', 'true')
+    const qs = sp.toString()
+    return request<FeedHealthReport>(`/api/feeds/health${qs ? `?${qs}` : ''}`)
+  },
   createFeedArchiveRule: (
     feedId: number,
     payload: {
@@ -366,7 +375,7 @@ export const api = {
     return request<{ entries: Entry[]; total: number }>(`/api/entries?${sp.toString()}`)
   },
   getEntry: (id: number) => request<Entry>(`/api/entries/${id}`),
-  updateEntry: (id: number, payload: { is_read?: boolean; is_read_later?: boolean; is_archived?: boolean }) =>
+  updateEntry: (id: number, payload: { is_read?: boolean; is_read_later?: boolean; is_archived?: boolean; opened?: boolean }) =>
     request<Entry>(`/api/entries/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   markRead: (payload: { entry_ids?: number[]; scope?: string; target_id?: number }) =>
     request<{ ok: boolean }>('/api/entries/mark-read', { method: 'POST', body: JSON.stringify(payload) }),

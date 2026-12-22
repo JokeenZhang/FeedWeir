@@ -15,6 +15,9 @@ const FeedbackModal = lazy(() => import('./components/FeedbackModal').then((m) =
 const FeedArchiveRulesModal = lazy(() =>
   import('./components/FeedArchiveRulesModal').then((m) => ({ default: m.FeedArchiveRulesModal })),
 )
+const FeedHealthModal = lazy(() =>
+  import('./components/FeedHealthModal').then((m) => ({ default: m.FeedHealthModal })),
+)
 const FeedEditModal = lazy(() => import('./components/FeedEditModal').then((m) => ({ default: m.FeedEditModal })))
 const GlobalSearchModal = lazy(() => import('./components/GlobalSearchModal').then((m) => ({ default: m.GlobalSearchModal })))
 const ShortcutsModal = lazy(() => import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })))
@@ -274,6 +277,7 @@ export default function App() {
   const [addFeedInitialTab, setAddFeedInitialTab] = useState<'feed' | 'opml'>('feed')
   const [editingFeed, setEditingFeed] = useState<Feed | null>(null)
   const [archiveRulesFeed, setArchiveRulesFeed] = useState<Feed | null>(null)
+  const [feedHealthOpen, setFeedHealthOpen] = useState(false)
   const [unsubscribingFeed, setUnsubscribingFeed] = useState<Feed | null>(null)
   const [readerOverlayOpen, setReaderOverlayOpen] = useState(false)
   const [actionDialog, setActionDialog] = useState<ActionDialogConfig | null>(null)
@@ -361,6 +365,7 @@ export default function App() {
   const manualToggleCountRef = useRef(0)
   const autoFetchFailedIdsRef = useRef<Set<number>>(new Set())
   const prefetchedIdsRef = useRef<Set<number>>(new Set())
+  const openedEntryIdsRef = useRef<Set<number>>(new Set())
   const fulltextPromiseMapRef = useRef<Map<number, Promise<Entry>>>(new Map())
   const entryDetailCacheRef = useRef<Map<number, Entry>>(new Map())
   const entryDetailCacheCharsRef = useRef(0)
@@ -539,6 +544,7 @@ export default function App() {
       setReadMode('feed')
       autoFetchFailedIdsRef.current.clear()
       prefetchedIdsRef.current.clear()
+      openedEntryIdsRef.current.clear()
       fulltextPromiseMapRef.current.clear()
       clearEntryDetailCache()
       entryDetailPromiseMapRef.current.clear()
@@ -551,6 +557,7 @@ export default function App() {
       setAddFeedInitialTab('feed')
       setEditingFeed(null)
       setArchiveRulesFeed(null)
+      setFeedHealthOpen(false)
       setUnsubscribingFeed(null)
       setReaderOverlayOpen(false)
       setActionDialog(null)
@@ -1884,11 +1891,14 @@ export default function App() {
       }
       setFocusAnnotation(null)
       openEntryWithDefaultMode(nextEntry)
+      const alreadyTrackedOpen = openedEntryIdsRef.current.has(entry.id)
       if (wasUnread) {
+        addBoundedSetItem(openedEntryIdsRef.current, entry.id)
         const epoch = sessionEpochRef.current
         try {
-          await api.updateEntry(entry.id, { is_read: true })
+          await api.updateEntry(entry.id, { is_read: true, opened: true })
         } catch (err) {
+          openedEntryIdsRef.current.delete(entry.id)
           if (sessionEpochRef.current !== epoch) return
           const cached = entryDetailCacheRef.current.get(entry.id)
           if (cached) {
@@ -1915,6 +1925,12 @@ export default function App() {
           notifyError(err)
           void loadMetadata()
         }
+      } else if (!alreadyTrackedOpen) {
+        addBoundedSetItem(openedEntryIdsRef.current, entry.id)
+        void api.updateEntry(entry.id, { opened: true }).catch((err) => {
+          openedEntryIdsRef.current.delete(entry.id)
+          clientLog.warn('entry', `record opened_at failed for entry ${entry.id}: ${(err as Error)?.message || String(err)}`)
+        })
       }
     },
     [openEntryWithDefaultMode, notifyError, loadMetadata],
@@ -2291,6 +2307,7 @@ export default function App() {
       Boolean(unsubscribingFeed) ||
       Boolean(editingFeed) ||
       Boolean(archiveRulesFeed) ||
+      feedHealthOpen ||
       shortcutsOpen ||
       addFeedOpen ||
       readerOverlayOpen ||
@@ -2498,6 +2515,7 @@ export default function App() {
     unsubscribingFeed,
     editingFeed,
     archiveRulesFeed,
+    feedHealthOpen,
     shortcutsOpen,
     addFeedOpen,
     readerOverlayOpen,
@@ -3811,6 +3829,7 @@ export default function App() {
             themeSummaryLabel={themeState.summaryLabel}
             onOpenThemeSettings={handleOpenThemeSettings}
             onOpenSettings={handleOpenSettings}
+            onOpenFeedHealth={() => setFeedHealthOpen(true)}
             onOpenGlobalSearch={handleOpenGlobalSearch}
             onOpenShortcuts={handleOpenShortcuts}
             onOpenFeedback={handleOpenFeedback}
@@ -4287,6 +4306,38 @@ export default function App() {
                 setActivePane('list')
                 setFullscreen(false)
               })
+            }}
+          />
+        </Suspense>
+      )}
+      {feedHealthOpen && (
+        <Suspense fallback={null}>
+          <FeedHealthModal
+            open={feedHealthOpen}
+            onClose={() => setFeedHealthOpen(false)}
+            showFeedIcons={settings.show_feed_icons !== 'false'}
+            onSelectFeed={(feedId) => {
+              const target = feedsRef.current.find((f) => f.id === feedId)
+              if (!target) return
+              if (!isMobile) {
+                setSidebarCollapsed(false)
+              }
+              setFocusFeedRequest((prev) => ({ seq: (prev?.seq ?? 0) + 1, feedId: target.id }))
+              setFeedArchivedOnly(false)
+              setScope({ scope: 'feed', targetId: target.id, label: target.title })
+              setSelectedEntry(null)
+              setActivePane('list')
+              setFullscreen(false)
+            }}
+            onRequestUnsubscribe={(feedId) => {
+              const target = feedsRef.current.find((f) => f.id === feedId)
+              if (target) {
+                setUnsubscribingFeed(target)
+              }
+            }}
+            onFeedsChanged={() => {
+              void loadMetadata()
+              void loadEntries(0, false)
             }}
           />
         </Suspense>

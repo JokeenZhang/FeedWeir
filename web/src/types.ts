@@ -541,3 +541,53 @@ export interface AdminLogsResponse {
   lines: string[]
   total_lines: number
 }
+
+export type FeedHealthStatusFlag = 'error' | 'stale' | 'low_signal'
+
+export interface FeedHealthItem {
+  feed_id: number
+  title: string
+  feed_url: string
+  site_url: string
+  icon_url: string
+  folder_id: number | null
+  folder_name: string
+  is_pinned: boolean
+  is_archived: boolean
+  error_count: number
+  last_error: string
+  last_fetched_at?: string | null
+  created_at: string
+  total_entries: number
+  unread_entries: number
+  latest_entry_at?: string | null
+  days_since_latest?: number | null
+  window_entries: number
+  window_read_entries: number
+  window_opened_entries: number
+  window_protected_entries: number
+  protected_entries: number
+  tracked_entries: number
+  tracked_opened_entries: number
+  read_rate: number
+  open_rate?: number | null
+  status_flags: FeedHealthStatusFlag[]
+}
+
+export interface FeedHealthSummary {
+  total_feeds: number
+  healthy_count: number
+  error_count: number
+  stale_count: number
+  low_signal_count: number
+}
+
+export interface FeedHealthReport {
+  window_days: number
+  stale_days: number
+  include_archived: boolean
+  open_tracking_started_at?: string | null
+  generated_at: string
+  summary: FeedHealthSummary
+  items: FeedHealthItem[]
+}
