@@ -4,6 +4,7 @@ import { FEED_DEFAULT_VIEW_LABELS, READ_MODE_LABELS } from '../utils/viewConfig'
 
 interface Props {
   open: boolean
+  triggerRef?: React.RefObject<HTMLElement | null>
   scope: ScopeState
   config: ViewConfig
   isCustomFeed: boolean
@@ -18,6 +19,7 @@ interface Props {
 
 export function ViewOptionsPopover({
   open,
+  triggerRef,
   scope,
   config,
   isCustomFeed,
@@ -30,6 +32,7 @@ export function ViewOptionsPopover({
   onQuickUpdateFeedDefaultView,
 }: Props) {
   const [draftSummaryLines, setDraftSummaryLines] = useState(config.summary_lines)
+  const popoverRef = useRef<HTMLDivElement | null>(null)
   const sliderTimerRef = useRef<number | null>(null)
   const latestRef = useRef({ config, isCustomFeed, onChange })
   latestRef.current = { config, isCustomFeed, onChange }
@@ -48,27 +51,44 @@ export function ViewOptionsPopover({
 
   useEffect(() => {
     if (!open) return
+    const onOutsidePointerOrContext = (e: Event) => {
+      const target = e.target as Node | null
+      if (!target) return
+      if (popoverRef.current?.contains(target) || triggerRef?.current?.contains(target)) return
+      onClose()
+    }
+    const onWindowBlur = () => {
+      onClose()
+    }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing) {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
         e.stopPropagation()
         e.stopImmediatePropagation()
         onClose()
       }
     }
+    window.addEventListener('pointerdown', onOutsidePointerOrContext, true)
+    window.addEventListener('contextmenu', onOutsidePointerOrContext, true)
+    window.addEventListener('blur', onWindowBlur)
     window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [open, onClose])
+    return () => {
+      window.removeEventListener('pointerdown', onOutsidePointerOrContext, true)
+      window.removeEventListener('contextmenu', onOutsidePointerOrContext, true)
+      window.removeEventListener('blur', onWindowBlur)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [open, onClose, triggerRef])
 
   if (!open) return null
   const canCustomFeed = scope.scope === 'feed' && scope.targetId > 0
 
   return (
-    <>
-      <div className="fixed inset-0 z-30" onClick={onClose} />
-      <div
-        className="absolute right-0 top-9 z-40 w-72 max-w-[calc(100vw-24px)] rounded-2xl border border-stone-200 bg-white p-4 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
-        onClick={(e) => e.stopPropagation()}
-      >
+    <div
+      ref={popoverRef}
+      onContextMenu={(e) => e.preventDefault()}
+      className="absolute right-0 top-9 z-40 w-72 max-w-[calc(100vw-24px)] rounded-2xl border border-stone-200 bg-white p-4 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+      onClick={(e) => e.stopPropagation()}
+    >
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">列表显示选项</span>
           <span className="rounded bg-stone-100 px-2 py-0.5 text-[11px] text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
@@ -203,7 +223,6 @@ export function ViewOptionsPopover({
             </div>
           </div>
         )}
-      </div>
-    </>
+    </div>
   )
 }

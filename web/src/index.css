@@ -501,6 +501,7 @@ html.eink .hover\:bg-teal-50:hover:not([data-theme-swatch]),
 html.eink .hover\:bg-teal-100:hover:not([data-theme-swatch]),
 html.eink .bg-amber-50:not([data-theme-swatch]),
 html.eink .bg-amber-50\/70:not([data-theme-swatch]),
+html.eink .bg-emerald-50:not([data-theme-swatch]),
 html.eink .bg-red-50:not([data-theme-swatch]) {
   background-color: #f3f3f3 !important;
 }
@@ -535,6 +536,8 @@ html.eink .text-teal-600:not([data-theme-swatch]),
 html.eink .text-teal-700:not([data-theme-swatch]),
 html.eink .text-teal-800:not([data-theme-swatch]),
 html.eink .text-teal-900:not([data-theme-swatch]),
+html.eink .text-amber-800:not([data-theme-swatch]),
+html.eink .text-emerald-700:not([data-theme-swatch]),
 html.eink .hover\:text-teal-600:hover:not([data-theme-swatch]),
 html.eink .hover\:text-teal-700:hover:not([data-theme-swatch]) {
   color: #000000 !important;

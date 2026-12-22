@@ -1496,7 +1496,7 @@ func userSettingDefaults() map[string]string {
 		"content_width":          "720",
 		"start_page":             "all",
 		"lazy_load_images":       "true",
-		"hide_toolbar_on_scroll": "true",
+		"hide_toolbar_on_scroll": "false",
 		"click_to_page":          "false",
 		"wrap_code_blocks":       "true",
 		"show_feed_icons":        "true",
@@ -1520,6 +1520,7 @@ func userSettingDefaults() map[string]string {
 		"annotation_mark_style":    "underline",
 		"annotation_display_mode":  "popup",
 		"reader_toc_enabled":       "true",
+		"reader_side_panel_tab":    "",
 		"annotations_panel_pinned": "false",
 		"annotations_panel_width":  "320",
 		"collapsed_folder_ids":     "[]",
@@ -1810,8 +1811,11 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 				}
 			}
 		}
-		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge" || k == "reader_toc_enabled" || k == "mcp_write_enabled" || k == "embedding_enabled") && v != "true" && v != "false" {
+		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge" || k == "reader_toc_enabled" || k == "hide_toolbar_on_scroll" || k == "mcp_write_enabled" || k == "embedding_enabled") && v != "true" && v != "false" {
 			return fmt.Errorf("%w: invalid boolean setting %s=%q", ErrInvalidSetting, k, v)
+		}
+		if k == "reader_side_panel_tab" && v != "" && v != "toc" && v != "annotations" {
+			return fmt.Errorf("%w: invalid reader_side_panel_tab %q", ErrInvalidSetting, v)
 		}
 		if k == "annotation_mark_style" && v != "underline" && v != "highlight" && v != "wavy" {
 			return fmt.Errorf("%w: invalid annotation_mark_style %q", ErrInvalidSetting, v)

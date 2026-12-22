@@ -202,6 +202,7 @@ export const EntryList = memo(function EntryList({
 }: Props) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [viewOpen, setViewOpen] = useState(false)
+  const handleCloseViewOptions = useCallback(() => setViewOpen(false), [])
   const [searchOpen, setSearchOpen] = useState(false)
   const [batchMode, setBatchMode] = useState(false)
   const [batchSelected, setBatchSelected] = useState<number[]>([])
@@ -210,6 +211,10 @@ export const EntryList = memo(function EntryList({
   const programmaticScrollRef = useRef(false)
   const [contextMenu, setContextMenu] = useState<{ entryId: number; x: number; y: number } | null>(null)
   const [tagSubmenuOpen, setTagSubmenuOpen] = useState(false)
+  const viewTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const moreMenuWrapRef = useRef<HTMLDivElement | null>(null)
+  const contextMenuRef = useRef<HTMLDivElement | null>(null)
+  const tagSubmenuRef = useRef<HTMLDivElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const listContainerRef = useRef<HTMLDivElement | null>(null)
 
@@ -224,9 +229,38 @@ export const EntryList = memo(function EntryList({
   }, [focusSearchSeq])
 
   useEffect(() => {
+    if (!menuOpen && !contextMenu) return
+    const closeMenus = () => {
+      setMenuOpen(false)
+      setContextMenu(null)
+      setTagSubmenuOpen(false)
+    }
+    const onOutsidePointerOrContext = (e: Event) => {
+      const target = e.target as Node | null
+      if (!target) return
+      if (menuOpen && moreMenuWrapRef.current?.contains(target)) return
+      if (contextMenu && (contextMenuRef.current?.contains(target) || tagSubmenuRef.current?.contains(target))) {
+        return
+      }
+      closeMenus()
+    }
+    const onWindowBlur = () => {
+      closeMenus()
+    }
+    window.addEventListener('pointerdown', onOutsidePointerOrContext, true)
+    window.addEventListener('contextmenu', onOutsidePointerOrContext, true)
+    window.addEventListener('blur', onWindowBlur)
+    return () => {
+      window.removeEventListener('pointerdown', onOutsidePointerOrContext, true)
+      window.removeEventListener('contextmenu', onOutsidePointerOrContext, true)
+      window.removeEventListener('blur', onWindowBlur)
+    }
+  }, [menuOpen, contextMenu])
+
+  useEffect(() => {
     if (!menuOpen && !contextMenu && (!batchMode || viewOpen)) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing) {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
         if (contextMenu) {
           e.stopPropagation()
           setContextMenu(null)
@@ -657,6 +691,7 @@ export const EntryList = memo(function EntryList({
           </button>
           <div className="relative">
             <button
+              ref={viewTriggerRef}
               type="button"
               onClick={() => {
                 setMenuOpen(false)
@@ -671,19 +706,20 @@ export const EntryList = memo(function EntryList({
             </button>
             <ViewOptionsPopover
               open={viewOpen}
+              triggerRef={viewTriggerRef}
               scope={scope}
               config={viewConfig}
               isCustomFeed={isCustomFeed}
               deviceKey={deviceKey}
               activeFeed={activeFeed}
               globalDefaultReadMode={globalDefaultReadMode}
-              onClose={() => setViewOpen(false)}
+              onClose={handleCloseViewOptions}
               onChange={onUpdateViewConfig}
               onResetToGlobal={onResetFeedOverride}
               onQuickUpdateFeedDefaultView={onQuickUpdateFeedDefaultView}
             />
           </div>
-          <div className="relative">
+          <div ref={moreMenuWrapRef} className="relative">
             <button
               type="button"
               onClick={() => {
@@ -697,9 +733,10 @@ export const EntryList = memo(function EntryList({
             </button>
 
             {menuOpen && (
-              <>
-                <div className="fixed inset-0 z-30" onClick={() => setMenuOpen(false)} />
-                <div className="absolute right-0 top-9 z-40 w-48 rounded-xl border border-stone-200 bg-white py-1.5 text-sm shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+              <div
+                onContextMenu={(e) => e.preventDefault()}
+                className="absolute right-0 top-9 z-40 w-48 rounded-xl border border-stone-200 bg-white py-1.5 text-sm shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+              >
                   {activeFeed && (
                     <>
                       {onEditFeed && (
@@ -801,8 +838,7 @@ export const EntryList = memo(function EntryList({
                       {isStartPage ? '当前为起始页 ✓' : '设为起始页'}
                     </button>
                   )}
-                </div>
-              </>
+              </div>
             )}
           </div>
         </div>
@@ -1097,18 +1133,8 @@ export const EntryList = memo(function EntryList({
       {contextMenu && contextMenuEntry && (
         <>
           <div
-            className="fixed inset-0 z-40"
-            onClick={() => {
-              setContextMenu(null)
-              setTagSubmenuOpen(false)
-            }}
-            onContextMenu={(e) => {
-              e.preventDefault()
-              setContextMenu(null)
-              setTagSubmenuOpen(false)
-            }}
-          />
-          <div
+            ref={contextMenuRef}
+            onContextMenu={(e) => e.preventDefault()}
             style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
             className="fixed z-50 w-56 rounded-xl border border-stone-200 bg-white py-1.5 text-sm shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
           >
@@ -1191,6 +1217,8 @@ export const EntryList = memo(function EntryList({
 
           {onToggleEntryTag && tagSubmenuOpen && (
             <div
+              ref={tagSubmenuRef}
+              onContextMenu={(e) => e.preventDefault()}
               style={{
                 left: `${tagSubmenuPos.x - 6}px`,
                 top: `${tagSubmenuPos.y}px`,
@@ -1270,6 +1298,7 @@ const EntryRow = memo(function EntryRow({
     (entry.enclosure_type.startsWith('audio/') || /\.(mp3|m4a|aac|ogg|opus|wav)(\?|$)/i.test(entry.enclosure_url))
   const rowRef = useCallback((el: HTMLDivElement | null) => onBindRef(entry.id, el), [onBindRef, entry.id])
   const bindLongPress = useLongPressContextMenu()
+  const isReadDimmed = entry.is_read && !(selected && !batchMode)
 
   return (
     <div
@@ -1287,7 +1316,7 @@ const EntryRow = memo(function EntryRow({
           : isChecked
             ? 'bg-teal-50/70 dark:bg-teal-950/30'
             : 'hover:bg-stone-50 dark:hover:bg-zinc-900/60'
-      } ${entry.is_read && !(selected && !batchMode) ? 'opacity-65' : ''}`}
+      }`}
     >
       <div className="flex items-start justify-between gap-2.5">
         {batchMode && (
@@ -1301,71 +1330,97 @@ const EntryRow = memo(function EntryRow({
         )}
         <div className="min-w-0 flex-1">
           <div className="mb-1 flex items-center gap-1.5 text-[11px] text-stone-500 dark:text-zinc-400">
-            {!batchMode ? (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  onToggleRead(entry)
-                }}
-                title={entry.is_read ? '标记为未读 (,)' : '标记为已读 (,)'}
-                aria-label={entry.is_read ? '标记为未读' : '标记为已读'}
-                className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-opacity ${
-                  entry.is_read
-                    ? 'text-stone-400 opacity-0 hover:bg-stone-200/70 group-hover:opacity-100 focus:opacity-100 dark:hover:bg-zinc-800'
-                    : 'text-teal-600 opacity-100 hover:bg-teal-100/70 dark:text-teal-400 dark:hover:bg-teal-950/60'
-                }`}
-              >
-                <Circle className={`h-2.5 w-2.5 ${entry.is_read ? '' : 'fill-current'}`} />
-              </button>
-            ) : (
-              !entry.is_read && (
-                <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
-                  <Circle className="h-2.5 w-2.5 fill-teal-500 text-teal-500" />
-                </span>
-              )
-            )}
-            {canJumpToFeed && onJumpToFeed ? (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  onJumpToFeed(entry.feed_id, entry.feed_title)
-                }}
-                title={`跳转到订阅源：${entry.feed_title}`}
-                className="truncate font-medium hover:text-teal-700 hover:underline dark:hover:text-teal-400"
-              >
-                {entry.feed_title}
-              </button>
-            ) : (
-              <span className="truncate font-medium">{entry.feed_title}</span>
-            )}
-            <span>·</span>
-            <span className="shrink-0">{formatRelativeTime(entry.published_at)}</span>
-            {hasAudio && <Headphones className="h-3 w-3 shrink-0 text-teal-600" />}
-            {entry.is_read_later && (
-              <Bookmark className="h-3 w-3 shrink-0 fill-amber-500 text-amber-500" aria-label="已加入稍后阅读" />
-            )}
-            {entry.is_media_pinned && (
-              <Archive className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-label="已永久离线归档" />
-            )}
-            {typeof entry.score === 'number' && (
-              <span
-                title="语义相似度"
-                className="ml-auto shrink-0 rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-teal-700 dark:bg-teal-950/50 dark:text-teal-300"
-              >
-                {Math.round(entry.score * 100)}%
+            <div className={`flex min-w-0 items-center gap-1.5 ${isReadDimmed ? 'opacity-65' : ''}`}>
+              {!batchMode ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onToggleRead(entry)
+                  }}
+                  title={entry.is_read ? '标记为未读 (,)' : '标记为已读 (,)'}
+                  aria-label={entry.is_read ? '标记为未读' : '标记为已读'}
+                  className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-opacity ${
+                    entry.is_read
+                      ? 'text-stone-400 opacity-0 hover:bg-stone-200/70 group-hover:opacity-100 focus:opacity-100 dark:hover:bg-zinc-800'
+                      : 'text-teal-600 opacity-100 hover:bg-teal-100/70 dark:text-teal-400 dark:hover:bg-teal-950/60'
+                  }`}
+                >
+                  <Circle className={`h-2.5 w-2.5 ${entry.is_read ? '' : 'fill-current'}`} />
+                </button>
+              ) : (
+                !entry.is_read && (
+                  <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+                    <Circle className="h-2.5 w-2.5 fill-teal-500 text-teal-500" />
+                  </span>
+                )
+              )}
+              {canJumpToFeed && onJumpToFeed ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onJumpToFeed(entry.feed_id, entry.feed_title)
+                  }}
+                  title={`跳转到订阅源：${entry.feed_title}`}
+                  className="truncate font-medium hover:text-teal-700 hover:underline dark:hover:text-teal-400"
+                >
+                  {entry.feed_title}
+                </button>
+              ) : (
+                <span className="truncate font-medium">{entry.feed_title}</span>
+              )}
+              <span>·</span>
+              <span className="shrink-0">{formatRelativeTime(entry.published_at)}</span>
+              {hasAudio && <Headphones className="h-3 w-3 shrink-0 text-teal-600" />}
+            </div>
+            {(entry.is_read_later || entry.is_media_pinned || typeof entry.score === 'number') && (
+              <span className="ml-auto inline-flex shrink-0 items-center gap-1">
+                {entry.is_read_later && (
+                  <span
+                    title="已加入稍后阅读（永久保留）"
+                    aria-label="已加入稍后阅读"
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                  >
+                    <Bookmark className="h-2.5 w-2.5 fill-amber-500 text-amber-500" />
+                    <span>稍后读</span>
+                  </span>
+                )}
+                {entry.is_media_pinned && (
+                  <span
+                    title="已永久离线归档（免自动清理）"
+                    aria-label="已永久离线归档"
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
+                  >
+                    <Archive className="h-2.5 w-2.5" />
+                    <span>归档</span>
+                  </span>
+                )}
+                {typeof entry.score === 'number' && (
+                  <span
+                    title="语义相似度"
+                    className="shrink-0 rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-teal-700 dark:bg-teal-950/50 dark:text-teal-300"
+                  >
+                    {Math.round(entry.score * 100)}%
+                  </span>
+                )}
               </span>
             )}
           </div>
 
-          <h3 className="line-clamp-2 text-[14px] font-medium leading-snug text-stone-900 dark:text-zinc-100">
+          <h3
+            className={`line-clamp-2 text-[14px] font-medium leading-snug text-stone-900 dark:text-zinc-100 ${
+              isReadDimmed ? 'opacity-65' : ''
+            }`}
+          >
             {entry.title}
           </h3>
 
           {summaryLines > 0 && entry.summary && (
             <p
-              className="mt-1 text-xs leading-relaxed text-stone-500 dark:text-zinc-400"
+              className={`mt-1 text-xs leading-relaxed text-stone-500 dark:text-zinc-400 ${
+                isReadDimmed ? 'opacity-65' : ''
+              }`}
               style={{
                 display: '-webkit-box',
                 WebkitLineClamp: summaryLines,
@@ -1400,7 +1455,7 @@ const EntryRow = memo(function EntryRow({
             alt=""
             loading="lazy"
             decoding="async"
-            className="h-16 w-20 shrink-0 rounded-lg object-cover"
+            className={`h-16 w-20 shrink-0 rounded-lg object-cover ${isReadDimmed ? 'opacity-75' : ''}`}
             onError={(e) => {
               e.currentTarget.style.display = 'none'
             }}

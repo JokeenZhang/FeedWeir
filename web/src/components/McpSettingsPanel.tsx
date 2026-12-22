@@ -25,12 +25,12 @@ interface Props {
 
 const BASE_READ_TOOLS = [
   { name: 'search_entries', desc: '按关键词、范围（全部/特别关注/归档/稍后阅读/源/文件夹/标签）与未读状态检索文章' },
-  { name: 'get_entry', desc: '读取单篇文章完整元数据及 Markdown / 纯文本正文（自动截断保护上下文）' },
+  { name: 'get_entry', desc: '读取单篇文章完整元数据、Markdown/纯文本正文，并默认一并返回该文的划线笔记与文章关联' },
   { name: 'list_feeds', desc: '列示订阅源、所属文件夹、特别关注/归档状态与未读计数' },
   { name: 'list_annotations', desc: '查询单篇文章或全局的划线引用与多条笔记记录' },
   { name: 'get_entry_links', desc: '读取文章的出链与反向链接（含手动关联与批注 @ 引用）' },
   { name: 'list_tags', desc: '列示所有个人标签与关联文章数' },
-  { name: 'get_reading_stats', desc: '获取个人订阅、文章、未读、收藏与批注总览统计' },
+  { name: 'get_reading_stats', desc: '获取个人订阅、文章、未读、稍后阅读与批注总览统计' },
 ] as const
 
 const SEMANTIC_READ_TOOL = {

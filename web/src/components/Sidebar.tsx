@@ -254,6 +254,10 @@ export const Sidebar = memo(function Sidebar({
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false)
   const [feedMenuOpen, setFeedMenuOpen] = useState(false)
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null)
+  const feedMenuRef = useRef<HTMLDivElement | null>(null)
+  const feedMenuTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const settingsMenuWrapRef = useRef<HTMLDivElement | null>(null)
+  const contextMenuRef = useRef<HTMLDivElement | null>(null)
   const [expandedFolders, setExpandedFolders] = useState<Record<number, boolean>>(() => loadExpandedFolders())
   const [pinnedExpanded, setPinnedExpanded] = useState(() => loadBoolPref(PINNED_SECTION_EXPANDED_KEY, true))
   const [archivedExpanded, setArchivedExpanded] = useState(() => loadBoolPref(ARCHIVED_FOLDER_EXPANDED_KEY, false))
@@ -335,16 +339,47 @@ export const Sidebar = memo(function Sidebar({
 
   useEffect(() => {
     if (!feedMenuOpen && !settingsMenuOpen && !contextMenu) return
+    const closeAll = () => {
+      setFeedMenuOpen(false)
+      setSettingsMenuOpen(false)
+      setContextMenu(null)
+    }
+    const isInsideActiveMenu = (target: Node | null) => {
+      if (!target) return false
+      if (feedMenuOpen && (feedMenuRef.current?.contains(target) || feedMenuTriggerRef.current?.contains(target))) {
+        return true
+      }
+      if (settingsMenuOpen && settingsMenuWrapRef.current?.contains(target)) {
+        return true
+      }
+      if (contextMenu && (contextMenuRef.current?.contains(target) || (target instanceof Element && Boolean(target.closest('[data-context-menu-trigger="1"]'))))) {
+        return true
+      }
+      return false
+    }
+    const onOutsidePointerOrContext = (e: Event) => {
+      if (isInsideActiveMenu(e.target as Node | null)) return
+      closeAll()
+    }
+    const onWindowBlur = () => {
+      closeAll()
+    }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing) {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
         e.stopPropagation()
-        setFeedMenuOpen(false)
-        setSettingsMenuOpen(false)
-        setContextMenu(null)
+        closeAll()
       }
     }
+    window.addEventListener('pointerdown', onOutsidePointerOrContext, true)
+    window.addEventListener('contextmenu', onOutsidePointerOrContext, true)
+    window.addEventListener('blur', onWindowBlur)
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', onOutsidePointerOrContext, true)
+      window.removeEventListener('contextmenu', onOutsidePointerOrContext, true)
+      window.removeEventListener('blur', onWindowBlur)
+      window.removeEventListener('keydown', onKey)
+    }
   }, [feedMenuOpen, settingsMenuOpen, contextMenu])
 
   useEffect(() => {
@@ -457,25 +492,25 @@ export const Sidebar = memo(function Sidebar({
     [onSelectScope],
   )
 
-  const openFeedContextMenu = useCallback((feed: Feed, rawX: number, rawY: number) => {
+  const openFeedContextMenu = useCallback((feed: Feed, rawX: number, rawY: number, toggleIfSame = false) => {
     setFeedMenuOpen(false)
     setSettingsMenuOpen(false)
     const { x, y } = clampMenuPos(rawX, rawY, 224, 410)
-    setContextMenu({ kind: 'feed', feed, x, y })
+    setContextMenu((cur) => (toggleIfSame && cur?.kind === 'feed' && cur.feed.id === feed.id ? null : { kind: 'feed', feed, x, y }))
   }, [])
 
-  const openFolderContextMenu = useCallback((folder: Folder, rawX: number, rawY: number) => {
+  const openFolderContextMenu = useCallback((folder: Folder, rawX: number, rawY: number, toggleIfSame = false) => {
     setFeedMenuOpen(false)
     setSettingsMenuOpen(false)
     const { x, y } = clampMenuPos(rawX, rawY, 176, 96)
-    setContextMenu({ kind: 'folder', folder, x, y })
+    setContextMenu((cur) => (toggleIfSame && cur?.kind === 'folder' && cur.folder.id === folder.id ? null : { kind: 'folder', folder, x, y }))
   }, [])
 
-  const openTagContextMenu = useCallback((tag: Tag, rawX: number, rawY: number) => {
+  const openTagContextMenu = useCallback((tag: Tag, rawX: number, rawY: number, toggleIfSame = false) => {
     setFeedMenuOpen(false)
     setSettingsMenuOpen(false)
     const { x, y } = clampMenuPos(rawX, rawY, 176, 96)
-    setContextMenu({ kind: 'tag', tag, x, y })
+    setContextMenu((cur) => (toggleIfSame && cur?.kind === 'tag' && cur.tag.id === tag.id ? null : { kind: 'tag', tag, x, y }))
   }, [])
 
   const openVirtualContextMenu = useCallback((vScope: 'pinned' | 'archived', label: string, rawX: number, rawY: number) => {
@@ -797,10 +832,11 @@ export const Sidebar = memo(function Sidebar({
                 <button
                   type="button"
                   data-menu-trigger="1"
+                  data-context-menu-trigger="1"
                   onClick={(e) => {
                     e.stopPropagation()
                     const rect = e.currentTarget.getBoundingClientRect()
-                    openTagContextMenu(t, rect.right - 160, rect.bottom + 4)
+                    openTagContextMenu(t, rect.right - 160, rect.bottom + 4, true)
                   }}
                   title="标签操作"
                   aria-label={`标签 ${t.name} 操作菜单`}
@@ -875,6 +911,7 @@ export const Sidebar = memo(function Sidebar({
                 <Plus className="h-3.5 w-3.5" />
               </button>
               <button
+                ref={feedMenuTriggerRef}
                 type="button"
                 onClick={() => {
                   setSettingsMenuOpen(false)
@@ -891,9 +928,11 @@ export const Sidebar = memo(function Sidebar({
             </div>
 
             {feedMenuOpen && (
-              <>
-                <div className="fixed inset-0 z-30" onClick={() => setFeedMenuOpen(false)} />
-                <div className="absolute right-0 top-6 z-40 w-44 rounded-xl border border-stone-200 bg-white py-1.5 font-normal text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
+              <div
+                ref={feedMenuRef}
+                onContextMenu={(e) => e.preventDefault()}
+                className="absolute right-0 top-6 z-40 w-44 rounded-xl border border-stone-200 bg-white py-1.5 font-normal text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+              >
                   <button
                     type="button"
                     onClick={() => {
@@ -999,8 +1038,7 @@ export const Sidebar = memo(function Sidebar({
                       />
                     </label>
                   )}
-                </div>
-              </>
+              </div>
             )}
           </div>
 
@@ -1095,10 +1133,11 @@ export const Sidebar = memo(function Sidebar({
                     <button
                       type="button"
                       data-menu-trigger="1"
+                      data-context-menu-trigger="1"
                       onClick={(e) => {
                         e.stopPropagation()
                         const rect = e.currentTarget.getBoundingClientRect()
-                        openFolderContextMenu(folder, rect.right - 160, rect.bottom + 4)
+                        openFolderContextMenu(folder, rect.right - 160, rect.bottom + 4, true)
                       }}
                       title="文件夹操作"
                       aria-label={`文件夹 ${folder.name} 操作菜单`}
@@ -1244,11 +1283,12 @@ export const Sidebar = memo(function Sidebar({
       </div>
 
       {/* Bottom Unified Settings & Account Menu */}
-      <div className="relative shrink-0 border-t border-stone-200 p-2 dark:border-zinc-800">
+      <div ref={settingsMenuWrapRef} className="relative shrink-0 border-t border-stone-200 p-2 dark:border-zinc-800">
         {settingsMenuOpen && (
-          <>
-            <div className="fixed inset-0 z-30" onClick={() => setSettingsMenuOpen(false)} />
-            <div className="absolute bottom-full left-2 right-2 z-40 mb-1.5 rounded-xl border border-stone-200 bg-white py-1.5 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+          <div
+            onContextMenu={(e) => e.preventDefault()}
+            className="absolute bottom-full left-2 right-2 z-40 mb-1.5 rounded-xl border border-stone-200 bg-white py-1.5 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+          >
               <button
                 type="button"
                 onClick={() => {
@@ -1321,8 +1361,7 @@ export const Sidebar = memo(function Sidebar({
                 <LogOut className="h-4 w-4" />
                 退出登录
               </button>
-            </div>
-          </>
+          </div>
         )}
 
         <button
@@ -1365,12 +1404,12 @@ export const Sidebar = memo(function Sidebar({
 
       {/* Unified Context Menu for Feed / Folder / Tag */}
       {contextMenu && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setContextMenu(null)} />
-          <div
-            style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
-            className="fixed z-50 max-h-[calc(100vh-16px)] w-56 overflow-y-auto rounded-xl border border-stone-200 bg-white py-1.5 text-xs text-stone-800 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
-          >
+        <div
+          ref={contextMenuRef}
+          onContextMenu={(e) => e.preventDefault()}
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          className="fixed z-50 max-h-[calc(100vh-16px)] w-56 overflow-y-auto rounded-xl border border-stone-200 bg-white py-1.5 text-xs text-stone-800 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+        >
             {contextMenu.kind === 'feed' && (
               <>
                 <div className="truncate border-b border-stone-100 px-3 py-1.5 text-[11px] font-semibold text-stone-500 dark:border-zinc-800 dark:text-zinc-400">
@@ -1616,8 +1655,7 @@ export const Sidebar = memo(function Sidebar({
                 全部标记为已读
               </button>
             )}
-          </div>
-        </>
+        </div>
       )}
     </aside>
   )
@@ -1639,7 +1677,7 @@ const FeedRow = memo(function FeedRow({
   isShortcut?: boolean
   showIcon: boolean
   onSelect: (feed: Feed) => void
-  onOpenMenu: (feed: Feed, x: number, y: number) => void
+  onOpenMenu: (feed: Feed, x: number, y: number, toggleIfSame?: boolean) => void
   onInspectError: (feed: Feed) => void
 }) {
   const bindLongPress = useLongPressContextMenu()
@@ -1707,10 +1745,11 @@ const FeedRow = memo(function FeedRow({
         <button
           type="button"
           data-menu-trigger="1"
+          data-context-menu-trigger="1"
           onClick={(e) => {
             e.stopPropagation()
             const rect = e.currentTarget.getBoundingClientRect()
-            onOpenMenu(feed, rect.right - 210, rect.bottom + 4)
+            onOpenMenu(feed, rect.right - 210, rect.bottom + 4, true)
           }}
           title="订阅源操作与默认阅读模式"
           aria-label={`${feed.title} 操作菜单`}

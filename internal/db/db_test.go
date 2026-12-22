@@ -2055,14 +2055,16 @@ func TestReaderTocAndAnnotationModeSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetEffectiveSettings default: %v", err)
 	}
-	if eff["annotation_mark_style"] != "underline" || eff["annotation_display_mode"] != "popup" || eff["annotation_margin_notes"] != "false" || eff["reader_toc_enabled"] != "true" {
-		t.Fatalf("unexpected defaults: style=%q mode=%q margin=%q toc=%q", eff["annotation_mark_style"], eff["annotation_display_mode"], eff["annotation_margin_notes"], eff["reader_toc_enabled"])
+	if eff["annotation_mark_style"] != "underline" || eff["annotation_display_mode"] != "popup" || eff["annotation_margin_notes"] != "false" || eff["reader_toc_enabled"] != "true" || eff["hide_toolbar_on_scroll"] != "false" || eff["reader_side_panel_tab"] != "" {
+		t.Fatalf("unexpected defaults: style=%q mode=%q margin=%q toc=%q hideToolbar=%q sideTab=%q", eff["annotation_mark_style"], eff["annotation_display_mode"], eff["annotation_margin_notes"], eff["reader_toc_enabled"], eff["hide_toolbar_on_scroll"], eff["reader_side_panel_tab"])
 	}
 
 	if err := store.UpdateSettingsForUser(ctx, userID, false, map[string]string{
 		"annotation_mark_style":   "wavy",
 		"annotation_display_mode": "sidebar",
 		"reader_toc_enabled":      "false",
+		"hide_toolbar_on_scroll":  "true",
+		"reader_side_panel_tab":   "toc",
 	}); err != nil {
 		t.Fatalf("UpdateSettingsForUser valid: %v", err)
 	}
@@ -2070,8 +2072,8 @@ func TestReaderTocAndAnnotationModeSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetEffectiveSettings updated: %v", err)
 	}
-	if eff["annotation_mark_style"] != "wavy" || eff["annotation_display_mode"] != "sidebar" || eff["annotation_margin_notes"] != "true" || eff["reader_toc_enabled"] != "false" {
-		t.Fatalf("unexpected updated settings: style=%q mode=%q margin=%q toc=%q", eff["annotation_mark_style"], eff["annotation_display_mode"], eff["annotation_margin_notes"], eff["reader_toc_enabled"])
+	if eff["annotation_mark_style"] != "wavy" || eff["annotation_display_mode"] != "sidebar" || eff["annotation_margin_notes"] != "true" || eff["reader_toc_enabled"] != "false" || eff["hide_toolbar_on_scroll"] != "true" || eff["reader_side_panel_tab"] != "toc" {
+		t.Fatalf("unexpected updated settings: style=%q mode=%q margin=%q toc=%q hideToolbar=%q sideTab=%q", eff["annotation_mark_style"], eff["annotation_display_mode"], eff["annotation_margin_notes"], eff["reader_toc_enabled"], eff["hide_toolbar_on_scroll"], eff["reader_side_panel_tab"])
 	}
 
 	// Legacy HarmonyOS client toggling annotation_margin_notes should mirror annotation_display_mode.
@@ -2119,6 +2121,8 @@ func TestReaderTocAndAnnotationModeSettings(t *testing.T) {
 		{"annotation_mark_style": "dotted"},
 		{"annotation_display_mode": "inline"},
 		{"reader_toc_enabled": "yes"},
+		{"hide_toolbar_on_scroll": "always"},
+		{"reader_side_panel_tab": "notes"},
 	} {
 		if err := store.UpdateSettingsForUser(ctx, userID, false, invalid); err == nil {
 			t.Fatalf("expected invalid setting error for %+v", invalid)

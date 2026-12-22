@@ -2428,10 +2428,10 @@ export function SettingsPage({
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
-                    checked={form.hide_toolbar_on_scroll !== 'false'}
+                    checked={form.hide_toolbar_on_scroll === 'true'}
                     onChange={(e) => void commitReaderPatch({ hide_toolbar_on_scroll: String(e.target.checked) })}
                   />
-                  <span>向下滚动正文时隐藏顶部工具栏</span>
+                  <span>向下滚动正文时隐藏顶部工具栏（默认固定展示）</span>
                 </label>
                 <label className="flex cursor-pointer items-center gap-2">
                   <input

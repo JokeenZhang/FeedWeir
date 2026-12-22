@@ -122,6 +122,29 @@ interface Props {
   onOverlayStateChange?: (blocking: boolean) => void
 }
 
+const READER_SIDE_PANEL_TAB_KEY = 'feedweir.reader_side_panel_tab'
+
+function parseSidePanelTab(raw: string | null | undefined): ReaderSidePanelTab | null {
+  if (raw === 'toc' || raw === 'annotations') return raw
+  return null
+}
+
+function loadCachedSidePanelTab(): ReaderSidePanelTab | null {
+  try {
+    return parseSidePanelTab(window.localStorage.getItem(READER_SIDE_PANEL_TAB_KEY))
+  } catch {
+    return null
+  }
+}
+
+function saveCachedSidePanelTab(tab: ReaderSidePanelTab | null) {
+  try {
+    window.localStorage.setItem(READER_SIDE_PANEL_TAB_KEY, tab ?? '')
+  } catch {
+    // ignore storage failures
+  }
+}
+
 export const ArticleReader = memo(function ArticleReader({
   entry,
   entryFeed,
@@ -179,7 +202,7 @@ export const ArticleReader = memo(function ArticleReader({
   const marginRailRef = useRef<HTMLDivElement | null>(null)
   const marginCardRefs = useRef<Map<number, HTMLDivElement>>(new Map())
   const progressFillRef = useRef<HTMLDivElement | null>(null)
-  const [readerWidth, setReaderWidth] = useState<number>(() => (typeof window !== 'undefined' ? window.innerWidth : 1200))
+  const [readerWidth, setReaderWidth] = useState<number>(0)
   const [dragPanelWidth, setDragPanelWidth] = useState<number | null>(null)
   const panelResizeCleanupRef = useRef<(() => void) | null>(null)
   const [marginPositions, setMarginPositions] = useState<Record<number, number>>({})
@@ -229,7 +252,14 @@ export const ArticleReader = memo(function ArticleReader({
   const pulseTimerRef = useRef<number | null>(null)
   const [highlightVersion, setHighlightVersion] = useState(0)
   const [annotations, setAnnotations] = useState<EntryAnnotation[]>([])
-  const [sidePanelTab, setSidePanelTab] = useState<ReaderSidePanelTab | null>(null)
+  const [persistedPanelTab, setPersistedPanelTab] = useState<ReaderSidePanelTab | null>(() =>
+    settings.reader_side_panel_tab !== undefined
+      ? parseSidePanelTab(settings.reader_side_panel_tab)
+      : loadCachedSidePanelTab(),
+  )
+  const [transientPanelTab, setTransientPanelTab] = useState<ReaderSidePanelTab | null>(null)
+  const [optimisticPinned, setOptimisticPinned] = useState<boolean | null>(null)
+  const lastSyncedSidePanelTabRef = useRef<string | undefined>(settings.reader_side_panel_tab)
   const sidePanelTabRef = useRef<ReaderSidePanelTab | null>(null)
   const [tocItems, setTocItems] = useState<TocItem[]>([])
   const tocItemsRef = useRef<TocItem[]>([])
@@ -292,21 +322,114 @@ export const ArticleReader = memo(function ArticleReader({
   const contentWidthRaw = settings.content_width ?? '720'
   const isAdaptiveWidth = contentWidthRaw === '0' || Number(contentWidthRaw) === 0
   const contentWidth = isAdaptiveWidth ? 0 : Number(contentWidthRaw) || 720
-  const isPanelPinned = settings.annotations_panel_pinned === 'true'
+  const isPanelPinned = optimisticPinned ?? (settings.annotations_panel_pinned === 'true')
   const isPanelPinnedRef = useRef(isPanelPinned)
   isPanelPinnedRef.current = isPanelPinned
   const savedPanelWidth = Math.max(260, Math.min(480, Number(settings.annotations_panel_width || 320) || 320))
   const panelWidth = dragPanelWidth ?? savedPanelWidth
   const canPinPanel = readerWidth >= 760
+  const canDockPanel = canPinPanel && readMode !== 'embed'
+  const canDockPanelRef = useRef(canDockPanel)
+  canDockPanelRef.current = canDockPanel
   const canShowMarginRail = readerWidth >= 820
   const annotationMarkStyle: AnnotationMarkStyle = getAnnotationMarkStyle(settings)
   const annotationDisplayMode: AnnotationDisplayMode = getAnnotationDisplayMode(settings)
   const tocEnabled = isReaderTocEnabled(settings)
   const effectiveTocEnabled = tocEnabled && readMode !== 'embed'
-  const effectiveSidePanelTab: ReaderSidePanelTab | null =
-    sidePanelTab === 'toc' && !effectiveTocEnabled ? null : sidePanelTab
+  const dockedCandidateTab: ReaderSidePanelTab | null =
+    canDockPanel && isPanelPinned
+      ? (persistedPanelTab === 'toc' && !effectiveTocEnabled ? null : persistedPanelTab)
+      : null
+  const transientCandidateTab: ReaderSidePanelTab | null =
+    transientPanelTab === 'toc' && !effectiveTocEnabled ? null : transientPanelTab
+  const isDockedPanel = Boolean(entry && dockedCandidateTab !== null)
+  const effectiveSidePanelTab: ReaderSidePanelTab | null = dockedCandidateTab ?? transientCandidateTab
   sidePanelTabRef.current = effectiveSidePanelTab
-  const isDockedPanel = Boolean(entry && effectiveSidePanelTab !== null && isPanelPinned && canPinPanel && readMode !== 'embed')
+
+  // Clear optimistic pin override once server settings reconcile.
+  useEffect(() => {
+    setOptimisticPinned(null)
+  }, [settings])
+
+  // Sync persisted side-panel preference when settings finish hydrating or change from another device.
+  useEffect(() => {
+    const remote = settings.reader_side_panel_tab
+    if (remote === undefined || remote === lastSyncedSidePanelTabRef.current) return
+    lastSyncedSidePanelTabRef.current = remote
+    const parsed = parseSidePanelTab(remote)
+    setPersistedPanelTab(parsed)
+    saveCachedSidePanelTab(parsed)
+  }, [settings.reader_side_panel_tab])
+
+  // Clear any transient drawer when docked panel takes over on wide viewports.
+  useEffect(() => {
+    if (isDockedPanel) {
+      setTransientPanelTab(null)
+    }
+  }, [isDockedPanel])
+
+  const updateSidePanelTab = useCallback(
+    (next: ReaderSidePanelTab | null, opts?: { autoPinOnWide?: boolean }) => {
+      // Narrow viewports and embed mode only use transient floating drawer and never mutate persisted preference.
+      if (!canDockPanelRef.current) {
+        setTransientPanelTab(next)
+        return
+      }
+      if (next === null) {
+        setTransientPanelTab(null)
+        if (isPanelPinnedRef.current) {
+          setPersistedPanelTab(null)
+          lastSyncedSidePanelTabRef.current = ''
+          saveCachedSidePanelTab(null)
+          onUpdateReadingStyle({ reader_side_panel_tab: '' })
+        }
+        return
+      }
+      const willPin = Boolean(opts?.autoPinOnWide && !isPanelPinnedRef.current)
+      if (isPanelPinnedRef.current || willPin) {
+        setTransientPanelTab(null)
+        setPersistedPanelTab(next)
+        lastSyncedSidePanelTabRef.current = next
+        saveCachedSidePanelTab(next)
+        const patch: SettingsMap = { reader_side_panel_tab: next }
+        if (willPin) {
+          setOptimisticPinned(true)
+          patch.annotations_panel_pinned = 'true'
+        }
+        onUpdateReadingStyle(patch)
+        return
+      }
+      setTransientPanelTab(next)
+    },
+    [onUpdateReadingStyle],
+  )
+
+  const handleTogglePanelPin = useCallback(() => {
+    const nextPinned = !isPanelPinnedRef.current
+    const currentTab = sidePanelTabRef.current
+    setOptimisticPinned(nextPinned)
+    if (nextPinned) {
+      const persistedTab = currentTab ?? ''
+      setTransientPanelTab(null)
+      setPersistedPanelTab(currentTab)
+      lastSyncedSidePanelTabRef.current = persistedTab
+      saveCachedSidePanelTab(currentTab)
+      onUpdateReadingStyle({
+        annotations_panel_pinned: 'true',
+        reader_side_panel_tab: persistedTab,
+      })
+    } else {
+      // Keep the currently open panel visible as a transient drawer for this article, without auto-popping on reload.
+      setPersistedPanelTab(null)
+      setTransientPanelTab(currentTab)
+      lastSyncedSidePanelTabRef.current = ''
+      saveCachedSidePanelTab(null)
+      onUpdateReadingStyle({
+        annotations_panel_pinned: 'false',
+        reader_side_panel_tab: '',
+      })
+    }
+  }, [onUpdateReadingStyle])
   const marginNotesEnabled = isMarginNotesEnabled(entryFeed, settings)
   const einkMode = settings.eink_mode === 'true'
   const currentThemeMode =
@@ -318,7 +441,7 @@ export const ArticleReader = memo(function ArticleReader({
           ? 'light'
           : 'auto'
   const lazyLoad = settings.lazy_load_images !== 'false'
-  const hideToolbarOnScroll = settings.hide_toolbar_on_scroll !== 'false'
+  const hideToolbarOnScroll = settings.hide_toolbar_on_scroll === 'true'
   const showReadingProgress = settings.show_reading_progress === 'true'
   const clickToPage = settings.click_to_page === 'true'
   const wrapCode = settings.wrap_code_blocks !== 'false'
@@ -350,9 +473,7 @@ export const ArticleReader = memo(function ArticleReader({
       window.clearTimeout(hoverLeaveTimerRef.current)
       hoverLeaveTimerRef.current = null
     }
-    if (!isPanelPinnedRef.current) {
-      setSidePanelTab(null)
-    }
+    setTransientPanelTab(null)
     setTocItems([])
     setActiveTocId(null)
     cancelTocJumpStabilizer(true)
@@ -408,14 +529,14 @@ export const ArticleReader = memo(function ArticleReader({
   const focusAnnotationRef = useRef(focusAnnotation)
   focusAnnotationRef.current = focusAnnotation
 
-  // Reset scroll-hide state when switching out of embed mode back to scrollable prose
+  // Reset scroll-hide state when switching out of embed mode or toggling hide-on-scroll
   useEffect(() => {
-    if (readMode !== 'embed') {
-      lastScrollTop.current = 0
+    lastScrollTop.current = scrollRef.current?.scrollTop ?? 0
+    if (readMode !== 'embed' || !hideToolbarOnScroll) {
       toolbarHiddenRef.current = false
       setToolbarHidden(false)
     }
-  }, [readMode])
+  }, [readMode, hideToolbarOnScroll])
 
   const loadAnnotationsForEntry = useCallback((targetId: number | undefined) => {
     const seq = ++annotationReqSeqRef.current
@@ -526,7 +647,7 @@ export const ArticleReader = memo(function ArticleReader({
       setStyleMenuOpen(false)
       setMoreMenuOpen(false)
     }
-    const onPointerDown = (e: PointerEvent) => {
+    const onPointerOrContext = (e: Event) => {
       const target = e.target as Node | null
       if (!target) return
       if (tagMenuOpen && tagMenuRef.current?.contains(target)) return
@@ -538,52 +659,48 @@ export const ArticleReader = memo(function ArticleReader({
       closeAll()
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing) {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
         e.stopPropagation()
         e.stopImmediatePropagation()
         closeAll()
       }
     }
-    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('pointerdown', onPointerOrContext, true)
+    window.addEventListener('contextmenu', onPointerOrContext, true)
     window.addEventListener('blur', onWindowBlur)
     window.addEventListener('keydown', onKey, true)
     return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('pointerdown', onPointerOrContext, true)
+      window.removeEventListener('contextmenu', onPointerOrContext, true)
       window.removeEventListener('blur', onWindowBlur)
       window.removeEventListener('keydown', onKey, true)
     }
   }, [anyHeaderMenuOpen, tagMenuOpen, styleMenuOpen, moreMenuOpen])
 
   useEffect(() => {
-    if (!hoverPopup && !effectiveSidePanelTab) return
+    if (!hoverPopup && (!effectiveSidePanelTab || isDockedPanel)) return
     if (noteModal || selectionAnchor || lightboxURL || anyHeaderMenuOpen) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing) {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
         if (document.querySelector('[role="dialog"][aria-modal="true"], [data-fw-mention-open="1"], [data-fw-link-picker-open="1"]')) return
         e.stopPropagation()
         e.stopImmediatePropagation()
         if (hoverPopupRef.current) {
           clearHoverTimers()
           setHoverPopup(null)
-        } else {
-          setSidePanelTab(null)
+        } else if (!isDockedPanel) {
+          updateSidePanelTab(null)
         }
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [hoverPopup, effectiveSidePanelTab, noteModal, selectionAnchor, lightboxURL, anyHeaderMenuOpen, clearHoverTimers])
+  }, [hoverPopup, effectiveSidePanelTab, isDockedPanel, noteModal, selectionAnchor, lightboxURL, anyHeaderMenuOpen, clearHoverTimers, updateSidePanelTab])
 
   useEffect(() => {
     clearHoverTimers()
     setHoverPopup(null)
   }, [readMode, clearHoverTimers])
-
-  useEffect(() => {
-    if (!effectiveTocEnabled && sidePanelTab === 'toc') {
-      setSidePanelTab(null)
-    }
-  }, [effectiveTocEnabled, sidePanelTab])
 
   useEffect(() => {
     const container = proseRef.current
@@ -805,14 +922,16 @@ export const ArticleReader = memo(function ArticleReader({
     }
   }, [renderedHTML, readMode])
 
-  useEffect(() => {
+  // Measure reader pane width before first paint to avoid docked/floating flicker on three-pane viewports.
+  useLayoutEffect(() => {
     const el = mainRef.current
-    if (!el || typeof ResizeObserver === 'undefined') return
+    if (!el) return
     const updateWidth = () => {
       const w = Math.round(el.getBoundingClientRect().width)
       if (w > 0) setReaderWidth(w)
     }
     updateWidth()
+    if (typeof ResizeObserver === 'undefined') return
     const obs = new ResizeObserver(updateWidth)
     obs.observe(el)
     return () => obs.disconnect()
@@ -1598,10 +1717,10 @@ export const ArticleReader = memo(function ArticleReader({
         }
       }
       if (!isDockedPanel) {
-        setSidePanelTab(null)
+        updateSidePanelTab(null)
       }
     },
-    [isDockedPanel, cancelTocJumpStabilizer],
+    [isDockedPanel, cancelTocJumpStabilizer, updateSidePanelTab],
   )
 
   const recomputeMarginPositions = useCallback(() => {
@@ -1864,7 +1983,10 @@ export const ArticleReader = memo(function ArticleReader({
               <TagIcon className="h-4 w-4" />
             </button>
             {tagMenuOpen && (
-              <div className="absolute right-0 top-9 z-40 w-52 rounded-xl border border-stone-200 bg-white p-2 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+              <div
+                onContextMenu={(e) => e.preventDefault()}
+                className="absolute right-0 top-9 z-40 w-52 rounded-xl border border-stone-200 bg-white p-2 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+              >
                 <div className="mb-1 flex items-center justify-between px-1">
                   <span className="text-xs font-semibold text-stone-500">文章标签</span>
                   <button
@@ -1941,7 +2063,13 @@ export const ArticleReader = memo(function ArticleReader({
           {tocEnabled && readMode !== 'embed' && (
             <button
               type="button"
-              onClick={() => setSidePanelTab((cur) => (cur === 'toc' ? null : 'toc'))}
+              onClick={() => {
+                if (effectiveSidePanelTab === 'toc') {
+                  updateSidePanelTab(null)
+                } else {
+                  updateSidePanelTab('toc', { autoPinOnWide: true })
+                }
+              }}
               title={tocItems.length > 0 ? `文章目录 (${tocItems.length})` : '文章目录（本文暂无章节标题）'}
               aria-label="文章目录"
               aria-pressed={effectiveSidePanelTab === 'toc'}
@@ -1963,7 +2091,13 @@ export const ArticleReader = memo(function ArticleReader({
             return (
               <button
                 type="button"
-                onClick={() => setSidePanelTab((cur) => (cur === 'annotations' ? null : 'annotations'))}
+                onClick={() => {
+                  if (effectiveSidePanelTab === 'annotations') {
+                    updateSidePanelTab(null)
+                  } else {
+                    updateSidePanelTab('annotations')
+                  }
+                }}
                 title={`划线、笔记与关联 (${annotations.length} 条批注 · ${linksTotal} 条关联)`}
                 aria-label="划线、笔记与关联"
                 aria-pressed={effectiveSidePanelTab === 'annotations'}
@@ -2024,7 +2158,10 @@ export const ArticleReader = memo(function ArticleReader({
               </span>
             </button>
             {styleMenuOpen && (
-              <div className="absolute right-0 top-9 z-40 max-h-[calc(100vh-72px)] w-72 space-y-3 overflow-y-auto rounded-xl border border-stone-200 bg-white p-3.5 text-xs shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+              <div
+                onContextMenu={(e) => e.preventDefault()}
+                className="absolute right-0 top-9 z-40 max-h-[calc(100vh-72px)] w-72 space-y-3 overflow-y-auto rounded-xl border border-stone-200 bg-white p-3.5 text-xs shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+              >
                 <div>
                   <div className="mb-1.5 flex items-center justify-between gap-2">
                     <span className="font-medium text-stone-500">外观主题</span>
@@ -2203,6 +2340,17 @@ export const ArticleReader = memo(function ArticleReader({
                       ))}
                     </div>
                   </div>
+                  <div className="border-t border-stone-100 pt-2.5 dark:border-zinc-800">
+                    <label className="flex cursor-pointer items-center justify-between gap-2">
+                      <span className="font-medium text-stone-500">滚动时固定顶部工具栏</span>
+                      <input
+                        type="checkbox"
+                        checked={!hideToolbarOnScroll}
+                        onChange={(e) => onUpdateReadingStyle({ hide_toolbar_on_scroll: String(!e.target.checked) })}
+                        className="h-3.5 w-3.5 accent-teal-600"
+                      />
+                    </label>
+                  </div>
                 </div>
             )}
           </div>
@@ -2249,7 +2397,10 @@ export const ArticleReader = memo(function ArticleReader({
               <MoreVertical className="h-4 w-4" />
             </button>
             {moreMenuOpen && (
-              <div className="absolute right-0 top-9 z-40 max-h-[calc(100vh-72px)] w-64 overflow-y-auto rounded-xl border border-stone-200 bg-white py-1.5 text-xs text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
+              <div
+                onContextMenu={(e) => e.preventDefault()}
+                className="absolute right-0 top-9 z-40 max-h-[calc(100vh-72px)] w-64 overflow-y-auto rounded-xl border border-stone-200 bg-white py-1.5 text-xs text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+              >
                 {entryFeed && (
                   <>
                     <div className="border-b border-stone-100 px-3 py-2 dark:border-zinc-800">
@@ -2439,7 +2590,11 @@ export const ArticleReader = memo(function ArticleReader({
                     type="button"
                     onClick={() => {
                       setMoreMenuOpen(false)
-                      setSidePanelTab((cur) => (cur === 'toc' ? null : 'toc'))
+                      if (effectiveSidePanelTab === 'toc') {
+                        updateSidePanelTab(null)
+                      } else {
+                        updateSidePanelTab('toc', { autoPinOnWide: true })
+                      }
                     }}
                     className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 sm:hidden dark:hover:bg-zinc-800"
                   >
@@ -2459,7 +2614,11 @@ export const ArticleReader = memo(function ArticleReader({
                   type="button"
                   onClick={() => {
                     setMoreMenuOpen(false)
-                    setSidePanelTab((cur) => (cur === 'annotations' ? null : 'annotations'))
+                    if (effectiveSidePanelTab === 'annotations') {
+                      updateSidePanelTab(null)
+                    } else {
+                      updateSidePanelTab('annotations')
+                    }
                   }}
                   className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 sm:hidden dark:hover:bg-zinc-800"
                 >
@@ -3005,7 +3164,7 @@ export const ArticleReader = memo(function ArticleReader({
                 savingAnnotation={savingAnnotation}
                 canPinPanel={canPinPanel}
                 isPanelPinned={isPanelPinned}
-                onSelectTab={setSidePanelTab}
+                onSelectTab={(tab) => updateSidePanelTab(tab)}
                 onSelectTocItem={handleSelectTocItem}
                 onRetryLoad={() => loadAnnotationsForEntry(entry.id)}
                 onRetryLinks={() => loadLinksForEntry(entry.id)}
@@ -3016,8 +3175,8 @@ export const ArticleReader = memo(function ArticleReader({
                     onChangeReadMode(otherModeKey)
                   }
                 }}
-                onTogglePin={() => onUpdateReadingStyle({ annotations_panel_pinned: String(!isPanelPinned) })}
-                onClose={() => setSidePanelTab(null)}
+                onTogglePin={handleTogglePanelPin}
+                onClose={() => updateSidePanelTab(null)}
                 onJump={handleJumpToAnnotation}
                 onOpenEdit={openEditModalForAnnotation}
                 onDelete={(annId) => void handleDeleteAnnotation(annId)}
@@ -3054,7 +3213,7 @@ export const ArticleReader = memo(function ArticleReader({
             savingAnnotation={savingAnnotation}
             canPinPanel={canPinPanel && readMode !== 'embed'}
             isPanelPinned={isPanelPinned}
-            onSelectTab={setSidePanelTab}
+            onSelectTab={(tab) => updateSidePanelTab(tab)}
             onSelectTocItem={handleSelectTocItem}
             onRetryLoad={() => loadAnnotationsForEntry(entry.id)}
             onRetryLinks={() => loadLinksForEntry(entry.id)}
@@ -3065,8 +3224,8 @@ export const ArticleReader = memo(function ArticleReader({
                 onChangeReadMode(otherModeKey)
               }
             }}
-            onTogglePin={() => onUpdateReadingStyle({ annotations_panel_pinned: String(!isPanelPinned) })}
-            onClose={() => setSidePanelTab(null)}
+            onTogglePin={handleTogglePanelPin}
+            onClose={() => updateSidePanelTab(null)}
             onJump={handleJumpToAnnotation}
             onOpenEdit={openEditModalForAnnotation}
             onDelete={(annId) => void handleDeleteAnnotation(annId)}
@@ -3104,7 +3263,7 @@ export const ArticleReader = memo(function ArticleReader({
               clearHoverTimers()
               setHoverPopup(null)
               flashActiveAnnotation(ann.id)
-              setSidePanelTab('annotations')
+              updateSidePanelTab('annotations')
             }}
             onDelete={(annId) => void handleDeleteAnnotation(annId)}
             onOpenLinkedEntry={(targetId) => {

@@ -188,7 +188,7 @@ func (s *Server) handleInitialize(rawParams json.RawMessage) map[string]any {
 			"name":    serverName,
 			"version": serverVersion,
 		},
-		"instructions": "FeedWeir (讯堰) personal RSS knowledge base. Use search_entries, get_entry, list_feeds, list_annotations, get_entry_links, list_tags, and get_reading_stats to explore the authenticated user's subscriptions, articles, highlights, notes, and bidirectional article links.",
+		"instructions": "FeedWeir (讯堰) personal RSS knowledge base. Use search_entries, get_entry (which returns full article content together with highlights, reading notes, and article links by default), list_feeds, list_annotations, get_entry_links, list_tags, and get_reading_stats to explore the authenticated user's subscriptions, articles, highlights, notes, and bidirectional article links.",
 	}
 }
 
@@ -245,7 +245,7 @@ func (s *Server) listTools(writeEnabled bool, vectorReady bool) []ToolDefinition
 		},
 		{
 			Name:        "get_entry",
-			Description: "Fetch full metadata and clean Markdown or plain-text body of a specific article owned by the user.",
+			Description: "Fetch full metadata, clean Markdown or plain-text body, and (by default) the user's highlights, reading notes, and article links for a specific article owned by the user.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"entry_id"},
@@ -262,6 +262,14 @@ func (s *Server) listTools(writeEnabled bool, vectorReady bool) []ToolDefinition
 					"max_chars": map[string]any{
 						"type":        "integer",
 						"description": "Maximum character count for body text (500-100000, default 24000).",
+					},
+					"include_annotations": map[string]any{
+						"type":        "boolean",
+						"description": "Include the user's highlights and reading notes for this article (default: true).",
+					},
+					"include_links": map[string]any{
+						"type":        "boolean",
+						"description": "Include outgoing links and incoming backlinks for this article (default: true).",
 					},
 				},
 			},
@@ -644,12 +652,22 @@ func (s *Server) toolSearchEntries(ctx context.Context, userID int64, rawArgs js
 
 func (s *Server) toolGetEntry(ctx context.Context, userID int64, rawArgs json.RawMessage) (ToolCallResult, error) {
 	var args struct {
-		EntryID  int64  `json:"entry_id"`
-		Format   string `json:"format"`
-		MaxChars int    `json:"max_chars"`
+		EntryID            int64  `json:"entry_id"`
+		Format             string `json:"format"`
+		MaxChars           int    `json:"max_chars"`
+		IncludeAnnotations *bool  `json:"include_annotations"`
+		IncludeLinks       *bool  `json:"include_links"`
 	}
 	if err := decodeToolArgs(rawArgs, &args); err != nil || args.EntryID <= 0 {
 		return toolError("entry_id must be a positive integer"), nil
+	}
+	includeAnnotations := true
+	if args.IncludeAnnotations != nil {
+		includeAnnotations = *args.IncludeAnnotations
+	}
+	includeLinks := true
+	if args.IncludeLinks != nil {
+		includeLinks = *args.IncludeLinks
 	}
 	format := strings.ToLower(strings.TrimSpace(args.Format))
 	if format == "" {
@@ -711,7 +729,7 @@ func (s *Server) toolGetEntry(ctx context.Context, userID int64, rawArgs json.Ra
 		tagNames = append(tagNames, tg.Name)
 	}
 
-	return toolJSON(map[string]any{
+	payload := map[string]any{
 		"id":            entry.ID,
 		"feed_id":       entry.FeedID,
 		"feed_title":    entry.FeedTitle,
@@ -726,7 +744,44 @@ func (s *Server) toolGetEntry(ctx context.Context, userID int64, rawArgs json.Ra
 		"format":        format,
 		"truncated":     truncated,
 		"content":       body,
-	}), nil
+	}
+
+	if includeAnnotations {
+		anns, err := s.store.ListEntryAnnotations(ctx, userID, entry.ID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return toolError("entry not found"), nil
+			}
+			return ToolCallResult{}, err
+		}
+		if anns == nil {
+			anns = []db.EntryAnnotation{}
+		}
+		payload["annotations"] = anns
+	}
+	if includeLinks {
+		links, err := s.store.ListEntryLinks(ctx, userID, entry.ID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return toolError("entry not found"), nil
+			}
+			return ToolCallResult{}, err
+		}
+		outgoing := links.Outgoing
+		if outgoing == nil {
+			outgoing = []db.EntryLink{}
+		}
+		incoming := links.Incoming
+		if incoming == nil {
+			incoming = []db.EntryLink{}
+		}
+		payload["links"] = map[string]any{
+			"outgoing": outgoing,
+			"incoming": incoming,
+		}
+	}
+
+	return toolJSON(payload), nil
 }
 
 func (s *Server) toolListFeeds(ctx context.Context, userID int64, rawArgs json.RawMessage) (ToolCallResult, error) {

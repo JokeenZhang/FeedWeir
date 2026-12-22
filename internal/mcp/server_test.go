@@ -119,6 +119,59 @@ func TestMCPServerToolsPermissionsAndIsolation(t *testing.T) {
 	if entryRes.IsError || !strings.Contains(entryRes.Content[0].Text, "架构概览") {
 		t.Fatalf("unexpected get_entry markdown: %+v", entryRes)
 	}
+	var entryPayload map[string]any
+	if err := json.Unmarshal([]byte(entryRes.Content[0].Text), &entryPayload); err != nil {
+		t.Fatalf("unmarshal get_entry payload: %v", err)
+	}
+	if _, ok := entryPayload["annotations"]; !ok || !strings.Contains(entryRes.Content[0].Text, "嵌入式关系型数据库") {
+		t.Fatalf("expected get_entry to include annotations by default: %+v", entryRes)
+	}
+	if _, ok := entryPayload["links"]; !ok || !strings.Contains(entryRes.Content[0].Text, "Go 并发编程模式") {
+		t.Fatalf("expected get_entry to include links by default: %+v", entryRes)
+	}
+	entryBodyOnlyRes := callTool(alice, "get_entry", map[string]any{
+		"entry_id":            e1,
+		"format":              "markdown",
+		"include_annotations": false,
+		"include_links":       false,
+	})
+	if entryBodyOnlyRes.IsError {
+		t.Fatalf("unexpected get_entry without annotations/links: %+v", entryBodyOnlyRes)
+	}
+	var entryBodyOnlyPayload map[string]any
+	if err := json.Unmarshal([]byte(entryBodyOnlyRes.Content[0].Text), &entryBodyOnlyPayload); err != nil {
+		t.Fatalf("unmarshal get_entry body-only payload: %v", err)
+	}
+	if _, ok := entryBodyOnlyPayload["annotations"]; ok {
+		t.Fatalf("expected annotations omitted when include_annotations=false: %s", entryBodyOnlyRes.Content[0].Text)
+	}
+	if _, ok := entryBodyOnlyPayload["links"]; ok {
+		t.Fatalf("expected links omitted when include_links=false: %s", entryBodyOnlyRes.Content[0].Text)
+	}
+	// Empty annotations/outgoing must serialize as empty JSON arrays, never null.
+	e2Res := callTool(alice, "get_entry", map[string]any{"entry_id": e2})
+	if e2Res.IsError {
+		t.Fatalf("unexpected get_entry for e2: %+v", e2Res)
+	}
+	var e2Payload struct {
+		Annotations []json.RawMessage `json:"annotations"`
+		Links       struct {
+			Outgoing []json.RawMessage `json:"outgoing"`
+			Incoming []json.RawMessage `json:"incoming"`
+		} `json:"links"`
+	}
+	if err := json.Unmarshal([]byte(e2Res.Content[0].Text), &e2Payload); err != nil {
+		t.Fatalf("unmarshal e2 get_entry payload: %v", err)
+	}
+	if e2Payload.Annotations == nil || len(e2Payload.Annotations) != 0 {
+		t.Fatalf("expected non-nil empty annotations slice on e2, got %#v", e2Payload.Annotations)
+	}
+	if e2Payload.Links.Outgoing == nil || len(e2Payload.Links.Outgoing) != 0 {
+		t.Fatalf("expected non-nil empty outgoing links slice on e2, got %#v", e2Payload.Links.Outgoing)
+	}
+	if len(e2Payload.Links.Incoming) != 1 {
+		t.Fatalf("expected 1 incoming backlink on e2, got %d", len(e2Payload.Links.Incoming))
+	}
 	bobGetAlice := callTool(bob, "get_entry", map[string]any{"entry_id": e1})
 	if !bobGetAlice.IsError {
 		t.Fatalf("bob must not read alice's entry: %+v", bobGetAlice)
