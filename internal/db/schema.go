@@ -403,6 +403,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.ensureFeedArchiveRulesTable(ctx); err != nil {
 			return err
 		}
+		if err := s.ensureIngestRulesTable(ctx); err != nil {
+			return err
+		}
 		if err := s.ensurePerformanceIndexes(ctx); err != nil {
 			return err
 		}
@@ -445,6 +448,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		if err := s.ensureFeedArchiveRulesTable(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureIngestRulesTable(ctx); err != nil {
 			return err
 		}
 		if err := s.ensurePerformanceIndexes(ctx); err != nil {

@@ -185,6 +185,13 @@ func (s *Server) Handler() http.Handler {
 
 	priv.HandleFunc("POST /api/clip", s.handleClipArticle)
 
+	priv.HandleFunc("GET /api/rules", s.handleListIngestRules)
+	priv.HandleFunc("POST /api/rules", s.handleCreateIngestRule)
+	priv.HandleFunc("PATCH /api/rules/{id}", s.handleUpdateIngestRule)
+	priv.HandleFunc("DELETE /api/rules/{id}", s.handleDeleteIngestRule)
+	priv.HandleFunc("POST /api/rules/preview", s.handlePreviewIngestRule)
+	priv.HandleFunc("POST /api/rules/{id}/test-webhook", s.handleTestIngestRuleWebhook)
+
 	priv.HandleFunc("GET /api/vector/status", s.handleGetVectorStatus)
 	priv.HandleFunc("POST /api/vector/reindex", s.handleTriggerVectorReindex)
 

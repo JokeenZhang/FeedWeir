@@ -33,6 +33,9 @@ import type {
   FeedHealthReport,
   FeedMarginNotesMode,
   Folder,
+  IngestRule,
+  IngestRuleInput,
+  IngestRulePreviewResult,
   OPMLImportResult,
   OPMLImportSelectedResult,
   OPMLPreviewResult,
@@ -379,6 +382,21 @@ export const api = {
   getEntry: (id: number) => request<Entry>(`/api/entries/${id}`),
   clipArticle: (payload: ClipArticlePayload) =>
     request<ClipArticleResult>('/api/clip', { method: 'POST', body: JSON.stringify(payload) }),
+  listIngestRules: () => request<{ rules: IngestRule[] }>('/api/rules'),
+  createIngestRule: (payload: IngestRuleInput) =>
+    request<IngestRule>('/api/rules', { method: 'POST', body: JSON.stringify(payload) }),
+  updateIngestRule: (id: number, payload: Partial<IngestRuleInput>) =>
+    request<IngestRule>(`/api/rules/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteIngestRule: (id: number) => request<{ ok: boolean }>(`/api/rules/${id}`, { method: 'DELETE' }),
+  previewIngestRule: (payload: {
+    scope_type: IngestRuleInput['scope_type']
+    scope_id: number
+    match_field: IngestRuleInput['match_field']
+    match_type: IngestRuleInput['match_type']
+    pattern: string
+  }) => request<IngestRulePreviewResult>('/api/rules/preview', { method: 'POST', body: JSON.stringify(payload) }),
+  testIngestRuleWebhook: (id: number) =>
+    request<{ ok: boolean }>(`/api/rules/${id}/test-webhook`, { method: 'POST' }),
   updateEntry: (id: number, payload: { is_read?: boolean; is_read_later?: boolean; is_archived?: boolean; opened?: boolean }) =>
     request<Entry>(`/api/entries/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   markRead: (payload: { entry_ids?: number[]; scope?: string; target_id?: number }) =>

@@ -604,3 +604,70 @@ export interface ClipArticleResult {
   entry: Entry
   duplicate: boolean
 }
+
+export type IngestRuleScopeType = 'global' | 'folder' | 'feed'
+export type IngestRuleMatchField = 'title' | 'title_summary' | 'content' | 'author' | 'url'
+export type IngestRuleMatchType = 'contains' | 'exclude' | 'regex'
+export type IngestWebhookFormat = 'json' | 'feishu' | 'bark' | 'telegram'
+
+export interface IngestRule {
+  id: number
+  user_id: number
+  name: string
+  scope_type: IngestRuleScopeType
+  scope_id: number
+  priority: number
+  match_field: IngestRuleMatchField
+  match_type: IngestRuleMatchType
+  pattern: string
+  action_drop: boolean
+  action_mark_read: boolean
+  action_archive: boolean
+  action_read_later: boolean
+  action_pin_media: boolean
+  action_tags: string[]
+  has_webhook: boolean
+  webhook_host: string
+  webhook_format: IngestWebhookFormat
+  stop_on_match: boolean
+  enabled: boolean
+  hit_count: number
+  last_hit_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface IngestRuleInput {
+  name?: string
+  scope_type: IngestRuleScopeType
+  scope_id: number
+  priority?: number
+  match_field: IngestRuleMatchField
+  match_type: IngestRuleMatchType
+  pattern: string
+  action_drop?: boolean
+  action_mark_read?: boolean
+  action_archive?: boolean
+  action_read_later?: boolean
+  action_pin_media?: boolean
+  action_tags?: string[]
+  webhook_url?: string
+  clear_webhook?: boolean
+  webhook_format?: IngestWebhookFormat
+  stop_on_match?: boolean
+  enabled?: boolean
+}
+
+export interface IngestRulePreviewSample {
+  id: number
+  feed_title: string
+  title: string
+  published_at: string
+  is_read: boolean
+}
+
+export interface IngestRulePreviewResult {
+  matched_count: number
+  evaluated_count: number
+  samples: IngestRulePreviewSample[]
+}

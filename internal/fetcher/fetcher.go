@@ -3,6 +3,7 @@ package fetcher
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -71,6 +72,7 @@ type Service struct {
 	mediaWorkers         int
 	schedWG              sync.WaitGroup
 	mediaWG              sync.WaitGroup
+	webhookWG            sync.WaitGroup
 	lastShrinkUnix       atomic.Int64
 }
 
@@ -520,19 +522,24 @@ func (s *Service) FetchFeed(ctx context.Context, feedID int64) (int, error) {
 // FetchFeedWithOptions fetches a single feed by ID with optional cache-bypass behavior.
 func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts FetchOptions) (int, error) {
 	var feed db.Feed
+	var folderID sql.NullInt64
 	var autoFT, useProxy int
 	err := s.store.DB.QueryRowContext(ctx, `
-		SELECT id, user_id, title, feed_url, site_url, icon_url, etag, last_modified,
+		SELECT id, user_id, folder_id, title, feed_url, site_url, icon_url, etag, last_modified,
 		       auto_fulltext, use_proxy, refresh_interval_min, error_count,
 		       scraper_selector, user_agent, request_cookie, last_fetched_at
 		FROM feeds WHERE id = ?
 	`, feedID).Scan(
-		&feed.ID, &feed.UserID, &feed.Title, &feed.FeedURL, &feed.SiteURL, &feed.IconURL,
+		&feed.ID, &feed.UserID, &folderID, &feed.Title, &feed.FeedURL, &feed.SiteURL, &feed.IconURL,
 		&feed.ETag, &feed.LastModified, &autoFT, &useProxy, &feed.RefreshIntervalMin, &feed.ErrorCount,
 		&feed.ScraperSelector, &feed.UserAgent, &feed.RequestCookie, &feed.LastFetchedAt,
 	)
 	if err != nil {
 		return 0, err
+	}
+	if folderID.Valid {
+		v := folderID.Int64
+		feed.FolderID = &v
 	}
 	if db.IsVirtualFeedURL(feed.FeedURL) {
 		return 0, nil
@@ -672,7 +679,11 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 
 	insertedCount := 0
 	autoArchivedCount := 0
+	droppedByRuleCount := 0
 	var insertedIDs []int64
+	var pinnedMediaIDs []int64
+	ruleHitCounts := make(map[int64]int64)
+	var pendingWebhooks []pendingWebhookDelivery
 	var newFulltextQueue []struct {
 		id  int64
 		url string
@@ -684,6 +695,14 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 		applog.L("fetcher").Warn("failed to load feed archive rules", "feed_id", feed.ID, "user_id", feed.UserID, "error", applog.RedactError(rErr))
 	} else if len(rawRules) > 0 {
 		compiledArchiveRules = db.CompileArchiveRules(rawRules)
+	}
+
+	// Load enabled ingest rules matching global, folder, or single-feed scope.
+	var compiledIngestRules []db.CompiledIngestRule
+	if rawIngestRules, irErr := s.store.ListApplicableIngestRules(ctx, feed.UserID, feed.FolderID, feed.ID); irErr != nil {
+		applog.L("fetcher").Warn("failed to load ingest rules", "feed_id", feed.ID, "user_id", feed.UserID, "error", applog.RedactError(irErr))
+	} else if len(rawIngestRules) > 0 {
+		compiledIngestRules = db.CompileIngestRules(rawIngestRules)
 	}
 
 	baseFallback := siteURL
@@ -733,7 +752,23 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 		}
 
 		title := fallbackStr(strings.TrimSpace(item.Title), "(无标题)")
-		entryURL := httputil.SafeExternalURL(resolveLink(baseFallback, item.Link))
+		rawEntryURL := httputil.SafeExternalURL(resolveLink(baseFallback, item.Link))
+		entryURL := rawEntryURL
+		if rawEntryURL != "" {
+			if normURL, nErr := db.NormalizeClipURL(rawEntryURL); nErr == nil {
+				entryURL = normURL
+			}
+		}
+		// Skip duplicate items when an upstream feed rotates tracking query parameters with a new GUID.
+		if entryURL != "" && entryURL != rawEntryURL {
+			var dupExists int
+			if qErr := s.store.DB.QueryRowContext(ctx,
+				`SELECT 1 FROM entries WHERE user_id = ? AND feed_id = ? AND url = ? LIMIT 1`,
+				feed.UserID, feed.ID, entryURL,
+			).Scan(&dupExists); qErr == nil && dupExists == 1 {
+				continue
+			}
+		}
 		author := extractAuthor(item)
 
 		rawContent := item.Content
@@ -763,28 +798,53 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 			pub = item.UpdatedParsed.UTC()
 		}
 
+		matchInput := db.ArchiveMatchInput{
+			Title:        title,
+			Summary:      summary,
+			PlainContent: plain,
+			Author:       author,
+			URL:          entryURL,
+		}
+
 		autoArchived := false
 		autoMarkRead := false
 		if len(compiledArchiveRules) > 0 {
-			autoArchived, autoMarkRead, _ = db.MatchCompiledArchiveRules(compiledArchiveRules, db.ArchiveMatchInput{
-				Title:        title,
-				Summary:      summary,
-				PlainContent: plain,
-				Author:       author,
-				URL:          entryURL,
-			})
+			autoArchived, autoMarkRead, _ = db.MatchCompiledArchiveRules(compiledArchiveRules, matchInput)
 		}
 
+		var ruleRes db.IngestRuleEvalResult
+		if len(compiledIngestRules) > 0 {
+			ruleRes = db.EvaluateIngestRules(compiledIngestRules, matchInput)
+			if ruleRes.Drop {
+				for _, rid := range ruleRes.MatchedRuleIDs {
+					ruleHitCounts[rid]++
+				}
+				droppedByRuleCount++
+				continue
+			}
+		}
+
+		nowUTC := time.Now().UTC()
+		finalArchived := (autoArchived || ruleRes.Archive) && !ruleRes.ReadLater && !ruleRes.PinMedia
 		var archivedAtArg any
 		isReadInt := 0
 		var readUpdatedAtArg any
-		if autoArchived {
-			nowUTC := time.Now().UTC()
+		isReadLaterInt := 0
+		var readLaterUpdatedAtArg any
+		isMediaPinnedInt := 0
+		if finalArchived {
 			archivedAtArg = nowUTC
-			if autoMarkRead {
-				isReadInt = 1
-				readUpdatedAtArg = nowUTC
-			}
+		}
+		if ruleRes.MarkRead || (autoArchived && autoMarkRead) {
+			isReadInt = 1
+			readUpdatedAtArg = nowUTC
+		}
+		if ruleRes.ReadLater {
+			isReadLaterInt = 1
+			readLaterUpdatedAtArg = nowUTC
+		}
+		if ruleRes.PinMedia {
+			isMediaPinnedInt = 1
 		}
 
 		tx, txErr := s.store.DB.BeginTx(ctx, nil)
@@ -795,9 +855,10 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 			INSERT OR IGNORE INTO entries(
 				user_id, feed_id, guid, title, url, author, summary, content_html,
 				thumbnail_url, enclosure_url, enclosure_type, enclosure_length, published_at,
-				is_read, read_updated_at, archived_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, feed.UserID, feed.ID, guid, title, entryURL, author, summary, cleanContent, thumb, encURL, encType, encLen, pub, isReadInt, readUpdatedAtArg, archivedAtArg)
+				is_read, read_updated_at, is_read_later, read_later_updated_at, is_media_pinned, archived_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, feed.UserID, feed.ID, guid, title, entryURL, author, summary, cleanContent, thumb, encURL, encType, encLen, pub,
+			isReadInt, readUpdatedAtArg, isReadLaterInt, readLaterUpdatedAtArg, isMediaPinnedInt, archivedAtArg)
 		if err != nil {
 			_ = tx.Rollback()
 			continue
@@ -806,6 +867,27 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 		var entryID int64
 		if affected > 0 {
 			entryID, _ = res.LastInsertId()
+			for _, tagName := range ruleRes.Tags {
+				if _, tErr := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tags(user_id, name, color) VALUES (?, ?, '#0d9488')`, feed.UserID, tagName); tErr != nil {
+					_ = tx.Rollback()
+					entryID = 0
+					break
+				}
+				var tagID int64
+				if tErr := tx.QueryRowContext(ctx, `SELECT id FROM tags WHERE user_id = ? AND name = ?`, feed.UserID, tagName).Scan(&tagID); tErr != nil {
+					_ = tx.Rollback()
+					entryID = 0
+					break
+				}
+				if _, tErr := tx.ExecContext(ctx, `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, entryID, tagID); tErr != nil {
+					_ = tx.Rollback()
+					entryID = 0
+					break
+				}
+			}
+			if entryID == 0 {
+				continue
+			}
 			if _, seqErr := db.TouchEntriesSyncSeqTx(ctx, tx, []int64{entryID}); seqErr != nil {
 				_ = tx.Rollback()
 				continue
@@ -821,11 +903,33 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 		}
 		if affected > 0 {
 			insertedCount++
-			if autoArchived {
+			for _, rid := range ruleRes.MatchedRuleIDs {
+				ruleHitCounts[rid]++
+			}
+			for _, wh := range ruleRes.Webhooks {
+				pendingWebhooks = append(pendingWebhooks, pendingWebhookDelivery{
+					target: wh,
+					payload: WebhookEntryPayload{
+						Event:       "entry.ingested",
+						RuleName:    wh.RuleName,
+						FeedTitle:   feed.Title,
+						EntryID:     entryID,
+						Title:       title,
+						URL:         entryURL,
+						Summary:     summary,
+						Author:      author,
+						PublishedAt: pub,
+					},
+				})
+			}
+			if finalArchived {
 				// Auto-archived low-info entries skip auto-fulltext and background media localization.
 				autoArchivedCount++
 			} else {
 				insertedIDs = append(insertedIDs, entryID)
+				if ruleRes.PinMedia {
+					pinnedMediaIDs = append(pinnedMediaIDs, entryID)
+				}
 				if feed.AutoFulltext && entryURL != "" {
 					newFulltextQueue = append(newFulltextQueue, struct {
 						id  int64
@@ -836,13 +940,22 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 		}
 	}
 
-	if autoArchivedCount > 0 {
-		applog.L("fetcher").Info("auto-archived fetched entries by feed rules",
+	if len(ruleHitCounts) > 0 {
+		if hErr := s.store.IncrementIngestRuleHits(ctx, feed.UserID, ruleHitCounts); hErr != nil {
+			applog.L("fetcher").Warn("failed to increment ingest rule hits", "feed_id", feed.ID, "user_id", feed.UserID, "error", applog.RedactError(hErr))
+		}
+	}
+	if autoArchivedCount > 0 || droppedByRuleCount > 0 {
+		applog.L("fetcher").Info("applied ingest and archive rules during fetch",
 			"feed_id", feed.ID,
 			"user_id", feed.UserID,
 			"inserted_count", insertedCount,
 			"archived_count", autoArchivedCount,
+			"dropped_count", droppedByRuleCount,
 		)
+	}
+	if len(pendingWebhooks) > 0 {
+		s.DispatchWebhooksAsync(pendingWebhooks)
 	}
 
 	// Commit feed metadata (ETag / Last-Modified / next_fetch_at) only after all items are persisted.
@@ -863,9 +976,15 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 		_ = s.fetchAndSaveEntryFulltext(ctx, feed, allowedCookieHosts, usedProxyURL, globalProxy, rendererURL, rendererToken, job.id, job.url)
 	}
 
-	if s.media != nil && len(insertedIDs) > 0 && s.store.GetSetting(ctx, "archive_all_media") != "false" {
-		for _, entryID := range insertedIDs {
-			s.enqueueMediaArchive(entryID, feed.UseProxy)
+	if s.media != nil {
+		if len(insertedIDs) > 0 && s.store.GetSetting(ctx, "archive_all_media") != "false" {
+			for _, entryID := range insertedIDs {
+				s.enqueueMediaArchive(entryID, feed.UseProxy)
+			}
+		} else if len(pinnedMediaIDs) > 0 {
+			for _, entryID := range pinnedMediaIDs {
+				s.enqueueMediaArchive(entryID, feed.UseProxy)
+			}
 		}
 	}
 

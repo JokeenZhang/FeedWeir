@@ -62,6 +62,7 @@ interface Props {
   onOpenThemeSettings: () => void
   onOpenSettings: (section?: 'safety' | 'theme' | 'reader' | 'fetcher' | 'users' | 'account') => void
   onOpenFeedHealth?: () => void
+  onOpenIngestRules?: () => void
   onOpenGlobalSearch?: () => void
   onOpenShortcuts: () => void
   onOpenFeedback: () => void
@@ -227,6 +228,7 @@ export const Sidebar = memo(function Sidebar({
   onOpenThemeSettings,
   onOpenSettings,
   onOpenFeedHealth,
+  onOpenIngestRules,
   onOpenGlobalSearch,
   onOpenShortcuts,
   onOpenFeedback,
@@ -1068,6 +1070,19 @@ export const Sidebar = memo(function Sidebar({
                     >
                       <Activity className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
                       订阅源健康度体检…
+                    </button>
+                  )}
+                  {onOpenIngestRules && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFeedMenuOpen(false)
+                        onOpenIngestRules()
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
+                    >
+                      <Filter className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                      入库规则引擎…
                     </button>
                   )}
                   <label className="flex cursor-pointer items-center justify-between px-3 py-1.5 text-xs hover:bg-stone-100 dark:hover:bg-zinc-800">

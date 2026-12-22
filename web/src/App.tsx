@@ -18,6 +18,9 @@ const FeedArchiveRulesModal = lazy(() =>
 const FeedHealthModal = lazy(() =>
   import('./components/FeedHealthModal').then((m) => ({ default: m.FeedHealthModal })),
 )
+const IngestRulesModal = lazy(() =>
+  import('./components/IngestRulesModal').then((m) => ({ default: m.IngestRulesModal })),
+)
 const FeedEditModal = lazy(() => import('./components/FeedEditModal').then((m) => ({ default: m.FeedEditModal })))
 const GlobalSearchModal = lazy(() => import('./components/GlobalSearchModal').then((m) => ({ default: m.GlobalSearchModal })))
 const ShortcutsModal = lazy(() => import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })))
@@ -278,6 +281,7 @@ export default function App() {
   const [editingFeed, setEditingFeed] = useState<Feed | null>(null)
   const [archiveRulesFeed, setArchiveRulesFeed] = useState<Feed | null>(null)
   const [feedHealthOpen, setFeedHealthOpen] = useState(false)
+  const [ingestRulesOpen, setIngestRulesOpen] = useState(false)
   const [unsubscribingFeed, setUnsubscribingFeed] = useState<Feed | null>(null)
   const [readerOverlayOpen, setReaderOverlayOpen] = useState(false)
   const [actionDialog, setActionDialog] = useState<ActionDialogConfig | null>(null)
@@ -558,6 +562,7 @@ export default function App() {
       setEditingFeed(null)
       setArchiveRulesFeed(null)
       setFeedHealthOpen(false)
+      setIngestRulesOpen(false)
       setUnsubscribingFeed(null)
       setReaderOverlayOpen(false)
       setActionDialog(null)
@@ -2308,6 +2313,7 @@ export default function App() {
       Boolean(editingFeed) ||
       Boolean(archiveRulesFeed) ||
       feedHealthOpen ||
+      ingestRulesOpen ||
       shortcutsOpen ||
       addFeedOpen ||
       readerOverlayOpen ||
@@ -2516,6 +2522,7 @@ export default function App() {
     editingFeed,
     archiveRulesFeed,
     feedHealthOpen,
+    ingestRulesOpen,
     shortcutsOpen,
     addFeedOpen,
     readerOverlayOpen,
@@ -3830,6 +3837,7 @@ export default function App() {
             onOpenThemeSettings={handleOpenThemeSettings}
             onOpenSettings={handleOpenSettings}
             onOpenFeedHealth={() => setFeedHealthOpen(true)}
+            onOpenIngestRules={() => setIngestRulesOpen(true)}
             onOpenGlobalSearch={handleOpenGlobalSearch}
             onOpenShortcuts={handleOpenShortcuts}
             onOpenFeedback={handleOpenFeedback}
@@ -4359,6 +4367,19 @@ export default function App() {
             onFeedsChanged={() => {
               void loadMetadata()
               void loadEntries(0, false)
+            }}
+          />
+        </Suspense>
+      )}
+      {ingestRulesOpen && (
+        <Suspense fallback={null}>
+          <IngestRulesModal
+            open={ingestRulesOpen}
+            folders={folders}
+            feeds={feeds}
+            onClose={() => setIngestRulesOpen(false)}
+            onChanged={() => {
+              void loadMetadata()
             }}
           />
         </Suspense>

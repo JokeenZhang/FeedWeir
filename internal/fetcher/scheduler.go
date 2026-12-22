@@ -31,10 +31,11 @@ func (s *Service) StartScheduler(ctx context.Context) {
 	}()
 }
 
-// Wait waits for scheduler background loops and async media workers to exit cleanly on shutdown.
+// Wait waits for scheduler background loops, async media workers, and webhook dispatchers to exit cleanly on shutdown.
 func (s *Service) Wait() {
 	s.schedWG.Wait()
 	s.mediaWG.Wait()
+	s.webhookWG.Wait()
 }
 
 func (s *Service) runFeedLoop(ctx context.Context) {
