@@ -3,8 +3,10 @@ import {
   Bookmark,
   BookOpen,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Circle,
   Copy,
   ExternalLink,
@@ -22,6 +24,7 @@ import {
   Pin,
   Plus,
   RefreshCw,
+  Search,
   Settings2,
   Tag as TagIcon,
   Trash2,
@@ -46,6 +49,7 @@ import type { AnnotationColor, Entry, EntryAnnotation, EntryLinksResult, Feed, F
 import { ANNOTATION_COLORS, applyAnnotationsToDOM, captureSelectionAnchor, type SelectionAnchor } from '../utils/annotations'
 import { extractArticleToc, findActiveTocId, type TocItem } from '../utils/articleToc'
 import { highlightCodeBlocks } from '../utils/highlight'
+import { applySearchHighlightsToDOM, clearSearchHighlights, renderHighlightedText } from '../utils/searchHighlight'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 import {
   ANNOTATION_DISPLAY_MODE_LABELS,
@@ -90,6 +94,8 @@ interface Props {
   isResizing?: boolean
   hasAnyAnnotations?: boolean
   focusAnnotation?: { id: number; viewMode: 'feed' | 'fulltext'; seq: number } | null
+  searchHighlightQuery?: string
+  onClearSearchHighlight?: () => void
   annotationSyncVersion?: number
   activePodcastEntryId?: number | null
   activePodcastPlaying?: boolean
@@ -164,6 +170,8 @@ export const ArticleReader = memo(function ArticleReader({
   isResizing,
   hasAnyAnnotations: _hasAnyAnnotations = true,
   focusAnnotation,
+  searchHighlightQuery = '',
+  onClearSearchHighlight,
   annotationSyncVersion = 0,
   activePodcastEntryId,
   activePodcastPlaying = false,
@@ -210,6 +218,10 @@ export const ArticleReader = memo(function ArticleReader({
   const [activeAnnotationId, setActiveAnnotationId] = useState<number | null>(null)
   const activeAnnTimerRef = useRef<number | null>(null)
   const [highlightLayoutSeq, setHighlightLayoutSeq] = useState(0)
+  const searchHitsRef = useRef<HTMLElement[]>([])
+  const autoScrolledSearchKeyRef = useRef('')
+  const [searchHitCount, setSearchHitCount] = useState(0)
+  const [activeSearchHitIdx, setActiveSearchHitIdx] = useState(0)
   const lastScrollTop = useRef(0)
   const scrollRafRef = useRef<number | null>(null)
   const toolbarHiddenRef = useRef(false)
@@ -502,6 +514,10 @@ export const ArticleReader = memo(function ArticleReader({
       activeAnnTimerRef.current = null
     }
     setActiveAnnotationId(null)
+    searchHitsRef.current = []
+    autoScrolledSearchKeyRef.current = ''
+    setSearchHitCount(0)
+    setActiveSearchHitIdx(0)
     if (scrollRafRef.current !== null) {
       window.cancelAnimationFrame(scrollRafRef.current)
       scrollRafRef.current = null
@@ -1025,6 +1041,8 @@ export const ArticleReader = memo(function ArticleReader({
     const container = proseRef.current
     if (!container) return
     const rafId = window.requestAnimationFrame(() => {
+      // Unwrap search highlights before re-anchoring annotations so text nodes stay contiguous.
+      clearSearchHighlights(container)
       applyAnnotationsToDOM(container, visibleAnnotations, {
         suppressNativeTitle: !showMarginRail,
       })
@@ -1042,6 +1060,69 @@ export const ArticleReader = memo(function ArticleReader({
     })
     return () => window.cancelAnimationFrame(rafId)
   }, [renderedHTML, readMode, visibleAnnotations, entry?.id, scrollAndPulseMark, highlightVersion, showMarginRail])
+
+  const scrollToSearchHit = useCallback((hitEl: HTMLElement) => {
+    const scrollEl = scrollRef.current
+    if (!scrollEl || !hitEl.isConnected) return
+    const scrollRect = scrollEl.getBoundingClientRect()
+    const hitRect = hitEl.getBoundingClientRect()
+    const targetOffset = Math.max(96, Math.round(scrollEl.clientHeight * 0.28))
+    const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
+    const desiredTop = Math.max(0, Math.min(maxScroll, scrollEl.scrollTop + (hitRect.top - scrollRect.top) - targetOffset))
+    scrollEl.scrollTo({ top: desiredTop, behavior: 'smooth' })
+  }, [])
+
+  const focusSearchHitAt = useCallback(
+    (nextIdx: number, shouldScroll: boolean) => {
+      const hits = searchHitsRef.current
+      if (hits.length === 0) {
+        setActiveSearchHitIdx(0)
+        return
+      }
+      const wrapped = ((nextIdx % hits.length) + hits.length) % hits.length
+      hits.forEach((el, i) => {
+        el.classList.toggle('fw-search-hl-active', i === wrapped)
+      })
+      setActiveSearchHitIdx(wrapped)
+      if (shouldScroll) {
+        scrollToSearchHit(hits[wrapped])
+      }
+    },
+    [scrollToSearchHit],
+  )
+
+  const trimmedSearchHighlight = searchHighlightQuery.trim()
+
+  useEffect(() => {
+    const container = proseRef.current
+    if (!container) return
+    if (!trimmedSearchHighlight || readMode === 'embed' || !renderedHTML) {
+      clearSearchHighlights(container)
+      searchHitsRef.current = []
+      setSearchHitCount(0)
+      setActiveSearchHitIdx(0)
+      return
+    }
+    const hits = applySearchHighlightsToDOM(container, trimmedSearchHighlight)
+    searchHitsRef.current = hits
+    setSearchHitCount(hits.length)
+    if (hits.length === 0) {
+      setActiveSearchHitIdx(0)
+      return
+    }
+    const autoKey = `${entry?.id ?? 0}|${readMode}|${trimmedSearchHighlight}`
+    const shouldAutoScroll = autoScrolledSearchKeyRef.current !== autoKey && !pendingJumpAnnotationIdRef.current
+    if (shouldAutoScroll) {
+      autoScrolledSearchKeyRef.current = autoKey
+      focusSearchHitAt(0, true)
+    } else {
+      setActiveSearchHitIdx((cur) => {
+        const clamped = Math.min(cur, hits.length - 1)
+        hits.forEach((el, i) => el.classList.toggle('fw-search-hl-active', i === clamped))
+        return clamped
+      })
+    }
+  }, [trimmedSearchHighlight, readMode, renderedHTML, highlightLayoutSeq, entry?.id, focusSearchHitAt])
 
   useEffect(() => {
     if (!showReadingProgress || !scrollRef.current || !progressFillRef.current) return
@@ -2676,6 +2757,64 @@ export const ArticleReader = memo(function ArticleReader({
         </div>
       )}
 
+      {trimmedSearchHighlight && readMode !== 'embed' && (
+        <div
+          className={`absolute left-1/2 z-[19] flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-1.5 rounded-full border border-stone-200 bg-white/95 px-3 py-1 text-xs shadow-md backdrop-blur-xs transition-transform duration-200 dark:border-zinc-700 dark:bg-zinc-900/95 ${
+            effectiveToolbarHidden ? 'top-2.5' : 'top-14'
+          }`}
+        >
+          <Search className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span className="max-w-[140px] truncate font-medium text-stone-800 dark:text-zinc-200" title={trimmedSearchHighlight}>
+            {trimmedSearchHighlight}
+          </span>
+          <span className="shrink-0 tabular-nums text-[11px] text-stone-500 dark:text-zinc-400">
+            {searchHitCount > 0 ? `${activeSearchHitIdx + 1} / ${searchHitCount}` : '本视图未命中'}
+          </span>
+          {searchHitCount === 0 && readMode === 'feed' && entry.has_fulltext && (
+            <button
+              type="button"
+              onClick={() => onChangeReadMode('fulltext')}
+              className="shrink-0 rounded-md bg-teal-50 px-1.5 py-0.5 text-[11px] font-medium text-teal-700 hover:bg-teal-100 dark:bg-teal-950/50 dark:text-teal-300"
+            >
+              看全文
+            </button>
+          )}
+          {searchHitCount > 1 && (
+            <>
+              <button
+                type="button"
+                onClick={() => focusSearchHitAt(activeSearchHitIdx - 1, true)}
+                title="上一处匹配"
+                aria-label="上一处匹配"
+                className="rounded-full p-0.5 text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              >
+                <ChevronUp className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => focusSearchHitAt(activeSearchHitIdx + 1, true)}
+                title="下一处匹配"
+                aria-label="下一处匹配"
+                className="rounded-full p-0.5 text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              >
+                <ChevronDown className="h-3.5 w-3.5" />
+              </button>
+            </>
+          )}
+          {onClearSearchHighlight && (
+            <button
+              type="button"
+              onClick={onClearSearchHighlight}
+              title="关闭搜索高亮"
+              aria-label="关闭搜索高亮"
+              className="rounded-full p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
       {annotationErr && !noteModal && (
         <button
           type="button"
@@ -2806,10 +2945,10 @@ export const ArticleReader = memo(function ArticleReader({
                   onClick={(e) => handleExternalAnchorClick(e, safeArticleURL)}
                   className="hover:text-teal-600 dark:hover:text-teal-400"
                 >
-                  {entry.title}
+                  {renderHighlightedText(entry.title, trimmedSearchHighlight)}
                 </a>
               ) : (
-                entry.title
+                renderHighlightedText(entry.title, trimmedSearchHighlight)
               )}
             </h1>
             <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-stone-500 dark:text-zinc-400">

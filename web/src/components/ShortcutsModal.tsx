@@ -18,7 +18,8 @@ export function ShortcutsModal({ open, onClose }: Props) {
         title: '全局导航',
         items: [
           ['?', '打开 / 关闭快捷键说明'],
-          ['/ 或 Cmd/Ctrl+K', '搜索当前文章或笔记'],
+          ['Cmd/Ctrl + K', '全局搜索全部文章与笔记（含归档）'],
+          ['/ 或 Cmd/Ctrl + F', '在当前列表中筛选搜索'],
           ['A', '添加订阅'],
           ['J / K', '下一篇 / 上一篇列表条目'],
           ['H / L 或 ← / →', '在侧栏、列表与正文间跳转'],

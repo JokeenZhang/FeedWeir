@@ -2189,3 +2189,78 @@ func TestLastWorkspaceStateScopesAndLegacyAnnotationNormalization(t *testing.T) 
 		t.Fatalf("expected display_mode=sidebar to derive margin_notes=true, got mode=%q margin=%q", sMap["annotation_display_mode"], sMap["annotation_margin_notes"])
 	}
 }
+
+func TestListEntriesMatchSnippetExtraction(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	res, err := store.DB.ExecContext(ctx, `INSERT INTO users(username, password_hash, role) VALUES ('snip_user', 'hash', 'user')`)
+	if err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	userID, _ := res.LastInsertId()
+	fRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'SnipFeed', 'https://snip.example.com/rss')`, userID)
+	if err != nil {
+		t.Fatalf("insert feed: %v", err)
+	}
+	feedID, _ := fRes.LastInsertId()
+
+	longLead := strings.Repeat("这是一段用于占位的前导背景文字。", 6)
+	bodyHTML := `<p>` + longLead + `这里藏着核心关键词量子纠错码的具体工程实践细节，随后还有更多分析内容。</p>`
+	eRes, err := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, summary, content_html, published_at)
+		VALUES (?, ?, 'snip-1', '工程架构周报', '本期概览涵盖系统演进与性能优化。', ?, CURRENT_TIMESTAMP)
+	`, userID, feedID, bodyHTML)
+	if err != nil {
+		t.Fatalf("insert entry: %v", err)
+	}
+	eID, _ := eRes.LastInsertId()
+	if err := store.SyncEntryFTS(ctx, eID, "工程架构周报", "本期概览涵盖系统演进与性能优化。", longLead+"这里藏着核心关键词量子纠错码的具体工程实践细节，随后还有更多分析内容。", ""); err != nil {
+		t.Fatalf("sync fts: %v", err)
+	}
+
+	// Body-only match with omit_content=true must populate MatchSnippet with surrounding context.
+	gotBody, total, err := store.ListEntries(ctx, EntryFilter{
+		UserID:      userID,
+		Scope:       "all",
+		OmitContent: true,
+		Query:       "量子纠错码",
+		Limit:       20,
+	})
+	if err != nil || total != 1 || len(gotBody) != 1 {
+		t.Fatalf("expected 1 body match, got total=%d len=%d err=%v", total, len(gotBody), err)
+	}
+	if !strings.Contains(gotBody[0].MatchSnippet, "量子纠错码") || !strings.HasPrefix(gotBody[0].MatchSnippet, "…") {
+		t.Fatalf("expected ellipsis-trimmed match_snippet containing keyword, got %q", gotBody[0].MatchSnippet)
+	}
+
+	// Summary match must leave MatchSnippet empty so UI highlights summary directly without duplication.
+	gotSummary, _, err := store.ListEntries(ctx, EntryFilter{
+		UserID:      userID,
+		Scope:       "all",
+		OmitContent: true,
+		Query:       "性能优化",
+		Limit:       20,
+	})
+	if err != nil || len(gotSummary) != 1 {
+		t.Fatalf("expected 1 summary match, got len=%d err=%v", len(gotSummary), err)
+	}
+	if gotSummary[0].MatchSnippet != "" {
+		t.Fatalf("expected empty match_snippet when summary matches, got %q", gotSummary[0].MatchSnippet)
+	}
+
+	// Listing without query must not populate MatchSnippet.
+	gotAll, _, err := store.ListEntries(ctx, EntryFilter{
+		UserID:      userID,
+		Scope:       "all",
+		OmitContent: true,
+		Limit:       20,
+	})
+	if err != nil || len(gotAll) != 1 || gotAll[0].MatchSnippet != "" {
+		t.Fatalf("expected empty match_snippet without query, got %+v err=%v", gotAll, err)
+	}
+}

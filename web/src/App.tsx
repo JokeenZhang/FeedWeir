@@ -13,6 +13,7 @@ const AddFeedModal = lazy(() => import('./components/AddFeedModal').then((m) => 
 const AnnotationsList = lazy(() => import('./components/AnnotationsList').then((m) => ({ default: m.AnnotationsList })))
 const FeedbackModal = lazy(() => import('./components/FeedbackModal').then((m) => ({ default: m.FeedbackModal })))
 const FeedEditModal = lazy(() => import('./components/FeedEditModal').then((m) => ({ default: m.FeedEditModal })))
+const GlobalSearchModal = lazy(() => import('./components/GlobalSearchModal').then((m) => ({ default: m.GlobalSearchModal })))
 const ShortcutsModal = lazy(() => import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })))
 const UnsubscribeModal = lazy(() => import('./components/UnsubscribeModal').then((m) => ({ default: m.UnsubscribeModal })))
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })))
@@ -222,8 +223,11 @@ export default function App() {
 
   const [scope, setScope] = useState<ScopeState>({ scope: 'all', targetId: 0, label: '全部订阅源' })
   const [searchQuery, setSearchQuery] = useState('')
+  const [searchScope, setSearchScope] = useState<'current' | 'all'>('current')
   const [searchMode, setSearchMode] = useState<'keyword' | 'semantic'>('keyword')
   const [debouncedQuery, setDebouncedQuery] = useState('')
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false)
+  const [readerSearchHighlight, setReaderSearchHighlight] = useState<{ entryId: number; query: string } | null>(null)
   const [entries, setEntries] = useState<Entry[]>([])
   const [totalEntries, setTotalEntries] = useState(0)
   const [loadingEntries, setLoadingEntries] = useState(false)
@@ -502,7 +506,10 @@ export default function App() {
       setAnnotationsCount(0)
       setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
       setSearchQuery('')
+      setSearchScope('current')
       setDebouncedQuery('')
+      setGlobalSearchOpen(false)
+      setReaderSearchHighlight(null)
       setEntries([])
       setTotalEntries(0)
       setLoadingEntries(false)
@@ -663,6 +670,33 @@ export default function App() {
       resetSessionState(true)
     }
   }, [authReady, user, resetSessionState])
+
+  // Reset in-list search scope back to current whenever user switches scope or clears query.
+  useEffect(() => {
+    setSearchScope('current')
+  }, [scope.scope, scope.targetId])
+
+  useEffect(() => {
+    if (!searchQuery.trim()) {
+      setSearchScope('current')
+    }
+  }, [searchQuery])
+
+  const archivedFeedIds = useMemo(() => {
+    const set = new Set<number>()
+    for (const f of feeds) {
+      if (f.is_archived) set.add(f.id)
+    }
+    return set
+  }, [feeds])
+
+  const handleClearReaderSearchHighlight = useCallback(() => {
+    setReaderSearchHighlight(null)
+  }, [])
+
+  const handleOpenGlobalSearch = useCallback(() => {
+    setGlobalSearchOpen(true)
+  }, [])
 
   // Debounce search query
   useEffect(() => {
@@ -1025,9 +1059,11 @@ export default function App() {
           setTotalEntries(semRes.total)
           return
         }
+        const useGlobalListSearch = debouncedQuery.trim() !== '' && searchScope === 'all'
         const res = await api.listEntries({
-          scope: scope.scope,
-          target_id: scope.targetId,
+          scope: useGlobalListSearch ? 'all' : scope.scope,
+          target_id: useGlobalListSearch ? undefined : scope.targetId,
+          include_archived: useGlobalListSearch ? true : undefined,
           only_unread: viewConfig.only_unread,
           sort_asc: viewConfig.sort_asc,
           omit_content: true,
@@ -1075,7 +1111,7 @@ export default function App() {
         if (seq === entryReqSeqRef.current) setLoadingEntries(false)
       }
     },
-    [user, scope.scope, scope.targetId, viewConfig.only_unread, viewConfig.sort_asc, debouncedQuery, vectorAvailable, searchMode, notifyError, loadMetadata],
+    [user, scope.scope, scope.targetId, viewConfig.only_unread, viewConfig.sort_asc, debouncedQuery, searchScope, vectorAvailable, searchMode, notifyError, loadMetadata],
   )
 
   const loadUserAnnotations = useCallback(
@@ -1229,6 +1265,7 @@ export default function App() {
                   tags: delta.tags,
                 }),
                 score: e.score,
+                match_snippet: e.match_snippet,
               }
             })
           entriesRef.current = nextList
@@ -1441,8 +1478,8 @@ export default function App() {
         setFulltextError((cur) => (cur?.entryId === entry.id ? null : cur))
         putEntryDetailCache(updated)
         const stripped = stripEntryContent(updated)
-        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...stripped, score: e.score } : e))
-        setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...stripped, score: e.score } : e)))
+        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...stripped, score: e.score, match_snippet: e.match_snippet } : e))
+        setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...stripped, score: e.score, match_snippet: e.match_snippet } : e)))
         if (selectedEntryIdRef.current === entry.id && reqSeq === fulltextReqSeqRef.current) {
           entryDetailReqSeqRef.current += 1
           setLoadingEntryDetail(false)
@@ -1810,7 +1847,8 @@ export default function App() {
             setPinnedUnread((c) => Math.max(0, c - 1))
           }
         }
-        if (onlyUnreadRef.current && !isSemanticSearchActiveRef.current) {
+        const inCurrentList = entriesRef.current.some((e) => e.id === entry.id)
+        if (onlyUnreadRef.current && !isSemanticSearchActiveRef.current && inCurrentList) {
           setTotalEntries((c) => Math.max(0, c - 1))
         }
         setFeeds((prev) =>
@@ -1870,8 +1908,8 @@ export default function App() {
           putEntryDetailCache(updated)
         }
         const stripped = stripEntryContent(updated)
-        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...stripped, score: e.score } : e))
-        setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...stripped, score: e.score } : e)))
+        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...stripped, score: e.score, match_snippet: e.match_snippet } : e))
+        setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...stripped, score: e.score, match_snippet: e.match_snippet } : e)))
         if (selectedEntryIdRef.current === entry.id) {
           if (updated.content_html || updated.fulltext_html) {
             entryDetailReqSeqRef.current += 1
@@ -1914,8 +1952,8 @@ export default function App() {
           putEntryDetailCache(updated)
         }
         const stripped = stripEntryContent(updated)
-        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...stripped, score: e.score } : e))
-        setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...stripped, score: e.score } : e)))
+        entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...stripped, score: e.score, match_snippet: e.match_snippet } : e))
+        setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...stripped, score: e.score, match_snippet: e.match_snippet } : e)))
         if (selectedEntryIdRef.current === entry.id) {
           if (updated.content_html || updated.fulltext_html) {
             entryDetailReqSeqRef.current += 1
@@ -1945,7 +1983,7 @@ export default function App() {
         if (entryDetailCacheRef.current.has(res.entry.id) || selectedEntryIdRef.current === res.entry.id) {
           putEntryDetailCache(res.entry)
         }
-        setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...stripEntryContent(res.entry), score: e.score } : e)))
+        setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...stripEntryContent(res.entry), score: e.score, match_snippet: e.match_snippet } : e)))
         if (selectedEntryIdRef.current === entry.id) {
           entryDetailReqSeqRef.current += 1
           setLoadingEntryDetail(false)
@@ -1986,8 +2024,8 @@ export default function App() {
           setSelectedEntry((prev) => (prev?.id === targetEntryId ? updated : prev))
         }
         const stripped = stripEntryContent(updated)
-        entriesRef.current = entriesRef.current.map((e) => (e.id === updated.id ? { ...stripped, score: e.score } : e))
-        setEntries((prev) => prev.map((e) => (e.id === updated.id ? { ...stripped, score: e.score } : e)))
+        entriesRef.current = entriesRef.current.map((e) => (e.id === updated.id ? { ...stripped, score: e.score, match_snippet: e.match_snippet } : e))
+        setEntries((prev) => prev.map((e) => (e.id === updated.id ? { ...stripped, score: e.score, match_snippet: e.match_snippet } : e)))
         if (syncEpochRef.current === syncAtStart) {
           const tagDelta = attached ? -1 : 1
           setTags((prev) =>
@@ -2192,6 +2230,7 @@ export default function App() {
       !user ||
       pageMode !== 'reader' ||
       feedbackOpen ||
+      globalSearchOpen ||
       Boolean(unsubscribingFeed) ||
       Boolean(editingFeed) ||
       shortcutsOpen ||
@@ -2218,9 +2257,18 @@ export default function App() {
           setPageMode('settings')
           return
         }
-        if (lowerMeta === 'k' || lowerMeta === 'f') {
+        if (lowerMeta === 'k') {
           e.preventDefault()
-          setFocusSearchSeq((n) => n + 1)
+          setGlobalSearchOpen(true)
+          return
+        }
+        if (lowerMeta === 'f') {
+          e.preventDefault()
+          if (fullscreen) {
+            setGlobalSearchOpen(true)
+          } else {
+            setFocusSearchSeq((n) => n + 1)
+          }
           return
         }
         if (desktopMode && lowerMeta === 'r') {
@@ -2242,7 +2290,11 @@ export default function App() {
       }
       if (e.key === '/') {
         e.preventDefault()
-        setFocusSearchSeq((n) => n + 1)
+        if (fullscreen) {
+          setGlobalSearchOpen(true)
+        } else {
+          setFocusSearchSeq((n) => n + 1)
+        }
         return
       }
       if (e.key === 'Escape') {
@@ -2384,6 +2436,7 @@ export default function App() {
     user,
     pageMode,
     feedbackOpen,
+    globalSearchOpen,
     unsubscribingFeed,
     editingFeed,
     shortcutsOpen,
@@ -2458,7 +2511,7 @@ export default function App() {
           .then((updated) => {
             if (!userRef.current || sessionEpochRef.current !== epoch) return
             putEntryDetailCache(updated)
-            setEntries((prev) => prev.map((e) => (e.id === next.id ? { ...stripEntryContent(updated), score: e.score } : e)))
+            setEntries((prev) => prev.map((e) => (e.id === next.id ? { ...stripEntryContent(updated), score: e.score, match_snippet: e.match_snippet } : e)))
             if (selectedEntryIdRef.current === next.id) {
               setSelectedEntry(updated)
             }
@@ -2902,6 +2955,15 @@ export default function App() {
   const handleLoadMoreAnnotations = useCallback(() => {
     void loadUserAnnotations(userAnnotationsRef.current.length, true)
   }, [loadUserAnnotations])
+
+  const handleSelectEntryFromList = useCallback(
+    (entry: Entry) => {
+      const q = vectorAvailable && searchMode === 'semantic' ? '' : searchQuery.trim()
+      setReaderSearchHighlight(q ? { entryId: entry.id, query: q } : null)
+      void selectAndOpenEntry(entry)
+    },
+    [vectorAvailable, searchMode, searchQuery, selectAndOpenEntry],
+  )
 
   const handleOpenEntryById = useCallback(
     async (entryId: number) => {
@@ -3681,6 +3743,7 @@ export default function App() {
             themeSummaryLabel={themeState.summaryLabel}
             onOpenThemeSettings={handleOpenThemeSettings}
             onOpenSettings={handleOpenSettings}
+            onOpenGlobalSearch={handleOpenGlobalSearch}
             onOpenShortcuts={handleOpenShortcuts}
             onOpenFeedback={handleOpenFeedback}
             onOpenAddFeed={handleOpenAddFeed}
@@ -3773,10 +3836,12 @@ export default function App() {
               loading={loadingEntries}
               selectedEntryId={selectedEntry?.id ?? null}
               searchQuery={searchQuery}
+              searchScope={searchScope}
               searchMode={searchMode}
               vectorAvailable={vectorAvailable}
               focusSearchSeq={focusSearchSeq}
               onSearchChange={setSearchQuery}
+              onSearchScopeChange={setSearchScope}
               onSearchModeChange={setSearchMode}
               viewConfig={viewConfig}
               isCustomFeed={isCustomFeed}
@@ -3785,7 +3850,7 @@ export default function App() {
               macInset={macInsetActive && (isMobile || sidebarCollapsed)}
               onExpandSidebar={handleExpandSidebar}
               onMobileBack={handleMobileBackToSidebar}
-              onSelectEntry={selectAndOpenEntry}
+              onSelectEntry={handleSelectEntryFromList}
               onToggleRead={handleToggleRead}
               onToggleReadLater={handleToggleReadLater}
               onToggleEntryTag={handleToggleEntryTag}
@@ -3856,6 +3921,12 @@ export default function App() {
             isResizing={resizingPane !== null}
             hasAnyAnnotations={!metadataReady || annotationsCount > 0}
             focusAnnotation={focusAnnotation}
+            searchHighlightQuery={
+              readerSearchHighlight && selectedEntry && readerSearchHighlight.entryId === selectedEntry.id
+                ? readerSearchHighlight.query
+                : ''
+            }
+            onClearSearchHighlight={handleClearReaderSearchHighlight}
             annotationSyncVersion={annotationSyncVersion}
             activePodcastEntryId={activePodcast?.entryId ?? null}
             activePodcastPlaying={activePodcastPlaying}
@@ -3959,6 +4030,24 @@ export default function App() {
         />
       )}
 
+      {globalSearchOpen && (
+        <Suspense fallback={null}>
+          <GlobalSearchModal
+            open={globalSearchOpen}
+            vectorAvailable={vectorAvailable}
+            archivedFeedIds={archivedFeedIds}
+            onClose={() => setGlobalSearchOpen(false)}
+            onSelectEntry={(entry, highlightQuery) => {
+              setReaderSearchHighlight(highlightQuery ? { entryId: entry.id, query: highlightQuery } : null)
+              void selectAndOpenEntry(entry)
+            }}
+            onSelectAnnotation={(item) => {
+              setReaderSearchHighlight(null)
+              void handleSelectAnnotation(item)
+            }}
+          />
+        </Suspense>
+      )}
       {shortcutsOpen && (
         <Suspense fallback={null}>
           <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />

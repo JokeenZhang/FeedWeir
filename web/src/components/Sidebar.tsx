@@ -58,6 +58,7 @@ interface Props {
   themeSummaryLabel: string
   onOpenThemeSettings: () => void
   onOpenSettings: (section?: 'safety' | 'theme' | 'reader' | 'fetcher' | 'users' | 'account') => void
+  onOpenGlobalSearch?: () => void
   onOpenShortcuts: () => void
   onOpenFeedback: () => void
   onOpenAddFeed: (tab?: 'feed' | 'opml') => void
@@ -220,6 +221,7 @@ export const Sidebar = memo(function Sidebar({
   themeSummaryLabel,
   onOpenThemeSettings,
   onOpenSettings,
+  onOpenGlobalSearch,
   onOpenShortcuts,
   onOpenFeedback,
   onOpenAddFeed,
@@ -628,6 +630,7 @@ export const Sidebar = memo(function Sidebar({
 
   const isSelected = (s: ScopeState['scope'], id = 0) => scope.scope === s && scope.targetId === id
   const macDesktop = isMacDesktopApp()
+  const isMacPlatform = macDesktop || (typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent))
   const showMacInset = macInset ?? macDesktop
 
   return (
@@ -674,6 +677,22 @@ export const Sidebar = memo(function Sidebar({
         className="flex-1 overflow-y-auto px-2 pb-4 text-sm"
       >
         <div className="space-y-0.5">
+          {onOpenGlobalSearch && (
+            <button
+              type="button"
+              onClick={onOpenGlobalSearch}
+              title="搜索全部文章与笔记 (Cmd/Ctrl+K)"
+              className="mb-2 flex w-full items-center justify-between gap-2 rounded-lg border border-stone-200/80 bg-white/80 px-2.5 py-1.5 text-left text-xs text-stone-500 transition hover:border-teal-500/70 hover:text-stone-700 dark:border-zinc-700 dark:bg-zinc-800/70 dark:text-zinc-400 dark:hover:text-zinc-200"
+            >
+              <span className="inline-flex min-w-0 items-center gap-2">
+                <Search className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">搜索全部文章…</span>
+              </span>
+              <kbd className="shrink-0 rounded border border-stone-200 bg-stone-100/80 px-1 py-0.5 font-mono text-[10px] text-stone-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400">
+                {isMacPlatform ? '⌘K' : 'Ctrl+K'}
+              </kbd>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onSelectScope({ scope: 'all', targetId: 0, label: '全部订阅源' })}

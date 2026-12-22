@@ -29,6 +29,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { isMacDesktopApp, openExternalURL } from '../platform/bridge'
 import type { Entry, Feed, FeedDefaultView, ReadMode, RefreshBarState, ScopeState, Tag, ViewConfig } from '../types'
 import { RefreshProgressLine, RefreshStatusBadge } from './RefreshProgressBar'
+import { renderHighlightedText } from '../utils/searchHighlight'
 import { formatRelativeTime, proxyImageURL, safeExternalURL } from '../utils/viewConfig'
 import { ViewOptionsPopover } from './ViewOptionsPopover'
 
@@ -40,10 +41,12 @@ interface Props {
   loading: boolean
   selectedEntryId: number | null
   searchQuery: string
+  searchScope?: 'current' | 'all'
   searchMode?: 'keyword' | 'semantic'
   vectorAvailable?: boolean
   focusSearchSeq?: number
   onSearchChange: (q: string) => void
+  onSearchScopeChange?: (next: 'current' | 'all') => void
   onSearchModeChange?: (mode: 'keyword' | 'semantic') => void
   viewConfig: ViewConfig
   isCustomFeed: boolean
@@ -163,10 +166,12 @@ export const EntryList = memo(function EntryList({
   loading,
   selectedEntryId,
   searchQuery,
+  searchScope = 'current',
   searchMode = 'keyword',
   vectorAvailable = false,
   focusSearchSeq = 0,
   onSearchChange,
+  onSearchScopeChange,
   onSearchModeChange,
   viewConfig,
   isCustomFeed,
@@ -419,7 +424,7 @@ export const EntryList = memo(function EntryList({
         programmaticScrollRef.current = false
       })
     }
-  }, [scope.scope, scope.targetId, viewConfig.sort_asc, viewConfig.only_unread, searchQuery, searchMode])
+  }, [scope.scope, scope.targetId, viewConfig.sort_asc, viewConfig.only_unread, searchQuery, searchScope, searchMode])
 
   const markReadOnScrollRef = useRef(viewConfig.mark_read_on_scroll)
   markReadOnScrollRef.current = viewConfig.mark_read_on_scroll
@@ -595,6 +600,7 @@ export const EntryList = memo(function EntryList({
   }, [contextMenu, allTags.length])
 
   const isSemanticActive = Boolean(vectorAvailable && searchMode === 'semantic' && searchQuery.trim() !== '')
+  const activeHighlightQuery = isSemanticActive ? '' : searchQuery.trim()
   const remainingToLoad = isSemanticActive
     ? 0
     : viewConfig.only_unread
@@ -936,11 +942,47 @@ export const EntryList = memo(function EntryList({
             placeholder={
               vectorAvailable && searchMode === 'semantic'
                 ? '语义搜索：输入自然语言问题或主题…'
-                : '全文搜索标题、摘要与已存正文…'
+                : searchScope === 'all'
+                  ? '全库搜索全部文章（含归档）…'
+                  : '全文搜索标题、摘要与已存正文…'
             }
             autoFocus
             className="min-w-0 flex-1 bg-transparent text-sm outline-none"
           />
+          {onSearchScopeChange && !(vectorAvailable && searchMode === 'semantic') && (
+            <div
+              role="group"
+              aria-label="搜索范围切换"
+              className="inline-flex shrink-0 items-center rounded-lg border border-stone-200 bg-stone-100/80 p-0.5 text-[11px] dark:border-zinc-700 dark:bg-zinc-800"
+            >
+              <button
+                type="button"
+                aria-pressed={searchScope === 'current'}
+                onClick={() => onSearchScopeChange('current')}
+                title={scope.scope === 'all' ? '仅搜索活跃订阅源文章' : `仅搜索「${scope.label}」范围内文章`}
+                className={`rounded-md px-1.5 py-0.5 font-medium transition ${
+                  searchScope === 'current'
+                    ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
+                    : 'text-stone-500 hover:text-stone-800 dark:text-zinc-400 dark:hover:text-zinc-200'
+                }`}
+              >
+                {scope.scope === 'all' ? '活跃' : '当前'}
+              </button>
+              <button
+                type="button"
+                aria-pressed={searchScope === 'all'}
+                onClick={() => onSearchScopeChange('all')}
+                title="检索全部订阅源文章（含归档）"
+                className={`rounded-md px-1.5 py-0.5 font-medium transition ${
+                  searchScope === 'all'
+                    ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
+                    : 'text-stone-500 hover:text-stone-800 dark:text-zinc-400 dark:hover:text-zinc-200'
+                }`}
+              >
+                全部
+              </button>
+            </div>
+          )}
           {vectorAvailable && onSearchModeChange && (
             <div
               role="group"
@@ -1055,17 +1097,32 @@ export const EntryList = memo(function EntryList({
           <div className="flex h-52 flex-col items-center justify-center px-6 text-center text-sm text-stone-400">
             {searchQuery.trim() ? (
               <>
-                <p>没有匹配「{searchQuery.trim()}」的文章</p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSearchChange('')
-                    setSearchOpen(false)
-                  }}
-                  className="mt-3 rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                >
-                  清空搜索
-                </button>
+                <p>
+                  {searchScope === 'all'
+                    ? `在全部文章（含归档）中没有匹配「${searchQuery.trim()}」的文章`
+                    : `在当前范围没有匹配「${searchQuery.trim()}」的文章`}
+                </p>
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                  {searchScope !== 'all' && onSearchScopeChange && !(vectorAvailable && searchMode === 'semantic') && (
+                    <button
+                      type="button"
+                      onClick={() => onSearchScopeChange('all')}
+                      className="rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700"
+                    >
+                      在全部文章（含归档）中搜索
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSearchChange('')
+                      setSearchOpen(false)
+                    }}
+                    className="rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  >
+                    清空搜索
+                  </button>
+                </div>
               </>
             ) : viewConfig.only_unread ? (
               <>
@@ -1103,6 +1160,7 @@ export const EntryList = memo(function EntryList({
                   batchMode={batchMode}
                   showThumbnail={viewConfig.show_thumbnail}
                   summaryLines={viewConfig.summary_lines}
+                  highlightQuery={activeHighlightQuery}
                   canJumpToFeed={Boolean(onJumpToFeed && entry.feed_id > 0 && !(scope.scope === 'feed' && scope.targetId === entry.feed_id))}
                   onBindRef={bindRowRef}
                   onRowClick={handleRowClick}
@@ -1270,6 +1328,7 @@ const EntryRow = memo(function EntryRow({
   batchMode,
   showThumbnail,
   summaryLines,
+  highlightQuery,
   canJumpToFeed,
   onBindRef,
   onRowClick,
@@ -1284,6 +1343,7 @@ const EntryRow = memo(function EntryRow({
   batchMode: boolean
   showThumbnail: boolean
   summaryLines: number
+  highlightQuery: string
   canJumpToFeed: boolean
   onBindRef: (entryId: number, el: HTMLDivElement | null) => void
   onRowClick: (entry: Entry) => void
@@ -1413,22 +1473,22 @@ const EntryRow = memo(function EntryRow({
               isReadDimmed ? 'opacity-65' : ''
             }`}
           >
-            {entry.title}
+            {renderHighlightedText(entry.title, highlightQuery)}
           </h3>
 
-          {summaryLines > 0 && entry.summary && (
+          {(entry.match_snippet || (summaryLines > 0 && entry.summary)) && (
             <p
               className={`mt-1 text-xs leading-relaxed text-stone-500 dark:text-zinc-400 ${
                 isReadDimmed ? 'opacity-65' : ''
               }`}
               style={{
                 display: '-webkit-box',
-                WebkitLineClamp: summaryLines,
+                WebkitLineClamp: Math.max(entry.match_snippet ? 2 : 0, summaryLines),
                 WebkitBoxOrient: 'vertical',
                 overflow: 'hidden',
               }}
             >
-              {entry.summary}
+              {renderHighlightedText(entry.match_snippet || entry.summary, highlightQuery)}
             </p>
           )}
           {entry.tags && entry.tags.length > 0 && (

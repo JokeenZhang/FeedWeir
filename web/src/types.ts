@@ -103,6 +103,7 @@ export interface Entry {
   created_at: string
   tags: Tag[]
   score?: number
+  match_snippet?: string
 }
 
 export interface SimilarEntry extends Entry {

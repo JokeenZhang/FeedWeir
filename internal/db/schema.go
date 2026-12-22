@@ -16,6 +16,7 @@ import (
 
 	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/httputil"
+	"github.com/feedweir/feedweir/internal/readability"
 )
 
 var (
@@ -2910,6 +2911,7 @@ type Entry struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 	CreatedAt       time.Time `json:"created_at"`
 	Tags            []Tag     `json:"tags"`
+	MatchSnippet    string    `json:"match_snippet,omitempty"`
 }
 
 // EntryFilter specifies query filters for listing entries.
@@ -3052,8 +3054,194 @@ func (s *Store) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, int, e
 				entries[i].Tags = tags
 			}
 		}
+		if q != "" {
+			s.populateMatchSnippets(ctx, f.UserID, q, entries, f.OmitContent)
+		}
 	}
 	return entries, total, nil
+}
+
+func (s *Store) populateMatchSnippets(ctx context.Context, userID int64, query string, entries []Entry, omitContent bool) {
+	tokens := extractSearchQueryTokens(query)
+	if len(tokens) == 0 || len(entries) == 0 {
+		return
+	}
+	// Only inspect body HTML for entries whose summary does not already contain a matched token.
+	needIDs := make([]int64, 0, len(entries))
+	idxByID := make(map[int64]int, len(entries))
+	for i := range entries {
+		if containsAnyTokenFold(entries[i].Summary, tokens) {
+			continue
+		}
+		if !omitContent {
+			entries[i].MatchSnippet = buildBodyMatchSnippet(tokens, entries[i].FulltextHTML, entries[i].ContentHTML)
+			continue
+		}
+		needIDs = append(needIDs, entries[i].ID)
+		idxByID[entries[i].ID] = i
+	}
+	if len(needIDs) == 0 {
+		return
+	}
+	placeholders := make([]string, len(needIDs))
+	qArgs := make([]any, 0, len(needIDs)+1)
+	qArgs = append(qArgs, userID)
+	for i, id := range needIDs {
+		placeholders[i] = "?"
+		qArgs = append(qArgs, id)
+	}
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT id, content_html, fulltext_html
+		FROM entries
+		WHERE user_id = ? AND id IN (`+strings.Join(placeholders, ",")+`)
+	`, qArgs...)
+	if err != nil {
+		applog.L("db").Warn("populate match snippets query failed", "user_id", userID, "error", applog.RedactError(err))
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var contentHTML, fulltextHTML string
+		if scanErr := rows.Scan(&id, &contentHTML, &fulltextHTML); scanErr != nil {
+			continue
+		}
+		if idx, ok := idxByID[id]; ok {
+			entries[idx].MatchSnippet = buildBodyMatchSnippet(tokens, fulltextHTML, contentHTML)
+		}
+	}
+}
+
+func extractSearchQueryTokens(raw string) []string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(fields))
+	tokens := make([]string, 0, len(fields))
+	for _, f := range fields {
+		low := strings.ToLower(strings.Trim(f, `"`))
+		if low == "" {
+			continue
+		}
+		if _, dup := seen[low]; dup {
+			continue
+		}
+		seen[low] = struct{}{}
+		tokens = append(tokens, low)
+		if len(tokens) >= 5 {
+			break
+		}
+	}
+	return tokens
+}
+
+func containsAnyTokenFold(text string, lowerTokens []string) bool {
+	if text == "" || len(lowerTokens) == 0 {
+		return false
+	}
+	low := strings.ToLower(text)
+	for _, tok := range lowerTokens {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildBodyMatchSnippet(lowerTokens []string, fulltextHTML, contentHTML string) string {
+	for _, rawHTML := range []string{fulltextHTML, contentHTML} {
+		if strings.TrimSpace(rawHTML) == "" {
+			continue
+		}
+		plain := strings.Join(strings.Fields(readability.ExtractPlainText(rawHTML)), " ")
+		if plain == "" {
+			continue
+		}
+		if snip := sliceSnippetAroundMatch(plain, lowerTokens); snip != "" {
+			return snip
+		}
+	}
+	return ""
+}
+
+func sliceSnippetAroundMatch(plain string, lowerTokens []string) string {
+	origRunes := []rune(plain)
+	lowerRunes := []rune(strings.ToLower(plain))
+	if len(origRunes) == 0 || len(origRunes) != len(lowerRunes) {
+		// Fall back to byte-level match when Unicode case-folding changes rune count.
+		lowPlain := strings.ToLower(plain)
+		for _, tok := range lowerTokens {
+			if idx := strings.Index(lowPlain, tok); idx >= 0 {
+				prefixRunes := len([]rune(lowPlain[:idx]))
+				tokRunes := len([]rune(tok))
+				start := prefixRunes - 36
+				if start < 0 {
+					start = 0
+				}
+				end := prefixRunes + tokRunes + 84
+				if end > len(origRunes) {
+					end = len(origRunes)
+				}
+				if start >= end {
+					return ""
+				}
+				out := string(origRunes[start:end])
+				if start > 0 {
+					out = "…" + out
+				}
+				if end < len(origRunes) {
+					out += "…"
+				}
+				return out
+			}
+		}
+		return ""
+	}
+	bestPos := -1
+	bestLen := 0
+	for _, tok := range lowerTokens {
+		tokRunes := []rune(tok)
+		if len(tokRunes) == 0 || len(tokRunes) > len(lowerRunes) {
+			continue
+		}
+		for i := 0; i <= len(lowerRunes)-len(tokRunes); i++ {
+			if bestPos >= 0 && i >= bestPos {
+				break
+			}
+			matched := true
+			for j := range tokRunes {
+				if lowerRunes[i+j] != tokRunes[j] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				bestPos = i
+				bestLen = len(tokRunes)
+				break
+			}
+		}
+	}
+	if bestPos < 0 {
+		return ""
+	}
+	start := bestPos - 36
+	if start < 0 {
+		start = 0
+	}
+	end := bestPos + bestLen + 84
+	if end > len(origRunes) {
+		end = len(origRunes)
+	}
+	out := string(origRunes[start:end])
+	if start > 0 {
+		out = "…" + out
+	}
+	if end < len(origRunes) {
+		out += "…"
+	}
+	return out
 }
 
 // ListAllEntriesForUser returns all entries (with tags) belonging to userID, ordered newest first.
