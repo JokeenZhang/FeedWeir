@@ -93,6 +93,7 @@ func (s *Server) handleCreateEntryAnnotation(w http.ResponseWriter, r *http.Requ
 		}
 		return
 	}
+	s.triggerSiYuanSyncAsync(user.ID, entryID, "annotation", "")
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -130,6 +131,7 @@ func (s *Server) handleUpdateAnnotation(w http.ResponseWriter, r *http.Request) 
 		}
 		return
 	}
+	s.triggerSiYuanSyncAsync(user.ID, updated.EntryID, "annotation", "")
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -183,6 +185,7 @@ func (s *Server) handleCreateAnnotationComment(w http.ResponseWriter, r *http.Re
 		}
 		return
 	}
+	s.triggerSiYuanSyncAsync(user.ID, updated.EntryID, "annotation", "")
 	writeJSON(w, http.StatusCreated, updated)
 }
 
@@ -220,6 +223,7 @@ func (s *Server) handleUpdateAnnotationComment(w http.ResponseWriter, r *http.Re
 		}
 		return
 	}
+	s.triggerSiYuanSyncAsync(user.ID, updated.EntryID, "annotation", "")
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -247,5 +251,6 @@ func (s *Server) handleDeleteAnnotationComment(w http.ResponseWriter, r *http.Re
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.triggerSiYuanSyncAsync(user.ID, updated.EntryID, "annotation", "")
 	writeJSON(w, http.StatusOK, updated)
 }

@@ -173,6 +173,9 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 	if body.IsReadLater != nil && *body.IsReadLater && s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" {
 		s.triggerArchiveMediaAsync(id, false)
 	}
+	if body.IsReadLater != nil && *body.IsReadLater {
+		s.triggerSiYuanSyncAsync(user.ID, id, "read_later", "")
+	}
 	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
 	if err != nil || entry == nil {
 		writeErr(w, http.StatusNotFound, "entry not found")
@@ -567,6 +570,7 @@ func (s *Server) handleArchiveEntryMedia(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	updated, _ := s.store.GetEntryForUser(r.Context(), user.ID, id)
+	s.triggerSiYuanSyncAsync(user.ID, id, "archive_media", "")
 	writeJSON(w, http.StatusOK, map[string]any{"archived_count": count, "entry": updated})
 }
 
@@ -822,7 +826,8 @@ func (s *Server) handleAttachEntryTag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var ownedTag int
-	if err := s.store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM tags WHERE id = ? AND user_id = ?`, body.TagID, user.ID).Scan(&ownedTag); err != nil || ownedTag == 0 {
+	var attachedTagName string
+	if err := s.store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*), COALESCE(MAX(name), '') FROM tags WHERE id = ? AND user_id = ?`, body.TagID, user.ID).Scan(&ownedTag, &attachedTagName); err != nil || ownedTag == 0 {
 		writeErr(w, http.StatusNotFound, "tag not found")
 		return
 	}
@@ -852,6 +857,7 @@ func (s *Server) handleAttachEntryTag(w http.ResponseWriter, r *http.Request) {
 	if s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" {
 		s.triggerArchiveMediaAsync(entryID, false)
 	}
+	s.triggerSiYuanSyncAsync(user.ID, entryID, "tag", attachedTagName)
 	updated, _ := s.store.GetEntryForUser(r.Context(), user.ID, entryID)
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -874,7 +880,8 @@ func (s *Server) handleBatchAttachTag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var ownedTag int
-	if err := s.store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM tags WHERE id = ? AND user_id = ?`, body.TagID, user.ID).Scan(&ownedTag); err != nil || ownedTag == 0 {
+	var batchTagName string
+	if err := s.store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*), COALESCE(MAX(name), '') FROM tags WHERE id = ? AND user_id = ?`, body.TagID, user.ID).Scan(&ownedTag, &batchTagName); err != nil || ownedTag == 0 {
 		writeErr(w, http.StatusNotFound, "tag not found")
 		return
 	}
@@ -917,6 +924,9 @@ func (s *Server) handleBatchAttachTag(w http.ResponseWriter, r *http.Request) {
 		for _, eid := range appliedIDs {
 			s.triggerArchiveMediaAsync(eid, false)
 		}
+	}
+	for _, eid := range appliedIDs {
+		s.triggerSiYuanSyncAsync(user.ID, eid, "tag", batchTagName)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(appliedIDs)})
 }

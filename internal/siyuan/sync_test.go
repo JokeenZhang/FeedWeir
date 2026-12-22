@@ -1,0 +1,202 @@
+package siyuan
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/feedweir/feedweir/internal/db"
+)
+
+func TestSyncEntryCreateUnchangedIncrementalUpdateAndRecreate(t *testing.T) {
+	var mu sync.Mutex
+	docs := make(map[string]string)
+	appended := make(map[string][]string)
+	attrs := make(map[string]map[string]string)
+	uploaded := 0
+	var lastAuth string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/api/asset/upload":
+			if err := r.ParseMultipartForm(4 << 20); err != nil {
+				_, _ = w.Write([]byte(`{"code":-1,"msg":"bad multipart"}`))
+				return
+			}
+			fhs := r.MultipartForm.File["file[]"]
+			if len(fhs) == 0 {
+				_, _ = w.Write([]byte(`{"code":-1,"msg":"no file"}`))
+				return
+			}
+			mu.Lock()
+			uploaded++
+			mu.Unlock()
+			name := fhs[0].Filename
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"msg":  "",
+				"data": map[string]any{
+					"succMap": map[string]string{name: "assets/" + name},
+				},
+			})
+		case "/api/filetree/createDocWithMd":
+			var body struct {
+				Notebook string `json:"notebook"`
+				Path     string `json:"path"`
+				Markdown string `json:"markdown"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			docID := "doc-" + strings.ReplaceAll(body.Path, "/", "_")
+			mu.Lock()
+			docs[docID] = body.Markdown
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "", "data": docID})
+		case "/api/attr/setBlockAttrs":
+			var body struct {
+				ID    string            `json:"id"`
+				Attrs map[string]string `json:"attrs"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			attrs[body.ID] = body.Attrs
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"code":0,"msg":"","data":null}`))
+		case "/api/attr/getBlockAttrs":
+			var body struct {
+				ID string `json:"id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			_, ok := docs[body.ID]
+			mu.Unlock()
+			if ok {
+				_, _ = w.Write([]byte(`{"code":0,"msg":"","data":{}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"code":-1,"msg":"not found","data":null}`))
+			}
+		case "/api/block/appendBlock":
+			var body struct {
+				ParentID string `json:"parentID"`
+				Data     string `json:"data"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			appended[body.ParentID] = append(appended[body.ParentID], body.Data)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"code":0,"msg":"","data":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Seed local offline image under AssetsDir.
+	assetDir := filepath.Join(store.AssetsDir, "ab")
+	_ = os.MkdirAll(assetDir, 0o755)
+	_ = os.WriteFile(filepath.Join(assetDir, "sample.png"), []byte("pngdata"), 0o644)
+
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO users(username, password_hash, role) VALUES ('alice', 'h', 'admin')`)
+	var aliceID int64
+	_ = store.DB.QueryRowContext(ctx, `SELECT id FROM users WHERE username = 'alice'`).Scan(&aliceID)
+	_, _ = store.SaveSiYuanConfig(ctx, aliceID, db.SiYuanConfig{
+		Enabled:      true,
+		BaseURL:      srv.URL,
+		NotebookID:   "nb-1",
+		PathPrefix:   "/FeedWeir",
+		UploadAssets: true,
+	})
+	_ = store.SetUserSecret(ctx, aliceID, db.SecretSiYuanAPIToken, "secret-token-123")
+
+	fRes, _ := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'Blog', 'https://blog.example.com/rss')`, aliceID)
+	feedID, _ := fRes.LastInsertId()
+	eRes, _ := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, url, content_html, published_at, is_read_later)
+		VALUES (?, ?, 'e1', 'SQLite 笔记', 'https://blog.example.com/1', '<p>正文内容</p><p><img src="/api/media/asset/ab/sample.png" alt="pic"/></p>', ?, 1)
+	`, aliceID, feedID, time.Now().UTC())
+	entryID, _ := eRes.LastInsertId()
+
+	// 1. First sync creates doc, uploads asset, and sets custom attrs.
+	res1, err := SyncEntry(ctx, store, true, aliceID, entryID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res1.Status != "created" || res1.UploadedAssets != 1 {
+		t.Fatalf("expected created with 1 uploaded asset, got %+v", res1)
+	}
+	mu.Lock()
+	if lastAuth != "Token secret-token-123" {
+		mu.Unlock()
+		t.Fatalf("unexpected Authorization header: %q", lastAuth)
+	}
+	createdMd := docs[res1.DocID]
+	mu.Unlock()
+	if !strings.Contains(createdMd, "assets/ab-sample.png") || attrs[res1.DocID]["custom-feedweir-entry-id"] == "" {
+		t.Fatalf("expected asset link rewritten and custom attrs set, md=%q attrs=%+v", createdMd, attrs[res1.DocID])
+	}
+
+	// 2. Second non-force sync without changes returns unchanged.
+	res2, err := SyncEntry(ctx, store, true, aliceID, entryID, false)
+	if err != nil || res2.Status != "unchanged" {
+		t.Fatalf("expected unchanged, got %+v err=%v", res2, err)
+	}
+
+	// 3. Adding an annotation triggers incremental append preserving docID.
+	if _, err := store.CreateEntryAnnotation(ctx, aliceID, entryID, db.EntryAnnotation{
+		ViewMode:  "feed",
+		QuoteText: "正文内容",
+		Note:      "这条很关键",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := SyncEntry(ctx, store, true, aliceID, entryID, false)
+	if err != nil || res3.Status != "updated" || res3.DocID != res1.DocID {
+		t.Fatalf("expected incremental update preserving docID, got %+v err=%v", res3, err)
+	}
+	mu.Lock()
+	appList := appended[res1.DocID]
+	mu.Unlock()
+	if len(appList) != 1 || !strings.Contains(appList[0], "这条很关键") {
+		t.Fatalf("expected appended annotation block, got %+v", appList)
+	}
+
+	// 4. Deleting the remote doc causes next sync to recreate cleanly.
+	mu.Lock()
+	delete(docs, res1.DocID)
+	mu.Unlock()
+	res4, err := SyncEntry(ctx, store, true, aliceID, entryID, true)
+	if err != nil || res4.Status != "created" {
+		t.Fatalf("expected recreate after remote delete, got %+v err=%v", res4, err)
+	}
+}
+
+func TestNormalizePathPrefix(t *testing.T) {
+	if p, err := NormalizePathPrefix(""); err != nil || p != "/FeedWeir" {
+		t.Fatalf("expected default /FeedWeir, got %q %v", p, err)
+	}
+	if p, err := NormalizePathPrefix("Notes/RSS/"); err != nil || p != "/Notes/RSS" {
+		t.Fatalf("expected /Notes/RSS, got %q %v", p, err)
+	}
+	if _, err := NormalizePathPrefix("/Notes/../Secret"); err == nil {
+		t.Fatal("expected traversal rejected")
+	}
+}

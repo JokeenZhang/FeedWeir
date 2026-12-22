@@ -48,6 +48,11 @@ import type {
   ServerLogLevel,
   SettingsMap,
   SimilarEntry,
+  SiYuanBatchSyncResult,
+  SiYuanConfig,
+  SiYuanConfigInput,
+  SiYuanNotebook,
+  SiYuanSyncResult,
   StorageStats,
   SyncBootstrapResponse,
   SyncChangesResponse,
@@ -397,6 +402,18 @@ export const api = {
   }) => request<IngestRulePreviewResult>('/api/rules/preview', { method: 'POST', body: JSON.stringify(payload) }),
   testIngestRuleWebhook: (id: number) =>
     request<{ ok: boolean }>(`/api/rules/${id}/test-webhook`, { method: 'POST' }),
+  getSiYuanConfig: () => request<SiYuanConfig>('/api/siyuan/config'),
+  updateSiYuanConfig: (payload: SiYuanConfigInput) =>
+    request<SiYuanConfig>('/api/siyuan/config', { method: 'PUT', body: JSON.stringify(payload) }),
+  testSiYuan: (payload?: { base_url?: string; api_token?: string }) =>
+    request<{ ok: boolean; notebooks: SiYuanNotebook[] }>('/api/siyuan/test', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+  syncEntryToSiYuan: (entryId: number) =>
+    request<SiYuanSyncResult>(`/api/siyuan/sync-entry/${entryId}`, { method: 'POST' }),
+  syncProtectedToSiYuan: () =>
+    request<SiYuanBatchSyncResult>('/api/siyuan/sync-protected', { method: 'POST' }),
   updateEntry: (id: number, payload: { is_read?: boolean; is_read_later?: boolean; is_archived?: boolean; opened?: boolean }) =>
     request<Entry>(`/api/entries/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   markRead: (payload: { entry_ids?: number[]; scope?: string; target_id?: number }) =>

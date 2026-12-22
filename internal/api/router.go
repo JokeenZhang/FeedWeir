@@ -49,6 +49,8 @@ type Server struct {
 	archiveSem          chan struct{}
 	archiveMu           sync.Mutex
 	archiveActive       map[int64]bool
+	siyuanMu            sync.Mutex
+	siyuanBatchActive   map[int64]bool
 	rateMu              sync.Mutex
 	rateAttempts        map[string][]time.Time
 	startedAt           time.Time
@@ -77,6 +79,7 @@ func NewServer(cfg *config.Config, store *db.Store, authSvc *auth.Service, fetch
 		backfillActive: make(map[int64]bool),
 		archiveSem:     make(chan struct{}, 3),
 		archiveActive:  make(map[int64]bool),
+		siyuanBatchActive: make(map[int64]bool),
 		rateAttempts:   make(map[string][]time.Time),
 		startedAt:      time.Now().UTC(),
 	}
@@ -191,6 +194,13 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("DELETE /api/rules/{id}", s.handleDeleteIngestRule)
 	priv.HandleFunc("POST /api/rules/preview", s.handlePreviewIngestRule)
 	priv.HandleFunc("POST /api/rules/{id}/test-webhook", s.handleTestIngestRuleWebhook)
+
+	priv.HandleFunc("GET /api/siyuan/config", s.handleGetSiYuanConfig)
+	priv.HandleFunc("PUT /api/siyuan/config", s.handleUpdateSiYuanConfig)
+	priv.HandleFunc("POST /api/siyuan/test", s.handleTestSiYuan)
+	priv.HandleFunc("GET /api/siyuan/entry/{id}", s.handleGetSiYuanEntryStatus)
+	priv.HandleFunc("POST /api/siyuan/sync-entry/{id}", s.handleSyncSiYuanEntry)
+	priv.HandleFunc("POST /api/siyuan/sync-protected", s.handleSyncSiYuanProtected)
 
 	priv.HandleFunc("GET /api/vector/status", s.handleGetVectorStatus)
 	priv.HandleFunc("POST /api/vector/reindex", s.handleTriggerVectorReindex)

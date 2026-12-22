@@ -291,6 +291,8 @@ export default function App() {
   const [fulltextError, setFulltextError] = useState<{ entryId: number; message: string } | null>(null)
   const [loadingEntryDetail, setLoadingEntryDetail] = useState(false)
   const [archivingMedia, setArchivingMedia] = useState(false)
+  const [syncingSiYuan, setSyncingSiYuan] = useState(false)
+  const [siyuanConfigured, setSiYuanConfigured] = useState(false)
   const [activePodcast, setActivePodcast] = useState<PodcastTrack | null>(null)
   const [activePodcastPlaying, setActivePodcastPlaying] = useState(false)
   const [podcastPlayTrigger, setPodcastPlayTrigger] = useState(0)
@@ -570,6 +572,8 @@ export default function App() {
       setLoadingFulltext(false)
       setLoadingEntryDetail(false)
       setArchivingMedia(false)
+      setSyncingSiYuan(false)
+      setSiYuanConfigured(false)
       if (clearURL && (window.location.pathname !== '/' || window.location.search !== '' || window.location.hash !== '')) {
         window.history.replaceState(null, '', '/')
       }
@@ -3458,6 +3462,42 @@ export default function App() {
     const cur = selectedEntryRef.current
     if (cur) void handleArchiveMedia(cur)
   }, [handleArchiveMedia])
+
+  const handleSyncCurrentToSiYuan = useCallback(async () => {
+    const cur = selectedEntryRef.current
+    if (!cur || syncingSiYuan) return
+    setSyncingSiYuan(true)
+    try {
+      const res = await api.syncEntryToSiYuan(cur.id)
+      const label =
+        res.status === 'created'
+          ? '已创建思源笔记文档'
+          : res.status === 'updated'
+            ? '已增量更新思源笔记文档'
+            : '思源笔记已是最新内容'
+      notifyInfo(res.uploaded_assets > 0 ? `${label}（上传 ${res.uploaded_assets} 张图片）` : label)
+    } catch (err) {
+      notifyError(err)
+    } finally {
+      setSyncingSiYuan(false)
+    }
+  }, [syncingSiYuan, notifyInfo, notifyError])
+
+  useEffect(() => {
+    if (!user) return
+    let active = true
+    void api
+      .getSiYuanConfig()
+      .then((cfg) => {
+        if (active) {
+          setSiYuanConfigured(Boolean(cfg.has_token && cfg.base_url && cfg.notebook_id))
+        }
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [user, pageMode])
   const handlePlayPodcast = useCallback((track: PodcastTrack) => {
     setActivePodcast(track)
     setPodcastPlayTrigger((n) => n + 1)
@@ -4047,6 +4087,8 @@ export default function App() {
             onToggleReadLater={handleReaderToggleReadLater}
             onFetchFulltext={handleReaderFetchFulltext}
             onArchiveMedia={handleReaderArchiveMedia}
+            syncingSiYuan={syncingSiYuan}
+            onSyncToSiYuan={siyuanConfigured ? () => void handleSyncCurrentToSiYuan() : undefined}
             onToggleTag={handleToggleTag}
             onSelectTagScope={handleSelectTagScope}
             onOpenCreateTagForEntry={handleCreateTagAndAttachToCurrent}

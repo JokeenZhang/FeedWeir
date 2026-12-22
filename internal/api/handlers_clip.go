@@ -376,6 +376,7 @@ func (s *Server) handleClipArticle(w http.ResponseWriter, r *http.Request) {
 
 	// Localize article images immediately since clipped articles are permanently protected.
 	s.triggerArchiveMediaAsync(entryID, true)
+	s.triggerSiYuanSyncAsync(user.ID, entryID, "read_later", "")
 
 	applog.L("api").Info("web article clipped",
 		"req_id", applog.RequestID(r.Context()),

@@ -671,3 +671,56 @@ export interface IngestRulePreviewResult {
   evaluated_count: number
   samples: IngestRulePreviewSample[]
 }
+
+export interface SiYuanNotebook {
+  id: string
+  name: string
+  closed: boolean
+}
+
+export interface SiYuanConfig {
+  user_id: number
+  enabled: boolean
+  base_url: string
+  notebook_id: string
+  path_prefix: string
+  auto_on_read_later: boolean
+  auto_on_archive_media: boolean
+  auto_on_annotation: boolean
+  auto_on_tag: string
+  upload_assets: boolean
+  last_sync_at?: string | null
+  last_error: string
+  updated_at?: string
+  has_token: boolean
+  synced_count: number
+  failed_count: number
+}
+
+export interface SiYuanConfigInput {
+  enabled: boolean
+  base_url: string
+  api_token?: string
+  clear_token?: boolean
+  notebook_id: string
+  path_prefix: string
+  auto_on_read_later: boolean
+  auto_on_archive_media: boolean
+  auto_on_annotation: boolean
+  auto_on_tag: string
+  upload_assets: boolean
+}
+
+export interface SiYuanSyncResult {
+  doc_id: string
+  path: string
+  status: 'created' | 'updated' | 'unchanged'
+  uploaded_assets: number
+}
+
+export interface SiYuanBatchSyncResult {
+  total: number
+  synced: number
+  unchanged: number
+  failed: number
+}

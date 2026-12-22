@@ -34,6 +34,7 @@ import { ClashProxyCard } from '../components/ClashProxyCard'
 import { ClipperSettingsCard } from '../components/ClipperSettingsCard'
 import { McpSettingsPanel } from '../components/McpSettingsPanel'
 import { RecoveryAndDiagnosticsSection } from '../components/RecoveryAndDiagnosticsSection'
+import { SiYuanSettingsCard } from '../components/SiYuanSettingsCard'
 import { VectorSettingsCard } from '../components/VectorSettingsCard'
 import {
   type ClientVersionInfo,
@@ -2523,6 +2524,7 @@ export function SettingsPage({
                 onNotifyError={showError}
               />
               <ClipperSettingsCard onNotifyInfo={showInfo} onNotifyError={showError} />
+              <SiYuanSettingsCard onNotifyInfo={showInfo} onNotifyError={showError} />
             </div>
           )}
 

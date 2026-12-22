@@ -25,6 +25,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Send,
   Settings2,
   Tag as TagIcon,
   Trash2,
@@ -116,6 +117,8 @@ interface Props {
   onToggleReadLater: () => void
   onFetchFulltext: () => void
   onArchiveMedia: () => void
+  syncingSiYuan?: boolean
+  onSyncToSiYuan?: () => void
   onToggleTag: (tagId: number, attached: boolean) => void
   onSelectTagScope?: (tag: Tag) => void
   onOpenCreateTagForEntry?: () => void
@@ -192,6 +195,8 @@ export const ArticleReader = memo(function ArticleReader({
   onToggleReadLater,
   onFetchFulltext,
   onArchiveMedia,
+  syncingSiYuan = false,
+  onSyncToSiYuan,
   onToggleTag,
   onSelectTagScope,
   onOpenCreateTagForEntry,
@@ -2140,6 +2145,18 @@ export const ArticleReader = memo(function ArticleReader({
           >
             {archivingMedia ? <Loader2 className="h-4 w-4 animate-spin" /> : <Archive className="h-4 w-4" />}
           </button>
+
+          {onSyncToSiYuan && (
+            <button
+              type="button"
+              onClick={onSyncToSiYuan}
+              disabled={syncingSiYuan}
+              title="推送当前文章与批注到思源笔记"
+              className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-50 xl:inline-flex dark:hover:bg-zinc-800"
+            >
+              {syncingSiYuan ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+            </button>
+          )}
 
           {tocEnabled && readMode !== 'embed' && (
             <button
