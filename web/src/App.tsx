@@ -12,6 +12,9 @@ import type { SettingsSection } from './pages/SettingsPage'
 const AddFeedModal = lazy(() => import('./components/AddFeedModal').then((m) => ({ default: m.AddFeedModal })))
 const AnnotationsList = lazy(() => import('./components/AnnotationsList').then((m) => ({ default: m.AnnotationsList })))
 const FeedbackModal = lazy(() => import('./components/FeedbackModal').then((m) => ({ default: m.FeedbackModal })))
+const FeedArchiveRulesModal = lazy(() =>
+  import('./components/FeedArchiveRulesModal').then((m) => ({ default: m.FeedArchiveRulesModal })),
+)
 const FeedEditModal = lazy(() => import('./components/FeedEditModal').then((m) => ({ default: m.FeedEditModal })))
 const GlobalSearchModal = lazy(() => import('./components/GlobalSearchModal').then((m) => ({ default: m.GlobalSearchModal })))
 const ShortcutsModal = lazy(() => import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })))
@@ -184,6 +187,8 @@ function mergeEntryStateWithDetail(detail: Entry, latest: Entry): Entry {
     has_fulltext: Boolean(detail.has_fulltext && detail.fulltext_html.trim()),
     is_media_archived: latest.is_media_archived,
     is_media_pinned: latest.is_media_pinned,
+    is_archived: latest.is_archived,
+    archived_at: latest.archived_at,
     tags: latest.tags,
   }
 }
@@ -222,6 +227,10 @@ export default function App() {
   const selectAndOpenEntryRef = useRef<((entry: Entry) => Promise<void>) | null>(null)
 
   const [scope, setScope] = useState<ScopeState>({ scope: 'all', targetId: 0, label: '全部订阅源' })
+  const [feedArchivedOnly, setFeedArchivedOnly] = useState(false)
+  const feedArchivedOnlyRef = useRef(feedArchivedOnly)
+  feedArchivedOnlyRef.current = feedArchivedOnly
+  const pendingArchivedFeedIdRef = useRef<number | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchScope, setSearchScope] = useState<'current' | 'all'>('current')
   const [searchMode, setSearchMode] = useState<'keyword' | 'semantic'>('keyword')
@@ -264,6 +273,7 @@ export default function App() {
   const [addFeedOpen, setAddFeedOpen] = useState(false)
   const [addFeedInitialTab, setAddFeedInitialTab] = useState<'feed' | 'opml'>('feed')
   const [editingFeed, setEditingFeed] = useState<Feed | null>(null)
+  const [archiveRulesFeed, setArchiveRulesFeed] = useState<Feed | null>(null)
   const [unsubscribingFeed, setUnsubscribingFeed] = useState<Feed | null>(null)
   const [readerOverlayOpen, setReaderOverlayOpen] = useState(false)
   const [actionDialog, setActionDialog] = useState<ActionDialogConfig | null>(null)
@@ -505,6 +515,8 @@ export default function App() {
       setReadLaterCount(0)
       setAnnotationsCount(0)
       setScope({ scope: 'all', targetId: 0, label: '全部订阅源' })
+      pendingArchivedFeedIdRef.current = null
+      setFeedArchivedOnly(false)
       setSearchQuery('')
       setSearchScope('current')
       setDebouncedQuery('')
@@ -538,6 +550,7 @@ export default function App() {
       setAddFeedOpen(false)
       setAddFeedInitialTab('feed')
       setEditingFeed(null)
+      setArchiveRulesFeed(null)
       setUnsubscribingFeed(null)
       setReaderOverlayOpen(false)
       setActionDialog(null)
@@ -671,9 +684,16 @@ export default function App() {
     }
   }, [authReady, user, resetSessionState])
 
-  // Reset in-list search scope back to current whenever user switches scope or clears query.
+  // Reset in-list search scope and archived-only tab whenever user switches scope or clears query.
   useEffect(() => {
     setSearchScope('current')
+    if (scope.scope === 'feed' && pendingArchivedFeedIdRef.current === scope.targetId) {
+      pendingArchivedFeedIdRef.current = null
+      setFeedArchivedOnly(true)
+    } else {
+      pendingArchivedFeedIdRef.current = null
+      setFeedArchivedOnly(false)
+    }
   }, [scope.scope, scope.targetId])
 
   useEffect(() => {
@@ -1060,11 +1080,13 @@ export default function App() {
           return
         }
         const useGlobalListSearch = debouncedQuery.trim() !== '' && searchScope === 'all'
+        const isFeedArchivedView = !useGlobalListSearch && scope.scope === 'feed' && feedArchivedOnly
         const res = await api.listEntries({
           scope: useGlobalListSearch ? 'all' : scope.scope,
           target_id: useGlobalListSearch ? undefined : scope.targetId,
           include_archived: useGlobalListSearch ? true : undefined,
-          only_unread: viewConfig.only_unread,
+          archived_only: isFeedArchivedView ? true : undefined,
+          only_unread: isFeedArchivedView ? false : viewConfig.only_unread,
           sort_asc: viewConfig.sort_asc,
           omit_content: true,
           q: debouncedQuery || undefined,
@@ -1111,7 +1133,7 @@ export default function App() {
         if (seq === entryReqSeqRef.current) setLoadingEntries(false)
       }
     },
-    [user, scope.scope, scope.targetId, viewConfig.only_unread, viewConfig.sort_asc, debouncedQuery, searchScope, vectorAvailable, searchMode, notifyError, loadMetadata],
+    [user, scope.scope, scope.targetId, feedArchivedOnly, viewConfig.only_unread, viewConfig.sort_asc, debouncedQuery, searchScope, vectorAvailable, searchMode, notifyError, loadMetadata],
   )
 
   const loadUserAnnotations = useCallback(
@@ -1262,6 +1284,8 @@ export default function App() {
                   has_fulltext: delta.has_fulltext,
                   is_media_archived: delta.is_media_archived,
                   is_media_pinned: delta.is_media_pinned,
+                  is_archived: delta.is_archived,
+                  archived_at: delta.archived_at,
                   tags: delta.tags,
                 }),
                 score: e.score,
@@ -1841,19 +1865,22 @@ export default function App() {
         entriesRef.current = entriesRef.current.map((e) => (e.id === entry.id ? { ...e, is_read: true } : e))
         setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, is_read: true } : e)))
         const entryFeedMeta = feedsRef.current.find((f) => f.id === entry.feed_id)
-        if (!entryFeedMeta?.is_archived) {
-          setTotalUnread((c) => Math.max(0, c - 1))
-          if (entryFeedMeta?.is_pinned) {
-            setPinnedUnread((c) => Math.max(0, c - 1))
+        if (!entry.is_archived) {
+          if (!entryFeedMeta?.is_archived) {
+            setTotalUnread((c) => Math.max(0, c - 1))
+            if (entryFeedMeta?.is_pinned) {
+              setPinnedUnread((c) => Math.max(0, c - 1))
+            }
           }
+          setFeeds((prev) =>
+            prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count - 1) } : f)),
+          )
         }
         const inCurrentList = entriesRef.current.some((e) => e.id === entry.id)
-        if (onlyUnreadRef.current && !isSemanticSearchActiveRef.current && inCurrentList) {
+        const inFeedArchivedTab = scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current
+        if (onlyUnreadRef.current && !inFeedArchivedTab && !isSemanticSearchActiveRef.current && inCurrentList) {
           setTotalEntries((c) => Math.max(0, c - 1))
         }
-        setFeeds((prev) =>
-          prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count - 1) } : f)),
-        )
       }
       setFocusAnnotation(null)
       openEntryWithDefaultMode(nextEntry)
@@ -1871,16 +1898,18 @@ export default function App() {
           setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, is_read: false } : e)))
           setSelectedEntry((prev) => (prev && prev.id === entry.id ? { ...prev, is_read: false } : prev))
           const rollbackFeedMeta = feedsRef.current.find((f) => f.id === entry.feed_id)
-          if (!rollbackFeedMeta?.is_archived) {
-            setTotalUnread((c) => c + 1)
-            if (rollbackFeedMeta?.is_pinned) {
-              setPinnedUnread((c) => c + 1)
+          if (!entry.is_archived) {
+            if (!rollbackFeedMeta?.is_archived) {
+              setTotalUnread((c) => c + 1)
+              if (rollbackFeedMeta?.is_pinned) {
+                setPinnedUnread((c) => c + 1)
+              }
             }
+            setFeeds((prev) =>
+              prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: f.unread_count + 1 } : f)),
+            )
           }
-          setFeeds((prev) =>
-            prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: f.unread_count + 1 } : f)),
-          )
-          if (onlyUnreadRef.current && !isSemanticSearchActiveRef.current) {
+          if (onlyUnreadRef.current && !(scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current) && !isSemanticSearchActiveRef.current) {
             setTotalEntries((c) => c + 1)
           }
           notifyError(err)
@@ -1920,18 +1949,20 @@ export default function App() {
         if (syncEpochRef.current === syncAtStart && updated.is_read !== prevRead) {
           const delta = updated.is_read ? -1 : 1
           const entryFeedMeta = feedsRef.current.find((f) => f.id === entry.feed_id)
-          if (!entryFeedMeta?.is_archived) {
-            setTotalUnread((c) => Math.max(0, c + delta))
-            if (entryFeedMeta?.is_pinned) {
-              setPinnedUnread((c) => Math.max(0, c + delta))
+          if (!updated.is_archived) {
+            if (!entryFeedMeta?.is_archived) {
+              setTotalUnread((c) => Math.max(0, c + delta))
+              if (entryFeedMeta?.is_pinned) {
+                setPinnedUnread((c) => Math.max(0, c + delta))
+              }
             }
+            setFeeds((prev) =>
+              prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count + delta) } : f)),
+            )
           }
-          if (onlyUnreadRef.current && !isSemanticSearchActiveRef.current) {
+          if (onlyUnreadRef.current && !(scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current) && !isSemanticSearchActiveRef.current) {
             setTotalEntries((c) => Math.max(0, c + delta))
           }
-          setFeeds((prev) =>
-            prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count + delta) } : f)),
-          )
         }
       } catch (err) {
         if (sessionEpochRef.current === epoch) notifyError(err)
@@ -1970,6 +2001,28 @@ export default function App() {
       }
     },
     [notifyError, putEntryDetailCache],
+  )
+
+  const handleToggleArchiveEntry = useCallback(
+    async (entry: Entry) => {
+      const epoch = sessionEpochRef.current
+      const nextArchived = !entry.is_archived
+      try {
+        const updated = await api.updateEntry(entry.id, { is_archived: nextArchived })
+        if (sessionEpochRef.current !== epoch) return
+        if (entryDetailCacheRef.current.has(updated.id) || selectedEntryIdRef.current === updated.id) {
+          putEntryDetailCache(updated)
+        }
+        if (selectedEntryIdRef.current === updated.id) {
+          setSelectedEntry((prev) => (prev?.id === updated.id ? mergeEntryStateWithDetail(prev, updated) : prev))
+        }
+        await Promise.all([loadEntries(0, false), loadMetadata()])
+        notifyInfo(nextArchived ? '已将该文章归档折叠（可在该订阅「已归档」找回）' : '已移出归档，恢复到活跃列表')
+      } catch (err) {
+        if (sessionEpochRef.current === epoch) notifyError(err)
+      }
+    },
+    [loadEntries, loadMetadata, notifyError, notifyInfo, putEntryDetailCache],
   )
 
   const handleArchiveMedia = useCallback(
@@ -2148,8 +2201,12 @@ export default function App() {
   )
 
   const handleMarkAllRead = useCallback(() => {
+    if (scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current) {
+      notifyInfo('已归档列表不支持「全部标记为已读」，可使用批量选择处理')
+      return
+    }
     handleMarkScopeRead(scopeRef.current)
-  }, [handleMarkScopeRead])
+  }, [handleMarkScopeRead, notifyInfo])
 
   const handleRefreshAll = useCallback(async () => {
     const epoch = sessionEpochRef.current
@@ -2233,6 +2290,7 @@ export default function App() {
       globalSearchOpen ||
       Boolean(unsubscribingFeed) ||
       Boolean(editingFeed) ||
+      Boolean(archiveRulesFeed) ||
       shortcutsOpen ||
       addFeedOpen ||
       readerOverlayOpen ||
@@ -2439,6 +2497,7 @@ export default function App() {
     globalSearchOpen,
     unsubscribingFeed,
     editingFeed,
+    archiveRulesFeed,
     shortcutsOpen,
     addFeedOpen,
     readerOverlayOpen,
@@ -2946,11 +3005,14 @@ export default function App() {
   )
 
   const handleLoadMore = useCallback(() => {
-    const offset = viewConfig.only_unread
-      ? entriesRef.current.filter((e) => !e.is_read).length
-      : entriesRef.current.length
+    const isFeedArchivedView =
+      scope.scope === 'feed' && feedArchivedOnly && !(debouncedQuery.trim() !== '' && searchScope === 'all')
+    const offset =
+      viewConfig.only_unread && !isFeedArchivedView
+        ? entriesRef.current.filter((e) => !e.is_read).length
+        : entriesRef.current.length
     void loadEntries(offset, true)
-  }, [viewConfig.only_unread, loadEntries])
+  }, [scope.scope, feedArchivedOnly, debouncedQuery, searchScope, viewConfig.only_unread, loadEntries])
 
   const handleLoadMoreAnnotations = useCallback(() => {
     void loadUserAnnotations(userAnnotationsRef.current.length, true)
@@ -3399,6 +3461,7 @@ export default function App() {
       const idSet = new Set(ids)
       const feedRestored = new Map<number, number>()
       let totalRestored = 0
+      let activeRestored = 0
       for (const entryId of ids) {
         const rollCached = entryDetailCacheRef.current.get(entryId)
         if (rollCached) {
@@ -3407,13 +3470,19 @@ export default function App() {
         const row = entriesRef.current.find((e) => e.id === entryId)
         if (row && row.is_read) {
           totalRestored += 1
-          feedRestored.set(row.feed_id, (feedRestored.get(row.feed_id) ?? 0) + 1)
+          if (!row.is_archived) {
+            activeRestored += 1
+            feedRestored.set(row.feed_id, (feedRestored.get(row.feed_id) ?? 0) + 1)
+          }
         }
       }
       entriesRef.current = entriesRef.current.map((e) => (idSet.has(e.id) ? { ...e, is_read: false } : e))
       setEntries((prev) => prev.map((e) => (idSet.has(e.id) ? { ...e, is_read: false } : e)))
       setSelectedEntry((prev) => (prev && idSet.has(prev.id) ? { ...prev, is_read: false } : prev))
-      if (totalRestored > 0) {
+      if (totalRestored > 0 && onlyUnreadRef.current && !(scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current)) {
+        setTotalEntries((c) => c + totalRestored)
+      }
+      if (activeRestored > 0) {
         let nonArchivedRestored = 0
         let pinnedRestored = 0
         for (const [fid, cnt] of feedRestored.entries()) {
@@ -3428,9 +3497,6 @@ export default function App() {
         }
         if (pinnedRestored > 0) {
           setPinnedUnread((c) => c + pinnedRestored)
-        }
-        if (onlyUnreadRef.current) {
-          setTotalEntries((c) => c + totalRestored)
         }
         setFeeds((prev) =>
           prev.map((f) => {
@@ -3459,18 +3525,20 @@ export default function App() {
       setEntries((prev) => prev.map((e) => (e.id === entryId ? { ...e, is_read: true } : e)))
       setSelectedEntry((prev) => (prev && prev.id === entryId ? { ...prev, is_read: true } : prev))
       const scrollFeedMeta = feedsRef.current.find((f) => f.id === target.feed_id)
-      if (!scrollFeedMeta?.is_archived) {
-        setTotalUnread((c) => Math.max(0, c - 1))
-        if (scrollFeedMeta?.is_pinned) {
-          setPinnedUnread((c) => Math.max(0, c - 1))
+      if (!target.is_archived) {
+        if (!scrollFeedMeta?.is_archived) {
+          setTotalUnread((c) => Math.max(0, c - 1))
+          if (scrollFeedMeta?.is_pinned) {
+            setPinnedUnread((c) => Math.max(0, c - 1))
+          }
         }
+        setFeeds((prev) =>
+          prev.map((f) => (f.id === target.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count - 1) } : f)),
+        )
       }
-      if (onlyUnreadRef.current) {
+      if (onlyUnreadRef.current && !(scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current)) {
         setTotalEntries((c) => Math.max(0, c - 1))
       }
-      setFeeds((prev) =>
-        prev.map((f) => (f.id === target.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count - 1) } : f)),
-      )
       scrollMarkQueueRef.current.add(entryId)
       if (scrollMarkTimerRef.current !== null) {
         window.clearTimeout(scrollMarkTimerRef.current)
@@ -3754,6 +3822,7 @@ export default function App() {
             onRenameTag={handleRenameTag}
             onDeleteTag={handleDeleteTag}
             onEditFeed={setEditingFeed}
+            onOpenArchiveRules={setArchiveRulesFeed}
             onUnsubscribeFeed={setUnsubscribingFeed}
             onTogglePinFeed={handleTogglePinFeed}
             onToggleArchiveFeed={handleToggleArchiveFeed}
@@ -3853,6 +3922,7 @@ export default function App() {
               onSelectEntry={handleSelectEntryFromList}
               onToggleRead={handleToggleRead}
               onToggleReadLater={handleToggleReadLater}
+              onToggleArchiveEntry={handleToggleArchiveEntry}
               onToggleEntryTag={handleToggleEntryTag}
               onJumpToFeed={handleJumpToFeed}
               onMarkAboveRead={handleMarkAboveRead}
@@ -3868,9 +3938,12 @@ export default function App() {
               onLoadMore={handleLoadMore}
               onScrollMarkRead={handleScrollMarkRead}
               activeFeed={activeFeed}
+              feedArchivedOnly={feedArchivedOnly}
+              onFeedArchivedOnlyChange={setFeedArchivedOnly}
               globalDefaultReadMode={globalDefaultReadMode}
               onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
               onEditFeed={setEditingFeed}
+              onOpenArchiveRules={setArchiveRulesFeed}
               onTogglePinFeed={handleTogglePinFeed}
               onToggleArchiveFeed={handleToggleArchiveFeed}
               onUnsubscribeFeed={setUnsubscribingFeed}
@@ -4118,6 +4191,7 @@ export default function App() {
             globalDefaultReadMode={globalDefaultReadMode}
             onClose={() => setEditingFeed(null)}
             onRequestUnsubscribe={setUnsubscribingFeed}
+            onOpenArchiveRules={setArchiveRulesFeed}
             onUpdated={(updatedFeed) => {
               clearEntryDetailCache()
               const prevFeed = editingFeed
@@ -4171,6 +4245,48 @@ export default function App() {
               if (scopeRef.current.scope === 'annotations') {
                 void loadUserAnnotations(0, false)
               }
+            }}
+          />
+        </Suspense>
+      )}
+      {archiveRulesFeed && (
+        <Suspense fallback={null}>
+          <FeedArchiveRulesModal
+            feed={feeds.find((f) => f.id === archiveRulesFeed.id) ?? archiveRulesFeed}
+            onClose={() => setArchiveRulesFeed(null)}
+            onChanged={() => {
+              void pollSyncChanges(true)
+              void loadEntries(0, false)
+            }}
+            onViewArchivedEntries={(targetFeed) => {
+              pendingAutoOpenFeedIdRef.current = null
+              entryDetailReqSeqRef.current += 1
+              setLoadingEntryDetail(false)
+              setFocusAnnotation(null)
+              setSelectedAnnotationId(null)
+              setFulltextError(null)
+              setSearchQuery('')
+              setDebouncedQuery('')
+              if (!isMobile) {
+                setSidebarCollapsed(false)
+              }
+              setFocusFeedRequest((prev) => ({ seq: (prev?.seq ?? 0) + 1, feedId: targetFeed.id }))
+              const alreadyOnTarget = scopeRef.current.scope === 'feed' && scopeRef.current.targetId === targetFeed.id
+              if (alreadyOnTarget) {
+                setFeedArchivedOnly(true)
+                setSelectedEntry(null)
+                setActivePane('list')
+                setFullscreen(false)
+                return
+              }
+              pendingArchivedFeedIdRef.current = targetFeed.id
+              startTransition(() => {
+                setScope({ scope: 'feed', targetId: targetFeed.id, label: targetFeed.title })
+                setFeedArchivedOnly(true)
+                setSelectedEntry(null)
+                setActivePane('list')
+                setFullscreen(false)
+              })
             }}
           />
         </Suspense>

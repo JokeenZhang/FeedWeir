@@ -193,13 +193,14 @@ func (s *Store) CountEntriesNeedingEmbedding(ctx context.Context, userID int64, 
 	var total int
 	var err error
 	if force {
-		err = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ?`, userID).Scan(&total)
+		err = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND archived_at IS NULL`, userID).Scan(&total)
 	} else {
 		err = s.DB.QueryRowContext(ctx, `
 			SELECT COUNT(*)
 			FROM entries e
 			LEFT JOIN entry_embeddings em ON em.entry_id = e.id AND em.model = ?
 			WHERE e.user_id = ?
+			  AND e.archived_at IS NULL
 			  AND (em.entry_id IS NULL OR (? > 0 AND em.dims != ?) OR e.updated_at > em.updated_at)
 		`, model, userID, dims, dims).Scan(&total)
 	}
@@ -232,7 +233,7 @@ func (s *Store) ListEntriesNeedingEmbeddingPage(ctx context.Context, userID int6
 			FROM entries e
 			LEFT JOIN feeds f ON f.id = e.feed_id
 			LEFT JOIN entry_embeddings em ON em.entry_id = e.id AND em.model = ?
-			WHERE e.user_id = ? AND (? <= 0 OR e.id < ?)
+			WHERE e.user_id = ? AND e.archived_at IS NULL AND (? <= 0 OR e.id < ?)
 			ORDER BY e.id DESC
 			LIMIT ?
 		`, model, userID, afterID, afterID, pageSize)
@@ -245,6 +246,7 @@ func (s *Store) ListEntriesNeedingEmbeddingPage(ctx context.Context, userID int6
 			LEFT JOIN feeds f ON f.id = e.feed_id
 			LEFT JOIN entry_embeddings em ON em.entry_id = e.id AND em.model = ?
 			WHERE e.user_id = ?
+			  AND e.archived_at IS NULL
 			  AND (? <= 0 OR e.id < ?)
 			  AND (em.entry_id IS NULL OR (? > 0 AND em.dims != ?) OR e.updated_at > em.updated_at)
 			ORDER BY e.id DESC
@@ -292,19 +294,23 @@ func (s *Store) GetVectorStatsForUser(ctx context.Context, userID int64, model s
 	if userID <= 0 {
 		return stats, nil
 	}
-	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ?`, userID).Scan(&stats.TotalEntries); err != nil {
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND archived_at IS NULL`, userID).Scan(&stats.TotalEntries); err != nil {
 		return nil, err
 	}
 	if stats.Model != "" {
 		if err := s.DB.QueryRowContext(ctx, `
-			SELECT COUNT(*) FROM entry_embeddings
-			WHERE user_id = ? AND model = ? AND (? <= 0 OR dims = ?)
+			SELECT COUNT(*)
+			FROM entry_embeddings em
+			JOIN entries e ON e.id = em.entry_id AND e.user_id = em.user_id
+			WHERE em.user_id = ? AND e.archived_at IS NULL AND em.model = ? AND (? <= 0 OR em.dims = ?)
 		`, userID, stats.Model, dims, dims).Scan(&stats.IndexedEntries); err != nil {
 			return nil, err
 		}
 		if err := s.DB.QueryRowContext(ctx, `
-			SELECT COUNT(*) FROM entry_embeddings
-			WHERE user_id = ? AND (model != ? OR (? > 0 AND dims != ?))
+			SELECT COUNT(*)
+			FROM entry_embeddings em
+			JOIN entries e ON e.id = em.entry_id AND e.user_id = em.user_id
+			WHERE em.user_id = ? AND e.archived_at IS NULL AND (em.model != ? OR (? > 0 AND em.dims != ?))
 		`, userID, stats.Model, dims, dims).Scan(&stats.OtherModelEntries); err != nil {
 			return nil, err
 		}

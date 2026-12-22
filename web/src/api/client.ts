@@ -11,6 +11,9 @@ import type {
   AdminLogsResponse,
   AdminUser,
   AnnotationColor,
+  ArchiveRuleMatchField,
+  ArchiveRuleMatchType,
+  ArchiveRulePreviewResult,
   BackfillFulltextResult,
   BackupRecord,
   ClashMode,
@@ -22,6 +25,7 @@ import type {
   EntryLink,
   EntryLinksResult,
   Feed,
+  FeedArchiveRule,
   FeedCleanupMode,
   FeedDefaultView,
   FeedMarginNotesMode,
@@ -242,6 +246,62 @@ export const api = {
   getRecoveryStatus: () => request<RecoveryStatus>('/api/recovery/status'),
   backfillFeedFulltext: (id: number, limit = 30) =>
     request<BackfillFulltextResult>(`/api/feeds/${id}/backfill-fulltext?limit=${limit}`, { method: 'POST' }),
+  listFeedArchiveRules: (feedId: number) =>
+    request<{ rules: FeedArchiveRule[] }>(`/api/feeds/${feedId}/archive-rules`),
+  createFeedArchiveRule: (
+    feedId: number,
+    payload: {
+      name?: string
+      match_field: ArchiveRuleMatchField
+      match_type: ArchiveRuleMatchType
+      pattern: string
+      max_content_chars?: number
+      mark_read?: boolean
+      enabled?: boolean
+    },
+  ) =>
+    request<FeedArchiveRule>(`/api/feeds/${feedId}/archive-rules`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateFeedArchiveRule: (
+    feedId: number,
+    ruleId: number,
+    payload: {
+      name?: string
+      match_field?: ArchiveRuleMatchField
+      match_type?: ArchiveRuleMatchType
+      pattern?: string
+      max_content_chars?: number
+      mark_read?: boolean
+      enabled?: boolean
+    },
+  ) =>
+    request<FeedArchiveRule>(`/api/feeds/${feedId}/archive-rules/${ruleId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteFeedArchiveRule: (feedId: number, ruleId: number) =>
+    request<{ ok: boolean }>(`/api/feeds/${feedId}/archive-rules/${ruleId}`, { method: 'DELETE' }),
+  previewFeedArchiveRules: (
+    feedId: number,
+    rule?: {
+      name?: string
+      match_field: ArchiveRuleMatchField
+      match_type: ArchiveRuleMatchType
+      pattern: string
+      max_content_chars?: number
+      mark_read?: boolean
+    },
+  ) =>
+    request<ArchiveRulePreviewResult>(`/api/feeds/${feedId}/archive-rules/preview`, {
+      method: 'POST',
+      body: JSON.stringify(rule ? { rule } : {}),
+    }),
+  applyFeedArchiveRules: (feedId: number) =>
+    request<{ ok: boolean; archived_count: number }>(`/api/feeds/${feedId}/archive-rules/apply`, {
+      method: 'POST',
+    }),
   batchResubscribeFeeds: (
     items: Array<{
       feed_id?: number
@@ -285,6 +345,7 @@ export const api = {
     target_id?: number
     only_unread?: boolean
     include_archived?: boolean
+    archived_only?: boolean
     sort_asc?: boolean
     omit_content?: boolean
     q?: string
@@ -296,6 +357,7 @@ export const api = {
     if (params.target_id) sp.set('target_id', String(params.target_id))
     if (params.only_unread) sp.set('only_unread', 'true')
     if (params.include_archived) sp.set('include_archived', 'true')
+    if (params.archived_only) sp.set('archived_only', 'true')
     if (params.sort_asc) sp.set('sort_asc', 'true')
     if (params.omit_content) sp.set('omit_content', 'true')
     if (params.q) sp.set('q', params.q)
@@ -304,7 +366,7 @@ export const api = {
     return request<{ entries: Entry[]; total: number }>(`/api/entries?${sp.toString()}`)
   },
   getEntry: (id: number) => request<Entry>(`/api/entries/${id}`),
-  updateEntry: (id: number, payload: { is_read?: boolean; is_read_later?: boolean }) =>
+  updateEntry: (id: number, payload: { is_read?: boolean; is_read_later?: boolean; is_archived?: boolean }) =>
     request<Entry>(`/api/entries/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   markRead: (payload: { entry_ids?: number[]; scope?: string; target_id?: number }) =>
     request<{ ok: boolean }>('/api/entries/mark-read', { method: 'POST', body: JSON.stringify(payload) }),

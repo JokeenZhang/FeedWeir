@@ -165,7 +165,9 @@ func (s *Server) listFeedsForUser(ctx context.Context, userID int64) ([]db.Feed,
 		       f.auto_fulltext, f.use_proxy, f.default_view, f.margin_notes_mode, f.is_pinned, f.archived_at, f.refresh_interval_min,
 		       f.last_fetched_at, f.next_fetch_at, f.last_error, f.error_count,
 		       f.scraper_selector, f.user_agent, (CASE WHEN f.request_cookie != '' THEN 1 ELSE 0 END) AS has_cookie,
-		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0) AS unread_count,
+		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0 AND e.archived_at IS NULL) AS unread_count,
+		       (SELECT COUNT(*) FROM feed_archive_rules r WHERE r.feed_id = f.id AND r.user_id = f.user_id AND r.enabled = 1) AS archive_rules_count,
+		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.archived_at IS NOT NULL) AS archived_entry_count,
 		       f.created_at, f.updated_at
 		FROM feeds f
 		WHERE f.user_id = ? AND f.unsubscribed_at IS NULL
@@ -183,7 +185,7 @@ func (s *Server) listFeedsForUser(ctx context.Context, userID int64) ([]db.Feed,
 			&f.ID, &f.UserID, &f.FolderID, &f.Title, &f.FeedURL, &f.SiteURL, &f.Description, &f.IconURL,
 			&autoFT, &useProxy, &f.DefaultView, &f.MarginNotesMode, &isPinned, &f.ArchivedAt, &f.RefreshIntervalMin,
 			&f.LastFetchedAt, &f.NextFetchAt, &f.LastError, &f.ErrorCount,
-			&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.CreatedAt, &f.UpdatedAt,
+			&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.ArchiveRulesCount, &f.ArchivedEntryCount, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
 			return nil, 0, 0, 0, err
 		}
@@ -199,19 +201,19 @@ func (s *Server) listFeedsForUser(ctx context.Context, userID int64) ([]db.Feed,
 	}
 
 	var totalUnread, readLaterCount, pinnedUnread int
-	// Exclude archived feeds from the global unread counter.
+	// Exclude archived feeds and per-entry archived items from the global unread counter.
 	_ = s.store.DB.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM entries e
 		LEFT JOIN feeds f ON f.id = e.feed_id
-		WHERE e.user_id = ? AND e.is_read = 0 AND (f.id IS NULL OR f.archived_at IS NULL)
+		WHERE e.user_id = ? AND e.is_read = 0 AND e.archived_at IS NULL AND (f.id IS NULL OR f.archived_at IS NULL)
 	`, userID).Scan(&totalUnread)
 	_ = s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND is_read_later = 1`, userID).Scan(&readLaterCount)
 	_ = s.store.DB.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM entries e
 		JOIN feeds f ON f.id = e.feed_id
-		WHERE e.user_id = ? AND e.is_read = 0 AND f.is_pinned = 1 AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL
+		WHERE e.user_id = ? AND e.is_read = 0 AND e.archived_at IS NULL AND f.is_pinned = 1 AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL
 	`, userID).Scan(&pinnedUnread)
 	return feeds, totalUnread, readLaterCount, pinnedUnread, nil
 }
@@ -689,7 +691,7 @@ func (s *Server) handleListUnsubscribedFeeds(w http.ResponseWriter, r *http.Requ
 		       f.auto_fulltext, f.use_proxy, f.default_view, f.margin_notes_mode, f.is_pinned, f.refresh_interval_min,
 		       f.last_fetched_at, f.next_fetch_at, f.last_error, f.error_count,
 		       f.scraper_selector, f.user_agent, (CASE WHEN f.request_cookie != '' THEN 1 ELSE 0 END) AS has_cookie,
-		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0) AS unread_count,
+		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0 AND e.archived_at IS NULL) AS unread_count,
 		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id) AS entry_count,
 		       f.unsubscribed_at, f.created_at, f.updated_at
 		FROM feeds f
@@ -972,7 +974,7 @@ func (s *Server) handleBackfillFeedFulltext(w http.ResponseWriter, r *http.Reque
 
 	rows, err := s.store.DB.QueryContext(r.Context(), `
 		SELECT id FROM entries
-		WHERE user_id = ? AND feed_id = ? AND is_read = 0 AND has_fulltext = 0 AND url != ''
+		WHERE user_id = ? AND feed_id = ? AND is_read = 0 AND archived_at IS NULL AND has_fulltext = 0 AND url != ''
 		ORDER BY published_at DESC, id DESC
 		LIMIT ?
 	`, user.ID, feedID, limit)
@@ -1376,14 +1378,16 @@ func (s *Server) getFeedByID(ctx context.Context, userID, id int64) (*db.Feed, e
 		       f.auto_fulltext, f.use_proxy, f.default_view, f.margin_notes_mode, f.is_pinned, f.archived_at, f.refresh_interval_min,
 		       f.last_fetched_at, f.next_fetch_at, f.last_error, f.error_count,
 		       f.scraper_selector, f.user_agent, (CASE WHEN f.request_cookie != '' THEN 1 ELSE 0 END) AS has_cookie,
-		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0) AS unread_count,
+		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0 AND e.archived_at IS NULL) AS unread_count,
+		       (SELECT COUNT(*) FROM feed_archive_rules r WHERE r.feed_id = f.id AND r.user_id = f.user_id AND r.enabled = 1) AS archive_rules_count,
+		       (SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.archived_at IS NOT NULL) AS archived_entry_count,
 		       f.unsubscribed_at, f.created_at, f.updated_at
 		FROM feeds f WHERE f.id = ? AND f.user_id = ?
 	`, id, userID).Scan(
 		&f.ID, &f.UserID, &f.FolderID, &f.Title, &f.FeedURL, &f.SiteURL, &f.Description, &f.IconURL,
 		&autoFT, &useProxy, &f.DefaultView, &f.MarginNotesMode, &isPinned, &f.ArchivedAt, &f.RefreshIntervalMin,
 		&f.LastFetchedAt, &f.NextFetchAt, &f.LastError, &f.ErrorCount,
-		&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.UnsubscribedAt, &f.CreatedAt, &f.UpdatedAt,
+		&f.ScraperSelector, &f.UserAgent, &hasCookie, &f.UnreadCount, &f.ArchiveRulesCount, &f.ArchivedEntryCount, &f.UnsubscribedAt, &f.CreatedAt, &f.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err

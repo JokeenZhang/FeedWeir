@@ -32,6 +32,7 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request) {
 	targetID, _ := strconv.ParseInt(q.Get("target_id"), 10, 64)
 	onlyUnread := q.Get("only_unread") == "true" || q.Get("only_unread") == "1"
 	includeArchived := q.Get("include_archived") == "true" || q.Get("include_archived") == "1"
+	archivedOnly := q.Get("archived_only") == "true" || q.Get("archived_only") == "1"
 	sortAsc := q.Get("sort_asc") == "true" || q.Get("sort_asc") == "1"
 	omitContent := q.Get("omit_content") == "true" || q.Get("omit_content") == "1"
 	limit, _ := strconv.Atoi(q.Get("limit"))
@@ -43,6 +44,7 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request) {
 		TargetID:        targetID,
 		OnlyUnread:      onlyUnread,
 		IncludeArchived: includeArchived,
+		ArchivedOnly:    archivedOnly,
 		SortAsc:         sortAsc,
 		OmitContent:     omitContent,
 		Query:           q.Get("q"),
@@ -97,6 +99,7 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		IsRead      *bool `json:"is_read"`
 		IsReadLater *bool `json:"is_read_later"`
+		IsArchived  *bool `json:"is_archived"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -132,6 +135,20 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_read_later = ?, read_later_updated_at = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsReadLater), now, id, user.ID); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		changed = true
+	}
+	if body.IsArchived != nil {
+		if *body.IsArchived {
+			if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET archived_at = COALESCE(archived_at, CURRENT_TIMESTAMP) WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		} else {
+			if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET archived_at = NULL WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
 		}
 		changed = true
 	}
@@ -194,30 +211,30 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 				SELECT e.id
 				FROM entries e
 				LEFT JOIN feeds f ON f.id = e.feed_id
-				WHERE e.user_id = ? AND e.is_read = 0 AND (f.id IS NULL OR f.archived_at IS NULL)
+				WHERE e.user_id = ? AND e.is_read = 0 AND e.archived_at IS NULL AND (f.id IS NULL OR f.archived_at IS NULL)
 			`, userID)
 		case "pinned":
 			rows, err = tx.QueryContext(ctx, `
 				SELECT e.id
 				FROM entries e
 				JOIN feeds f ON f.id = e.feed_id
-				WHERE e.user_id = ? AND e.is_read = 0 AND f.is_pinned = 1 AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL
+				WHERE e.user_id = ? AND e.is_read = 0 AND e.archived_at IS NULL AND f.is_pinned = 1 AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL
 			`, userID)
 		case "archived":
 			rows, err = tx.QueryContext(ctx, `
 				SELECT e.id
 				FROM entries e
 				JOIN feeds f ON f.id = e.feed_id
-				WHERE e.user_id = ? AND e.is_read = 0 AND f.archived_at IS NOT NULL AND f.unsubscribed_at IS NULL
+				WHERE e.user_id = ? AND e.is_read = 0 AND e.archived_at IS NULL AND f.archived_at IS NOT NULL AND f.unsubscribed_at IS NULL
 			`, userID)
 		case "read_later":
 			rows, err = tx.QueryContext(ctx, `SELECT id FROM entries WHERE user_id = ? AND is_read_later = 1 AND is_read = 0`, userID)
 		case "feed":
-			rows, err = tx.QueryContext(ctx, `SELECT id FROM entries WHERE user_id = ? AND feed_id = ? AND is_read = 0`, userID, targetID)
+			rows, err = tx.QueryContext(ctx, `SELECT id FROM entries WHERE user_id = ? AND feed_id = ? AND is_read = 0 AND archived_at IS NULL`, userID, targetID)
 		case "folder":
 			rows, err = tx.QueryContext(ctx, `
 				SELECT id FROM entries
-				WHERE user_id = ? AND is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE user_id = ? AND folder_id = ? AND unsubscribed_at IS NULL AND archived_at IS NULL)
+				WHERE user_id = ? AND is_read = 0 AND archived_at IS NULL AND feed_id IN (SELECT id FROM feeds WHERE user_id = ? AND folder_id = ? AND unsubscribed_at IS NULL AND archived_at IS NULL)
 			`, userID, userID, targetID)
 		case "tag":
 			rows, err = tx.QueryContext(ctx, `

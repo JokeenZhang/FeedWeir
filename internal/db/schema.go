@@ -233,6 +233,7 @@ CREATE TABLE IF NOT EXISTS entries (
 	is_read_later INTEGER NOT NULL DEFAULT 0,
 	is_media_archived INTEGER NOT NULL DEFAULT 0,
 	is_media_pinned INTEGER NOT NULL DEFAULT 0,
+	archived_at DATETIME,
 	sync_seq INTEGER NOT NULL DEFAULT 0,
 	read_updated_at DATETIME,
 	read_later_updated_at DATETIME,
@@ -398,6 +399,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.ensureUnsubscribedHistoryTable(ctx); err != nil {
 			return err
 		}
+		if err := s.ensureFeedArchiveRulesTable(ctx); err != nil {
+			return err
+		}
 		if err := s.ensurePerformanceIndexes(ctx); err != nil {
 			return err
 		}
@@ -437,6 +441,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		if err := s.ensureUnsubscribedHistoryTable(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureFeedArchiveRulesTable(ctx); err != nil {
 			return err
 		}
 		if err := s.ensurePerformanceIndexes(ctx); err != nil {
@@ -684,6 +691,9 @@ func (s *Store) migrateV1ToV2(ctx context.Context) error {
 	if err := s.ensureUnsubscribedHistoryTable(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureFeedArchiveRulesTable(ctx); err != nil {
+		return err
+	}
 	if err := s.ensurePerformanceIndexes(ctx); err != nil {
 		return err
 	}
@@ -764,6 +774,7 @@ func (s *Store) ensurePerformanceIndexes(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_feeds_user_unsub ON feeds(user_id, unsubscribed_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_feeds_user_archived ON feeds(user_id, archived_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_entries_user_unread_feed ON entries(user_id, feed_id) WHERE is_read = 0`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_user_feed_archived ON entries(user_id, feed_id, archived_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_entry_tags_tag_entry ON entry_tags(tag_id, entry_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)`,
@@ -996,6 +1007,7 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 	hasSyncSeq := false
 	hasReadUpdatedAt := false
 	hasReadLaterUpdatedAt := false
+	hasArchivedAt := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
@@ -1015,6 +1027,8 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 				hasReadUpdatedAt = true
 			case "read_later_updated_at":
 				hasReadLaterUpdatedAt = true
+			case "archived_at":
+				hasArchivedAt = true
 			}
 		}
 	}
@@ -1060,6 +1074,11 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 	}
 	if !hasReadLaterUpdatedAt {
 		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN read_later_updated_at DATETIME`); err != nil {
+			return err
+		}
+	}
+	if !hasArchivedAt {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN archived_at DATETIME`); err != nil {
 			return err
 		}
 	}
@@ -2867,6 +2886,8 @@ type Feed struct {
 	HasCookie          bool       `json:"has_cookie"`
 	UnreadCount        int        `json:"unread_count"`
 	EntryCount         int        `json:"entry_count,omitempty"`
+	ArchiveRulesCount  int        `json:"archive_rules_count,omitempty"`
+	ArchivedEntryCount int        `json:"archived_entry_count,omitempty"`
 	UnsubscribedAt     *time.Time `json:"unsubscribed_at,omitempty"`
 	CreatedAt          time.Time  `json:"created_at"`
 	UpdatedAt          time.Time  `json:"updated_at"`
@@ -2905,9 +2926,11 @@ type Entry struct {
 	PublishedAt     time.Time `json:"published_at"`
 	IsRead          bool      `json:"is_read"`
 	IsReadLater     bool      `json:"is_read_later"`
-	IsMediaArchived bool      `json:"is_media_archived"`
-	IsMediaPinned   bool      `json:"is_media_pinned"`
-	SyncSeq         int64     `json:"sync_seq"`
+	IsMediaArchived bool       `json:"is_media_archived"`
+	IsMediaPinned   bool       `json:"is_media_pinned"`
+	IsArchived      bool       `json:"is_archived,omitempty"`
+	ArchivedAt      *time.Time `json:"archived_at,omitempty"`
+	SyncSeq         int64      `json:"sync_seq"`
 	UpdatedAt       time.Time `json:"updated_at"`
 	CreatedAt       time.Time `json:"created_at"`
 	Tags            []Tag     `json:"tags"`
@@ -2921,6 +2944,7 @@ type EntryFilter struct {
 	TargetID        int64
 	OnlyUnread      bool
 	IncludeArchived bool
+	ArchivedOnly    bool
 	SortAsc         bool
 	OmitContent     bool
 	Query           string
@@ -2946,25 +2970,33 @@ func (s *Store) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, int, e
 
 	switch f.Scope {
 	case "all", "":
-		// Exclude archived feeds from the main stream unless callers explicitly opt in (e.g. link/mention candidate search).
+		// Exclude archived feeds and per-entry archived items from the main stream unless callers explicitly opt in.
 		if !f.IncludeArchived {
-			where = append(where, "(f.id IS NULL OR f.archived_at IS NULL)")
+			where = append(where, "(f.id IS NULL OR f.archived_at IS NULL) AND e.archived_at IS NULL")
 		}
 	case "pinned":
-		where = append(where, "f.is_pinned = 1 AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL")
+		where = append(where, "f.is_pinned = 1 AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL AND e.archived_at IS NULL")
 	case "archived":
 		where = append(where, "f.archived_at IS NOT NULL AND f.unsubscribed_at IS NULL")
+		if !f.IncludeArchived {
+			where = append(where, "e.archived_at IS NULL")
+		}
 	case "read_later":
 		where = append(where, "e.is_read_later = 1")
 	case "tag":
 		where = append(where, "EXISTS (SELECT 1 FROM entry_tags et JOIN tags tg ON tg.id = et.tag_id WHERE et.entry_id = e.id AND et.tag_id = ? AND tg.user_id = e.user_id)")
 		args = append(args, f.TargetID)
 	case "folder":
-		where = append(where, "f.folder_id = ? AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL")
+		where = append(where, "f.folder_id = ? AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL AND e.archived_at IS NULL")
 		args = append(args, f.TargetID)
 	case "feed":
 		where = append(where, "e.feed_id = ?")
 		args = append(args, f.TargetID)
+		if f.ArchivedOnly {
+			where = append(where, "e.archived_at IS NOT NULL")
+		} else if !f.IncludeArchived {
+			where = append(where, "e.archived_at IS NULL")
+		}
 	}
 
 	if f.OnlyUnread {
@@ -3421,7 +3453,7 @@ const entrySelectColumns = `e.id, e.user_id, COALESCE(e.feed_id, 0),
        e.guid, e.title, e.url,
        e.author, e.summary, e.content_html, e.fulltext_html, e.has_fulltext,
        e.thumbnail_url, e.enclosure_url, e.enclosure_type, e.enclosure_length,
-       e.published_at, e.is_read, e.is_read_later, e.is_media_archived, e.is_media_pinned, e.sync_seq, e.updated_at, e.created_at`
+       e.published_at, e.is_read, e.is_read_later, e.is_media_archived, e.is_media_pinned, e.archived_at, e.sync_seq, e.updated_at, e.created_at`
 
 const entrySelectColumnsNoContent = `e.id, e.user_id, COALESCE(e.feed_id, 0),
        COALESCE(f.title, NULLIF(e.feed_title_snapshot, ''), '已归档订阅源'),
@@ -3429,18 +3461,18 @@ const entrySelectColumnsNoContent = `e.id, e.user_id, COALESCE(e.feed_id, 0),
        e.guid, e.title, e.url,
        e.author, e.summary, '', '', e.has_fulltext,
        e.thumbnail_url, e.enclosure_url, e.enclosure_type, e.enclosure_length,
-       e.published_at, e.is_read, e.is_read_later, e.is_media_archived, e.is_media_pinned, e.sync_seq, e.updated_at, e.created_at`
+       e.published_at, e.is_read, e.is_read_later, e.is_media_archived, e.is_media_pinned, e.archived_at, e.sync_seq, e.updated_at, e.created_at`
 
 func scanEntry(scanner interface{ Scan(dest ...any) error }) (Entry, error) {
 	var e Entry
 	var hasFT, isRead, isRL, isArch, isPinned int
-	var updatedAt sql.NullTime
+	var archivedAt, updatedAt sql.NullTime
 	if err := scanner.Scan(
 		&e.ID, &e.UserID, &e.FeedID, &e.FeedTitle, &e.FeedIconURL, &e.FeedSiteURL,
 		&e.GUID, &e.Title, &e.URL, &e.Author, &e.Summary,
 		&e.ContentHTML, &e.FulltextHTML, &hasFT,
 		&e.ThumbnailURL, &e.EnclosureURL, &e.EnclosureType, &e.EnclosureLength,
-		&e.PublishedAt, &isRead, &isRL, &isArch, &isPinned, &e.SyncSeq, &updatedAt, &e.CreatedAt,
+		&e.PublishedAt, &isRead, &isRL, &isArch, &isPinned, &archivedAt, &e.SyncSeq, &updatedAt, &e.CreatedAt,
 	); err != nil {
 		return Entry{}, err
 	}
@@ -3449,6 +3481,11 @@ func scanEntry(scanner interface{ Scan(dest ...any) error }) (Entry, error) {
 	e.IsReadLater = isRL != 0
 	e.IsMediaArchived = isArch != 0
 	e.IsMediaPinned = isPinned != 0
+	if archivedAt.Valid {
+		t := archivedAt.Time
+		e.ArchivedAt = &t
+		e.IsArchived = true
+	}
 	if updatedAt.Valid {
 		e.UpdatedAt = updatedAt.Time
 	} else {

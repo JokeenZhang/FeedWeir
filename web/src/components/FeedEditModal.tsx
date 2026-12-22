@@ -1,4 +1,4 @@
-import { Trash2, X } from 'lucide-react'
+import { Filter, Trash2, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { Feed, FeedDefaultView, FeedMarginNotesMode, Folder, ReadMode } from '../types'
@@ -12,9 +12,10 @@ interface Props {
   onClose: () => void
   onUpdated: (updatedFeed?: Feed) => void
   onRequestUnsubscribe: (feed: Feed) => void
+  onOpenArchiveRules?: (feed: Feed) => void
 }
 
-export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', onClose, onUpdated, onRequestUnsubscribe }: Props) {
+export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', onClose, onUpdated, onRequestUnsubscribe, onOpenArchiveRules }: Props) {
   const cardRef = useRef<HTMLDivElement | null>(null)
   useModalFocusTrap(cardRef, Boolean(feed))
   const [title, setTitle] = useState('')
@@ -319,6 +320,36 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
             <input type="checkbox" checked={useProxy} onChange={(e) => setUseProxy(e.target.checked)} />
             <span>优先通过全局代理拉取此订阅源</span>
           </label>
+
+          {onOpenArchiveRules && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-stone-200/80 bg-stone-50/70 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-950/50">
+              <div className="min-w-0">
+                <div className="font-medium text-stone-700 dark:text-zinc-200">指定文章归档规则</div>
+                <div className="text-[11px] text-stone-500 dark:text-zinc-400">
+                  {(feed.archive_rules_count ?? 0) > 0
+                    ? `已启用 ${feed.archive_rules_count} 条规则`
+                    : '按关键词/正则/短文自动折叠低信息量文章'}
+                  {(feed.archived_entry_count ?? 0) > 0 ? ` · 已归档 ${feed.archived_entry_count} 篇` : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  if (isDirty) {
+                    setError('当前订阅设置尚未保存，请先点击右下角「保存」后再管理归档规则')
+                    return
+                  }
+                  onClose()
+                  onOpenArchiveRules(feed)
+                }}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1 font-medium text-teal-700 hover:bg-teal-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-teal-300 dark:hover:bg-teal-950/40"
+              >
+                <Filter className="h-3.5 w-3.5" />
+                管理规则…
+              </button>
+            </div>
+          )}
 
           <div className="border-t border-stone-100 pt-2 dark:border-zinc-800">
             <button

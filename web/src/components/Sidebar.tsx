@@ -8,6 +8,7 @@ import {
   ChevronRight,
   ChevronsUpDown,
   Download,
+  Filter,
   Folder as FolderIcon,
   FolderPlus,
   Highlighter,
@@ -69,6 +70,7 @@ interface Props {
   onRenameTag: (tag: Tag) => void
   onDeleteTag: (id: number) => void
   onEditFeed: (feed: Feed) => void
+  onOpenArchiveRules?: (feed: Feed) => void
   onUnsubscribeFeed: (feed: Feed) => void
   onTogglePinFeed: (feed: Feed) => void
   onToggleArchiveFeed?: (feed: Feed) => void
@@ -232,6 +234,7 @@ export const Sidebar = memo(function Sidebar({
   onRenameTag,
   onDeleteTag,
   onEditFeed,
+  onOpenArchiveRules,
   onUnsubscribeFeed,
   onTogglePinFeed,
   onToggleArchiveFeed,
@@ -497,7 +500,7 @@ export const Sidebar = memo(function Sidebar({
   const openFeedContextMenu = useCallback((feed: Feed, rawX: number, rawY: number, toggleIfSame = false) => {
     setFeedMenuOpen(false)
     setSettingsMenuOpen(false)
-    const { x, y } = clampMenuPos(rawX, rawY, 224, 410)
+    const { x, y } = clampMenuPos(rawX, rawY, 224, 448)
     setContextMenu((cur) => (toggleIfSame && cur?.kind === 'feed' && cur.feed.id === feed.id ? null : { kind: 'feed', feed, x, y }))
   }, [])
 
@@ -1186,8 +1189,8 @@ export const Sidebar = memo(function Sidebar({
             )
           })}
 
-          {/* Fixed virtual Archived Feeds folder (placed right after normal folders, before unfoldered feeds; visible only when >= 1 archived feed exists) */}
-          {archivedFeeds.length > 0 && (!normalizedFeedQuery || visibleArchivedFeeds.length > 0) && (
+          {/* Fixed virtual Archived Feeds folder (placed right after normal folders, before unfoldered feeds; always visible unless filtered out by feed search) */}
+          {(!normalizedFeedQuery || visibleArchivedFeeds.length > 0) && (
             <div className="mb-0.5">
               <div
                 onContextMenu={(e) => {
@@ -1222,24 +1225,32 @@ export const Sidebar = memo(function Sidebar({
                   <Archive className="h-3.5 w-3.5 shrink-0 text-stone-400 dark:text-zinc-400" />
                   <span className="truncate font-medium">归档订阅</span>
                 </button>
-                <span className="shrink-0 rounded-full bg-stone-200/70 px-1.5 py-0.5 text-[10px] tabular-nums text-stone-500 dark:bg-zinc-800 dark:text-zinc-400">
-                  {archivedFeeds.length}
-                </span>
+                {archivedFeeds.length > 0 && (
+                  <span className="shrink-0 rounded-full bg-stone-200/70 px-1.5 py-0.5 text-[10px] tabular-nums text-stone-500 dark:bg-zinc-800 dark:text-zinc-400">
+                    {archivedFeeds.length}
+                  </span>
+                )}
               </div>
               {(normalizedFeedQuery ? true : archivedExpanded) && (
                 <div className="ml-4 mt-0.5 space-y-0.5 border-l border-stone-200/80 pl-1 dark:border-zinc-800">
-                  {visibleArchivedFeeds.map((feed) => (
-                    <FeedRow
-                      key={feed.id}
-                      feed={feed}
-                      selected={isSelected('feed', feed.id)}
-                      pulsing={pulsingFeedId === feed.id}
-                      showIcon={showFeedIcons}
-                      onSelect={handleSelectFeed}
-                      onOpenMenu={openFeedContextMenu}
-                      onInspectError={onEditFeed}
-                    />
-                  ))}
+                  {visibleArchivedFeeds.length === 0 ? (
+                    <div className="px-2 py-1.5 text-[11px] text-stone-400 dark:text-zinc-500">
+                      暂无归档订阅源
+                    </div>
+                  ) : (
+                    visibleArchivedFeeds.map((feed) => (
+                      <FeedRow
+                        key={feed.id}
+                        feed={feed}
+                        selected={isSelected('feed', feed.id)}
+                        pulsing={pulsingFeedId === feed.id}
+                        showIcon={showFeedIcons}
+                        onSelect={handleSelectFeed}
+                        onOpenMenu={openFeedContextMenu}
+                        onInspectError={onEditFeed}
+                      />
+                    ))
+                  )}
                 </div>
               )}
             </div>
@@ -1507,6 +1518,27 @@ export const Sidebar = memo(function Sidebar({
                   <Settings2 className="h-3.5 w-3.5 text-teal-600" />
                   编辑订阅源设置…
                 </button>
+                {onOpenArchiveRules && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetFeed = contextMenu.feed
+                      setContextMenu(null)
+                      onOpenArchiveRules(targetFeed)
+                    }}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Filter className="h-3.5 w-3.5 text-teal-600" />
+                      指定文章归档规则…
+                    </span>
+                    {(contextMenu.feed.archive_rules_count ?? 0) > 0 && (
+                      <span className="rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
+                        {contextMenu.feed.archive_rules_count}
+                      </span>
+                    )}
+                  </button>
+                )}
                 {onRefreshFeed && (
                   <button
                     type="button"

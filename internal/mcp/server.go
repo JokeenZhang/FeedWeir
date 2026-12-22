@@ -618,6 +618,7 @@ func (s *Server) toolSearchEntries(ctx context.Context, userID int64, rawArgs js
 		PublishedAt time.Time `json:"published_at"`
 		IsRead      bool      `json:"is_read"`
 		IsReadLater bool      `json:"is_read_later"`
+		IsArchived  bool      `json:"is_archived,omitempty"`
 		HasFulltext bool      `json:"has_fulltext"`
 		Tags        []string  `json:"tags,omitempty"`
 	}
@@ -638,6 +639,7 @@ func (s *Server) toolSearchEntries(ctx context.Context, userID int64, rawArgs js
 			PublishedAt: e.PublishedAt,
 			IsRead:      e.IsRead,
 			IsReadLater: e.IsReadLater,
+			IsArchived:  e.IsArchived,
 			HasFulltext: e.HasFulltext,
 			Tags:        tagNames,
 		})
@@ -739,6 +741,7 @@ func (s *Server) toolGetEntry(ctx context.Context, userID int64, rawArgs json.Ra
 		"published_at":  entry.PublishedAt,
 		"is_read":       entry.IsRead,
 		"is_read_later": entry.IsReadLater,
+		"is_archived":   entry.IsArchived,
 		"tags":          tagNames,
 		"content_from":  sourceKind,
 		"format":        format,
@@ -808,7 +811,7 @@ func (s *Server) toolListFeeds(ctx context.Context, userID int64, rawArgs json.R
 	rows, err := s.store.DB.QueryContext(ctx, `
 		SELECT f.id, f.folder_id, COALESCE(fl.name, ''), f.title, f.feed_url, f.site_url,
 		       f.is_pinned, f.archived_at IS NOT NULL,
-		       COALESCE((SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0), 0) AS unread_count
+		       COALESCE((SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0 AND e.archived_at IS NULL), 0) AS unread_count
 		FROM feeds f
 		LEFT JOIN folders fl ON fl.id = f.folder_id AND fl.user_id = f.user_id
 		WHERE `+strings.Join(conds, " AND ")+`

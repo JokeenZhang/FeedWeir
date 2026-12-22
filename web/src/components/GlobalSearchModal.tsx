@@ -1,4 +1,4 @@
-import { Archive, Bookmark, Circle, CornerDownLeft, Highlighter, Loader2, Search, Sparkles, X } from 'lucide-react'
+import { Archive, Bookmark, Circle, CornerDownLeft, Highlighter, Loader2, Search, ShieldCheck, Sparkles, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { Entry, EntryAnnotationItem } from '../types'
@@ -127,7 +127,7 @@ export function GlobalSearchModal({
           if (seq !== reqSeqRef.current) return
           let rows: Entry[] = res.entries || []
           if (tab === 'active') {
-            rows = rows.filter((item) => !archivedFeedIds.has(item.feed_id))
+            rows = rows.filter((item) => !archivedFeedIds.has(item.feed_id) && !item.is_archived)
           } else if (tab === 'read_later') {
             rows = rows.filter((item) => item.is_read_later)
           }
@@ -469,6 +469,15 @@ export function GlobalSearchModal({
                             归档源
                           </span>
                         )}
+                        {entry.is_archived && (
+                          <span
+                            title="已按规则或手动归档折叠"
+                            className="inline-flex items-center gap-0.5 rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-zinc-800 dark:text-zinc-300"
+                          >
+                            <Archive className="h-2.5 w-2.5" />
+                            已归档
+                          </span>
+                        )}
                         {entry.is_read_later && (
                           <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
                             <Bookmark className="h-2.5 w-2.5 fill-amber-500 text-amber-500" />
@@ -476,9 +485,12 @@ export function GlobalSearchModal({
                           </span>
                         )}
                         {entry.is_media_pinned && (
-                          <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400">
-                            <Archive className="h-2.5 w-2.5" />
-                            归档
+                          <span
+                            title="已永久离线归档（免自动清理）"
+                            className="inline-flex items-center gap-0.5 rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
+                          >
+                            <ShieldCheck className="h-2.5 w-2.5" />
+                            离线珍藏
                           </span>
                         )}
                         {typeof entry.score === 'number' && (

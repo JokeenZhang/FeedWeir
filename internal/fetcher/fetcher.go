@@ -668,10 +668,19 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 	desc := strings.TrimSpace(parsedFeed.Description)
 
 	insertedCount := 0
+	autoArchivedCount := 0
 	var insertedIDs []int64
 	var newFulltextQueue []struct {
 		id  int64
 		url string
+	}
+
+	// Load enabled per-feed archive rules once per fetch so low-info entries are folded immediately on ingest.
+	var compiledArchiveRules []db.CompiledArchiveRule
+	if rawRules, rErr := s.store.ListEnabledFeedArchiveRules(ctx, feed.UserID, feed.ID); rErr != nil {
+		applog.L("fetcher").Warn("failed to load feed archive rules", "feed_id", feed.ID, "user_id", feed.UserID, "error", applog.RedactError(rErr))
+	} else if len(rawRules) > 0 {
+		compiledArchiveRules = db.CompileArchiveRules(rawRules)
 	}
 
 	baseFallback := siteURL
@@ -751,6 +760,30 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 			pub = item.UpdatedParsed.UTC()
 		}
 
+		autoArchived := false
+		autoMarkRead := false
+		if len(compiledArchiveRules) > 0 {
+			autoArchived, autoMarkRead, _ = db.MatchCompiledArchiveRules(compiledArchiveRules, db.ArchiveMatchInput{
+				Title:        title,
+				Summary:      summary,
+				PlainContent: plain,
+				Author:       author,
+				URL:          entryURL,
+			})
+		}
+
+		var archivedAtArg any
+		isReadInt := 0
+		var readUpdatedAtArg any
+		if autoArchived {
+			nowUTC := time.Now().UTC()
+			archivedAtArg = nowUTC
+			if autoMarkRead {
+				isReadInt = 1
+				readUpdatedAtArg = nowUTC
+			}
+		}
+
 		tx, txErr := s.store.DB.BeginTx(ctx, nil)
 		if txErr != nil {
 			continue
@@ -758,9 +791,10 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 		res, err := tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO entries(
 				user_id, feed_id, guid, title, url, author, summary, content_html,
-				thumbnail_url, enclosure_url, enclosure_type, enclosure_length, published_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, feed.UserID, feed.ID, guid, title, entryURL, author, summary, cleanContent, thumb, encURL, encType, encLen, pub)
+				thumbnail_url, enclosure_url, enclosure_type, enclosure_length, published_at,
+				is_read, read_updated_at, archived_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, feed.UserID, feed.ID, guid, title, entryURL, author, summary, cleanContent, thumb, encURL, encType, encLen, pub, isReadInt, readUpdatedAtArg, archivedAtArg)
 		if err != nil {
 			_ = tx.Rollback()
 			continue
@@ -784,14 +818,28 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 		}
 		if affected > 0 {
 			insertedCount++
-			insertedIDs = append(insertedIDs, entryID)
-			if feed.AutoFulltext && entryURL != "" {
-				newFulltextQueue = append(newFulltextQueue, struct {
-					id  int64
-					url string
-				}{id: entryID, url: entryURL})
+			if autoArchived {
+				// Auto-archived low-info entries skip auto-fulltext and background media localization.
+				autoArchivedCount++
+			} else {
+				insertedIDs = append(insertedIDs, entryID)
+				if feed.AutoFulltext && entryURL != "" {
+					newFulltextQueue = append(newFulltextQueue, struct {
+						id  int64
+						url string
+					}{id: entryID, url: entryURL})
+				}
 			}
 		}
+	}
+
+	if autoArchivedCount > 0 {
+		applog.L("fetcher").Info("auto-archived fetched entries by feed rules",
+			"feed_id", feed.ID,
+			"user_id", feed.UserID,
+			"inserted_count", insertedCount,
+			"archived_count", autoArchivedCount,
+		)
 	}
 
 	// Commit feed metadata (ETag / Last-Modified / next_fetch_at) only after all items are persisted.

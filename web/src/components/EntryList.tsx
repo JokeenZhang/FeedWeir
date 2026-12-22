@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Circle,
   ExternalLink,
+  Filter,
   Headphones,
   Home,
   Loader2,
@@ -19,6 +20,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Tag as TagIcon,
@@ -58,6 +60,7 @@ interface Props {
   onSelectEntry: (entry: Entry) => void
   onToggleRead: (entry: Entry) => void
   onToggleReadLater?: (entry: Entry) => void
+  onToggleArchiveEntry?: (entry: Entry) => void
   onToggleEntryTag?: (entry: Entry, tagId: number, attached: boolean) => void | Promise<void>
   onJumpToFeed?: (feedId: number, feedTitle: string) => void
   onMarkAboveRead: () => void
@@ -73,9 +76,12 @@ interface Props {
   onLoadMore: () => void
   onScrollMarkRead: (entryId: number) => Promise<boolean> | boolean | void
   activeFeed?: Feed | null
+  feedArchivedOnly?: boolean
+  onFeedArchivedOnlyChange?: (archivedOnly: boolean) => void
   globalDefaultReadMode?: ReadMode
   onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
   onEditFeed?: (feed: Feed) => void
+  onOpenArchiveRules?: (feed: Feed) => void
   onTogglePinFeed?: (feed: Feed) => void
   onToggleArchiveFeed?: (feed: Feed) => void
   onUnsubscribeFeed?: (feed: Feed) => void
@@ -183,6 +189,7 @@ export const EntryList = memo(function EntryList({
   onSelectEntry,
   onToggleRead,
   onToggleReadLater,
+  onToggleArchiveEntry,
   onToggleEntryTag,
   onJumpToFeed,
   onMarkAboveRead,
@@ -198,9 +205,12 @@ export const EntryList = memo(function EntryList({
   onLoadMore,
   onScrollMarkRead,
   activeFeed,
+  feedArchivedOnly = false,
+  onFeedArchivedOnlyChange,
   globalDefaultReadMode = 'feed',
   onQuickUpdateFeedDefaultView,
   onEditFeed,
+  onOpenArchiveRules,
   onTogglePinFeed,
   onToggleArchiveFeed,
   onUnsubscribeFeed,
@@ -424,7 +434,7 @@ export const EntryList = memo(function EntryList({
         programmaticScrollRef.current = false
       })
     }
-  }, [scope.scope, scope.targetId, viewConfig.sort_asc, viewConfig.only_unread, searchQuery, searchScope, searchMode])
+  }, [scope.scope, scope.targetId, viewConfig.sort_asc, viewConfig.only_unread, searchQuery, searchScope, searchMode, feedArchivedOnly])
 
   const markReadOnScrollRef = useRef(viewConfig.mark_read_on_scroll)
   markReadOnScrollRef.current = viewConfig.mark_read_on_scroll
@@ -577,7 +587,7 @@ export const EntryList = memo(function EntryList({
   }
 
   const handleOpenEntryContextMenu = useCallback((entry: Entry, x: number, y: number) => {
-    const pos = clampMenuPos(x, y, 224, 210)
+    const pos = clampMenuPos(x, y, 224, 255)
     setMenuOpen(false)
     setViewOpen(false)
     setTagSubmenuOpen(false)
@@ -596,20 +606,25 @@ export const EntryList = memo(function EntryList({
     const subH = Math.min(260, Math.max(88, allTags.length * 36 + 16))
     const openLeft = contextMenu.x + 224 + 6 + subW > winW - 8
     const rawX = openLeft ? contextMenu.x - subW - 6 : contextMenu.x + 224 + 6
-    return clampMenuPos(rawX, contextMenu.y + 112, subW, subH)
-  }, [contextMenu, allTags.length])
+    const rawYOffset = onToggleArchiveEntry ? 148 : 112
+    return clampMenuPos(rawX, contextMenu.y + rawYOffset, subW, subH)
+  }, [contextMenu, allTags.length, onToggleArchiveEntry])
 
   const isSemanticActive = Boolean(vectorAvailable && searchMode === 'semantic' && searchQuery.trim() !== '')
   const activeHighlightQuery = isSemanticActive ? '' : searchQuery.trim()
+  const isFeedArchivedView = Boolean(
+    scope.scope === 'feed' && feedArchivedOnly && !(searchQuery.trim() !== '' && searchScope === 'all'),
+  )
+  const effectiveOnlyUnread = Boolean(viewConfig.only_unread && !isFeedArchivedView)
   const remainingToLoad = isSemanticActive
     ? 0
-    : viewConfig.only_unread
+    : effectiveOnlyUnread
       ? Math.max(0, total - entries.filter((e) => !e.is_read).length)
       : Math.max(0, total - entries.length)
   const hasSelectedInList = Boolean(selectedEntryId && entries.some((e) => e.id === selectedEntryId))
   const hasActiveViewFilter = Boolean(
     isCustomFeed ||
-      viewConfig.only_unread ||
+      effectiveOnlyUnread ||
       viewConfig.sort_asc ||
       viewConfig.mark_read_on_scroll ||
       viewConfig.open_in_new_tab,
@@ -758,6 +773,26 @@ export const EntryList = memo(function EntryList({
                           编辑订阅源设置…
                         </button>
                       )}
+                      {onOpenArchiveRules && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false)
+                            onOpenArchiveRules(activeFeed)
+                          }}
+                          className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                        >
+                          <span className="flex items-center gap-2">
+                            <Filter className="h-3.5 w-3.5 text-teal-600" />
+                            指定文章归档规则…
+                          </span>
+                          {(activeFeed.archive_rules_count ?? 0) > 0 && (
+                            <span className="rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
+                              {activeFeed.archive_rules_count}
+                            </span>
+                          )}
+                        </button>
+                      )}
                       {onTogglePinFeed && !activeFeed.is_archived && (
                         <button
                           type="button"
@@ -820,17 +855,19 @@ export const EntryList = memo(function EntryList({
                     <RefreshCw className="h-3.5 w-3.5" />
                     刷新 (R)
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenuOpen(false)
-                      onMarkAllRead()
-                    }}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                  >
-                    <CheckCheck className="h-3.5 w-3.5" />
-                    全部标记为已读
-                  </button>
+                  {!isFeedArchivedView && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false)
+                        onMarkAllRead()
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                    >
+                      <CheckCheck className="h-3.5 w-3.5" />
+                      全部标记为已读
+                    </button>
+                  )}
                   {scope.scope !== 'archived' && (
                     <button
                       type="button"
@@ -851,6 +888,57 @@ export const EntryList = memo(function EntryList({
         <RefreshProgressLine refreshBar={refreshBar} />
       </div>
 
+      {/* Per-feed Active / Archived entries tab bar */}
+      {scope.scope === 'feed' &&
+        activeFeed &&
+        onFeedArchivedOnlyChange &&
+        ((activeFeed.archived_entry_count ?? 0) > 0 || feedArchivedOnly) && (
+          <div className="flex items-center justify-between gap-2 border-b border-stone-200/80 bg-stone-50/70 px-3 py-1.5 text-xs dark:border-zinc-800 dark:bg-zinc-900/60">
+            <div role="tablist" aria-label="订阅文章归档切换" className="inline-flex items-center gap-1 rounded-lg bg-stone-200/60 p-0.5 dark:bg-zinc-800">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!feedArchivedOnly}
+                onClick={() => onFeedArchivedOnlyChange(false)}
+                className={`rounded-md px-2.5 py-0.5 font-medium transition ${
+                  !feedArchivedOnly
+                    ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
+                    : 'text-stone-600 hover:text-stone-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+                }`}
+              >
+                活跃文章
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={feedArchivedOnly}
+                onClick={() => onFeedArchivedOnlyChange(true)}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 font-medium transition ${
+                  feedArchivedOnly
+                    ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
+                    : 'text-stone-600 hover:text-stone-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+                }`}
+              >
+                <Archive className="h-3 w-3" />
+                <span>已归档</span>
+                {(activeFeed.archived_entry_count ?? 0) > 0 && (
+                  <span className="tabular-nums opacity-80">({activeFeed.archived_entry_count})</span>
+                )}
+              </button>
+            </div>
+            {onOpenArchiveRules && (
+              <button
+                type="button"
+                onClick={() => onOpenArchiveRules(activeFeed)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-stone-500 hover:bg-stone-200/60 hover:text-teal-700 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-teal-300"
+              >
+                <Filter className="h-3 w-3" />
+                <span>规则{(activeFeed.archive_rules_count ?? 0) > 0 ? ` (${activeFeed.archive_rules_count})` : ''}</span>
+              </button>
+            )}
+          </div>
+        )}
+
       {/* Active view filter chips */}
       {hasActiveViewFilter && (
         <div className="flex flex-wrap items-center gap-1.5 border-b border-stone-200/80 bg-stone-50/80 px-3 py-1.5 text-[11px] dark:border-zinc-800 dark:bg-zinc-900/60">
@@ -865,7 +953,7 @@ export const EntryList = memo(function EntryList({
               <X className="h-3 w-3" />
             </button>
           )}
-          {viewConfig.only_unread && (
+          {effectiveOnlyUnread && (
             <button
               type="button"
               onClick={() => onUpdateViewConfig({ ...viewConfig, only_unread: false }, isCustomFeed)}
@@ -1124,6 +1212,17 @@ export const EntryList = memo(function EntryList({
                   </button>
                 </div>
               </>
+            ) : feedArchivedOnly && onFeedArchivedOnlyChange ? (
+              <>
+                <p>该订阅源暂无已归档文章</p>
+                <button
+                  type="button"
+                  onClick={() => onFeedArchivedOnlyChange(false)}
+                  className="mt-3 rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                >
+                  返回活跃文章
+                </button>
+              </>
             ) : viewConfig.only_unread ? (
               <>
                 <p>当前范围已全部读完</p>
@@ -1134,6 +1233,11 @@ export const EntryList = memo(function EntryList({
                 >
                   显示全部文章
                 </button>
+              </>
+            ) : scope.scope === 'archived' ? (
+              <>
+                <p>暂无归档订阅的文章</p>
+                <p className="mt-1 text-xs">右键任意订阅源选择「归档此订阅源」即可移入此处</p>
               </>
             ) : (
               <>
@@ -1252,6 +1356,27 @@ export const EntryList = memo(function EntryList({
                   <span>稍后阅读</span>
                 </span>
                 <Bookmark className="h-4 w-4 shrink-0 text-stone-500 dark:text-zinc-400" />
+              </button>
+            )}
+
+            {onToggleArchiveEntry && (
+              <button
+                type="button"
+                onMouseEnter={() => setTagSubmenuOpen(false)}
+                onClick={() => {
+                  onToggleArchiveEntry(contextMenuEntry)
+                  setContextMenu(null)
+                }}
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+              >
+                <span className="pl-5">
+                  {contextMenuEntry.is_archived ? '移出归档（恢复活跃）' : '归档此文章（低噪折叠）'}
+                </span>
+                {contextMenuEntry.is_archived ? (
+                  <ArchiveRestore className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
+                ) : (
+                  <Archive className="h-4 w-4 shrink-0 text-stone-500 dark:text-zinc-400" />
+                )}
               </button>
             )}
 
@@ -1434,8 +1559,18 @@ const EntryRow = memo(function EntryRow({
               <span className="shrink-0">{formatRelativeTime(entry.published_at)}</span>
               {hasAudio && <Headphones className="h-3 w-3 shrink-0 text-teal-600" />}
             </div>
-            {(entry.is_read_later || entry.is_media_pinned || typeof entry.score === 'number') && (
+            {(entry.is_archived || entry.is_read_later || entry.is_media_pinned || typeof entry.score === 'number') && (
               <span className="ml-auto inline-flex shrink-0 items-center gap-1">
+                {entry.is_archived && (
+                  <span
+                    title="已按规则或手动归档折叠"
+                    aria-label="已归档折叠"
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-zinc-800 dark:text-zinc-300"
+                  >
+                    <Archive className="h-2.5 w-2.5" />
+                    <span>已归档</span>
+                  </span>
+                )}
                 {entry.is_read_later && (
                   <span
                     title="已加入稍后阅读（永久保留）"
@@ -1452,8 +1587,8 @@ const EntryRow = memo(function EntryRow({
                     aria-label="已永久离线归档"
                     className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
                   >
-                    <Archive className="h-2.5 w-2.5" />
-                    <span>归档</span>
+                    <ShieldCheck className="h-2.5 w-2.5" />
+                    <span>离线珍藏</span>
                   </span>
                 )}
                 {typeof entry.score === 'number' && (

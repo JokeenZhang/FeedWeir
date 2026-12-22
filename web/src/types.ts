@@ -54,12 +54,45 @@ export interface Feed {
   has_cookie?: boolean
   unread_count: number
   entry_count?: number
+  archive_rules_count?: number
+  archived_entry_count?: number
   unsubscribed_at?: string | null
   created_at: string
   updated_at: string
 }
 
 export type FeedCleanupMode = 'none' | 'unprotected' | 'all'
+
+export type ArchiveRuleMatchField = 'title' | 'title_summary' | 'content' | 'author' | 'url'
+export type ArchiveRuleMatchType = 'keywords' | 'regex'
+
+export interface FeedArchiveRule {
+  id: number
+  user_id: number
+  feed_id: number
+  name: string
+  match_field: ArchiveRuleMatchField
+  match_type: ArchiveRuleMatchType
+  pattern: string
+  max_content_chars: number
+  mark_read: boolean
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface ArchiveRulePreviewSample {
+  id: number
+  title: string
+  published_at: string
+  is_read: boolean
+}
+
+export interface ArchiveRulePreviewResult {
+  matched_count: number
+  evaluated_count: number
+  samples: ArchiveRulePreviewSample[]
+}
 
 export interface RetentionPolicy {
   global_read_days: number
@@ -100,6 +133,8 @@ export interface Entry {
   is_read_later: boolean
   is_media_archived: boolean
   is_media_pinned?: boolean
+  is_archived?: boolean
+  archived_at?: string | null
   created_at: string
   tags: Tag[]
   score?: number
