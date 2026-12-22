@@ -770,7 +770,7 @@ export const EntryList = memo(function EntryList({
                           className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
                         >
                           <Settings2 className="h-3.5 w-3.5 text-teal-600" />
-                          编辑订阅源设置…
+                          编辑订阅源设置
                         </button>
                       )}
                       {onOpenArchiveRules && (
@@ -784,7 +784,7 @@ export const EntryList = memo(function EntryList({
                         >
                           <span className="flex items-center gap-2">
                             <Filter className="h-3.5 w-3.5 text-teal-600" />
-                            指定文章归档规则…
+                            指定文章归档规则
                           </span>
                           {(activeFeed.archive_rules_count ?? 0) > 0 && (
                             <span className="rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
@@ -838,7 +838,7 @@ export const EntryList = memo(function EntryList({
                           className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
-                          退订此订阅源…
+                          退订此订阅源
                         </button>
                       )}
                       <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
@@ -1142,7 +1142,7 @@ export const EntryList = memo(function EntryList({
               onChange={(e) => setBatchTagId(e.target.value)}
               className="rounded border border-stone-300 bg-white px-1.5 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-800"
             >
-              <option value="">选择标签…</option>
+              <option value="">选择标签</option>
               {allTags.map((t) => (
                 <option key={t.id} value={t.id}>
                   {t.name}

@@ -508,7 +508,7 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
                       onChange={(e) => setDraft((d) => ({ ...d, scope_id: Number(e.target.value) }))}
                       className="w-full rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-xs text-stone-900 focus:border-teal-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                     >
-                      <option value={0}>请选择文件夹…</option>
+                      <option value={0}>请选择文件夹</option>
                       {folders.map((f) => (
                         <option key={f.id} value={f.id}>
                           {f.name}
@@ -525,7 +525,7 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
                       onChange={(e) => setDraft((d) => ({ ...d, scope_id: Number(e.target.value) }))}
                       className="w-full rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-xs text-stone-900 focus:border-teal-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                     >
-                      <option value={0}>请选择订阅源…</option>
+                      <option value={0}>请选择订阅源</option>
                       {realFeeds.map((f) => (
                         <option key={f.id} value={f.id}>
                           {f.title}

@@ -695,7 +695,7 @@ export const Sidebar = memo(function Sidebar({
             >
               <span className="inline-flex min-w-0 items-center gap-2">
                 <Search className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">搜索全部文章…</span>
+                <span className="truncate">搜索全部文章</span>
               </span>
               <kbd className="shrink-0 rounded border border-stone-200 bg-stone-100/80 px-1 py-0.5 font-mono text-[10px] text-stone-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400">
                 {isMacPlatform ? '⌘K' : 'Ctrl+K'}
@@ -970,7 +970,7 @@ export const Sidebar = memo(function Sidebar({
                     className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
                   >
                     <Globe className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                    剪藏单篇网页…
+                    剪藏单篇网页
                   </button>
                   <button
                     type="button"
@@ -981,7 +981,7 @@ export const Sidebar = memo(function Sidebar({
                     className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
                   >
                     <Upload className="h-3.5 w-3.5" />
-                    导入 OPML…
+                    导入 OPML
                   </button>
                   <a
                     href="/api/opml/export"
@@ -1000,7 +1000,7 @@ export const Sidebar = memo(function Sidebar({
                     className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    导出 OPML…
+                    导出 OPML
                   </a>
                   <button
                     type="button"
@@ -1051,7 +1051,7 @@ export const Sidebar = memo(function Sidebar({
                   >
                     <span className="flex items-center gap-2">
                       <WifiOff className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                      网络恢复与补图…
+                      网络恢复与补图
                     </span>
                     {failedFeedCount > 0 && (
                       <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
@@ -1069,7 +1069,7 @@ export const Sidebar = memo(function Sidebar({
                       className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
                     >
                       <Activity className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                      订阅源健康度体检…
+                      订阅源健康度体检
                     </button>
                   )}
                   {onOpenIngestRules && (
@@ -1082,7 +1082,7 @@ export const Sidebar = memo(function Sidebar({
                       className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
                     >
                       <Filter className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                      入库规则引擎…
+                      入库规则引擎
                     </button>
                   )}
                   <label className="flex cursor-pointer items-center justify-between px-3 py-1.5 text-xs hover:bg-stone-100 dark:hover:bg-zinc-800">
@@ -1559,7 +1559,7 @@ export const Sidebar = memo(function Sidebar({
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
                 >
                   <Settings2 className="h-3.5 w-3.5 text-teal-600" />
-                  编辑订阅源设置…
+                  编辑订阅源设置
                 </button>
                 {onOpenArchiveRules && (
                   <button
@@ -1573,7 +1573,7 @@ export const Sidebar = memo(function Sidebar({
                   >
                     <span className="flex items-center gap-2">
                       <Filter className="h-3.5 w-3.5 text-teal-600" />
-                      指定文章归档规则…
+                      指定文章归档规则
                     </span>
                     {(contextMenu.feed.archive_rules_count ?? 0) > 0 && (
                       <span className="rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
@@ -1658,7 +1658,7 @@ export const Sidebar = memo(function Sidebar({
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  退订此订阅源…
+                  退订此订阅源
                 </button>
               </>
             )}
@@ -1689,7 +1689,7 @@ export const Sidebar = memo(function Sidebar({
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
                 >
                   <Pencil className="h-3.5 w-3.5 text-teal-600" />
-                  重命名文件夹…
+                  重命名文件夹
                 </button>
                 <button
                   type="button"
@@ -1701,7 +1701,7 @@ export const Sidebar = memo(function Sidebar({
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  删除文件夹…
+                  删除文件夹
                 </button>
               </>
             )}
@@ -1718,7 +1718,7 @@ export const Sidebar = memo(function Sidebar({
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
                 >
                   <Pencil className="h-3.5 w-3.5 text-teal-600" />
-                  编辑标签…
+                  编辑标签
                 </button>
                 <button
                   type="button"
@@ -1730,7 +1730,7 @@ export const Sidebar = memo(function Sidebar({
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  删除标签…
+                  删除标签
                 </button>
               </>
             )}

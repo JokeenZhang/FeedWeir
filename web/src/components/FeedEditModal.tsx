@@ -346,7 +346,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
                 className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1 font-medium text-teal-700 hover:bg-teal-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-teal-300 dark:hover:bg-teal-950/40"
               >
                 <Filter className="h-3.5 w-3.5" />
-                管理规则…
+                管理规则
               </button>
             </div>
           )}
@@ -458,7 +458,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
               className="inline-flex items-center gap-1 rounded-lg px-3 py-2 text-xs font-medium text-red-600 hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-950/40"
             >
               <Trash2 className="h-4 w-4" />
-              退订订阅…
+              退订订阅
             </button>
             <div className="flex gap-2">
               <button

@@ -2583,7 +2583,7 @@ export const ArticleReader = memo(function ArticleReader({
                         className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
                       >
                         <Settings2 className="h-3.5 w-3.5 text-teal-600" />
-                        编辑此订阅源设置…
+                        编辑此订阅源设置
                       </button>
                     )}
                   </>

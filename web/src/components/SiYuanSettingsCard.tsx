@@ -226,7 +226,7 @@ export function SiYuanSettingsCard({ onConfigChanged, onNotifyInfo, onNotifyErro
                   onChange={(e) => setNotebookId(e.target.value)}
                   className="w-full rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-xs text-stone-900 focus:border-teal-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                 >
-                  <option value="">请选择笔记本…</option>
+                  <option value="">请选择笔记本</option>
                   {notebooks.map((nb) => (
                     <option key={nb.id} value={nb.id}>
                       {nb.name} ({nb.id}){nb.closed ? ' [已关闭]' : ''}
