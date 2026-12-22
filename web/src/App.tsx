@@ -274,7 +274,7 @@ export default function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [addFeedOpen, setAddFeedOpen] = useState(false)
-  const [addFeedInitialTab, setAddFeedInitialTab] = useState<'feed' | 'opml'>('feed')
+  const [addFeedInitialTab, setAddFeedInitialTab] = useState<'feed' | 'clip' | 'opml'>('feed')
   const [editingFeed, setEditingFeed] = useState<Feed | null>(null)
   const [archiveRulesFeed, setArchiveRulesFeed] = useState<Feed | null>(null)
   const [feedHealthOpen, setFeedHealthOpen] = useState(false)
@@ -3425,7 +3425,7 @@ export default function App() {
   }, [loadMetadata])
   const handleOpenShortcuts = useCallback(() => setShortcutsOpen(true), [])
   const handleOpenFeedback = useCallback(() => setFeedbackOpen(true), [])
-  const handleOpenAddFeed = useCallback((tab: 'feed' | 'opml' = 'feed') => {
+  const handleOpenAddFeed = useCallback((tab: 'feed' | 'clip' | 'opml' = 'feed') => {
     setAddFeedInitialTab(tab)
     setAddFeedOpen(true)
   }, [])
@@ -4190,6 +4190,27 @@ export default function App() {
                 }
                 if (isMobile) {
                   void loadMetadata()
+                }
+                return
+              }
+              if (opts?.clippedEntry) {
+                const clipped = opts.clippedEntry
+                const alreadyCleanReadLater =
+                  scopeRef.current.scope === 'read_later' &&
+                  !feedArchivedOnlyRef.current &&
+                  !debouncedQuery
+                setFullscreen(false)
+                setSelectedAnnotationId(null)
+                setFulltextError(null)
+                setSearchQuery('')
+                setDebouncedQuery('')
+                setFeedArchivedOnly(false)
+                setScope({ scope: 'read_later', targetId: 0, label: '稍后阅读' })
+                openEntryWithDefaultMode(clipped)
+                notifyInfo(opts.clipDuplicate ? '该网页此前已剪藏，已确保受保护并打开' : '网页剪藏成功，正在后台本地化图片')
+                void loadMetadata()
+                if (alreadyCleanReadLater) {
+                  void loadEntries(0, false)
                 }
                 return
               }

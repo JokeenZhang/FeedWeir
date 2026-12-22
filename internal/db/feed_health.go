@@ -190,7 +190,7 @@ func (s *Store) GetFeedHealthReport(ctx context.Context, userID int64, q FeedHea
 		       f.last_fetched_at, f.created_at
 		FROM feeds f
 		LEFT JOIN folders fo ON fo.id = f.folder_id AND fo.user_id = f.user_id
-		WHERE f.user_id = ? AND f.unsubscribed_at IS NULL
+		WHERE f.user_id = ? AND f.unsubscribed_at IS NULL AND f.feed_url NOT LIKE 'feedweir://%'
 	`
 	if !q.IncludeArchived {
 		feedQuery += ` AND f.archived_at IS NULL`

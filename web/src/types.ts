@@ -591,3 +591,16 @@ export interface FeedHealthReport {
   summary: FeedHealthSummary
   items: FeedHealthItem[]
 }
+
+export interface ClipArticlePayload {
+  url: string
+  title?: string
+  tags?: string[]
+  use_proxy?: boolean
+  force_refresh?: boolean
+}
+
+export interface ClipArticleResult {
+  entry: Entry
+  duplicate: boolean
+}

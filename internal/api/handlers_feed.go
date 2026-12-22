@@ -897,7 +897,7 @@ func (s *Server) handleRefreshAllFeeds(w http.ResponseWriter, r *http.Request) {
 	}
 	s.refreshMu.Unlock()
 
-	rows, err := s.store.DB.QueryContext(r.Context(), `SELECT id FROM feeds WHERE user_id = ? AND unsubscribed_at IS NULL`, user.ID)
+	rows, err := s.store.DB.QueryContext(r.Context(), `SELECT id FROM feeds WHERE user_id = ? AND unsubscribed_at IS NULL AND feed_url NOT LIKE 'feedweir://%'`, user.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

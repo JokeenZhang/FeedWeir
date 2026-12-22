@@ -778,7 +778,7 @@ func Export(ctx context.Context, store *db.Store, userID int64) ([]byte, error) 
 	fRows, err := store.DB.QueryContext(ctx, `
 		SELECT folder_id, title, feed_url, site_url
 		FROM feeds
-		WHERE user_id = ? AND unsubscribed_at IS NULL
+		WHERE user_id = ? AND unsubscribed_at IS NULL AND feed_url NOT LIKE 'feedweir://%'
 		ORDER BY id ASC
 	`, userID)
 	if err != nil {

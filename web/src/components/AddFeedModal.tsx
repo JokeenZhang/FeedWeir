@@ -1,7 +1,8 @@
-import { Check, ChevronDown, ChevronRight, Folder as FolderIcon, Loader2, Plus, RotateCcw, Search, Upload, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Folder as FolderIcon, Globe, Loader2, Plus, RotateCcw, Search, Upload, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type {
+  Entry,
   Feed,
   FeedDefaultView,
   Folder,
@@ -15,11 +16,17 @@ import { READ_MODE_LABELS } from '../utils/viewConfig'
 
 interface Props {
   open: boolean
-  initialTab?: 'feed' | 'opml'
+  initialTab?: 'feed' | 'clip' | 'opml'
   folders: Folder[]
   globalDefaultReadMode?: ReadMode
   onClose: () => void
-  onAdded: (opts?: { createdFeed?: Feed; isOpml?: boolean; shouldPollRefresh?: boolean }) => void
+  onAdded: (opts?: {
+    createdFeed?: Feed
+    clippedEntry?: Entry
+    clipDuplicate?: boolean
+    isOpml?: boolean
+    shouldPollRefresh?: boolean
+  }) => void
 }
 
 type PreviewFilter = 'all' | OPMLPreviewStatus
@@ -48,7 +55,13 @@ const MAX_OPML_IMPORT_BATCH = 1000
 export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefaultReadMode = 'feed', onClose, onAdded }: Props) {
   const cardRef = useRef<HTMLDivElement | null>(null)
   useModalFocusTrap(cardRef, open)
-  const [tab, setTab] = useState<'feed' | 'opml'>(initialTab)
+  const [tab, setTab] = useState<'feed' | 'clip' | 'opml'>(initialTab)
+
+  const [clipUrl, setClipUrl] = useState('')
+  const [clipTitle, setClipTitle] = useState('')
+  const [clipTagsInput, setClipTagsInput] = useState('')
+  const [clipUseProxy, setClipUseProxy] = useState(false)
+  const [clipForceRefresh, setClipForceRefresh] = useState(false)
 
   const [dragOverOpml, setDragOverOpml] = useState(false)
   const [rawUrl, setRawUrl] = useState('')
@@ -77,6 +90,11 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
   useEffect(() => {
     if (open) {
       setTab(initialTab)
+      setClipUrl('')
+      setClipTitle('')
+      setClipTagsInput('')
+      setClipUseProxy(false)
+      setClipForceRefresh(false)
       setRawUrl('')
       setUseProxy(false)
       setDiscovering(false)
@@ -323,13 +341,43 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
     }
   }
 
+  const handleClipSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const targetUrl = clipUrl.trim()
+    if (!targetUrl) {
+      setError('请粘贴要剪藏的网页链接')
+      return
+    }
+    const tags = clipTagsInput
+      .split(/[,，]+/)
+      .map((t) => t.trim())
+      .filter(Boolean)
+    setSubmitting(true)
+    setError('')
+    try {
+      const res = await api.clipArticle({
+        url: targetUrl,
+        title: clipTitle.trim() || undefined,
+        tags: tags.length > 0 ? tags : undefined,
+        use_proxy: clipUseProxy,
+        force_refresh: clipForceRefresh,
+      })
+      onAdded({ clippedEntry: res.entry, clipDuplicate: res.duplicate })
+      onClose()
+    } catch (err) {
+      setError((err as Error).message || '剪藏网页失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   const isPreviewMode = tab === 'opml' && opmlPreview !== null && opmlPreview.items.length > 0
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={tab === 'feed' ? '添加订阅源' : '导入 OPML'}
+      aria-label={tab === 'feed' ? '添加订阅源' : tab === 'clip' ? '剪藏网页' : '导入 OPML'}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !submitting && !confirmingImport) onClose()
@@ -346,7 +394,10 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
             <button
               type="button"
               disabled={submitting || confirmingImport}
-              onClick={() => setTab('feed')}
+              onClick={() => {
+                setError('')
+                setTab('feed')
+              }}
               className={`rounded-lg px-3 py-1.5 text-sm font-medium disabled:opacity-50 ${
                 tab === 'feed'
                   ? 'bg-teal-600 text-white'
@@ -358,7 +409,25 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
             <button
               type="button"
               disabled={submitting || confirmingImport}
-              onClick={() => setTab('opml')}
+              onClick={() => {
+                setError('')
+                setTab('clip')
+              }}
+              className={`rounded-lg px-3 py-1.5 text-sm font-medium disabled:opacity-50 ${
+                tab === 'clip'
+                  ? 'bg-teal-600 text-white'
+                  : 'text-stone-600 hover:bg-stone-100 dark:text-zinc-300 dark:hover:bg-zinc-800'
+              }`}
+            >
+              剪藏网页
+            </button>
+            <button
+              type="button"
+              disabled={submitting || confirmingImport}
+              onClick={() => {
+                setError('')
+                setTab('opml')
+              }}
               className={`rounded-lg px-3 py-1.5 text-sm font-medium disabled:opacity-50 ${
                 tab === 'opml'
                   ? 'bg-teal-600 text-white'
@@ -520,6 +589,90 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
               >
                 {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
                 确认订阅
+              </button>
+            </div>
+          </form>
+        ) : tab === 'clip' ? (
+          <form onSubmit={handleClipSubmit} className="space-y-4 overflow-y-auto">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-600 dark:text-zinc-400">
+                网页链接（HTTP / HTTPS）
+              </label>
+              <input
+                type="url"
+                required
+                autoFocus
+                value={clipUrl}
+                onChange={(e) => setClipUrl(e.target.value)}
+                placeholder="https://example.com/article"
+                className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 placeholder:text-stone-400 focus:border-teal-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-600 dark:text-zinc-400">
+                自定义标题（可选，留空自动提取）
+              </label>
+              <input
+                type="text"
+                value={clipTitle}
+                onChange={(e) => setClipTitle(e.target.value)}
+                placeholder="自动使用网页标题"
+                className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 placeholder:text-stone-400 focus:border-teal-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-stone-600 dark:text-zinc-400">
+                标签（可选，逗号分隔）
+              </label>
+              <input
+                type="text"
+                value={clipTagsInput}
+                onChange={(e) => setClipTagsInput(e.target.value)}
+                placeholder="例如：稍后精读, 技术"
+                className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 placeholder:text-stone-400 focus:border-teal-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              />
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-stone-200 bg-stone-50/70 p-3 text-xs text-stone-600 dark:border-zinc-800 dark:bg-zinc-950/50 dark:text-zinc-400">
+              <label className="flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={clipUseProxy}
+                  onChange={(e) => setClipUseProxy(e.target.checked)}
+                />
+                <span>使用代理抓取正文</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={clipForceRefresh}
+                  onChange={(e) => setClipForceRefresh(e.target.checked)}
+                />
+                <span>如该链接已剪藏，重新抓取并覆盖正文</span>
+              </label>
+              <p className="pt-1 text-[11px] leading-relaxed text-stone-500 dark:text-zinc-500">
+                剪藏文章会自动提取全文、后台本地化配图，并默认加入「稍后阅读」且永久离线保护（不被定期清理）。
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={onClose}
+                className="rounded-lg px-4 py-2 text-sm text-stone-600 hover:bg-stone-100 disabled:opacity-50 dark:text-zinc-300 dark:hover:bg-zinc-800"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+              >
+                {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Globe className="h-4 w-4" />}
+                立即剪藏
               </button>
             </div>
           </form>

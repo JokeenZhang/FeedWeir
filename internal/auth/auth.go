@@ -32,6 +32,7 @@ const (
 	ClientTypeAndroid     = "android"
 	ClientTypeCLI         = "cli"
 	ClientTypeMCP         = "mcp"
+	ClientTypeClipper     = "clipper"
 )
 
 var (
@@ -67,7 +68,7 @@ type SessionInfo struct {
 // IsValidClientType reports whether t is a supported client_type value.
 func IsValidClientType(t string) bool {
 	switch t {
-	case "web", "desktop", "harmonyos", "android", "cli", "mcp":
+	case "web", "desktop", "harmonyos", "android", "cli", "mcp", "clipper":
 		return true
 	default:
 		return false
@@ -660,6 +661,16 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 			http.Error(w, `{"error":"forbidden: MCP tokens are restricted to /api/mcp"}`, http.StatusForbidden)
 			return
 		}
+		if clientType == ClientTypeClipper && !(r.Method == http.MethodPost && r.URL.Path == "/api/clip") {
+			applog.L("auth").Warn("clipper token blocked on non-clip route",
+				"req_id", applog.RequestID(r.Context()),
+				"user_id", user.ID,
+				"method", r.Method,
+				"path", r.URL.Path,
+			)
+			http.Error(w, `{"error":"forbidden: clipper tokens are restricted to POST /api/clip"}`, http.StatusForbidden)
+			return
+		}
 		applog.SetRequestUser(r.Context(), user.ID, method)
 		ctx := context.WithValue(r.Context(), userContextKey, user)
 		ctx = context.WithValue(ctx, authMethodContextKey, method)
@@ -670,10 +681,10 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 }
 
 // AuthenticateRequest resolves a full-access user session from Authorization: Bearer or session cookie.
-// MCP-scoped tokens are rejected here so non-MCP callers (such as media proxy and auth status) never accept them.
+// Scoped tokens (mcp, clipper) are rejected here so non-scoped callers (such as media proxy and auth status) never accept them.
 func (s *Service) AuthenticateRequest(r *http.Request) (*User, string, string, bool) {
 	user, method, tokHash, clientType, ok := s.authenticateRequestWithClientType(r)
-	if !ok || clientType == ClientTypeMCP {
+	if !ok || clientType == ClientTypeMCP || clientType == ClientTypeClipper {
 		return nil, "", "", false
 	}
 	return user, method, tokHash, true

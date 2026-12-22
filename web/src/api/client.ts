@@ -18,6 +18,8 @@ import type {
   BackupRecord,
   ClashMode,
   ClashStatus,
+  ClipArticlePayload,
+  ClipArticleResult,
   EmbeddingTestResult,
   Entry,
   EntryAnnotation,
@@ -375,6 +377,8 @@ export const api = {
     return request<{ entries: Entry[]; total: number }>(`/api/entries?${sp.toString()}`)
   },
   getEntry: (id: number) => request<Entry>(`/api/entries/${id}`),
+  clipArticle: (payload: ClipArticlePayload) =>
+    request<ClipArticleResult>('/api/clip', { method: 'POST', body: JSON.stringify(payload) }),
   updateEntry: (id: number, payload: { is_read?: boolean; is_read_later?: boolean; is_archived?: boolean; opened?: boolean }) =>
     request<Entry>(`/api/entries/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   markRead: (payload: { entry_ids?: number[]; scope?: string; target_id?: number }) =>

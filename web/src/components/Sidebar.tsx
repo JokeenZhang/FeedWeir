@@ -12,6 +12,7 @@ import {
   Filter,
   Folder as FolderIcon,
   FolderPlus,
+  Globe,
   Highlighter,
   Inbox,
   Keyboard,
@@ -64,7 +65,7 @@ interface Props {
   onOpenGlobalSearch?: () => void
   onOpenShortcuts: () => void
   onOpenFeedback: () => void
-  onOpenAddFeed: (tab?: 'feed' | 'opml') => void
+  onOpenAddFeed: (tab?: 'feed' | 'clip' | 'opml') => void
   onCreateFolder: () => void
   onRenameFolder: (folder: Folder) => void
   onDeleteFolder: (folder: Folder) => void
@@ -958,6 +959,17 @@ export const Sidebar = memo(function Sidebar({
                 onContextMenu={(e) => e.preventDefault()}
                 className="absolute right-0 top-6 z-40 w-44 rounded-xl border border-stone-200 bg-white py-1.5 font-normal text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
               >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFeedMenuOpen(false)
+                      onOpenAddFeed('clip')
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  >
+                    <Globe className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                    剪藏单篇网页…
+                  </button>
                   <button
                     type="button"
                     onClick={() => {

@@ -31,6 +31,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import { ActionDialog, type ActionDialogConfig } from '../components/ActionDialog'
 import { ClashProxyCard } from '../components/ClashProxyCard'
+import { ClipperSettingsCard } from '../components/ClipperSettingsCard'
 import { McpSettingsPanel } from '../components/McpSettingsPanel'
 import { RecoveryAndDiagnosticsSection } from '../components/RecoveryAndDiagnosticsSection'
 import { VectorSettingsCard } from '../components/VectorSettingsCard'
@@ -2521,6 +2522,7 @@ export function SettingsPage({
                 onNotifyInfo={showInfo}
                 onNotifyError={showError}
               />
+              <ClipperSettingsCard onNotifyInfo={showInfo} onNotifyError={showError} />
             </div>
           )}
 

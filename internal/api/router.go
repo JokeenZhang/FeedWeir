@@ -183,6 +183,8 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("GET /api/mcp", s.handleMCPGet)
 	priv.HandleFunc("DELETE /api/mcp", s.handleMCPDelete)
 
+	priv.HandleFunc("POST /api/clip", s.handleClipArticle)
+
 	priv.HandleFunc("GET /api/vector/status", s.handleGetVectorStatus)
 	priv.HandleFunc("POST /api/vector/reindex", s.handleTriggerVectorReindex)
 
@@ -402,6 +404,18 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id")
 			w.Header().Set("Access-Control-Max-Age", "86400")
 			if r.Method == http.MethodOptions && strings.HasPrefix(r.URL.Path, "/api/") {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		} else if origin != "" && r.URL.Path == "/api/clip" {
+			// Allow credential-less Bearer CORS strictly for POST /api/clip so browser bookmarklets
+			// work out of the box without enabling cookies or relaxing CORS on any other endpoint.
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id")
+			w.Header().Set("Access-Control-Max-Age", "86400")
+			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}

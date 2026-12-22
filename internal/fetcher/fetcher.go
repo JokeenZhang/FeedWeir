@@ -534,6 +534,9 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 	if err != nil {
 		return 0, err
 	}
+	if db.IsVirtualFeedURL(feed.FeedURL) {
+		return 0, nil
+	}
 	feed.AutoFulltext = autoFT != 0
 	feed.UseProxy = useProxy != 0
 
