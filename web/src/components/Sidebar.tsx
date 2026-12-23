@@ -29,6 +29,7 @@ import {
   Search,
   Server,
   Settings2,
+  Share2,
   ShieldCheck,
   Tag as TagIcon,
   Trash2,
@@ -67,6 +68,8 @@ interface Props {
   onOpenShortcuts: () => void
   onOpenFeedback: () => void
   onOpenAddFeed: (tab?: 'feed' | 'clip' | 'opml') => void
+  onOpenLocateLink?: () => void
+  onShareFeed?: (feed: Feed) => void
   onCreateFolder: () => void
   onRenameFolder: (folder: Folder) => void
   onDeleteFolder: (folder: Folder) => void
@@ -233,6 +236,8 @@ export const Sidebar = memo(function Sidebar({
   onOpenShortcuts,
   onOpenFeedback,
   onOpenAddFeed,
+  onOpenLocateLink,
+  onShareFeed,
   onCreateFolder,
   onRenameFolder,
   onDeleteFolder,
@@ -972,6 +977,19 @@ export const Sidebar = memo(function Sidebar({
                     <Globe className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
                     剪藏单篇网页
                   </button>
+                  {onOpenLocateLink && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFeedMenuOpen(false)
+                        onOpenLocateLink()
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
+                    >
+                      <Search className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                      通过链接定位
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -1562,6 +1580,20 @@ export const Sidebar = memo(function Sidebar({
                   <Settings2 className="h-3.5 w-3.5 text-teal-600" />
                   编辑订阅源设置
                 </button>
+                {onShareFeed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetFeed = contextMenu.feed
+                      setContextMenu(null)
+                      onShareFeed(targetFeed)
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  >
+                    <Share2 className="h-3.5 w-3.5 text-teal-600" />
+                    分享 / 定位此源
+                  </button>
+                )}
                 {onOpenArchiveRules && (
                   <button
                     type="button"

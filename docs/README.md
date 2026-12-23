@@ -8,6 +8,7 @@
 | 文档 / 目录 | 类型 | 状态 | 管辖代码 / 说明 |
 | --- | --- | --- | --- |
 | [dev-rules/client-api-compatibility.md](dev-rules/client-api-compatibility.md) | 跨端契约 | authoritative | `internal/api/`、`internal/auth/`、`internal/media/` 与各客户端鉴权/同步边界 |
+| [handoff-and-share-design.md](handoff-and-share-design.md) | 设计与实现 | 参考 | 跨端接续（Handoff / Deep Link）与规范链接匹配/站内分享的四端协议与实现说明 |
 | [../AGENTS.md](../AGENTS.md) | 根入口 | authoritative | 四端边界、硬红线与服务端构建测试命令 |
 | [../clients/desktop/AGENTS.md](../clients/desktop/AGENTS.md) | 子入口 | authoritative | Tauri v2 桌面端边界与本地命令 |
 | [../clients/harmonyos/AGENTS.md](../clients/harmonyos/AGENTS.md) | 子入口 | authoritative | HarmonyOS 原生端边界与媒体鉴权约定 |

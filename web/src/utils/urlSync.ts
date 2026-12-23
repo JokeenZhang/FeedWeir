@@ -1,9 +1,13 @@
 import type { Entry, Feed, ScopeState } from '../types'
+import { type ParsedLocator, parseLocatorURL } from './handoff'
 
 export interface ParsedRoute {
   pageMode: 'reader' | 'settings'
   scope?: ScopeState
   entryId?: number
+  entryPublicId?: string
+  feedPublicId?: string
+  locator?: ParsedLocator
 }
 
 function parseScopeFromParams(sp: URLSearchParams): ScopeState | undefined {
@@ -38,7 +42,59 @@ export function parseAppURL(pathname: string, search: string): ParsedRoute {
     return { pageMode: 'settings' }
   }
 
+  if (cleanPath === '/open') {
+    const locator = parseLocatorURL(`/open${search}`)
+    return { pageMode: 'reader', locator: locator ?? undefined }
+  }
+
+  const shortMatch = cleanPath.match(/^\/s\/([0-9A-Za-z]{6,16})$/)
+  if (shortMatch) {
+    return { pageMode: 'reader', locator: { type: 'entry', code: shortMatch[1] } }
+  }
+
   const sp = new URLSearchParams(search)
+  const postPublicMatch = cleanPath.match(/^\/post\/(p[0-9A-Za-z]{10})$/)
+  if (postPublicMatch) {
+    const entryPublicId = postPublicMatch[1]
+    const rawPos = sp.get('p') || sp.get('pos')
+    if (rawPos && rawPos.trim() !== '') {
+      const parsedPos = Number(rawPos)
+      if (Number.isFinite(parsedPos) && parsedPos > 0) {
+        return {
+          pageMode: 'reader',
+          locator: {
+            type: 'entry',
+            entryPublicId,
+            pos: Math.max(0, Math.min(100, Math.round(parsedPos))),
+          },
+        }
+      }
+    }
+    return { pageMode: 'reader', entryPublicId }
+  }
+
+  const postMatch = cleanPath.match(/^\/post\/(\d+)$/)
+  if (postMatch) {
+    const id = Number(postMatch[1])
+    if (id > 0) {
+      const rawPos = sp.get('p') || sp.get('pos')
+      if (rawPos && rawPos.trim() !== '') {
+        const parsedPos = Number(rawPos)
+        if (Number.isFinite(parsedPos) && parsedPos > 0) {
+          return {
+            pageMode: 'reader',
+            locator: {
+              type: 'entry',
+              entryId: id,
+              pos: Math.max(0, Math.min(100, Math.round(parsedPos))),
+            },
+          }
+        }
+      }
+      return { pageMode: 'reader', entryId: id }
+    }
+  }
+
   const queryScope = parseScopeFromParams(sp)
   const queryEntry = sp.get('entry')
   if (queryEntry && /^\d+$/.test(queryEntry)) {
@@ -54,6 +110,11 @@ export function parseAppURL(pathname: string, search: string): ParsedRoute {
     if (id > 0) {
       return { pageMode: 'reader', scope: queryScope, entryId: id }
     }
+  }
+
+  const feedPublicMatch = cleanPath.match(/^\/feeds\/(f[0-9A-Za-z]{10})$/)
+  if (feedPublicMatch) {
+    return { pageMode: 'reader', feedPublicId: feedPublicMatch[1] }
   }
 
   const feedMatch = cleanPath.match(/^\/feeds\/(\d+)$/)
@@ -109,20 +170,11 @@ export function buildAppURL(
     return '/settings'
   }
   if (selectedEntry) {
-    let qs = ''
-    if (scope.scope === 'feed' || scope.scope === 'folder' || scope.scope === 'tag') {
-      if (scope.targetId > 0) {
-        qs = `?scope=${scope.scope}&target=${scope.targetId}`
-      }
-    } else if (scope.scope === 'pinned' || scope.scope === 'archived' || scope.scope === 'read_later' || scope.scope === 'annotations') {
-      qs = `?scope=${scope.scope}`
-    }
-    const base = `/entries/${selectedEntry.id}${qs}`
-    return selectedEntry.url ? `${base}#${selectedEntry.url}` : base
+    return `/post/${selectedEntry.public_id || selectedEntry.id}`
   }
   if (scope.scope === 'feed' && scope.targetId > 0) {
     const f = feeds.find((item) => item.id === scope.targetId)
-    return f?.feed_url ? `/feeds/${scope.targetId}#${f.feed_url}` : `/feeds/${scope.targetId}`
+    return `/feeds/${f?.public_id || scope.targetId}`
   }
   if (scope.scope === 'folder' && scope.targetId > 0) {
     return `/folders/${scope.targetId}`

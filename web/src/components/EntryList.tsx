@@ -20,6 +20,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  Share2,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -81,6 +82,7 @@ interface Props {
   globalDefaultReadMode?: ReadMode
   onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
   onEditFeed?: (feed: Feed) => void
+  onShareFeed?: (feed: Feed) => void
   onOpenArchiveRules?: (feed: Feed) => void
   onTogglePinFeed?: (feed: Feed) => void
   onToggleArchiveFeed?: (feed: Feed) => void
@@ -210,6 +212,7 @@ export const EntryList = memo(function EntryList({
   globalDefaultReadMode = 'feed',
   onQuickUpdateFeedDefaultView,
   onEditFeed,
+  onShareFeed,
   onOpenArchiveRules,
   onTogglePinFeed,
   onToggleArchiveFeed,
@@ -771,6 +774,19 @@ export const EntryList = memo(function EntryList({
                         >
                           <Settings2 className="h-3.5 w-3.5 text-teal-600" />
                           编辑订阅源设置
+                        </button>
+                      )}
+                      {onShareFeed && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false)
+                            onShareFeed(activeFeed)
+                          }}
+                          className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                        >
+                          <Share2 className="h-3.5 w-3.5 text-teal-600" />
+                          分享 / 定位此源
                         </button>
                       )}
                       {onOpenArchiveRules && (

@@ -145,6 +145,8 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("POST /api/opml/import", s.handleImportOPML)
 	priv.HandleFunc("GET /api/opml/export", s.handleExportOPML)
 
+	priv.HandleFunc("GET /api/locate", s.handleLocate)
+	priv.HandleFunc("POST /api/share-links", s.handleCreateShareLink)
 	priv.HandleFunc("GET /api/entries", s.handleListEntries)
 	priv.HandleFunc("GET /api/entries/semantic-search", s.handleSemanticSearchEntries)
 	priv.HandleFunc("POST /api/entries/mark-read", s.handleMarkRead)

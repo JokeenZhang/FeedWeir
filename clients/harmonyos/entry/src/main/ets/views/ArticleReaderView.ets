@@ -23,17 +23,20 @@ class ReaderJsBridge {
   private onLink: (url: string) => void;
   private onFeed: (feedId: number) => void;
   private onSelectAnnotation: (annotationId: number) => void;
+  private onScrollProgress: (ratio: number) => void;
 
   constructor(
     onImages: (idx: number, rawUrlsJson: string) => void,
     onLink: (url: string) => void,
     onFeed: (feedId: number) => void,
-    onSelectAnnotation: (annotationId: number) => void
+    onSelectAnnotation: (annotationId: number) => void,
+    onScrollProgress: (ratio: number) => void
   ) {
     this.onImages = onImages;
     this.onLink = onLink;
     this.onFeed = onFeed;
     this.onSelectAnnotation = onSelectAnnotation;
+    this.onScrollProgress = onScrollProgress;
   }
 
   openImage(idx: number, rawUrlsJson: string): void {
@@ -50,6 +53,10 @@ class ReaderJsBridge {
 
   selectAnnotation(annotationId: number): void {
     this.onSelectAnnotation(annotationId);
+  }
+
+  reportScroll(ratio: number): void {
+    this.onScrollProgress(ratio);
   }
 }
 
@@ -117,6 +124,12 @@ export struct ArticleReaderView {
       } else {
         this.notesSheetOpen = true;
       }
+    },
+    (ratio: number) => {
+      const cur = this.controller.selectedEntry;
+      if (cur && cur.id > 0 && typeof ratio === 'number' && Number.isFinite(ratio)) {
+        this.controller.reportReadingProgress(cur.id, ratio);
+      }
     }
   );
 
@@ -139,6 +152,30 @@ export struct ArticleReaderView {
   @Monitor('controller.loadingEntryDetail')
   onLoadingDetailChanged(): void {
     this.syncLoadingPillState();
+  }
+
+  @Monitor('controller.pendingScrollSeq')
+  onPendingScrollRequested(): void {
+    this.consumePendingScrollIfReady();
+  }
+
+  private consumePendingScrollIfReady(): void {
+    const ratio = this.controller.pendingScrollRatio;
+    const curId = this.controller.selectedEntry?.id ?? 0;
+    if (!this.webReady || ratio <= 0 || this.controller.readMode === 'embed' || curId <= 0 || this.lastLoadedEntryId !== curId) {
+      return;
+    }
+    const clamped = Math.max(0, Math.min(1, ratio));
+    this.controller.pendingScrollRatio = 0;
+    setTimeout(() => {
+      try {
+        this.webController.runJavaScript(
+          `(function(){var m=Math.max(0,document.documentElement.scrollHeight-window.innerHeight);if(m>0){window.scrollTo(0,Math.round(m*${clamped}));}})();`
+        );
+      } catch {
+        // ignore runJavaScript failure during view transition
+      }
+    }, 120);
   }
 
   private syncLoadingPillState(): void {
@@ -521,6 +558,19 @@ export struct ArticleReaderView {
           }
         }
       });
+
+      var fwScrollTimer = null;
+      window.addEventListener('scroll', function() {
+        if (fwScrollTimer) {
+          clearTimeout(fwScrollTimer);
+        }
+        fwScrollTimer = setTimeout(function() {
+          var max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+          if (max > 0 && window.feedweirBridge && window.feedweirBridge.reportScroll) {
+            window.feedweirBridge.reportScroll(Math.min(1, Math.max(0, window.scrollY / max)));
+          }
+        }, 300);
+      }, { passive: true });
     })();
   </script>
 </body>
@@ -705,6 +755,11 @@ export struct ArticleReaderView {
         }
 
         if (this.controller.selectedEntry.url) {
+          MenuItem({ content: '复制分享/接续链接' })
+            .onClick(() => {
+              void this.controller.copyShareLinkForCurrentEntry();
+            })
+
           MenuItem({ content: '系统浏览器打开原文' })
             .onClick(() => {
               if (this.controller.selectedEntry) {
@@ -1607,13 +1662,16 @@ export struct ArticleReaderView {
                     .javaScriptProxy({
                       object: this.jsBridge,
                       name: 'feedweirBridge',
-                      methodList: ['openImage', 'openExternal', 'openFeed', 'selectAnnotation'],
+                      methodList: ['openImage', 'openExternal', 'openFeed', 'selectAnnotation', 'reportScroll'],
                       controller: this.webController
                     })
                     .onControllerAttached(() => {
                       this.webReady = true;
                       this.lastRenderedKey = '';
                       this.rebuildAndLoad(true);
+                    })
+                    .onPageEnd(() => {
+                      this.consumePendingScrollIfReady();
                     })
                     .onDisAppear(() => {
                       this.webReady = false;

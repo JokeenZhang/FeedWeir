@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/httputil"
@@ -24,6 +25,16 @@ var (
 	ErrInvalidSetting   = errors.New("invalid setting value")
 	ErrProtectedAdmin   = errors.New("cannot delete admin user")
 )
+
+// hasASCIIControlChars reports whether s contains ASCII control characters (0x00..0x1f or 0x7f).
+func hasASCIIControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
 
 // CanonicalFeedURLKey normalizes a feed URL for deduplication across case, default ports, fragments, and trailing slashes.
 func CanonicalFeedURLKey(raw string) string {
@@ -341,6 +352,21 @@ CREATE TABLE IF NOT EXISTS processed_mutations (
 	PRIMARY KEY (user_id, client_mutation_id)
 );
 CREATE INDEX IF NOT EXISTS idx_processed_mutations_processed_at ON processed_mutations(processed_at);
+
+CREATE TABLE IF NOT EXISTS share_links (
+	code TEXT PRIMARY KEY,
+	creator_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	loc_type TEXT NOT NULL DEFAULT 'entry',
+	source_entry_id INTEGER NOT NULL DEFAULT 0,
+	source_feed_id INTEGER NOT NULL DEFAULT 0,
+	article_url TEXT NOT NULL DEFAULT '',
+	feed_url TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL DEFAULT '',
+	pos INTEGER NOT NULL DEFAULT 0,
+	quote TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_share_links_creator_created ON share_links(creator_user_id, created_at);
 
 CREATE TABLE IF NOT EXISTS asset_url_cache (
 	source_url TEXT PRIMARY KEY,
@@ -1129,6 +1155,20 @@ func (s *Store) ensureSyncTables(ctx context.Context) error {
 			PRIMARY KEY (user_id, client_mutation_id)
 		);
 		CREATE INDEX IF NOT EXISTS idx_processed_mutations_processed_at ON processed_mutations(processed_at);
+		CREATE TABLE IF NOT EXISTS share_links (
+			code TEXT PRIMARY KEY,
+			creator_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			loc_type TEXT NOT NULL DEFAULT 'entry',
+			source_entry_id INTEGER NOT NULL DEFAULT 0,
+			source_feed_id INTEGER NOT NULL DEFAULT 0,
+			article_url TEXT NOT NULL DEFAULT '',
+			feed_url TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL DEFAULT '',
+			pos INTEGER NOT NULL DEFAULT 0,
+			quote TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE INDEX IF NOT EXISTS idx_share_links_creator_created ON share_links(creator_user_id, created_at);
 	`); err != nil {
 		return err
 	}
@@ -1893,7 +1933,7 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 			}
 		}
 		if k == "last_workspace_state" {
-			if len(v) > 1024 {
+			if len(v) > 2048 {
 				return fmt.Errorf("%w: last_workspace_state too large", ErrInvalidSetting)
 			}
 			if trimmed := strings.TrimSpace(v); trimmed != "" {
@@ -1901,16 +1941,38 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 					return fmt.Errorf("%w: invalid last_workspace_state JSON", ErrInvalidSetting)
 				}
 				var ws struct {
-					Scope     string `json:"scope"`
-					TargetID  int64  `json:"target_id"`
-					EntryID   int64  `json:"entry_id"`
-					UpdatedAt int64  `json:"updated_at"`
+					Scope       string   `json:"scope"`
+					TargetID    int64    `json:"target_id"`
+					EntryID     int64    `json:"entry_id"`
+					UpdatedAt   int64    `json:"updated_at"`
+					ScrollRatio *float64 `json:"scroll_ratio,omitempty"`
+					ReadMode    string   `json:"read_mode,omitempty"`
+					DeviceID    string   `json:"device_id,omitempty"`
+					DeviceLabel string   `json:"device_label,omitempty"`
+					EntryTitle  string   `json:"entry_title,omitempty"`
 				}
 				if err := json.Unmarshal([]byte(trimmed), &ws); err != nil {
 					return fmt.Errorf("%w: invalid last_workspace_state JSON", ErrInvalidSetting)
 				}
-				if ws.TargetID < 0 || ws.EntryID < 0 {
-					return fmt.Errorf("%w: negative id in last_workspace_state", ErrInvalidSetting)
+				if ws.TargetID < 0 || ws.EntryID < 0 || ws.UpdatedAt < 0 {
+					return fmt.Errorf("%w: negative id or timestamp in last_workspace_state", ErrInvalidSetting)
+				}
+				if ws.ScrollRatio != nil && (math.IsNaN(*ws.ScrollRatio) || math.IsInf(*ws.ScrollRatio, 0) || *ws.ScrollRatio < 0 || *ws.ScrollRatio > 1) {
+					return fmt.Errorf("%w: invalid scroll_ratio in last_workspace_state", ErrInvalidSetting)
+				}
+				switch ws.ReadMode {
+				case "", "feed", "fulltext", "embed":
+				default:
+					return fmt.Errorf("%w: invalid read_mode in last_workspace_state", ErrInvalidSetting)
+				}
+				if utf8.RuneCountInString(ws.DeviceID) > 64 || hasASCIIControlChars(ws.DeviceID) {
+					return fmt.Errorf("%w: invalid device_id in last_workspace_state", ErrInvalidSetting)
+				}
+				if utf8.RuneCountInString(ws.DeviceLabel) > 64 || hasASCIIControlChars(ws.DeviceLabel) {
+					return fmt.Errorf("%w: invalid device_label in last_workspace_state", ErrInvalidSetting)
+				}
+				if utf8.RuneCountInString(ws.EntryTitle) > 240 || hasASCIIControlChars(ws.EntryTitle) {
+					return fmt.Errorf("%w: invalid entry_title in last_workspace_state", ErrInvalidSetting)
 				}
 				switch ws.Scope {
 				case "", "all", "pinned", "archived", "read_later", "feed", "folder", "tag", "annotations":
@@ -2888,6 +2950,7 @@ type Folder struct {
 // Feed represents an RSS/Atom/JSON subscription.
 type Feed struct {
 	ID                 int64      `json:"id"`
+	PublicID           string     `json:"public_id,omitempty"`
 	UserID             int64      `json:"user_id"`
 	FolderID           *int64     `json:"folder_id"`
 	Title              string     `json:"title"`
@@ -2935,6 +2998,7 @@ type Tag struct {
 // Entry represents a feed article.
 type Entry struct {
 	ID              int64     `json:"id"`
+	PublicID        string    `json:"public_id,omitempty"`
 	UserID          int64     `json:"user_id"`
 	FeedID          int64     `json:"feed_id"`
 	FeedTitle       string    `json:"feed_title"`
@@ -3103,6 +3167,10 @@ func (s *Store) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, int, e
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
+	}
+	rows.Close()
+	for i := range entries {
+		entries[i].PublicID = s.EncodeEntryPublicID(ctx, entries[i].UserID, entries[i].ID)
 	}
 
 	if len(entryIDs) > 0 {
@@ -3336,6 +3404,10 @@ func (s *Store) ListAllEntriesForUser(ctx context.Context, userID int64) ([]Entr
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	rows.Close()
+	for i := range entries {
+		entries[i].PublicID = s.EncodeEntryPublicID(ctx, entries[i].UserID, entries[i].ID)
+	}
 	if len(entryIDs) > 0 {
 		tagMap, err := s.loadTagsForEntries(ctx, entryIDs)
 		if err != nil {
@@ -3444,6 +3516,7 @@ func (s *Store) GetEntriesByIDsForUser(ctx context.Context, userID int64, ids []
 			}
 			for _, id := range foundIDs {
 				e := byID[id]
+				e.PublicID = s.EncodeEntryPublicID(ctx, e.UserID, e.ID)
 				if tags, ok := tagMap[id]; ok {
 					e.Tags = tags
 				}
@@ -3549,6 +3622,11 @@ func (s *Store) ListEntriesSince(ctx context.Context, userID, sinceSeq int64, li
 	}
 	if sinceSeq < 0 {
 		sinceSeq = 0
+	}
+
+	// Warm the public_id key before opening the read transaction to avoid nested DB reads on MaxOpenConns(1).
+	if _, err := s.loadPublicIDKey(ctx); err != nil {
+		return nil, err
 	}
 
 	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -3657,6 +3735,7 @@ func (s *Store) ListEntriesSince(ctx context.Context, userID, sinceSeq int64, li
 					rows.Close()
 					return nil, scanErr
 				}
+				e.PublicID = s.EncodeEntryPublicID(ctx, e.UserID, e.ID)
 				res.Entries = append(res.Entries, e)
 			}
 			rows.Close()
@@ -3784,6 +3863,7 @@ func (s *Store) getEntry(ctx context.Context, userID, id int64) (*Entry, error) 
 		}
 		return nil, err
 	}
+	e.PublicID = s.EncodeEntryPublicID(ctx, e.UserID, e.ID)
 	tagMap, err := s.loadTagsForEntries(ctx, []int64{e.ID})
 	if err != nil {
 		return nil, err

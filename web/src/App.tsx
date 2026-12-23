@@ -1,4 +1,4 @@
-import { Loader2, RefreshCw, Server } from 'lucide-react'
+import { Loader2, RefreshCw, Server, Smartphone, X } from 'lucide-react'
 import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, setTokenUpdatedHandler, setUnauthorizedHandler } from './api/client'
 import { ActionDialog, type ActionDialogConfig } from './components/ActionDialog'
@@ -24,8 +24,16 @@ const IngestRulesModal = lazy(() =>
 const FeedEditModal = lazy(() => import('./components/FeedEditModal').then((m) => ({ default: m.FeedEditModal })))
 const GlobalSearchModal = lazy(() => import('./components/GlobalSearchModal').then((m) => ({ default: m.GlobalSearchModal })))
 const ShortcutsModal = lazy(() => import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })))
+const ShareHandoffModal = lazy(() =>
+  import('./components/ShareHandoffModal').then((m) => ({ default: m.ShareHandoffModal })),
+)
+const LocateFallbackModal = lazy(() =>
+  import('./components/LocateFallbackModal').then((m) => ({ default: m.LocateFallbackModal })),
+)
 const UnsubscribeModal = lazy(() => import('./components/UnsubscribeModal').then((m) => ({ default: m.UnsubscribeModal })))
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })))
+import type { LocateFallbackState } from './components/LocateFallbackModal'
+import type { ShareHandoffModalState } from './components/ShareHandoffModal'
 import {
   type DesktopConfig,
   type ServerProfile,
@@ -41,6 +49,7 @@ import {
   setDownloadUnauthorizedHandler,
   syncActiveConnection,
   syncNativeTheme,
+  takePendingDesktopDeepLink,
   updateUnreadBadge,
 } from './platform/bridge'
 import { applyThemeToDocument, resolveThemeState } from './themes/presets'
@@ -61,6 +70,12 @@ import type {
   User,
   ViewConfig,
 } from './types'
+import {
+  type ExtendedWorkspaceState,
+  type ParsedLocator,
+  getLocalDeviceIdentity,
+  parseLocatorURL,
+} from './utils/handoff'
 import { clientLog } from './utils/logger'
 import { buildAppURL, parseAppURL } from './utils/urlSync'
 import {
@@ -85,19 +100,34 @@ const PANE_WIDTHS_STORAGE_KEY = 'feedweir.pane_widths'
 const DEFAULT_SIDEBAR_WIDTH = 256
 const DEFAULT_LIST_WIDTH = 384
 
-function parseWorkspaceState(raw: string | undefined): {
-  scope: ScopeState['scope']
-  target_id: number
-  entry_id: number
-  updated_at: number
-} | null {
+const HANDOFF_DISMISSED_TS_KEY = 'feedweir.handoff_dismissed_ts'
+
+function loadDismissedHandoffTs(): number {
+  try {
+    const raw = window.localStorage.getItem(HANDOFF_DISMISSED_TS_KEY)
+    const n = Number(raw || 0)
+    return Number.isFinite(n) && n > 0 ? n : 0
+  } catch {
+    return 0
+  }
+}
+
+function saveDismissedHandoffTs(ts: number): void {
+  try {
+    window.localStorage.setItem(HANDOFF_DISMISSED_TS_KEY, String(ts))
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function sanitizeWorkspaceTitle(raw: string | undefined): string {
+  if (!raw) return ''
+  return raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
+}
+
+function parseWorkspaceState(raw: string | undefined): ExtendedWorkspaceState | null {
   if (!raw || !raw.trim()) return null
-  const parsed = parseJSONSafe<{
-    scope?: unknown
-    target_id?: unknown
-    entry_id?: unknown
-    updated_at?: unknown
-  } | null>(raw, null)
+  const parsed = parseJSONSafe<Record<string, unknown> | null>(raw, null)
   if (!parsed || typeof parsed !== 'object') return null
   const scope = parsed.scope
   if (
@@ -115,11 +145,29 @@ function parseWorkspaceState(raw: string | undefined): {
   const targetId = Number(parsed.target_id || 0)
   const entryId = Number(parsed.entry_id || 0)
   const updatedAt = Number(parsed.updated_at || 0)
+  const rawRatio = parsed.scroll_ratio
+  const scrollRatio =
+    typeof rawRatio === 'number' && Number.isFinite(rawRatio) && rawRatio >= 0 && rawRatio <= 1
+      ? rawRatio
+      : undefined
+  const rawMode = parsed.read_mode
+  const readMode =
+    rawMode === 'feed' || rawMode === 'fulltext' || rawMode === 'embed' ? rawMode : undefined
+  const deviceId = typeof parsed.device_id === 'string' && parsed.device_id.trim() ? parsed.device_id.trim() : undefined
+  const deviceLabel =
+    typeof parsed.device_label === 'string' && parsed.device_label.trim() ? parsed.device_label.trim() : undefined
+  const entryTitle =
+    typeof parsed.entry_title === 'string' && parsed.entry_title.trim() ? parsed.entry_title.trim() : undefined
   return {
     scope,
     target_id: Number.isInteger(targetId) && targetId > 0 ? targetId : 0,
     entry_id: Number.isInteger(entryId) && entryId > 0 ? entryId : 0,
     updated_at: Number.isFinite(updatedAt) ? updatedAt : 0,
+    scroll_ratio: scrollRatio,
+    read_mode: readMode,
+    device_id: deviceId,
+    device_label: deviceLabel,
+    entry_title: entryTitle,
   }
 }
 
@@ -287,6 +335,32 @@ export default function App() {
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false)
   const [readerSearchHighlight, setReaderSearchHighlight] = useState<{ entryId: number; query: string } | null>(null)
+  const [shareHandoffModal, setShareHandoffModal] = useState<ShareHandoffModalState>(null)
+  const [locateFallback, setLocateFallback] = useState<LocateFallbackState | null>(null)
+  const [locateFallbackBusy, setLocateFallbackBusy] = useState<'refresh' | 'subscribe' | 'clip' | null>(null)
+  const [pendingHandoffTarget, setPendingHandoffTarget] = useState<{
+    entryId: number
+    ratio?: number
+    quote?: string
+    seq: number
+  } | null>(null)
+  const handoffSeqRef = useRef(0)
+  const deviceIdentityRef = useRef(getLocalDeviceIdentity())
+  const lastReadingProgressRef = useRef<{ entryId: number; ratio: number; mode: ReadMode }>({
+    entryId: 0,
+    ratio: 0,
+    mode: 'feed',
+  })
+  const dismissedHandoffTsRef = useRef<number>(loadDismissedHandoffTs())
+  const [handoffBanner, setHandoffBanner] = useState<{
+    entryId: number
+    entryTitle: string
+    deviceLabel: string
+    scrollRatio: number
+    readMode?: ReadMode
+    updatedAt: number
+  } | null>(null)
+  const pendingDeepLinkRef = useRef<string | null>(null)
   const [entries, setEntries] = useState<Entry[]>([])
   const [totalEntries, setTotalEntries] = useState(0)
   const [loadingEntries, setLoadingEntries] = useState(false)
@@ -582,6 +656,12 @@ export default function App() {
       setDebouncedQuery('')
       setGlobalSearchOpen(false)
       setReaderSearchHighlight(null)
+      setShareHandoffModal(null)
+      setLocateFallback(null)
+      setLocateFallbackBusy(null)
+      setPendingHandoffTarget(null)
+      setHandoffBanner(null)
+      lastReadingProgressRef.current = { entryId: 0, ratio: 0, mode: 'feed' }
       setEntries([])
       setTotalEntries(0)
       setLoadingEntries(false)
@@ -1279,6 +1359,7 @@ export default function App() {
         ) {
           const nextSettings = res.settings
           setSettings((prev) => (shallowEqualSettings(prev, nextSettings) ? prev : nextSettings))
+          maybeOfferRemoteHandoff(nextSettings.last_workspace_state)
         }
 
         const hasAnnotationDeltas =
@@ -1752,6 +1833,195 @@ export default function App() {
     [fetchEntryDetailDeduped, putEntryDetailCache, triggerFulltextFetch, notifyError],
   )
 
+  const maybeOfferRemoteHandoff = useCallback((rawWS: string | undefined) => {
+    const ws = parseWorkspaceState(rawWS)
+    if (!ws || ws.entry_id <= 0 || !ws.device_id) return
+    if (ws.device_id === deviceIdentityRef.current.deviceId) return
+    if (ws.updated_at <= 0 || ws.updated_at <= dismissedHandoffTsRef.current) return
+    const curRatio =
+      lastReadingProgressRef.current.entryId === ws.entry_id ? lastReadingProgressRef.current.ratio : 0
+    const remoteRatio = ws.scroll_ratio ?? 0
+    if (selectedEntryIdRef.current === ws.entry_id && Math.abs(remoteRatio - curRatio) < 0.08) {
+      return
+    }
+    setHandoffBanner({
+      entryId: ws.entry_id,
+      entryTitle: ws.entry_title || '未命名文章',
+      deviceLabel: ws.device_label || '其他设备',
+      scrollRatio: remoteRatio,
+      readMode: ws.read_mode,
+      updatedAt: ws.updated_at,
+    })
+  }, [])
+
+  const resolveLocator = useCallback(
+    async (locator: ParsedLocator, opts?: { fromInitialURL?: boolean }) => {
+      const epoch = sessionEpochRef.current
+      try {
+        const res = await api.locate({
+          type: locator.code ? undefined : locator.type,
+          code: locator.code,
+          entry_id: locator.entryPublicId || locator.entryId,
+          feed_id: locator.feedPublicId || locator.feedId,
+          u: locator.articleUrl,
+          f: locator.feedUrl,
+        })
+        if (sessionEpochRef.current !== epoch) return
+        const effectivePos = typeof locator.pos === 'number' && locator.pos > 0 ? locator.pos : res.pos
+        const effectiveQuote = locator.quote || res.quote || undefined
+        const effectiveTitle = locator.title || res.title || undefined
+        if (res.status === 'matched_entry' && res.entry) {
+          const matched = res.entry
+          setLocateFallback(null)
+          setPageMode('reader')
+          if (res.feed) {
+            setFeeds((prev) => (prev.some((f) => f.id === res.feed!.id) ? prev : [...prev, res.feed!]))
+          }
+          if (effectiveQuote) {
+            setReaderSearchHighlight({ entryId: matched.id, query: effectiveQuote })
+          } else {
+            setReaderSearchHighlight(null)
+          }
+          const ratio =
+            typeof effectivePos === 'number' && effectivePos > 0 ? Math.min(1, effectivePos / 100) : undefined
+          if (ratio !== undefined || effectiveQuote) {
+            handoffSeqRef.current += 1
+            setPendingHandoffTarget({
+              entryId: matched.id,
+              ratio,
+              quote: effectiveQuote,
+              seq: handoffSeqRef.current,
+            })
+          }
+          openEntryWithDefaultMode(matched)
+          if (opts?.fromInitialURL) {
+            skipHistoryPushRef.current = true
+          }
+          notifyInfo(
+            res.match_by === 'canonical_url'
+              ? '已按规范链接在你的订阅库中定位到这篇文章'
+              : '已定位到文章',
+          )
+          return
+        }
+        if (res.status === 'matched_feed' && res.feed) {
+          setLocateFallback(null)
+          setPageMode('reader')
+          const targetFeed = res.feed
+          setFeeds((prev) => (prev.some((f) => f.id === targetFeed.id) ? prev : [...prev, targetFeed]))
+          setFocusFeedRequest((prev) => ({ seq: (prev?.seq ?? 0) + 1, feedId: targetFeed.id }))
+          setScope({ scope: 'feed', targetId: targetFeed.id, label: targetFeed.title })
+          setSelectedEntry(null)
+          setActivePane('list')
+          notifyInfo(`已定位到订阅源「${targetFeed.title}」`)
+          return
+        }
+        setLocateFallback({
+          locator: { ...locator, title: effectiveTitle, pos: effectivePos, quote: effectiveQuote },
+          result: res,
+        })
+      } catch (err) {
+        if (sessionEpochRef.current === epoch) {
+          notifyError(err)
+        }
+      }
+    },
+    [openEntryWithDefaultMode, notifyInfo, notifyError],
+  )
+
+  const resolveLocatorRef = useRef(resolveLocator)
+  resolveLocatorRef.current = resolveLocator
+
+  const handleAcceptHandoffBanner = useCallback(async () => {
+    const prompt = handoffBanner
+    if (!prompt) return
+    dismissedHandoffTsRef.current = prompt.updatedAt
+    saveDismissedHandoffTs(prompt.updatedAt)
+    setHandoffBanner(null)
+    setReaderSearchHighlight(null)
+    try {
+      const existing = entriesRef.current.find((e) => e.id === prompt.entryId)
+      const target = existing ?? (await fetchEntryDetailDeduped(prompt.entryId))
+      setPageMode('reader')
+      const safeTargetReadMode: ReadMode | undefined =
+        prompt.readMode === 'fulltext'
+          ? (target.has_fulltext ? 'fulltext' : undefined)
+          : prompt.readMode === 'embed'
+            ? (safeExternalURL(target.url) ? 'embed' : undefined)
+            : prompt.readMode
+      lastReadingProgressRef.current = {
+        entryId: target.id,
+        ratio: prompt.scrollRatio > 0 ? prompt.scrollRatio : 0,
+        mode: safeTargetReadMode ?? readModeRef.current,
+      }
+      if (prompt.scrollRatio > 0) {
+        handoffSeqRef.current += 1
+        setPendingHandoffTarget({
+          entryId: target.id,
+          ratio: prompt.scrollRatio,
+          seq: handoffSeqRef.current,
+        })
+      }
+      openEntryWithDefaultMode(target)
+      if (safeTargetReadMode) {
+        manualReadModeSeqRef.current = entryDetailReqSeqRef.current
+        setReadMode(safeTargetReadMode)
+      }
+    } catch (err) {
+      notifyError(err)
+    }
+  }, [handoffBanner, fetchEntryDetailDeduped, openEntryWithDefaultMode, notifyError])
+
+  const handleDismissHandoffBanner = useCallback(() => {
+    if (handoffBanner) {
+      dismissedHandoffTsRef.current = handoffBanner.updatedAt
+      saveDismissedHandoffTs(handoffBanner.updatedAt)
+    }
+    setHandoffBanner(null)
+  }, [handoffBanner])
+
+  const handleReadingProgressChange = useCallback((entryId: number, ratio: number, mode: ReadMode) => {
+    lastReadingProgressRef.current = { entryId, ratio, mode }
+    if (!userRef.current || !metadataReady || !urlHydratedRef.current) return
+    if (selectedEntryIdRef.current !== entryId) return
+    const curScope = scopeRef.current
+    const curTitle = sanitizeWorkspaceTitle(selectedEntryRef.current?.title)
+    const key = JSON.stringify({
+      scope: curScope.scope,
+      target_id: curScope.targetId,
+      entry_id: entryId,
+      ratio: Math.round(ratio * 100),
+    })
+    if (key === lastSavedWorkspaceKeyRef.current) return
+    const epoch = sessionEpochRef.current
+    if (workspaceSaveTimerRef.current !== null) {
+      window.clearTimeout(workspaceSaveTimerRef.current)
+    }
+    workspaceSaveTimerRef.current = window.setTimeout(() => {
+      workspaceSaveTimerRef.current = null
+      if (!userRef.current || sessionEpochRef.current !== epoch) return
+      lastSavedWorkspaceKeyRef.current = key
+      void handleCommitSettings({
+        last_workspace_state: JSON.stringify({
+          scope: curScope.scope,
+          target_id: curScope.targetId,
+          entry_id: entryId,
+          updated_at: Date.now(),
+          scroll_ratio: Math.round(ratio * 100) / 100,
+          read_mode: mode,
+          device_id: deviceIdentityRef.current.deviceId,
+          device_label: deviceIdentityRef.current.deviceLabel,
+          entry_title: curTitle,
+        }),
+      }).catch((err) => {
+        clientLog.warn('workspace', `save reading progress failed: ${(err as Error)?.message || String(err)}`)
+        if (lastSavedWorkspaceKeyRef.current === key) {
+          lastSavedWorkspaceKeyRef.current = ''
+        }
+      })
+    }, 1800)
+  }, [metadataReady, handleCommitSettings])
+
   const applyRouteFromLocation = useCallback(
     async (isInitial = false) => {
       pendingAutoOpenFeedIdRef.current = null
@@ -1760,7 +2030,21 @@ export default function App() {
       skipHistoryPushRef.current = true
       setPageMode(parsed.pageMode)
 
+      if (parsed.locator) {
+        if (isInitial && userRef.current && reqSeq === routeReqSeqRef.current) {
+          urlHydratedRef.current = true
+        }
+        await resolveLocatorRef.current(parsed.locator, { fromInitialURL: isInitial })
+        return
+      }
+
       let targetScope = parsed.scope
+      if (!targetScope && parsed.feedPublicId) {
+        const found = feeds.find((f) => f.public_id === parsed.feedPublicId)
+        if (found) {
+          targetScope = { scope: 'feed', targetId: found.id, label: found.title }
+        }
+      }
       let restoreEntryId: number | undefined
       if (
         isInitial &&
@@ -1855,6 +2139,28 @@ export default function App() {
             }
           }
         }
+      } else if (parsed.entryPublicId) {
+        const existing = entriesRef.current.find((e) => e.public_id === parsed.entryPublicId)
+        if (existing) {
+          if (selectedEntryIdRef.current === existing.id && selectedEntryRef.current) {
+            setActivePane('article')
+          } else {
+            openEntryWithDefaultMode(existing)
+          }
+        } else {
+          try {
+            const fetched = await api.getEntry(parsed.entryPublicId)
+            if (!userRef.current || reqSeq !== routeReqSeqRef.current) return
+            skipHistoryPushRef.current = true
+            openEntryWithDefaultMode(fetched)
+          } catch {
+            if (!userRef.current || reqSeq !== routeReqSeqRef.current) return
+            entryDetailReqSeqRef.current += 1
+            setLoadingEntryDetail(false)
+            setSelectedEntry(null)
+            setActivePane('list')
+          }
+        }
       } else {
         entryDetailReqSeqRef.current += 1
         setLoadingEntryDetail(false)
@@ -1877,6 +2183,54 @@ export default function App() {
       void applyRouteFromLocation(true)
     }
   }, [user, metadataReady, applyRouteFromLocation])
+
+  // Check for cross-device handoff prompt once initial metadata is loaded.
+  useEffect(() => {
+    if (!user || !metadataReady) return
+    maybeOfferRemoteHandoff(settings.last_workspace_state)
+  }, [user, metadataReady, settings.last_workspace_state, maybeOfferRemoteHandoff])
+
+  // Listen for desktop feedweir:// deep link launches (cold start & runtime events).
+  useEffect(() => {
+    if (!desktopMode) return
+    let active = true
+    const handleRaw = (raw: string | null) => {
+      if (!raw || !active) return
+      if (!userRef.current || !metadataReady) {
+        pendingDeepLinkRef.current = raw
+        return
+      }
+      const parsed = parseLocatorURL(raw)
+      if (parsed) {
+        void resolveLocatorRef.current(parsed)
+      }
+    }
+    let queuedJustHandled: string | null = null
+    if (user && metadataReady && pendingDeepLinkRef.current) {
+      queuedJustHandled = pendingDeepLinkRef.current
+      pendingDeepLinkRef.current = null
+      handleRaw(queuedJustHandled)
+    }
+    void takePendingDesktopDeepLink().then((raw) => {
+      if (raw && raw === queuedJustHandled) return
+      handleRaw(raw)
+    })
+    const onDeepLink = (ev: Event) => {
+      const detail = (ev as CustomEvent<unknown>).detail
+      if (typeof detail === 'string') {
+        handleRaw(detail)
+        if (userRef.current && metadataReady) {
+          // Consume the queued Rust slot so reload or account switch does not replay it.
+          void takePendingDesktopDeepLink()
+        }
+      }
+    }
+    window.addEventListener('feedweir-deep-link', onDeepLink)
+    return () => {
+      active = false
+      window.removeEventListener('feedweir-deep-link', onDeepLink)
+    }
+  }, [desktopMode, user, metadataReady])
 
   useEffect(() => {
     if (!user) return
@@ -1934,7 +2288,7 @@ export default function App() {
       const [nextBeforeHash] = nextURL.split('#')
       const [nextPath, nextQuery = ''] = nextBeforeHash.split('?')
       const nextSearch = nextQuery ? `?${nextQuery}` : ''
-      const isEntryPath = (p: string) => /^\/entries\/\d+$/.test(p)
+      const isEntryPath = (p: string) => /^\/(?:post\/(?:p[0-9A-Za-z]{10}|\d+)|entries\/\d+)$/.test(p)
       if (nextPath === window.location.pathname && nextSearch === window.location.search) {
         window.history.replaceState(null, '', nextURL)
       } else if (isEntryPath(window.location.pathname) && isEntryPath(nextPath)) {
@@ -2393,6 +2747,8 @@ export default function App() {
       pageMode !== 'reader' ||
       feedbackOpen ||
       globalSearchOpen ||
+      Boolean(shareHandoffModal) ||
+      Boolean(locateFallback) ||
       Boolean(unsubscribingFeed) ||
       Boolean(editingFeed) ||
       Boolean(archiveRulesFeed) ||
@@ -3441,6 +3797,14 @@ export default function App() {
           target_id: scope.targetId,
           entry_id: selectedEntry?.id ?? 0,
           updated_at: Date.now(),
+          scroll_ratio:
+            selectedEntry?.id && lastReadingProgressRef.current.entryId === selectedEntry.id
+              ? lastReadingProgressRef.current.ratio
+              : 0,
+          read_mode: readModeRef.current,
+          device_id: deviceIdentityRef.current.deviceId,
+          device_label: deviceIdentityRef.current.deviceLabel,
+          entry_title: sanitizeWorkspaceTitle(selectedEntry?.title),
         }),
       }).catch((err) => {
         clientLog.warn('workspace', `save last_workspace_state failed: ${(err as Error)?.message || String(err)}`)
@@ -3962,6 +4326,8 @@ export default function App() {
             onOpenShortcuts={handleOpenShortcuts}
             onOpenFeedback={handleOpenFeedback}
             onOpenAddFeed={handleOpenAddFeed}
+            onOpenLocateLink={() => setShareHandoffModal({ mode: 'locate-input' })}
+            onShareFeed={(feed) => setShareHandoffModal({ mode: 'share-feed', feed })}
             onCreateFolder={handleCreateFolder}
             onRenameFolder={handleRenameFolder}
             onDeleteFolder={handleDeleteFolder}
@@ -4090,6 +4456,7 @@ export default function App() {
               globalDefaultReadMode={globalDefaultReadMode}
               onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
               onEditFeed={setEditingFeed}
+              onShareFeed={(feed) => setShareHandoffModal({ mode: 'share-feed', feed })}
               onOpenArchiveRules={setArchiveRulesFeed}
               onTogglePinFeed={handleTogglePinFeed}
               onToggleArchiveFeed={handleToggleArchiveFeed}
@@ -4169,6 +4536,20 @@ export default function App() {
             onArchiveMedia={handleReaderArchiveMedia}
             syncingSiYuan={syncingSiYuan}
             onSyncToSiYuan={siyuanConfigured ? () => void handleSyncCurrentToSiYuan() : undefined}
+            onOpenShareHandoff={
+              selectedEntry
+                ? ({ scrollRatio, selectedQuote }) =>
+                    setShareHandoffModal({
+                      mode: 'share-entry',
+                      entry: selectedEntry,
+                      feed: entryFeed,
+                      initialPos: Math.round(scrollRatio * 100),
+                      initialQuote: selectedQuote,
+                    })
+                : undefined
+            }
+            onReadingProgressChange={handleReadingProgressChange}
+            pendingHandoffTarget={pendingHandoffTarget}
             onToggleTag={handleToggleTag}
             onSelectTagScope={handleSelectTagScope}
             onOpenCreateTagForEntry={handleCreateTagAndAttachToCurrent}
@@ -4559,6 +4940,127 @@ export default function App() {
           />
         </Suspense>
       )}
+      {handoffBanner && pageMode === 'reader' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed left-4 right-4 sm:left-auto sm:right-4 ${
+            activePodcast ? 'bottom-20' : 'bottom-4'
+          } z-40 flex max-w-md items-center gap-3 rounded-2xl border border-stone-200 bg-white px-3.5 py-2.5 text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900`}
+        >
+          <Smartphone className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
+          <div className="min-w-0 flex-1">
+            <div className="truncate font-medium text-stone-900 dark:text-zinc-100">
+              来自「{handoffBanner.deviceLabel}」的阅读接续
+            </div>
+            <div className="truncate text-[11px] text-stone-500 dark:text-zinc-400">
+              《{handoffBanner.entryTitle}》
+              {handoffBanner.scrollRatio > 0 ? ` · 已读 ${Math.round(handoffBanner.scrollRatio * 100)}%` : ''}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleAcceptHandoffBanner()}
+            className="shrink-0 rounded-lg bg-teal-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-teal-700"
+          >
+            继续阅读
+          </button>
+          <button
+            type="button"
+            onClick={handleDismissHandoffBanner}
+            aria-label="忽略阅读接续提示"
+            className="shrink-0 rounded-lg p-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {shareHandoffModal && (
+        <Suspense fallback={null}>
+          <ShareHandoffModal
+            state={shareHandoffModal}
+            shareOrigin={desktopMode && connectedUrl ? connectedUrl : window.location.origin}
+            onClose={() => setShareHandoffModal(null)}
+            onLocateSubmit={(locator) => void resolveLocator(locator)}
+            onNotifyInfo={notifyInfo}
+          />
+        </Suspense>
+      )}
+
+      {locateFallback && (
+        <Suspense fallback={null}>
+          <LocateFallbackModal
+            state={locateFallback}
+            busyAction={locateFallbackBusy}
+            onClose={() => setLocateFallback(null)}
+            onJumpToFeed={() => {
+              const target = locateFallback.result.feed
+              setLocateFallback(null)
+              if (target) {
+                setPageMode('reader')
+                setFocusFeedRequest((prev) => ({ seq: (prev?.seq ?? 0) + 1, feedId: target.id }))
+                setScope({ scope: 'feed', targetId: target.id, label: target.title })
+                setSelectedEntry(null)
+                setActivePane('list')
+              }
+            }}
+            onRefreshAndRetry={() => {
+              const target = locateFallback.result.feed
+              const loc = locateFallback.locator
+              if (!target) return
+              setLocateFallbackBusy('refresh')
+              void api
+                .refreshFeed(target.id)
+                .then(async () => {
+                  await loadMetadata()
+                  await resolveLocator(loc)
+                })
+                .catch(notifyError)
+                .finally(() => setLocateFallbackBusy(null))
+            }}
+            onSubscribeFeed={() => {
+              const feedUrl = locateFallback.result.feed_url || locateFallback.locator.feedUrl
+              const loc = locateFallback.locator
+              if (!feedUrl) return
+              setLocateFallbackBusy('subscribe')
+              void api
+                .createFeed({ feed_url: feedUrl })
+                .then(async (created) => {
+                  await loadMetadata()
+                  notifyInfo(`已订阅「${created.title}」`)
+                  await resolveLocator({ ...loc, feedId: created.id })
+                })
+                .catch(notifyError)
+                .finally(() => setLocateFallbackBusy(null))
+            }}
+            onClipArticle={() => {
+              const articleUrl = locateFallback.result.article_url || locateFallback.locator.articleUrl
+              if (!articleUrl) return
+              const epoch = sessionEpochRef.current
+              setLocateFallbackBusy('clip')
+              void api
+                .clipArticle({ url: articleUrl, title: locateFallback.locator.title })
+                .then(async (clipped) => {
+                  if (sessionEpochRef.current !== epoch) return
+                  setLocateFallback(null)
+                  await loadMetadata()
+                  if (sessionEpochRef.current !== epoch) return
+                  setPageMode('reader')
+                  openEntryWithDefaultMode(clipped.entry)
+                  notifyInfo(clipped.duplicate ? '已在稍后阅读中找到该文章' : '已剪藏到稍后阅读')
+                })
+                .catch((err) => {
+                  if (sessionEpochRef.current === epoch) notifyError(err)
+                })
+                .finally(() => {
+                  if (sessionEpochRef.current === epoch) setLocateFallbackBusy(null)
+                })
+            }}
+          />
+        </Suspense>
+      )}
+
       <ActionDialog config={actionDialog} onClose={() => setActionDialog(null)} />
     </div>
   )

@@ -27,6 +27,7 @@ import {
   Search,
   Send,
   Settings2,
+  Share2,
   Tag as TagIcon,
   Trash2,
   Type,
@@ -119,6 +120,9 @@ interface Props {
   onArchiveMedia: () => void
   syncingSiYuan?: boolean
   onSyncToSiYuan?: () => void
+  onOpenShareHandoff?: (info: { scrollRatio: number; selectedQuote: string }) => void
+  onReadingProgressChange?: (entryId: number, ratio: number, mode: ReadMode) => void
+  pendingHandoffTarget?: { entryId: number; ratio?: number; quote?: string; seq: number } | null
   onToggleTag: (tagId: number, attached: boolean) => void
   onSelectTagScope?: (tag: Tag) => void
   onOpenCreateTagForEntry?: () => void
@@ -251,6 +255,9 @@ export const ArticleReader = memo(function ArticleReader({
   onArchiveMedia,
   syncingSiYuan = false,
   onSyncToSiYuan,
+  onOpenShareHandoff,
+  onReadingProgressChange,
+  pendingHandoffTarget = null,
   onToggleTag,
   onSelectTagScope,
   onOpenCreateTagForEntry,
@@ -285,6 +292,13 @@ export const ArticleReader = memo(function ArticleReader({
   const scrollRafRef = useRef<number | null>(null)
   const scrollSaveTimerRef = useRef<number | null>(null)
   const pendingScrollSaveRef = useRef<{ entryId: number; mode: ReadMode; top: number } | null>(null)
+  const lastProgressReportRef = useRef<{ entryId: number; mode: ReadMode; ratio: number; ts: number }>({
+    entryId: 0,
+    mode: 'feed',
+    ratio: 0,
+    ts: 0,
+  })
+  const handledHandoffSeqRef = useRef<number>(0)
   const restoredScrollKeyRef = useRef('')
   const hasSearchHighlightRef = useRef(false)
   const toolbarToggleLockUntilRef = useRef(0)
@@ -1220,6 +1234,7 @@ export const ArticleReader = memo(function ArticleReader({
   useEffect(() => {
     if (!entry?.id || readMode === 'embed' || !renderedHTML || loadingContent) return
     if (focusAnnotationRef.current || pendingJumpAnnotationIdRef.current || hasSearchHighlightRef.current) return
+    if (pendingHandoffTarget && pendingHandoffTarget.entryId === entry.id && pendingHandoffTarget.seq !== handledHandoffSeqRef.current) return
     const restoreKey = `${entry.id}:${readMode}`
     if (restoredScrollKeyRef.current === restoreKey) return
     const savedTop = getSavedScrollTop(entry.id, readMode)
@@ -1241,7 +1256,39 @@ export const ArticleReader = memo(function ArticleReader({
       }
     })
     return () => window.cancelAnimationFrame(rafId)
-  }, [entry?.id, readMode, renderedHTML, loadingContent, showReadingProgress])
+  }, [entry?.id, readMode, renderedHTML, loadingContent, showReadingProgress, pendingHandoffTarget])
+
+  // Apply explicit cross-device handoff scroll target when arriving via /open or handoff banner.
+  useEffect(() => {
+    if (!pendingHandoffTarget || !entry?.id || pendingHandoffTarget.entryId !== entry.id) return
+    if (pendingHandoffTarget.seq === handledHandoffSeqRef.current) return
+    if (readMode === 'embed' || !renderedHTML || loadingContent) return
+    if (pendingHandoffTarget.quote) {
+      // Quote positioning is handled by the search highlight bar; mark handled so ratio doesn't override it.
+      handledHandoffSeqRef.current = pendingHandoffTarget.seq
+      return
+    }
+    const targetRatio = pendingHandoffTarget.ratio
+    if (typeof targetRatio !== 'number' || !Number.isFinite(targetRatio) || targetRatio <= 0) {
+      handledHandoffSeqRef.current = pendingHandoffTarget.seq
+      return
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      const el = scrollRef.current
+      if (!el || currentEntryIdRef.current !== entry.id) return
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+      if (maxScroll <= 0) return
+      handledHandoffSeqRef.current = pendingHandoffTarget.seq
+      restoredScrollKeyRef.current = `${entry.id}:${readMode}`
+      const clamped = Math.max(0, Math.min(maxScroll, Math.round(maxScroll * Math.min(1, targetRatio))))
+      el.scrollTo({ top: clamped, behavior: 'smooth' })
+      lastScrollTop.current = clamped
+      if (showReadingProgress && progressFillRef.current) {
+        progressFillRef.current.style.transform = `scaleX(${Math.min(1, Math.max(0, clamped / maxScroll))})`
+      }
+    })
+    return () => window.cancelAnimationFrame(rafId)
+  }, [pendingHandoffTarget, entry?.id, readMode, renderedHTML, loadingContent, showReadingProgress])
 
   const handleScroll = useCallback(() => {
     if (scrollRafRef.current !== null) return
@@ -1271,6 +1318,19 @@ export const ArticleReader = memo(function ArticleReader({
             saveScrollTop(p.entryId, p.mode, p.top)
           }
         }, 200)
+        if (onReadingProgressChange && maxScroll > 0) {
+          const ratio = Math.min(1, Math.max(0, Math.round((st / maxScroll) * 100) / 100))
+          const nowTs = Date.now()
+          const prev = lastProgressReportRef.current
+          if (
+            prev.entryId !== activeId ||
+            prev.mode !== activeMode ||
+            (Math.abs(prev.ratio - ratio) >= 0.03 && nowTs - prev.ts >= 1500)
+          ) {
+            lastProgressReportRef.current = { entryId: activeId, mode: activeMode, ratio, ts: nowTs }
+            onReadingProgressChange(activeId, ratio, activeMode)
+          }
+        }
       }
 
       if (selectionAnchorRef.current) {
@@ -1320,7 +1380,7 @@ export const ArticleReader = memo(function ArticleReader({
       }
       lastScrollTop.current = st
     })
-  }, [showReadingProgress, hideToolbarOnScroll, readMode, loadingContent, clearHoverTimers])
+  }, [showReadingProgress, hideToolbarOnScroll, readMode, loadingContent, clearHoverTimers, onReadingProgressChange])
 
   const handleProseMouseUp = useCallback(() => {
     const container = proseRef.current
@@ -2340,6 +2400,24 @@ export const ArticleReader = memo(function ArticleReader({
             {archivingMedia ? <Loader2 className="h-4 w-4 animate-spin" /> : <Archive className="h-4 w-4" />}
           </button>
 
+          {onOpenShareHandoff && (
+            <button
+              type="button"
+              onClick={() => {
+                const el = scrollRef.current
+                const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : 0
+                const scrollRatio = el && maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 0
+                const selectedQuote = (window.getSelection()?.toString() || '').trim().slice(0, 160)
+                onOpenShareHandoff({ scrollRatio, selectedQuote })
+              }}
+              title="分享与跨端接续"
+              aria-label="分享与跨端接续"
+              className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 xl:inline-flex dark:hover:bg-zinc-800"
+            >
+              <Share2 className="h-4 w-4" />
+            </button>
+          )}
+
           {onSyncToSiYuan && (
             <button
               type="button"
@@ -2800,6 +2878,24 @@ export const ArticleReader = memo(function ArticleReader({
 
                 {(entryFeed || onRefetchFulltext) && (
                   <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
+                )}
+
+                {onOpenShareHandoff && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false)
+                      const el = scrollRef.current
+                      const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : 0
+                      const scrollRatio = el && maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 0
+                      const selectedQuote = (window.getSelection()?.toString() || '').trim().slice(0, 160)
+                      onOpenShareHandoff({ scrollRatio, selectedQuote })
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  >
+                    <Share2 className="h-3.5 w-3.5 text-teal-600" />
+                    分享与跨端接续
+                  </button>
                 )}
 
                 {safeArticleURL && (
@@ -3271,7 +3367,25 @@ export const ArticleReader = memo(function ArticleReader({
                       改用内嵌网页
                     </button>
                   )}
-                  {safeArticleURL && (
+                  {onOpenShareHandoff && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false)
+                      const el = scrollRef.current
+                      const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : 0
+                      const scrollRatio = el && maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 0
+                      const selectedQuote = (window.getSelection()?.toString() || '').trim().slice(0, 160)
+                      onOpenShareHandoff({ scrollRatio, selectedQuote })
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  >
+                    <Share2 className="h-3.5 w-3.5 text-teal-600" />
+                    分享与跨端接续
+                  </button>
+                )}
+
+                {safeArticleURL && (
                     <button
                       type="button"
                       onClick={() => openExternalURL(safeArticleURL)}

@@ -199,6 +199,10 @@ func (s *Server) listFeedsForUser(ctx context.Context, userID int64) ([]db.Feed,
 	if err := rows.Err(); err != nil {
 		return nil, 0, 0, 0, err
 	}
+	rows.Close()
+	for i := range feeds {
+		feeds[i].PublicID = s.store.EncodeFeedPublicID(ctx, feeds[i].UserID, feeds[i].ID)
+	}
 
 	var totalUnread, readLaterCount, pinnedUnread int
 	// Exclude archived feeds and per-entry archived items from the global unread counter.
@@ -726,6 +730,10 @@ func (s *Server) handleListUnsubscribedFeeds(w http.ResponseWriter, r *http.Requ
 	if err := rows.Err(); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	rows.Close()
+	for i := range list {
+		list[i].PublicID = s.store.EncodeFeedPublicID(r.Context(), list[i].UserID, list[i].ID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"feeds": list})
 }
@@ -1454,6 +1462,7 @@ func (s *Server) getFeedByID(ctx context.Context, userID, id int64) (*db.Feed, e
 	f.IsArchived = f.ArchivedAt != nil
 	f.IsPinned = isPinned != 0 && !f.IsArchived
 	f.HasCookie = hasCookie != 0
+	f.PublicID = s.store.EncodeFeedPublicID(ctx, f.UserID, f.ID)
 	return &f, nil
 }
 

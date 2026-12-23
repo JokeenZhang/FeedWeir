@@ -332,6 +332,33 @@ export function openExternalURL(url: string): void {
   window.open(url, '_blank', 'noopener,noreferrer')
 }
 
+export function openDeepLinkURL(url: string): void {
+  const clean = (url || '').trim()
+  if (
+    !clean ||
+    /[\r\n\0]/.test(clean) ||
+    !/^feedweir:\/\/(open(?:\?|$)|post\/(?:p[0-9A-Za-z]{10}|\d+)(?:[?#]|$)|feed\/(?:f[0-9A-Za-z]{10}|\d+)(?:[?#]|$)|s\/[0-9A-Za-z]{6,16}(?:[?#]|$))/i.test(clean)
+  ) {
+    return
+  }
+  const a = document.createElement('a')
+  a.href = clean
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+}
+
+export async function takePendingDesktopDeepLink(): Promise<string | null> {
+  if (!isDesktopApp()) return null
+  try {
+    const res = await invokeTauri<string | null>('desktop_take_pending_deep_link')
+    return typeof res === 'string' && res.trim() ? res.trim() : null
+  } catch {
+    return null
+  }
+}
+
 export function handleExternalAnchorClick(
   e: { preventDefault: () => void; stopPropagation?: () => void },
   url: string,

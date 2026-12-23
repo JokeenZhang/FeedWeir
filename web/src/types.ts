@@ -31,6 +31,7 @@ export interface PodcastTrack {
 
 export interface Feed {
   id: number
+  public_id?: string
   folder_id: number | null
   title: string
   feed_url: string
@@ -112,6 +113,7 @@ export interface Tag {
 
 export interface Entry {
   id: number
+  public_id?: string
   feed_id: number
   feed_title: string
   feed_icon_url: string
@@ -724,4 +726,25 @@ export interface SiYuanBatchSyncResult {
   synced: number
   unchanged: number
   failed: number
+}
+
+export type LocateStatus = 'matched_entry' | 'matched_feed' | 'matched_feed_only' | 'not_found'
+
+export interface LocateResult {
+  status: LocateStatus
+  match_by?: 'entry_id' | 'canonical_url' | 'feed_id' | 'canonical_feed_url'
+  entry?: Entry
+  feed?: Feed
+  article_url?: string
+  feed_url?: string
+  title?: string
+  pos?: number
+  quote?: string
+}
+
+export interface ShareLinkResult {
+  code: string
+  type: 'entry' | 'feed'
+  http_path: string
+  deep_link: string
 }

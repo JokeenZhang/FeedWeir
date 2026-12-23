@@ -4,12 +4,17 @@ import {
   AuthStatusResponse,
   BackfillFulltextResponse,
   BootstrapResponse,
+  ClipArticlePayload,
+  ClipArticleResponse,
   CreateAnnotationPayload,
+  CreateShareLinkPayload,
   Entry,
   EntryAnnotation,
   EntryAnnotationsResponse,
   ErrorResponse,
   Feed,
+  LocateQueryParams,
+  LocateResult,
   LoginResponse,
   MediaSignResponse,
   OkResponse,
@@ -18,6 +23,7 @@ import {
   RecoveryStatus,
   RefreshStatus,
   SettingsResponse,
+  ShareLinkResponse,
   SyncChangesResponse,
   SyncMutationsRequest,
   SyncMutationsResponse,
@@ -216,6 +222,45 @@ export class ApiClient {
 
   async getEntry(id: number): Promise<Entry> {
     return this.request<Entry>(http.RequestMethod.GET, `/api/entries/${id}`);
+  }
+
+  async locate(params: LocateQueryParams): Promise<LocateResult> {
+    const parts: string[] = [];
+    if (params.code) {
+      parts.push(`code=${encodeURIComponent(params.code)}`);
+    } else if (params.type) {
+      parts.push(`type=${encodeURIComponent(params.type)}`);
+    }
+    if (params.entry_public_id) {
+      parts.push(`entry_id=${encodeURIComponent(params.entry_public_id)}`);
+    } else if (params.entry_id !== undefined && params.entry_id > 0) {
+      parts.push(`entry_id=${params.entry_id}`);
+    }
+    if (params.feed_public_id) {
+      parts.push(`feed_id=${encodeURIComponent(params.feed_public_id)}`);
+    } else if (params.feed_id !== undefined && params.feed_id > 0) {
+      parts.push(`feed_id=${params.feed_id}`);
+    }
+    if (params.u) {
+      parts.push(`u=${encodeURIComponent(params.u)}`);
+    }
+    if (params.f) {
+      parts.push(`f=${encodeURIComponent(params.f)}`);
+    }
+    return this.request<LocateResult>(http.RequestMethod.GET, `/api/locate?${parts.join('&')}`);
+  }
+
+  async createShareLink(payload: CreateShareLinkPayload): Promise<ShareLinkResponse> {
+    return this.request<ShareLinkResponse>(
+      http.RequestMethod.POST,
+      '/api/share-links',
+      JSON.stringify(payload)
+    );
+  }
+
+  async clipArticle(url: string, title?: string): Promise<ClipArticleResponse> {
+    const payload: ClipArticlePayload = title ? { url, title } : { url };
+    return this.request<ClipArticleResponse>(http.RequestMethod.POST, '/api/clip', JSON.stringify(payload));
   }
 
   async fetchFulltext(id: number, force: boolean = false): Promise<Entry> {

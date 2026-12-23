@@ -36,6 +36,7 @@ import type {
   IngestRule,
   IngestRuleInput,
   IngestRulePreviewResult,
+  LocateResult,
   OPMLImportResult,
   OPMLImportSelectedResult,
   OPMLPreviewResult,
@@ -46,6 +47,7 @@ import type {
   RefreshStatus,
   RetentionPolicy,
   ServerLogLevel,
+  ShareLinkResult,
   SettingsMap,
   SimilarEntry,
   SiYuanBatchSyncResult,
@@ -384,7 +386,7 @@ export const api = {
     if (params.offset) sp.set('offset', String(params.offset))
     return request<{ entries: Entry[]; total: number }>(`/api/entries?${sp.toString()}`)
   },
-  getEntry: (id: number) => request<Entry>(`/api/entries/${id}`),
+  getEntry: (id: number | string) => request<Entry>(`/api/entries/${encodeURIComponent(String(id))}`),
   clipArticle: (payload: ClipArticlePayload) =>
     request<ClipArticleResult>('/api/clip', { method: 'POST', body: JSON.stringify(payload) }),
   listIngestRules: () => request<{ rules: IngestRule[] }>('/api/rules'),
@@ -567,6 +569,41 @@ export const api = {
     request<SyncChangesResponse>(
       `/api/sync/changes?since_seq=${encodeURIComponent(String(sinceSeq))}&limit=${encodeURIComponent(String(limit))}&include_content=${includeContent ? 'true' : 'false'}`,
     ),
+  locate: (params: {
+    type?: 'entry' | 'feed'
+    code?: string
+    entry_id?: number | string
+    feed_id?: number | string
+    u?: string
+    f?: string
+  }) => {
+    const sp = new URLSearchParams()
+    if (params.code) {
+      sp.set('code', params.code)
+    } else if (params.type) {
+      sp.set('type', params.type)
+    }
+    if (params.entry_id !== undefined && params.entry_id !== '' && params.entry_id !== 0) {
+      sp.set('entry_id', String(params.entry_id))
+    }
+    if (params.feed_id !== undefined && params.feed_id !== '' && params.feed_id !== 0) {
+      sp.set('feed_id', String(params.feed_id))
+    }
+    if (params.u) sp.set('u', params.u)
+    if (params.f) sp.set('f', params.f)
+    return request<LocateResult>(`/api/locate?${sp.toString()}`)
+  },
+  createShareLink: (payload: {
+    type: 'entry' | 'feed'
+    entry_id?: number
+    feed_id?: number
+    pos?: number
+    quote?: string
+  }) =>
+    request<ShareLinkResult>('/api/share-links', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   listBackups: () =>
     request<{ backups: BackupRecord[]; stats: StorageStats; retention_policy?: RetentionPolicy }>('/api/backups'),
   createBackup: () => request<BackupRecord>('/api/backups', { method: 'POST' }),

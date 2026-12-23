@@ -99,6 +99,16 @@ struct Index {
     }
   }
 
+  @Monitor('controller.openReaderSeq')
+  onOpenReaderRequested(): void {
+    if (this.controller.breakpoint === 'sm' && this.controller.selectedEntry) {
+      const pathNames = this.navStack.getAllPathName();
+      if (pathNames.length === 0 || pathNames[pathNames.length - 1] !== 'reader') {
+        this.navStack.pushPathByName('reader', null);
+      }
+    }
+  }
+
   private openEntry(entry: Entry, source: ReadingListSource = 'main'): void {
     void this.controller.openEntry(entry, source);
     if (this.controller.breakpoint === 'sm') {
@@ -1208,7 +1218,156 @@ struct Index {
         })
       }
 
-      if (this.controller.pendingShareUrl && this.controller.user) {
+      if (this.controller.locateFallback && this.controller.user) {
+        Column({ space: 10 }) {
+          Text(this.controller.locateFallback.status === 'matched_feed_only'
+            ? '已订阅该源，但库内暂无此文'
+            : '未在你的订阅库找到此内容')
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_main'))
+          Text(this.controller.locateFallbackTitle)
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: 8 }) {
+            Button('关闭')
+              .layoutWeight(1)
+              .height(38)
+              .backgroundColor($r('app.color.surface_subtle'))
+              .fontColor($r('app.color.text_secondary'))
+              .stateStyles({
+                pressed: { .opacity(0.75) },
+                normal: { .opacity(1) }
+              })
+              .onClick(() => {
+                this.controller.dismissLocateFallback();
+              })
+            if (this.controller.locateFallback.status === 'matched_feed_only' && this.controller.locateFallback.feed) {
+              Button(this.controller.locateFallbackBusy ? '刷新中…' : '刷新并重查')
+                .layoutWeight(1)
+                .height(38)
+                .backgroundColor($r('app.color.accent_primary'))
+                .fontColor($r('app.color.on_accent_text'))
+                .enabled(!this.controller.locateFallbackBusy)
+                .stateStyles({
+                  pressed: { .opacity(0.75) },
+                  disabled: { .opacity(0.45) },
+                  normal: { .opacity(1) }
+                })
+                .onClick(() => {
+                  void this.controller.refreshFallbackFeed();
+                })
+            } else if (this.controller.locateFallback.feed_url) {
+              Button(this.controller.locateFallbackBusy ? '订阅中…' : '一键订阅')
+                .layoutWeight(1)
+                .height(38)
+                .backgroundColor($r('app.color.accent_primary'))
+                .fontColor($r('app.color.on_accent_text'))
+                .enabled(!this.controller.locateFallbackBusy)
+                .stateStyles({
+                  pressed: { .opacity(0.75) },
+                  disabled: { .opacity(0.45) },
+                  normal: { .opacity(1) }
+                })
+                .onClick(() => {
+                  void this.controller.subscribeFallbackFeed();
+                })
+            }
+          }
+          .width('100%')
+          if (this.controller.locateFallback.article_url) {
+            Row({ space: 8 }) {
+              Button('剪藏到稍后阅读')
+                .layoutWeight(1)
+                .height(36)
+                .backgroundColor($r('app.color.surface_subtle'))
+                .fontColor($r('app.color.text_main'))
+                .enabled(!this.controller.locateFallbackBusy)
+                .stateStyles({
+                  pressed: { .opacity(0.75) },
+                  disabled: { .opacity(0.45) },
+                  normal: { .opacity(1) }
+                })
+                .onClick(() => {
+                  void this.controller.clipFallbackArticle();
+                })
+              Button('浏览器打开')
+                .layoutWeight(1)
+                .height(36)
+                .backgroundColor($r('app.color.surface_subtle'))
+                .fontColor($r('app.color.text_main'))
+                .stateStyles({
+                  pressed: { .opacity(0.75) },
+                  normal: { .opacity(1) }
+                })
+                .onClick(() => {
+                  const target = this.controller.locateFallback?.article_url ?? '';
+                  this.controller.dismissLocateFallback();
+                  if (target) {
+                    this.controller.openExternalUrl(target);
+                  }
+                })
+            }
+            .width('100%')
+          }
+        }
+        .padding(16)
+        .margin({ left: 16, right: 16, bottom: this.controller.bottomAvoidVp + 96 })
+        .borderRadius(16)
+        .backgroundColor($r('app.color.surface_background'))
+        .shadow({ radius: 18, color: $r('app.color.capsule_shadow') })
+      } else if (this.controller.handoffPrompt && this.controller.user) {
+        Column({ space: 8 }) {
+          Text(`来自「${this.controller.handoffPrompt.deviceLabel}」的阅读接续`)
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_main'))
+          Text(
+            `《${this.controller.handoffPrompt.entryTitle}》` +
+            (this.controller.handoffPrompt.scrollRatio > 0
+              ? ` · 已读 ${Math.round(this.controller.handoffPrompt.scrollRatio * 100)}%`
+              : '')
+          )
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: 10 }) {
+            Button('忽略')
+              .layoutWeight(1)
+              .height(38)
+              .backgroundColor($r('app.color.surface_subtle'))
+              .fontColor($r('app.color.text_secondary'))
+              .stateStyles({
+                pressed: { .opacity(0.75) },
+                normal: { .opacity(1) }
+              })
+              .onClick(() => {
+                this.controller.dismissHandoffPrompt();
+              })
+            Button('继续阅读')
+              .layoutWeight(1)
+              .height(38)
+              .backgroundColor($r('app.color.accent_primary'))
+              .fontColor($r('app.color.on_accent_text'))
+              .stateStyles({
+                pressed: { .opacity(0.75) },
+                normal: { .opacity(1) }
+              })
+              .onClick(() => {
+                void this.controller.acceptHandoffPrompt();
+              })
+          }
+          .width('100%')
+        }
+        .padding(16)
+        .margin({ left: 16, right: 16, bottom: this.controller.bottomAvoidVp + 96 })
+        .borderRadius(16)
+        .backgroundColor($r('app.color.surface_background'))
+        .shadow({ radius: 18, color: $r('app.color.capsule_shadow') })
+      } else if (this.controller.pendingShareUrl && this.controller.user) {
         Column({ space: 10 }) {
           Text('收到分享订阅链接')
             .fontSize(15)

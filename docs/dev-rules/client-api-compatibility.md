@@ -28,7 +28,18 @@
 - `sync_meta` 与 `deleted_entries` 墓碑表严格按 `user_id` 隔离。
 - 同步接口入口：`/api/sync/bootstrap`、`/api/sync/changes`、`/api/sync/mutations` 与轻量列表 `GET /api/entries?omit_content=true`。
 
-## 5. 向后兼容红线
+## 5. 跨端接续与规范链接定位契约（`GET /api/locate`、`POST /api/share-links` 与 `last_workspace_state`）
+
+- **不透明短 hash `public_id`（方案 1，零表迁移）**：`Entry` 与 `Feed` 响应只增不破地附带可选字段 `public_id`（11 位固定格式：`p` + 10 位 base62 表示文章，`f` + 10 位 base62 表示订阅源）。由实例内部密钥 `public_id_secret`（`GetOrCreateInternalSecret`）对 `(id, 20-bit user_id 绑定 HMAC 标签)` 执行 4 轮 29-bit Feistel 置换编码；`GET /api/entries/{id}` 与 `GET /api/locate` 同时支持 `public_id` 与旧数字 `id`，跨用户/篡改/跨类型 `public_id` 统一返回 `404` 或 `200 not_found`；内部同步与 REST 主键仍保持数字 `id` 以保证向后兼容。
+- **统一短链与定位接口**：
+  - `POST /api/share-links`：需登录且校验归属（`entry_id` 须属当前用户，`feed_id` 须为当前用户活跃非虚拟源）；生成不可枚举的 8 位 base62 随机短码写入 `share_links` 表（只存规范化 `article_url`/`feed_url`/`title`/`pos`/`quote`，不存正文），同参数同用户去重复用，返回 `{ code, type, http_path: "/s/<code>", deep_link: "feedweir://s/<code>" }`。
+  - `GET /api/locate`：沿用 Cookie 与 `Authorization: Bearer` 双轨鉴权，支持 `code`（优先解析 `share_links`）或直传 `type`（`entry` | `feed`，默认 `entry`）、`entry_id` / `entry`、`feed_id` / `feed`、`u` / `url` 与 `f` / `feed_url`。
+- **严格多用户隔离**：所有文章与订阅源查询均强绑定当前认证用户的 `user_id`；解析他人创建的 `code` 时**绝不**将创建者的 `source_entry_id` / `source_feed_id` 传入查询，仅在接收者本人库内按规范链接匹配；传入他人的 `entry_id` 或 `feed_id` 同样不泄露存在性。
+- **响应状态枚举**：返回 `status`（`matched_entry` | `matched_feed` | `matched_feed_only` | `not_found`）、`match_by`（`entry_id` | `canonical_url` | `feed_id` | `canonical_feed_url`）以及按需附带的 `entry`、`feed`、`article_url`、`feed_url`、`title`、`pos`、`quote`。
+- **日志脱敏**：定位与短链日志仅记录经 `applog.RedactURL` 脱敏后的站点主机信息，严禁记录原始敏感查询参数或令牌。
+- **`last_workspace_state` 扩展字段（向后兼容）**：`user_settings.last_workspace_state` 最大长度由 `1024` 字节扩至 `2048` 字节，在既有 `scope` / `target_id` / `entry_id` / `updated_at` 基础上允许附带可选字段：`scroll_ratio`（`[0, 1]` 有限浮点）、`read_mode`（`""` | `feed` | `fulltext` | `embed`）、`device_id`（`<= 64` Unicode 字符）、`device_label`（`<= 64` Unicode 字符）、`entry_title`（`<= 240` Unicode 字符），禁止 ASCII 控制字符；旧版客户端忽略新增字段仍可正常读写。
+
+## 6. 向后兼容红线
 
 - **只增不破**：新增响应字段默认可选且保持旧语义；禁止直接删除或重命名现有客户端依赖的 JSON 字段与路由。
 - **变更同步**：修改鉴权、媒体签名、墓碑或 `sync_seq` 语义时，须在同一轮改动内同步更新本文件与对应 `openspec/specs/`（或在飞变更）。

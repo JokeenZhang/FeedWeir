@@ -93,6 +93,7 @@ export interface Folder {
 
 export interface Feed {
   id: number;
+  public_id?: string;
   folder_id: number | null;
   title: string;
   feed_url: string;
@@ -117,6 +118,7 @@ export interface Tag {
 
 export interface Entry {
   id: number;
+  public_id?: string;
   feed_id: number;
   feed_title: string;
   feed_icon_url?: string;
@@ -246,6 +248,84 @@ export interface WorkspaceStateSnapshot {
   target_id: number;
   entry_id: number;
   updated_at: number;
+  scroll_ratio?: number;
+  read_mode?: string;
+  device_id?: string;
+  device_label?: string;
+  entry_title?: string;
+}
+
+export type LocateStatus = 'matched_entry' | 'matched_feed' | 'matched_feed_only' | 'not_found';
+
+export interface LocateQueryParams {
+  type?: 'entry' | 'feed';
+  code?: string;
+  entry_id?: number;
+  entry_public_id?: string;
+  feed_id?: number;
+  feed_public_id?: string;
+  u?: string;
+  f?: string;
+}
+
+export interface LocateResult {
+  status: LocateStatus;
+  match_by?: string;
+  entry?: Entry;
+  feed?: Feed;
+  article_url?: string;
+  feed_url?: string;
+  title?: string;
+  pos?: number;
+  quote?: string;
+}
+
+export interface CreateShareLinkPayload {
+  type: 'entry' | 'feed';
+  entry_id?: number;
+  feed_id?: number;
+  pos?: number;
+  quote?: string;
+}
+
+export interface ShareLinkResponse {
+  code: string;
+  type: 'entry' | 'feed';
+  http_path: string;
+  deep_link: string;
+}
+
+export interface ParsedLocator {
+  type: 'entry' | 'feed';
+  code?: string;
+  entryId: number;
+  entryPublicId?: string;
+  feedId: number;
+  feedPublicId?: string;
+  articleUrl: string;
+  feedUrl: string;
+  title: string;
+  pos: number;
+  quote: string;
+}
+
+export interface HandoffPrompt {
+  entryId: number;
+  entryTitle: string;
+  deviceLabel: string;
+  scrollRatio: number;
+  readMode: string;
+  updatedAt: number;
+}
+
+export interface ClipArticlePayload {
+  url: string;
+  title?: string;
+}
+
+export interface ClipArticleResponse {
+  entry: Entry;
+  duplicate: boolean;
 }
 
 export interface UpdateFeedPayload {

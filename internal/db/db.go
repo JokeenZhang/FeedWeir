@@ -58,9 +58,11 @@ type Store struct {
 	AssetsDir  string
 	BackupsDir string
 	ExportsDir string
-	backupMu   sync.Mutex
-	closeOnce  sync.Once
-	closeErr   error
+	backupMu    sync.Mutex
+	publicIDMu  sync.Mutex
+	publicIDKey []byte
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 // Open initializes the SQLite database in WAL mode using dataDir for all subdirectories.

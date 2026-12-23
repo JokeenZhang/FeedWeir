@@ -1,4 +1,6 @@
 import { common, Want } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
+import { pasteboard } from '@kit.BasicServicesKit';
 import {
   AnnotationColor,
   BreakpointType,
@@ -10,6 +12,10 @@ import {
   FeedDefaultView,
   FeedMarginNotesMode,
   Folder,
+  HandoffPrompt,
+  LocateQueryParams,
+  LocateResult,
+  ParsedLocator,
   ProbeResult,
   ReaderTheme,
   ReadingListSource,
@@ -138,6 +144,14 @@ export class AppController {
   @Trace lightboxVisible: boolean = false;
 
   @Trace pendingShareUrl: string = '';
+  @Trace pendingLocatorUrl: string = '';
+  @Trace locateFallback: LocateResult | null = null;
+  @Trace locateFallbackTitle: string = '';
+  @Trace locateFallbackBusy: boolean = false;
+  @Trace handoffPrompt: HandoffPrompt | null = null;
+  @Trace pendingScrollRatio: number = 0;
+  @Trace pendingScrollSeq: number = 0;
+  @Trace openReaderSeq: number = 0;
   @Trace toastMessage: string = '';
   @Trace cacheSizeBytes: number = 0;
 
@@ -172,6 +186,15 @@ export class AppController {
   private workspaceRestoredLocalForAccount: string = '';
   private workspaceRestoredRemoteForAccount: string = '';
   private hasUserNavigatedThisSession: boolean = false;
+  private deviceId: string = '';
+  private handoffPrefs: preferences.Preferences | null = null;
+  private lastReadingRatio: number = 0;
+  private lastReadingEntryId: number = 0;
+  private lastProgressPersistTs: number = 0;
+  private progressFlushTimerId: number = -1;
+  private progressFlushEntryId: number = 0;
+  private dismissedHandoffTs: number = 0;
+  private lastLocateFallbackLocator: ParsedLocator | null = null;
 
   private stopRefreshStatusPolling(resetState: boolean = true): void {
     if (this.refreshPollTimerId >= 0) {
@@ -242,9 +265,22 @@ export class AppController {
     this.recoveryPhase = 'idle';
     this.recoverySummary = '';
     this.cancelPendingSettingsSync();
+    if (this.progressFlushTimerId >= 0) {
+      clearTimeout(this.progressFlushTimerId);
+      this.progressFlushTimerId = -1;
+    }
+    this.progressFlushEntryId = 0;
     this.workspaceRestoredLocalForAccount = '';
     this.workspaceRestoredRemoteForAccount = '';
     this.hasUserNavigatedThisSession = false;
+    this.locateFallback = null;
+    this.locateFallbackTitle = '';
+    this.locateFallbackBusy = false;
+    this.handoffPrompt = null;
+    this.pendingScrollRatio = 0;
+    this.lastLocateFallbackLocator = null;
+    this.lastReadingRatio = 0;
+    this.lastReadingEntryId = 0;
     this.entryAnnotations = [];
     this.loadingAnnotations = false;
     this.collapsedFolderIds = [];
@@ -277,6 +313,7 @@ export class AppController {
     let hasOptimisticSession = false;
     try {
       await this.vault.init(context);
+      await this.initHandoffPrefs(context);
       this.mediaCache.init(context);
       this.podcastPlayer.init(context);
       this.cacheSizeBytes = this.mediaCache.getCacheSizeBytes();
@@ -411,6 +448,7 @@ export class AppController {
       }
     }
     this.api.setConnection(this.connectedUrl, '');
+    this.pendingLocatorUrl = '';
     this.resetTransientSessionState();
     this.user = null;
     this.selectedEntry = null;
@@ -458,6 +496,7 @@ export class AppController {
     this.imageUriCache.clear();
     if (!nextId) {
       this.connectSeq += 1;
+      this.pendingLocatorUrl = '';
       this.resetTransientSessionState();
       this.connectedUrl = '';
       this.user = null;
@@ -687,6 +726,7 @@ export class AppController {
       await this.persistVault();
     }
     this.api.setConnection(this.connectedUrl, '');
+    this.pendingLocatorUrl = '';
     this.resetTransientSessionState();
     this.user = null;
     this.selectedEntry = null;
@@ -917,6 +957,156 @@ export class AppController {
         }
       }
     }
+    if (this.user && settings['last_workspace_state']) {
+      this.maybeOfferRemoteHandoff(settings['last_workspace_state']);
+    }
+    if (this.user && this.pendingLocatorUrl) {
+      void this.resolvePendingLocator();
+    }
+  }
+
+  private maybeOfferRemoteHandoff(rawWs: string): void {
+    try {
+      const snap = JSON.parse(rawWs) as WorkspaceStateSnapshot;
+      if (!snap || !snap.device_id || snap.device_id === this.deviceId) {
+        return;
+      }
+      if (!snap.entry_id || snap.entry_id <= 0) {
+        return;
+      }
+      const updatedAt = snap.updated_at ?? 0;
+      if (updatedAt <= 0 || updatedAt <= this.dismissedHandoffTs) {
+        return;
+      }
+      const remoteRatio = typeof snap.scroll_ratio === 'number' && Number.isFinite(snap.scroll_ratio)
+        ? Math.max(0, Math.min(1, snap.scroll_ratio))
+        : 0;
+      if (
+        this.selectedEntry &&
+        this.selectedEntry.id === snap.entry_id &&
+        Math.abs(remoteRatio - this.lastReadingRatio) < 0.08
+      ) {
+        return;
+      }
+      this.handoffPrompt = {
+        entryId: snap.entry_id,
+        entryTitle: snap.entry_title ? snap.entry_title : '未命名文章',
+        deviceLabel: snap.device_label ? snap.device_label : '其他设备',
+        scrollRatio: remoteRatio,
+        readMode: snap.read_mode ? snap.read_mode : 'feed',
+        updatedAt: updatedAt
+      };
+    } catch {
+      // ignore malformed workspace state JSON
+    }
+  }
+
+  async acceptHandoffPrompt(): Promise<void> {
+    const prompt = this.handoffPrompt;
+    if (!prompt) {
+      return;
+    }
+    this.saveDismissedHandoffTs(prompt.updatedAt);
+    this.handoffPrompt = null;
+    try {
+      const cached = await this.db.getEntryById(prompt.entryId);
+      const target = cached ? cached : await this.api.getEntry(prompt.entryId);
+      if (prompt.scrollRatio > 0) {
+        this.pendingScrollRatio = prompt.scrollRatio;
+        this.pendingScrollSeq += 1;
+      }
+      await this.loadSelectedEntry(target);
+      this.openReaderSeq += 1;
+      if (prompt.readMode === 'fulltext' && target.has_fulltext) {
+        this.readMode = 'fulltext';
+      } else if (prompt.readMode === 'feed') {
+        this.readMode = 'feed';
+      }
+    } catch (err) {
+      this.showToast((err as Error).message || '无法打开接续文章');
+    }
+  }
+
+  dismissHandoffPrompt(): void {
+    if (this.handoffPrompt) {
+      this.saveDismissedHandoffTs(this.handoffPrompt.updatedAt);
+    }
+    this.handoffPrompt = null;
+  }
+
+  private async initHandoffPrefs(context: common.UIAbilityContext): Promise<void> {
+    try {
+      this.handoffPrefs = await preferences.getPreferences(context, 'feedweir_handoff_prefs');
+      const savedId = (await this.handoffPrefs.get('device_id', '')) as string;
+      if (savedId && savedId.length <= 64) {
+        this.deviceId = savedId;
+      } else {
+        this.deviceId = `hm-${Date.now().toString(36)}-${Math.floor(Math.random() * 100000).toString(36)}`;
+        await this.handoffPrefs.put('device_id', this.deviceId);
+        await this.handoffPrefs.flush();
+      }
+      const savedDismissed = Number((await this.handoffPrefs.get('dismissed_handoff_ts', 0)) as number);
+      if (Number.isFinite(savedDismissed) && savedDismissed > 0) {
+        this.dismissedHandoffTs = savedDismissed;
+      }
+    } catch (err) {
+      appLogger.warn(TAG, `initHandoffPrefs failed: ${String(err)}`);
+      if (!this.deviceId) {
+        this.deviceId = `hm-${Date.now().toString(36)}-${Math.floor(Math.random() * 100000).toString(36)}`;
+      }
+    }
+  }
+
+  private saveDismissedHandoffTs(ts: number): void {
+    if (!Number.isFinite(ts) || ts <= 0) {
+      return;
+    }
+    this.dismissedHandoffTs = ts;
+    if (!this.handoffPrefs) {
+      return;
+    }
+    void this.handoffPrefs.put('dismissed_handoff_ts', ts)
+      .then(() => this.handoffPrefs?.flush())
+      .catch((err: Error) => {
+        appLogger.warn(TAG, `saveDismissedHandoffTs failed: ${String(err)}`);
+      });
+  }
+
+  reportReadingProgress(entryId: number, ratio: number): void {
+    if (!this.user || entryId <= 0 || typeof ratio !== 'number' || !Number.isFinite(ratio)) {
+      return;
+    }
+    const clamped = Math.max(0, Math.min(1, Math.round(ratio * 100) / 100));
+    this.lastReadingEntryId = entryId;
+    this.lastReadingRatio = clamped;
+    const nowTs = Date.now();
+    const elapsed = nowTs - this.lastProgressPersistTs;
+    if (elapsed >= 2500) {
+      if (this.progressFlushTimerId >= 0) {
+        clearTimeout(this.progressFlushTimerId);
+        this.progressFlushTimerId = -1;
+      }
+      this.progressFlushEntryId = 0;
+      this.lastProgressPersistTs = nowTs;
+      this.persistWorkspaceState(this.scope, entryId);
+      return;
+    }
+    // Trailing flush ensures the final scroll position in the throttle window is synced.
+    this.progressFlushEntryId = entryId;
+    if (this.progressFlushTimerId >= 0) {
+      clearTimeout(this.progressFlushTimerId);
+    }
+    const waitMs = Math.max(300, 2500 - elapsed);
+    this.progressFlushTimerId = setTimeout(() => {
+      this.progressFlushTimerId = -1;
+      const flushId = this.progressFlushEntryId;
+      this.progressFlushEntryId = 0;
+      if (!this.user || flushId <= 0 || this.lastReadingEntryId !== flushId) {
+        return;
+      }
+      this.lastProgressPersistTs = Date.now();
+      this.persistWorkspaceState(this.scope, flushId);
+    }, waitMs);
   }
 
   private resolveRestoredScope(
@@ -1011,7 +1201,14 @@ export class AppController {
       scope: remoteScope,
       target_id: targetId,
       entry_id: entryId,
-      updated_at: Date.now()
+      updated_at: Date.now(),
+      scroll_ratio: entryId > 0 && this.lastReadingEntryId === entryId ? this.lastReadingRatio : 0,
+      read_mode: this.readMode,
+      device_id: this.deviceId,
+      device_label: 'HarmonyOS',
+      entry_title: this.selectedEntry && this.selectedEntry.id === entryId
+        ? this.selectedEntry.title.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
+        : ''
     };
     this.queueRemoteSettingPatch('last_workspace_state', JSON.stringify(snap));
   }
@@ -2188,9 +2385,496 @@ export class AppController {
     if (!candidate) {
       return;
     }
+    const deepMatch = candidate.match(/feedweir:\/\/(?:open(?:\?[^\s"'<>]+)?|s\/[0-9A-Za-z]{6,16}(?=[?#\s"'<>]|$)|post\/(?:p[0-9A-Za-z]{10}|\d+)(?:\?[^\s"'<>]+)?(?=[#\s"'<>]|$)|feed\/(?:f[0-9A-Za-z]{10}|\d+)(?=[?#\s"'<>]|$))/i);
+    if (deepMatch && deepMatch[0]) {
+      this.pendingLocatorUrl = deepMatch[0];
+      if (this.user && this.connectedUrl && this.api.getToken()) {
+        void this.resolvePendingLocator();
+      }
+      return;
+    }
     const match = candidate.match(/https?:\/\/[^\s"'<>]+/i);
     if (match && match[0]) {
-      this.pendingShareUrl = match[0];
+      const httpUrl = match[0];
+      if (this.isFeedWeirLocatorHttpUrl(httpUrl)) {
+        this.pendingLocatorUrl = httpUrl;
+        if (this.user && this.connectedUrl && this.api.getToken()) {
+          void this.resolvePendingLocator();
+        }
+        return;
+      }
+      this.pendingShareUrl = httpUrl;
+    }
+  }
+
+  private extractOrigin(raw: string): string {
+    const m = raw.trim().match(/^(https?:\/\/[^/?#]+)/i);
+    return m && m[1] ? m[1].toLowerCase() : '';
+  }
+
+  private isKnownFeedWeirOrigin(raw: string): boolean {
+    const targetOrigin = this.extractOrigin(raw);
+    if (!targetOrigin) {
+      return false;
+    }
+    if (this.connectedUrl && this.extractOrigin(this.connectedUrl) === targetOrigin) {
+      return true;
+    }
+    for (let i = 0; i < this.profiles.length; i++) {
+      const p = this.profiles[i];
+      if ((p.activeUrl && this.extractOrigin(p.activeUrl) === targetOrigin) ||
+        (p.localUrl && this.extractOrigin(p.localUrl) === targetOrigin) ||
+        (p.remoteUrl && this.extractOrigin(p.remoteUrl) === targetOrigin)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isFeedWeirLocatorHttpUrl(raw: string): boolean {
+    // Only treat /s/:code and /post/:id as internal locators when the origin matches a configured FeedWeir server.
+    if (this.isKnownFeedWeirOrigin(raw)) {
+      if (/^https?:\/\/[^/?#]+\/s\/[0-9A-Za-z]{6,16}\/?(?:[?#].*)?$/i.test(raw)) {
+        return true;
+      }
+      if (/^https?:\/\/[^/?#]+\/post\/(?:p[0-9A-Za-z]{10}|\d+)\/?(?:[?#].*)?$/i.test(raw)) {
+        return true;
+      }
+      if (/^https?:\/\/[^/?#]+\/feeds\/(?:f[0-9A-Za-z]{10}|\d+)\/?(?:[?#].*)?$/i.test(raw)) {
+        return true;
+      }
+    }
+    const qIdx = raw.indexOf('?');
+    if (qIdx < 0) {
+      return false;
+    }
+    const beforeQuery = raw.slice(0, qIdx).toLowerCase();
+    return beforeQuery.endsWith('/open') || beforeQuery.endsWith('/open/');
+  }
+
+  private parseLocatorUrl(raw: string): ParsedLocator | null {
+    if (/[\x00-\x1f\x7f]/.test(raw)) {
+      return null;
+    }
+    const shortDeep = raw.match(/^feedweir:\/\/s\/([0-9A-Za-z]{6,16})(?:[?#].*)?$/i);
+    if (shortDeep && shortDeep[1]) {
+      return {
+        type: 'entry',
+        code: shortDeep[1],
+        entryId: 0,
+        feedId: 0,
+        articleUrl: '',
+        feedUrl: '',
+        title: '',
+        pos: 0,
+        quote: ''
+      };
+    }
+    const postDeep = raw.match(/^feedweir:\/\/post\/(p[0-9A-Za-z]{10}|\d+)(?:\?([^#]*))?(?:#.*)?$/i);
+    if (postDeep && postDeep[1]) {
+      const rawRef = postDeep[1];
+      const isPub = /^p[0-9A-Za-z]{10}$/.test(rawRef);
+      const pid = isPub ? 0 : parseInt(rawRef, 10);
+      if (!isPub && pid <= 0) {
+        return null;
+      }
+      let p = 0;
+      if (postDeep[2]) {
+        const qp = postDeep[2].match(/(?:^|&)(?:p|pos)=([0-9.]+)/i);
+        if (qp && qp[1]) {
+          const parsedP = parseFloat(qp[1]);
+          if (!Number.isNaN(parsedP) && Number.isFinite(parsedP)) {
+            p = Math.max(0, Math.min(100, Math.round(parsedP)));
+          }
+        }
+      }
+      return {
+        type: 'entry',
+        entryId: pid,
+        entryPublicId: isPub ? rawRef : undefined,
+        feedId: 0,
+        articleUrl: '',
+        feedUrl: '',
+        title: '',
+        pos: p,
+        quote: ''
+      };
+    }
+    const feedDeep = raw.match(/^feedweir:\/\/feed\/(f[0-9A-Za-z]{10}|\d+)(?:[?#].*)?$/i);
+    if (feedDeep && feedDeep[1]) {
+      const rawRef = feedDeep[1];
+      if (/^f[0-9A-Za-z]{10}$/.test(rawRef)) {
+        return {
+          type: 'feed',
+          entryId: 0,
+          feedId: 0,
+          feedPublicId: rawRef,
+          articleUrl: '',
+          feedUrl: '',
+          title: '',
+          pos: 0,
+          quote: ''
+        };
+      }
+      const fid = parseInt(rawRef, 10);
+      return fid > 0
+        ? { type: 'feed', entryId: 0, feedId: fid, articleUrl: '', feedUrl: '', title: '', pos: 0, quote: '' }
+        : null;
+    }
+    const httpShort = raw.match(/^https?:\/\/[^/?#]+\/s\/([0-9A-Za-z]{6,16})\/?(?:[?#].*)?$/i);
+    if (httpShort && httpShort[1]) {
+      return {
+        type: 'entry',
+        code: httpShort[1],
+        entryId: 0,
+        feedId: 0,
+        articleUrl: '',
+        feedUrl: '',
+        title: '',
+        pos: 0,
+        quote: ''
+      };
+    }
+    const httpPost = raw.match(/^https?:\/\/[^/?#]+\/post\/(p[0-9A-Za-z]{10}|\d+)\/?(?:\?([^#]*))?(?:#.*)?$/i);
+    if (httpPost && httpPost[1]) {
+      const rawRef = httpPost[1];
+      const isPub = /^p[0-9A-Za-z]{10}$/.test(rawRef);
+      const pid = isPub ? 0 : parseInt(rawRef, 10);
+      if (!isPub && pid <= 0) {
+        return null;
+      }
+      let p = 0;
+      if (httpPost[2]) {
+        const qp = httpPost[2].match(/(?:^|&)(?:p|pos)=([0-9.]+)/i);
+        if (qp && qp[1]) {
+          const parsedP = parseFloat(qp[1]);
+          if (!Number.isNaN(parsedP) && Number.isFinite(parsedP)) {
+            p = Math.max(0, Math.min(100, Math.round(parsedP)));
+          }
+        }
+      }
+      return {
+        type: 'entry',
+        entryId: pid,
+        entryPublicId: isPub ? rawRef : undefined,
+        feedId: 0,
+        articleUrl: '',
+        feedUrl: '',
+        title: '',
+        pos: p,
+        quote: ''
+      };
+    }
+    const httpFeed = raw.match(/^https?:\/\/[^/?#]+\/feeds\/(f[0-9A-Za-z]{10}|\d+)\/?(?:[?#].*)?$/i);
+    if (httpFeed && httpFeed[1]) {
+      const rawRef = httpFeed[1];
+      if (/^f[0-9A-Za-z]{10}$/.test(rawRef)) {
+        return {
+          type: 'feed',
+          entryId: 0,
+          feedId: 0,
+          feedPublicId: rawRef,
+          articleUrl: '',
+          feedUrl: '',
+          title: '',
+          pos: 0,
+          quote: ''
+        };
+      }
+      const fid = parseInt(rawRef, 10);
+      return fid > 0
+        ? { type: 'feed', entryId: 0, feedId: fid, articleUrl: '', feedUrl: '', title: '', pos: 0, quote: '' }
+        : null;
+    }
+    const qIdx = raw.indexOf('?');
+    if (qIdx < 0) {
+      return null;
+    }
+    let queryStr = raw.slice(qIdx + 1);
+    const hashIdx = queryStr.indexOf('#');
+    if (hashIdx >= 0) {
+      queryStr = queryStr.slice(0, hashIdx);
+    }
+    const pairs = queryStr.split('&');
+    let rawType = '';
+    let entryId = 0;
+    let entryPublicId: string | undefined = undefined;
+    let feedId = 0;
+    let feedPublicId: string | undefined = undefined;
+    let articleUrl = '';
+    let feedUrl = '';
+    let title = '';
+    let pos = 0;
+    let quote = '';
+    for (let i = 0; i < pairs.length; i++) {
+      const pair = pairs[i];
+      if (!pair) {
+        continue;
+      }
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx <= 0) {
+        continue;
+      }
+      const k = this.safeDecodeParam(pair.slice(0, eqIdx)).toLowerCase();
+      const v = this.safeDecodeParam(pair.slice(eqIdx + 1));
+      if (k === 'type') {
+        rawType = v.toLowerCase();
+      } else if (k === 'entry' || k === 'entry_id') {
+        const trimmedV = v.trim();
+        if (/^p[0-9A-Za-z]{10}$/.test(trimmedV)) {
+          entryPublicId = trimmedV;
+        } else if (/^\d+$/.test(trimmedV)) {
+          const parsed = parseInt(trimmedV, 10);
+          if (parsed > 0) {
+            entryId = parsed;
+          }
+        }
+      } else if (k === 'feed' || k === 'feed_id') {
+        const trimmedV = v.trim();
+        if (/^f[0-9A-Za-z]{10}$/.test(trimmedV)) {
+          feedPublicId = trimmedV;
+        } else if (/^\d+$/.test(trimmedV)) {
+          const parsed = parseInt(trimmedV, 10);
+          if (parsed > 0) {
+            feedId = parsed;
+          }
+        }
+      } else if (k === 'u' || k === 'url') {
+        if (/^https?:\/\//i.test(v)) {
+          articleUrl = v;
+        }
+      } else if (k === 'f' || k === 'feed_url') {
+        if (/^https?:\/\//i.test(v)) {
+          feedUrl = v;
+        }
+      } else if (k === 't' || k === 'title') {
+        title = v;
+      } else if (k === 'pos') {
+        const parsedPos = parseFloat(v);
+        if (!Number.isNaN(parsedPos) && Number.isFinite(parsedPos)) {
+          pos = Math.max(0, Math.min(100, Math.round(parsedPos)));
+        }
+      } else if (k === 'quote') {
+        quote = v;
+      }
+    }
+    const locType: 'entry' | 'feed' = rawType === 'feed' || (rawType !== 'entry' && entryId === 0 && !entryPublicId && !articleUrl && (feedId > 0 || Boolean(feedPublicId) || feedUrl !== ''))
+      ? 'feed'
+      : 'entry';
+    if (entryId === 0 && !entryPublicId && feedId === 0 && !feedPublicId && !articleUrl && !feedUrl) {
+      return null;
+    }
+    return {
+      type: locType,
+      entryId,
+      entryPublicId,
+      feedId,
+      feedPublicId,
+      articleUrl,
+      feedUrl,
+      title,
+      pos,
+      quote
+    };
+  }
+
+  private safeDecodeParam(raw: string): string {
+    try {
+      return decodeURIComponent(raw.replace(/\+/g, '%20'));
+    } catch {
+      return raw;
+    }
+  }
+
+  async resolvePendingLocator(): Promise<void> {
+    const raw = this.pendingLocatorUrl;
+    if (!raw) {
+      return;
+    }
+    this.pendingLocatorUrl = '';
+    const locator = this.parseLocatorUrl(raw);
+    if (!locator) {
+      this.showToast('无效的接续或分享链接');
+      return;
+    }
+    await this.executeLocate(locator);
+  }
+
+  private async executeLocate(locator: ParsedLocator): Promise<void> {
+    try {
+      const params: LocateQueryParams = locator.code ? { code: locator.code } : { type: locator.type };
+      if (locator.entryPublicId) {
+        params.entry_public_id = locator.entryPublicId;
+      } else if (locator.entryId > 0) {
+        params.entry_id = locator.entryId;
+      }
+      if (locator.feedPublicId) {
+        params.feed_public_id = locator.feedPublicId;
+      } else if (locator.feedId > 0) {
+        params.feed_id = locator.feedId;
+      }
+      if (locator.articleUrl) {
+        params.u = locator.articleUrl;
+      }
+      if (locator.feedUrl) {
+        params.f = locator.feedUrl;
+      }
+      const res = await this.api.locate(params);
+      const effectivePos = locator.pos > 0 ? locator.pos : (res.pos ?? 0);
+      const effectiveTitle = locator.title || res.title || '';
+      if (res.status === 'matched_entry' && res.entry) {
+        this.locateFallback = null;
+        this.lastLocateFallbackLocator = null;
+        if (effectivePos > 0) {
+          this.pendingScrollRatio = Math.min(1, effectivePos / 100);
+          this.pendingScrollSeq += 1;
+        }
+        await this.loadSelectedEntry(res.entry);
+        this.openReaderSeq += 1;
+        this.showToast(res.match_by === 'canonical_url' ? '已按规范链接定位到文章' : '已定位到文章');
+        return;
+      }
+      if (res.status === 'matched_feed' && res.feed) {
+        this.locateFallback = null;
+        this.lastLocateFallbackLocator = null;
+        this.jumpToFeed(res.feed.id);
+        this.showToast(`已定位到订阅源「${res.feed.title}」`);
+        return;
+      }
+      this.lastLocateFallbackLocator = locator;
+      this.locateFallbackTitle = effectiveTitle || (res.feed ? res.feed.title : '') || res.article_url || res.feed_url || '未命名内容';
+      this.locateFallback = res;
+    } catch (err) {
+      appLogger.warn(TAG, `locate failed: ${(err as Error).message || String(err)}`);
+      this.showToast((err as Error).message || '定位链接失败');
+    }
+  }
+
+  dismissLocateFallback(): void {
+    this.locateFallback = null;
+    this.locateFallbackTitle = '';
+    this.lastLocateFallbackLocator = null;
+  }
+
+  async refreshFallbackFeed(): Promise<void> {
+    const fb = this.locateFallback;
+    const loc = this.lastLocateFallbackLocator;
+    if (!fb || !fb.feed || !loc || this.locateFallbackBusy) {
+      return;
+    }
+    this.locateFallbackBusy = true;
+    try {
+      await this.api.refreshFeed(fb.feed.id);
+      await this.syncEngine.sync(false);
+      await this.reloadFromLocalDb();
+      await this.executeLocate(loc);
+    } catch (err) {
+      this.showToast((err as Error).message || '刷新失败');
+    } finally {
+      this.locateFallbackBusy = false;
+    }
+  }
+
+  async subscribeFallbackFeed(): Promise<void> {
+    const fb = this.locateFallback;
+    const loc = this.lastLocateFallbackLocator;
+    const feedUrl = fb?.feed_url || loc?.feedUrl || '';
+    if (!feedUrl || !loc || this.locateFallbackBusy) {
+      return;
+    }
+    this.locateFallbackBusy = true;
+    try {
+      const created = await this.api.createFeed(feedUrl);
+      await this.syncEngine.sync(false);
+      await this.reloadFromLocalDb();
+      this.showToast(`已订阅「${created.title}」`);
+      const nextLoc: ParsedLocator = {
+        type: loc.type,
+        code: loc.code,
+        entryId: loc.entryId,
+        entryPublicId: loc.entryPublicId,
+        feedId: created.id,
+        feedPublicId: loc.feedPublicId,
+        articleUrl: loc.articleUrl,
+        feedUrl: loc.feedUrl,
+        title: loc.title,
+        pos: loc.pos,
+        quote: loc.quote
+      };
+      await this.executeLocate(nextLoc);
+    } catch (err) {
+      this.showToast((err as Error).message || '订阅失败');
+    } finally {
+      this.locateFallbackBusy = false;
+    }
+  }
+
+  async clipFallbackArticle(): Promise<void> {
+    const fb = this.locateFallback;
+    const loc = this.lastLocateFallbackLocator;
+    const articleUrl = fb?.article_url || loc?.articleUrl || '';
+    if (!articleUrl || this.locateFallbackBusy) {
+      return;
+    }
+    this.locateFallbackBusy = true;
+    try {
+      const res = await this.api.clipArticle(articleUrl, loc?.title || undefined);
+      this.dismissLocateFallback();
+      await this.loadSelectedEntry(res.entry);
+      this.openReaderSeq += 1;
+      this.showToast(res.duplicate ? '已在稍后阅读中找到该文章' : '已剪藏到稍后阅读');
+    } catch (err) {
+      this.showToast((err as Error).message || '剪藏失败');
+    } finally {
+      this.locateFallbackBusy = false;
+    }
+  }
+
+  buildShareLinkForCurrentEntry(): string {
+    const cur = this.selectedEntry;
+    if (!cur || !this.connectedUrl) {
+      return '';
+    }
+    const base = this.connectedUrl.replace(/\/+$/, '');
+    const pct = this.lastReadingEntryId === cur.id && this.lastReadingRatio > 0
+      ? Math.round(this.lastReadingRatio * 100)
+      : 0;
+    const entryRef = cur.public_id ? cur.public_id : String(cur.id);
+    return pct > 0 ? `${base}/post/${entryRef}?p=${pct}` : `${base}/post/${entryRef}`;
+  }
+
+  async copyShareLinkForCurrentEntry(): Promise<void> {
+    const cur = this.selectedEntry;
+    if (!cur || !this.connectedUrl) {
+      this.showToast('当前无法生成分享链接');
+      return;
+    }
+    const base = this.connectedUrl.replace(/\/+$/, '');
+    const pct = this.lastReadingEntryId === cur.id && this.lastReadingRatio > 0
+      ? Math.round(this.lastReadingRatio * 100)
+      : 0;
+    let link = this.buildShareLinkForCurrentEntry();
+    let usedShortCode = false;
+    try {
+      const created = await this.api.createShareLink({
+        type: 'entry',
+        entry_id: cur.id,
+        pos: pct
+      });
+      if (created && created.code) {
+        link = `${base}/s/${created.code}`;
+        usedShortCode = true;
+      }
+    } catch (err) {
+      appLogger.warn(TAG, `create share link failed, falling back to /post/:id: ${(err as Error).message || String(err)}`);
+    }
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, link);
+      await pasteboard.getSystemPasteboard().setData(data);
+      this.showToast(usedShortCode ? '已复制短分享链接' : '已复制文章链接（离线回退）');
+    } catch (err) {
+      appLogger.warn(TAG, `copy share link failed: ${(err as Error).message || String(err)}`);
+      this.showToast('复制链接失败');
     }
   }
 
@@ -2204,6 +2888,11 @@ export class AppController {
     this.stopRefreshStatusPolling(false);
     this.stopRecoveryStatusPolling();
     this.cancelPendingSettingsSync();
+    if (this.progressFlushTimerId >= 0) {
+      clearTimeout(this.progressFlushTimerId);
+      this.progressFlushTimerId = -1;
+    }
+    this.progressFlushEntryId = 0;
     if (this.toastTimerId >= 0) {
       clearTimeout(this.toastTimerId);
       this.toastTimerId = -1;

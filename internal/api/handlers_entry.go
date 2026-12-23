@@ -69,10 +69,22 @@ func (s *Server) handleGetEntry(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id, err := parseIDParam(r, "id")
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid entry id")
-		return
+	rawID := strings.TrimSpace(r.PathValue("id"))
+	var id int64
+	if db.IsPublicIDFormat(db.PublicIDKindEntry, rawID) {
+		decoded, decOK := s.store.DecodeEntryPublicID(r.Context(), user.ID, rawID)
+		if !decOK {
+			writeErr(w, http.StatusNotFound, "entry not found")
+			return
+		}
+		id = decoded
+	} else {
+		parsed, err := parseIDParam(r, "id")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid entry id")
+			return
+		}
+		id = parsed
 	}
 	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
 	if err != nil {
