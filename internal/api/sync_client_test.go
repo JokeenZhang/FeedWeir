@@ -828,3 +828,100 @@ func TestRESTWritesAndProxyMediaHMACAdvanceSyncSeq(t *testing.T) {
 	}
 	_ = store
 }
+
+func TestScheduledRefreshHooksAndSyncRefreshRunning(t *testing.T) {
+	apiSrv, srv, _ := newTestSyncServer(t, nil)
+
+	resp := doBearerJSON(t, http.MethodPost, srv.URL+"/api/auth/setup", "", map[string]string{
+		"username": "admin", "password": "password123",
+	})
+	var setupRes struct {
+		User struct {
+			ID int64 `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&setupRes); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	userID := setupRes.User.ID
+
+	resp = doBearerJSON(t, http.MethodPost, srv.URL+"/api/auth/login", "", map[string]string{
+		"username": "admin", "password": "password123", "client_type": "desktop",
+	})
+	var loginRes struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&loginRes); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	// Initially idle.
+	resp = doBearerJSON(t, http.MethodGet, srv.URL+"/api/sync/changes?since_seq=0", loginRes.Token, nil)
+	var changes struct {
+		RefreshRunning bool `json:"refresh_running"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&changes)
+	resp.Body.Close()
+	if changes.RefreshRunning {
+		t.Fatalf("expected refresh_running=false initially")
+	}
+
+	// Scheduled refresh lifecycle reflects in both refresh-status and sync/changes.
+	apiSrv.onScheduledRefreshStart(userID, 3)
+	apiSrv.onScheduledRefreshItemDone(userID, 2, nil)
+	apiSrv.onScheduledRefreshItemDone(userID, 0, fmt.Errorf("upstream timeout"))
+
+	resp = doBearerJSON(t, http.MethodGet, srv.URL+"/api/sync/changes?since_seq=0", loginRes.Token, nil)
+	_ = json.NewDecoder(resp.Body).Decode(&changes)
+	resp.Body.Close()
+	if !changes.RefreshRunning {
+		t.Fatalf("expected refresh_running=true while scheduled refresh active")
+	}
+
+	resp = doBearerJSON(t, http.MethodGet, srv.URL+"/api/feeds/refresh-status", loginRes.Token, nil)
+	var st userRefreshStatus
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if !st.Running || st.Total != 3 || st.Completed != 2 || st.Succeeded != 1 || st.Failed != 1 || st.NewEntries != 2 {
+		t.Fatalf("unexpected scheduled refresh status: %+v", st)
+	}
+
+	apiSrv.onScheduledRefreshFinish(userID)
+	resp = doBearerJSON(t, http.MethodGet, srv.URL+"/api/sync/changes?since_seq=0", loginRes.Token, nil)
+	changes = struct {
+		RefreshRunning bool `json:"refresh_running"`
+	}{}
+	_ = json.NewDecoder(resp.Body).Decode(&changes)
+	resp.Body.Close()
+	if changes.RefreshRunning {
+		t.Fatalf("expected refresh_running=false after scheduled refresh finishes")
+	}
+
+	// Manual job must not be overridden or clobbered by scheduled hooks.
+	now := time.Now().UTC()
+	apiSrv.refreshMu.Lock()
+	apiSrv.refreshJobs[userID] = &userRefreshStatus{
+		Running:   true,
+		Total:     5,
+		Completed: 1,
+		StartedAt: &now,
+		scheduled: false,
+	}
+	apiSrv.refreshMu.Unlock()
+
+	apiSrv.onScheduledRefreshStart(userID, 99)
+	apiSrv.onScheduledRefreshItemDone(userID, 10, nil)
+	apiSrv.onScheduledRefreshFinish(userID)
+
+	resp = doBearerJSON(t, http.MethodGet, srv.URL+"/api/feeds/refresh-status", loginRes.Token, nil)
+	st = userRefreshStatus{}
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if !st.Running || st.Total != 5 || st.Completed != 1 || st.NewEntries != 0 {
+		t.Fatalf("scheduled hooks must not mutate manual refresh job, got %+v", st)
+	}
+}

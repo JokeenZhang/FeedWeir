@@ -358,6 +358,7 @@ export interface SyncChangesResponse {
   feeds: Feed[]
   tags: Tag[]
   settings?: SettingsMap
+  refresh_running?: boolean
 }
 
 export interface UnsubscribedCandidate {

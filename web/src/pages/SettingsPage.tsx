@@ -1278,6 +1278,7 @@ export function SettingsPage({
                 <div className="flex flex-wrap gap-3">
                   <a
                     href="/api/opml/export"
+                    download="feedweir-subscriptions.opml"
                     onClick={(e) => handleDesktopDownload(e, '/api/opml/export', 'feedweir-subscriptions.opml')}
                     className="inline-flex items-center gap-2 rounded-xl border border-stone-300 px-4 py-2 text-sm font-medium hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
                   >
@@ -1286,6 +1287,7 @@ export function SettingsPage({
                   </a>
                   <a
                     href="/api/export/archive"
+                    download="feedweir-archive.zip"
                     onClick={(e) => handleDesktopDownload(e, '/api/export/archive', 'feedweir-archive.zip')}
                     className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700"
                   >
@@ -1880,6 +1882,7 @@ export function SettingsPage({
                             <div className="flex items-center gap-2">
                               <a
                                 href={`/api/backups/${encodeURIComponent(b.filename)}/download`}
+                                download={b.filename}
                                 onClick={(e) =>
                                   handleDesktopDownload(
                                     e,
@@ -2433,7 +2436,7 @@ export function SettingsPage({
                     checked={form.hide_toolbar_on_scroll === 'true'}
                     onChange={(e) => void commitReaderPatch({ hide_toolbar_on_scroll: String(e.target.checked) })}
                   />
-                  <span>向下滚动正文时隐藏顶部工具栏（默认固定展示）</span>
+                  <span>向下滚动正文时隐藏顶部工具栏与标题栏（默认固定展示）</span>
                 </label>
                 <label className="flex cursor-pointer items-center gap-2">
                   <input

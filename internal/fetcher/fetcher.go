@@ -64,6 +64,7 @@ type Service struct {
 	defaultRendererToken string
 	allowPrivate         bool
 	dailyHook            func(context.Context)
+	schedRefreshHooks    ScheduledRefreshHooks
 	bgMu                 sync.RWMutex
 	bgCtx                context.Context
 	mediaMu              sync.Mutex
@@ -87,6 +88,20 @@ func NewService(store *db.Store, defaultProxy string, allowPrivate bool) *Servic
 	}
 	svc.lastShrinkUnix.Store(time.Now().Unix())
 	return svc
+}
+
+// ScheduledRefreshHooks receives per-user progress updates during background scheduled refreshes.
+type ScheduledRefreshHooks struct {
+	OnStart    func(userID int64, total int)
+	OnItemDone func(userID int64, inserted int, err error)
+	OnFinish   func(userID int64)
+}
+
+// SetScheduledRefreshHooks registers optional callbacks for reporting scheduled refresh progress per user.
+func (s *Service) SetScheduledRefreshHooks(hooks ScheduledRefreshHooks) {
+	s.bgMu.Lock()
+	s.schedRefreshHooks = hooks
+	s.bgMu.Unlock()
 }
 
 // SetRendererDefaults configures optional fallback external renderer defaults from environment config.

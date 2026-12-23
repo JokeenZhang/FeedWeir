@@ -806,6 +806,63 @@ type userRefreshStatus struct {
 	NewEntries int        `json:"new_entries"`
 	StartedAt  *time.Time `json:"started_at,omitempty"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	scheduled  bool
+}
+
+func (s *Server) onScheduledRefreshStart(userID int64, total int) {
+	if total <= 0 {
+		return
+	}
+	now := time.Now().UTC()
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	if cur, ok := s.refreshJobs[userID]; ok && cur != nil && cur.Running {
+		return
+	}
+	s.refreshJobs[userID] = &userRefreshStatus{
+		Running:   true,
+		Total:     total,
+		StartedAt: &now,
+		scheduled: true,
+	}
+}
+
+func (s *Server) onScheduledRefreshItemDone(userID int64, inserted int, fetchErr error) {
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	job := s.refreshJobs[userID]
+	if job == nil || !job.Running || !job.scheduled {
+		return
+	}
+	job.Completed++
+	if fetchErr != nil {
+		job.Failed++
+	} else {
+		job.Succeeded++
+		if inserted > 0 {
+			job.NewEntries += inserted
+		}
+	}
+}
+
+func (s *Server) onScheduledRefreshFinish(userID int64) {
+	doneAt := time.Now().UTC()
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	job := s.refreshJobs[userID]
+	if job == nil || !job.scheduled {
+		return
+	}
+	job.Running = false
+	job.FinishedAt = &doneAt
+}
+
+func (s *Server) isUserRefreshRunning(userID int64) bool {
+	s.refreshMu.Lock()
+	job := s.refreshJobs[userID]
+	running := job != nil && job.Running
+	s.refreshMu.Unlock()
+	return running
 }
 
 func (s *Server) startUserRefreshJob(userID int64, ids []int64) (queued int, alreadyRunning bool) {

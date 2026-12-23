@@ -140,6 +140,7 @@ func (s *Server) handleSyncChanges(w http.ResponseWriter, r *http.Request) {
 		"folders":                folders,
 		"feeds":                  feeds,
 		"tags":                   tags,
+		"refresh_running":        s.isUserRefreshRunning(user.ID),
 	}
 	if !changes.ResetRequired {
 		rawSettingsSeq, sErr := s.store.GetUserSecret(ctx, user.ID, db.SecretSettingsSyncSeq)

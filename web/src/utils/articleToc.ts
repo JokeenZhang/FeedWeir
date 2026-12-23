@@ -48,7 +48,7 @@ export function findActiveTocId(
   container: HTMLElement | null,
   scrollEl: HTMLElement | null,
   items: TocItem[],
-  topOffset = 88,
+  topOffset = 28,
 ): string | null {
   if (!container || !scrollEl || items.length === 0) return null
 

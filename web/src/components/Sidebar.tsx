@@ -985,6 +985,7 @@ export const Sidebar = memo(function Sidebar({
                   </button>
                   <a
                     href="/api/opml/export"
+                    download="feedweir-subscriptions.opml"
                     onClick={(e) => {
                       setFeedMenuOpen(false)
                       if (isDesktopApp()) {

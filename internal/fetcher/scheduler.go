@@ -68,7 +68,7 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 	}
 
 	rows, err := s.store.DB.QueryContext(ctx, `
-		SELECT f.id, f.refresh_interval_min, f.last_fetched_at, f.next_fetch_at
+		SELECT f.id, f.user_id, f.refresh_interval_min, f.last_fetched_at, f.next_fetch_at
 		FROM feeds f
 		JOIN users u ON u.id = f.user_id
 		WHERE u.disabled = 0 AND f.unsubscribed_at IS NULL AND ` + db.ExcludeVirtualFeedAliasSQL + `
@@ -78,16 +78,18 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 		return
 	}
 	type candidate struct {
-		id int64
+		id     int64
+		userID int64
 	}
 	var due []candidate
 	now := time.Now().UTC()
 	for rows.Next() {
 		var id int64
+		var userID int64
 		var intervalMin int
 		var lastFetched *time.Time
 		var nextFetch *time.Time
-		if err := rows.Scan(&id, &intervalMin, &lastFetched, &nextFetch); err != nil {
+		if err := rows.Scan(&id, &userID, &intervalMin, &lastFetched, &nextFetch); err != nil {
 			continue
 		}
 		if intervalMin <= 0 {
@@ -95,12 +97,12 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 		}
 		if nextFetch != nil {
 			if !now.Before(nextFetch.UTC()) {
-				due = append(due, candidate{id: id})
+				due = append(due, candidate{id: id, userID: userID})
 			}
 			continue
 		}
 		if lastFetched == nil || now.Sub(lastFetched.UTC()) >= time.Duration(intervalMin)*time.Minute {
-			due = append(due, candidate{id: id})
+			due = append(due, candidate{id: id, userID: userID})
 		}
 	}
 	rows.Close()
@@ -114,11 +116,71 @@ func (s *Service) refreshDueFeeds(ctx context.Context) {
 	}
 
 	ids := make([]int64, len(due))
+	feedOwner := make(map[int64]int64, len(due))
+	userCounts := make(map[int64]int)
 	for i, c := range due {
 		ids[i] = c.id
+		feedOwner[c.id] = c.userID
+		userCounts[c.userID]++
 	}
+
+	s.bgMu.RLock()
+	hooks := s.schedRefreshHooks
+	s.bgMu.RUnlock()
+
+	var remMu sync.Mutex
+	userRemaining := make(map[int64]int, len(userCounts))
+	userFinished := make(map[int64]bool, len(userCounts))
+	for uid, count := range userCounts {
+		userRemaining[uid] = count
+	}
+	finishUser := func(uid int64) {
+		if hooks.OnFinish == nil {
+			return
+		}
+		remMu.Lock()
+		if userFinished[uid] {
+			remMu.Unlock()
+			return
+		}
+		userFinished[uid] = true
+		remMu.Unlock()
+		hooks.OnFinish(uid)
+	}
+	if hooks.OnFinish != nil {
+		defer func() {
+			for uid := range userCounts {
+				finishUser(uid)
+			}
+		}()
+	}
+	if hooks.OnStart != nil {
+		for uid, count := range userCounts {
+			hooks.OnStart(uid, count)
+		}
+	}
+
 	start := time.Now()
-	succeeded, failed, newEntries := s.refreshFeedsConcurrentWithStats(ctx, ids, 4)
+	var onItemDone func(feedID int64, inserted int, err error)
+	if hooks.OnItemDone != nil || hooks.OnFinish != nil {
+		onItemDone = func(feedID int64, inserted int, fetchErr error) {
+			uid, ok := feedOwner[feedID]
+			if !ok {
+				return
+			}
+			if hooks.OnItemDone != nil {
+				hooks.OnItemDone(uid, inserted, fetchErr)
+			}
+			remMu.Lock()
+			userRemaining[uid]--
+			doneForUser := userRemaining[uid] <= 0
+			remMu.Unlock()
+			if doneForUser {
+				finishUser(uid)
+			}
+		}
+	}
+	succeeded, failed, newEntries := s.RefreshFeedsConcurrentWithProgress(ctx, ids, 4, onItemDone)
 	applog.L("scheduler").Info("scheduled feed refresh completed",
 		"due", len(ids),
 		"succeeded", succeeded,

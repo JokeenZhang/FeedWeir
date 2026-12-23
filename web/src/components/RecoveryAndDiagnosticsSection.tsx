@@ -468,6 +468,7 @@ export function RecoveryAndDiagnosticsSection({
             <div className="flex flex-wrap gap-2.5">
               <a
                 href="/api/admin/diagnostics/bundle"
+                download="feedweir-diagnostics.zip"
                 onClick={(e) => void handleAdminDownload(e, '/api/admin/diagnostics/bundle', 'feedweir-diagnostics.zip')}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-teal-700"
               >
@@ -476,6 +477,7 @@ export function RecoveryAndDiagnosticsSection({
               </a>
               <a
                 href="/api/admin/diagnostics/logs?lines=2000&download=1"
+                download="feedweir-server.log"
                 onClick={(e) =>
                   void handleAdminDownload(
                     e,

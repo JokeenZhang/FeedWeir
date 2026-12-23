@@ -246,7 +246,7 @@ export function proxySrcset(srcset: string, referer: string): string {
 }
 
 const ALLOWED_READER_URI_RE =
-  /^(?:(?:https?|mailto):|\/api\/media\/asset\/|\/api\/media\/proxy\?|feedweir-media:\/\/localhost\/api\/media\/|http:\/\/feedweir-media\.localhost\/api\/media\/)/i
+  /^(?:#|(?:https?|mailto):|\/api\/media\/asset\/|\/api\/media\/proxy\?|feedweir-media:\/\/localhost\/api\/media\/|http:\/\/feedweir-media\.localhost\/api\/media\/)/i
 
 export function rewriteContentImages(html: string, referer: string, lazyLoad: boolean): string {
   if (!html) return ''
@@ -257,6 +257,26 @@ export function rewriteContentImages(html: string, referer: string, lazyLoad: bo
       ALLOWED_URI_REGEXP: ALLOWED_READER_URI_RE,
     })
     if (!frag) return ''
+    frag.querySelectorAll('a[href]').forEach((a) => {
+      const rawHref = (a.getAttribute('href') || '').trim()
+      // Keep in-page anchors and mailto links from forcing a new browser tab.
+      if (rawHref.startsWith('#') || /^mailto:/i.test(rawHref)) {
+        a.removeAttribute('target')
+        return
+      }
+      if (/^https?:\/\//i.test(rawHref)) {
+        a.setAttribute('target', '_blank')
+        const relTokens = new Set(
+          (a.getAttribute('rel') || '')
+            .split(/\s+/)
+            .map((t) => t.trim().toLowerCase())
+            .filter(Boolean),
+        )
+        relTokens.add('noopener')
+        relTokens.add('noreferrer')
+        a.setAttribute('rel', Array.from(relTokens).join(' '))
+      }
+    })
     const imgs = frag.querySelectorAll('img')
     imgs.forEach((img) => {
       const src = (img.getAttribute('src') || img.getAttribute('data-src') || '').trim()

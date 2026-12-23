@@ -66,7 +66,7 @@ func NewServer(cfg *config.Config, store *db.Store, authSvc *auth.Service, fetch
 	if len(baseCtx) > 0 && baseCtx[0] != nil {
 		ctx = baseCtx[0]
 	}
-	return &Server{
+	srv := &Server{
 		cfg:            cfg,
 		store:          store,
 		auth:           authSvc,
@@ -85,6 +85,14 @@ func NewServer(cfg *config.Config, store *db.Store, authSvc *auth.Service, fetch
 		rateAttempts:   make(map[string][]time.Time),
 		startedAt:      time.Now().UTC(),
 	}
+	if fetcherSvc != nil {
+		fetcherSvc.SetScheduledRefreshHooks(fetcher.ScheduledRefreshHooks{
+			OnStart:    srv.onScheduledRefreshStart,
+			OnItemDone: srv.onScheduledRefreshItemDone,
+			OnFinish:   srv.onScheduledRefreshFinish,
+		})
+	}
+	return srv
 }
 
 // Handler builds the root http.Handler for the Server.

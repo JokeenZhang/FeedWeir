@@ -150,6 +150,50 @@ function addBoundedSetItem(set: Set<number>, id: number, limit = AUX_SET_CACHE_L
   }
 }
 
+function entryMatchesCurrentScope(
+  entry: Entry,
+  scope: ScopeState,
+  feeds: Feed[],
+  opts: { feedArchivedOnly: boolean; onlyUnread: boolean; isSemanticSearchActive: boolean },
+): boolean {
+  if (scope.scope === 'annotations' || opts.isSemanticSearchActive) {
+    return false
+  }
+  const feed = feeds.find((f) => f.id === entry.feed_id)
+  if (scope.scope === 'all') {
+    if (entry.is_archived || feed?.is_archived) return false
+    return !opts.onlyUnread || !entry.is_read
+  }
+  if (scope.scope === 'pinned') {
+    if (entry.is_archived || !feed?.is_pinned || feed.is_archived) return false
+    return !opts.onlyUnread || !entry.is_read
+  }
+  if (scope.scope === 'archived') {
+    if (entry.is_archived || !feed?.is_archived) return false
+    return !opts.onlyUnread || !entry.is_read
+  }
+  if (scope.scope === 'read_later') {
+    return Boolean(entry.is_read_later)
+  }
+  if (scope.scope === 'feed') {
+    if (entry.feed_id !== scope.targetId) return false
+    if (opts.feedArchivedOnly) {
+      return Boolean(entry.is_archived)
+    }
+    if (entry.is_archived) return false
+    return !opts.onlyUnread || !entry.is_read
+  }
+  if (scope.scope === 'folder') {
+    if (entry.is_archived || !feed || feed.folder_id !== scope.targetId || feed.is_archived) return false
+    return !opts.onlyUnread || !entry.is_read
+  }
+  if (scope.scope === 'tag') {
+    if (!entry.tags?.some((t) => t.id === scope.targetId)) return false
+    return !opts.onlyUnread || !entry.is_read
+  }
+  return false
+}
+
 const SIDEBAR_COLLAPSED_KEY = 'feedweir.sidebar_collapsed'
 
 function loadSavedSidebarCollapsed(): boolean {
@@ -385,11 +429,14 @@ export default function App() {
   const workspaceSaveTimerRef = useRef<number | null>(null)
   const lastSavedWorkspaceKeyRef = useRef('')
   const [refreshStatus, setRefreshStatus] = useState<RefreshStatus | null>(null)
+  const refreshStatusRef = useRef<RefreshStatus | null>(null)
+  refreshStatusRef.current = refreshStatus
   const [refreshSummary, setRefreshSummary] = useState<{ text: string; target: 'sidebar' | 'list' } | null>(null)
   const [singleRefreshTarget, setSingleRefreshTarget] = useState<'sidebar' | 'list' | null>(null)
   const refreshPollTimerRef = useRef<number | null>(null)
   const refreshSummaryTimerRef = useRef<number | null>(null)
   const refreshLastSyncCompletedRef = useRef(0)
+  const refreshLastSyncNewEntriesRef = useRef(0)
   const refreshPollSeqRef = useRef(0)
   const refreshBootCheckedRef = useRef(false)
 
@@ -506,9 +553,11 @@ export default function App() {
       clearWorkspaceSyncTimers()
       clearRefreshProgressTimers()
       setRefreshStatus(null)
+      refreshStatusRef.current = null
       setRefreshSummary(null)
       setSingleRefreshTarget(null)
       refreshLastSyncCompletedRef.current = 0
+      refreshLastSyncNewEntriesRef.current = 0
       refreshBootCheckedRef.current = false
       lastSavedWorkspaceKeyRef.current = ''
       clearToastTimer()
@@ -1076,15 +1125,18 @@ export default function App() {
   }, [vectorAvailable, searchMode])
 
   const loadEntries = useCallback(
-    async (offset = 0, append = false) => {
+    async (offset = 0, append = false, opts?: { silent?: boolean }) => {
       if (!user || scope.scope === 'annotations') return
+      const silent = Boolean(opts?.silent)
       const seq = ++entryReqSeqRef.current
-      setLoadingEntries(true)
+      if (!silent) {
+        setLoadingEntries(true)
+      }
       try {
         const useSemantic = vectorAvailable && searchMode === 'semantic' && debouncedQuery.trim() !== ''
         if (useSemantic) {
           if (append) {
-            setLoadingEntries(false)
+            if (!silent) setLoadingEntries(false)
             return
           }
           const semRes = await api.semanticSearchEntries(debouncedQuery.trim(), 30)
@@ -1195,6 +1247,7 @@ export default function App() {
     if (!userRef.current || syncInFlightRef.current || !syncInitializedRef.current) return
     const epoch = sessionEpochRef.current
     syncInFlightRef.current = true
+    let shouldStartRefreshPoll = false
     try {
       for (let page = 0; page < 5; page += 1) {
         const startSeq = syncSeqRef.current
@@ -1206,7 +1259,7 @@ export default function App() {
         if (res.reset_required) {
           syncSeqRef.current = res.latest_seq
           void loadMetadata()
-          void loadEntries(0, false)
+          void loadEntries(0, false, { silent: true })
           setAnnotationSyncVersion((v) => v + 1)
           if (scopeRef.current.scope === 'annotations') {
             void loadUserAnnotations(0, false)
@@ -1281,7 +1334,16 @@ export default function App() {
           })
 
           const existingIds = new Set(entriesRef.current.map((e) => e.id))
-          const hasBrandNewEntry = res.entries.some((d) => !existingIds.has(d.id))
+          const effectiveFeeds = hasDeltas || forceRefreshMetadata ? res.feeds : feedsRef.current
+          const hasRelevantNewEntry = res.entries.some(
+            (d) =>
+              !existingIds.has(d.id) &&
+              entryMatchesCurrentScope(d, scopeRef.current, effectiveFeeds, {
+                feedArchivedOnly: feedArchivedOnlyRef.current,
+                onlyUnread: onlyUnreadRef.current,
+                isSemanticSearchActive: isSemanticSearchActiveRef.current,
+              }),
+          )
 
           const nextList = entriesRef.current
             .filter((e) => !deletedSet.has(e.id))
@@ -1335,14 +1397,21 @@ export default function App() {
             }
           }
 
-          if (hasBrandNewEntry && entriesRef.current.length <= 50) {
-            void loadEntries(0, false)
+          if (hasRelevantNewEntry && entriesRef.current.length <= 50) {
+            void loadEntries(0, false, { silent: true })
           }
+        }
+
+        if (res.refresh_running) {
+          shouldStartRefreshPoll = true
         }
 
         if (!res.has_more) {
           break
         }
+      }
+      if (shouldStartRefreshPoll && refreshPollTimerRef.current === null && !refreshStatusRef.current?.running) {
+        startRefreshPollingRef.current()
       }
     } catch {
       // ignore transient background poll errors
@@ -1378,6 +1447,7 @@ export default function App() {
       refreshPollTimerRef.current = null
     }
     refreshLastSyncCompletedRef.current = 0
+    refreshLastSyncNewEntriesRef.current = 0
     let consecutiveErrors = 0
     const tick = async () => {
       if (!userRef.current || sessionEpochRef.current !== epoch || pollSeq !== refreshPollSeqRef.current) return
@@ -1387,8 +1457,10 @@ export default function App() {
         consecutiveErrors = 0
         setRefreshStatus(st)
         if (st.running) {
-          if (st.completed - refreshLastSyncCompletedRef.current >= 4) {
+          const hasNewSinceLastSync = st.new_entries > refreshLastSyncNewEntriesRef.current
+          if (hasNewSinceLastSync || st.completed - refreshLastSyncCompletedRef.current >= 4) {
             refreshLastSyncCompletedRef.current = st.completed
+            refreshLastSyncNewEntriesRef.current = st.new_entries
             void pollSyncChanges(false)
           }
           refreshPollTimerRef.current = window.setTimeout(() => {
@@ -1397,7 +1469,11 @@ export default function App() {
           return
         }
         refreshPollTimerRef.current = null
-        await Promise.all([loadEntries(0, false), loadMetadata()])
+        if (st.new_entries > 0) {
+          await Promise.all([loadEntries(0, false, { silent: true }), loadMetadata()])
+        } else {
+          await loadMetadata()
+        }
         if (!userRef.current || sessionEpochRef.current !== epoch || pollSeq !== refreshPollSeqRef.current) return
         const baseText = st.new_entries > 0 ? `已更新 ${st.new_entries} 篇` : '已是最新'
         const failPart = st.failed > 0 ? ` · ${st.failed} 源失败` : ''
@@ -2258,7 +2334,11 @@ export default function App() {
         const res = await api.refreshFeed(scope.targetId)
         if (sessionEpochRef.current !== epoch) return
         showRefreshSummary(res.inserted > 0 ? `已更新 ${res.inserted} 篇` : '已是最新', 'list')
-        await Promise.all([loadEntries(0, false), loadMetadata()])
+        if (res.inserted > 0) {
+          await Promise.all([loadEntries(0, false, { silent: true }), loadMetadata()])
+        } else {
+          await loadMetadata()
+        }
       } catch (err) {
         if (sessionEpochRef.current === epoch) {
           notifyError(err)

@@ -1247,10 +1247,7 @@ export const EntryList = memo(function EntryList({
             )}
           </div>
         ) : (
-          <div
-            style={{ height: `${totalHeight}px`, position: 'relative' }}
-            className={loading ? 'opacity-65 transition-opacity' : 'transition-opacity'}
-          >
+          <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
             <div
               className="divide-y divide-stone-100 dark:divide-zinc-800/80"
               style={{ transform: `translateY(${offsetY}px)`, willChange: 'transform' }}
