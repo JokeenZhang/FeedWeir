@@ -30,9 +30,9 @@
 任意支持 Docker Compose 的 x86_64 / arm64 主机（NAS、家用服务器、VPS）均可部署。
 
 ### 第 1 步：准备目录与冷热分离路径（SSD + 机械硬盘）
-1. 推荐采用 **SSD 存容器与主库 + HDD 存图片与备份**：
-   - SSD（如 `/volume1/docker/feedweir/data`）：存放高频读写的 `feedweir.db`（响应极快，且不唤醒机械盘）
-   - 机械硬盘（如 `/volume2/Media/feedweir-assets` 与 `/volume2/Backup/feedweir-backups`）：存放大体积离线图片与每日热备份快照
+1. 推荐采用 **SSD 存容器与主库 + HDD 存冷数据父目录**：
+   - SSD（如 `/volume1/docker/feedweir/data` → 容器 `/data`）：存放高频读写的 `feedweir.db`、WAL 与 `logs/`（响应快，且不唤醒机械盘）
+   - 机械硬盘（如 `/volume2/docker_data/feedweir` → 容器 `/storage`）：只需挂载一个父目录，启动时自动识别并在其下创建 `assets/`、`backups/`、`exports/` 及后续新增保存类子目录
    （如只想单盘集中存放，保留默认 `./data` 即可。）
 2. 复制并按需编辑 `.env`：
    ```bash
@@ -46,7 +46,10 @@
    docker compose up -d
    ```
    （也可在 NAS 系统自带的 Docker / 容器管理界面中，以该目录创建 Compose 项目。）
-   - Compose 已内置 4 个独立卷映射（`/data`、`/assets`、`/backups`、`/exports`）、512MB 内存上限、日志轮转（防写爆 SSD）以及 `SQLite` 调优环境变量。
+   - Compose 默认挂载 `/data` 单目录，取消 `/storage` 卷注释即可启用免目录环境变量的冷热分离；同时内置 512MB 内存上限、日志轮转（防写爆 SSD）以及 `SQLite` 调优环境变量。
+   > **升级兼容提示**：
+   > - 若你从旧版 4 卷配置（`/data`、`/assets`、`/backups`、`/exports`）切换到新 2 卷 `/storage` 方案，**必须同步删掉**旧的 `:/assets`、`:/backups`、`:/exports` 卷映射 **以及** `FEEDWEIR_ASSETS_DIR`、`FEEDWEIR_BACKUPS_DIR`、`FEEDWEIR_EXPORTS_DIR` 环境变量；否则旧环境变量优先级高于 `/storage`，会在容器临时层新建空目录并导致旧图与热备失联。
+   > - 若现有 `.env` 仍保留 3 个独立 HDD 目录变量（`FEEDWEIR_HOST_ASSETS_DIR` / `BACKUPS_DIR` / `EXPORTS_DIR`），请改用 `docker compose -f docker-compose.yml -f docker-compose.legacy-mounts.yml up -d`。
    > **提示**：如果你通过反向代理开启了 HTTPS（如 `https://rss.yourdomain.com`），请将 `FEEDWEIR_SECURE_COOKIE` 设为 `true`；若要订阅同台主机上的内网 RSSHub，请将 `FEEDWEIR_ALLOW_PRIVATE_FEEDS` 设为 `true`；当 `/data` 在本地直连 SSD 时，可在 `.env` 将 `FEEDWEIR_SQLITE_MMAP_MB` 设为 `256` 进一步提速。
 2. 浏览器访问 `http://<主机IP>:8080` 即可进入首次初始化向导设置密码。
 
@@ -113,14 +116,13 @@
 |---|---|---|
 | `FEEDWEIR_PORT` | `8080` | Compose 宿主机对外映射端口 |
 | `FEEDWEIR_ADDR` | `:8080` | 服务端 HTTP 监听地址（非 Compose 直启二进制时常用） |
-| `FEEDWEIR_DATA_DIR` | `./data`（容器内 `/data`） | SQLite 主库（`feedweir.db`）所在目录 |
-| `FEEDWEIR_ASSETS_DIR` | `<DATA_DIR>/assets`（Compose `/assets`） | 离线图片归档目录 |
-| `FEEDWEIR_BACKUPS_DIR` | `<DATA_DIR>/backups`（Compose `/backups`） | 每日 SQLite 热备份目录 |
-| `FEEDWEIR_EXPORTS_DIR` | `<DATA_DIR>/exports`（Compose `/exports`） | 导出归档临时/输出目录 |
+| `FEEDWEIR_DATA_DIR` | `./data`（容器内 `/data`） | 热数据父目录（SQLite 主库 `feedweir.db` + WAL，默认含 `logs/`） |
+| `FEEDWEIR_STORAGE_DIR` | 自动识别 | 可选冷数据父目录（托管 `assets/`、`backups/`、`exports/` 及未来保存类子目录）。容器默认 `/data` 模式下，若挂载了 `/storage` 卷则**无需设置本变量即可自动启用**；否则回落到 `FEEDWEIR_DATA_DIR` |
+| `FEEDWEIR_ASSETS_DIR` | `<STORAGE_DIR>/assets` | 可选细粒度覆盖：离线图片归档目录（兼容旧配置） |
+| `FEEDWEIR_BACKUPS_DIR` | `<STORAGE_DIR>/backups` | 可选细粒度覆盖：每日 SQLite 热备份目录（兼容旧配置） |
+| `FEEDWEIR_EXPORTS_DIR` | `<STORAGE_DIR>/exports` | 可选细粒度覆盖：导出归档临时/输出目录（兼容旧配置） |
 | `FEEDWEIR_HOST_DATA_DIR` | `./data` | 宿主机映射至容器 `/data` 的路径（建议放 SSD） |
-| `FEEDWEIR_HOST_ASSETS_DIR` | `./data/assets` | 宿主机映射至容器 `/assets` 的路径 |
-| `FEEDWEIR_HOST_BACKUPS_DIR` | `./data/backups` | 宿主机映射至容器 `/backups` 的路径 |
-| `FEEDWEIR_HOST_EXPORTS_DIR` | `./data/exports` | 宿主机映射至容器 `/exports` 的路径 |
+| `FEEDWEIR_HOST_STORAGE_DIR` | `./storage` | 可选冷热分离：取消 `docker-compose.yml` 中 `/storage` 卷注释后映射至容器 `/storage`（建议放 HDD） |
 | `TZ` | `Asia/Shanghai` | 容器时区（在 `docker-compose.yml` 中设置） |
 | `PUID` / `PGID` | `1000` / `1000` | 容器文件属主 UID/GID（取消 `docker-compose.yml` 中 `user:` 行注释后生效） |
 

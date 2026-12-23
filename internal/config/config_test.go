@@ -1,15 +1,25 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func clearEnvForConfigTest(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
 		"FEEDWEIR_ADDR",
+		"FEEDWEIR_IN_CONTAINER",
 		"FEEDWEIR_DATA_DIR",
+		"FEEDWEIR_STORAGE_DIR",
 		"FEEDWEIR_ASSETS_DIR",
 		"FEEDWEIR_BACKUPS_DIR",
 		"FEEDWEIR_EXPORTS_DIR",
+		"FEEDWEIR_LOGS_DIR",
+		"FEEDWEIR_LOG_MAX_SIZE_MB",
+		"FEEDWEIR_LOG_MAX_FILES",
 		"FEEDWEIR_SQLITE_CACHE_MB",
 		"FEEDWEIR_SQLITE_MMAP_MB",
 		"FEEDWEIR_THUMB_CACHE_MB",
@@ -148,5 +158,213 @@ func TestLoadCacheDefaults(t *testing.T) {
 	}
 	if cfg.ThumbCacheMB != 4 {
 		t.Fatalf("ThumbCacheMB = %d, want 4", cfg.ThumbCacheMB)
+	}
+}
+
+func setContainerTestPaths(t *testing.T, dataDir, storageDir string, markers []string) {
+	t.Helper()
+	origData := containerDataDir
+	origStorage := containerStorageDir
+	origMarkers := containerEnvMarkers
+	containerDataDir = dataDir
+	containerStorageDir = storageDir
+	containerEnvMarkers = markers
+	t.Cleanup(func() {
+		containerDataDir = origData
+		containerStorageDir = origStorage
+		containerEnvMarkers = origMarkers
+	})
+}
+
+func TestLoadStorageDirResolution(t *testing.T) {
+	type storageCase struct {
+		name               string
+		setup              func(t *testing.T) (wantStorage, wantAssets, wantBackups, wantExports, wantLogs string)
+		wantErrSubstr      string
+		wantWarningCount   int
+		wantWarningSubstrs []string
+	}
+
+	cases := []storageCase{
+		{
+			name: "non-container single dir default keeps cold subdirs under data dir",
+			setup: func(t *testing.T) (string, string, string, string, string) {
+				dataDir := t.TempDir()
+				t.Setenv("FEEDWEIR_DATA_DIR", dataDir)
+				return dataDir, filepath.Join(dataDir, "assets"), filepath.Join(dataDir, "backups"), filepath.Join(dataDir, "exports"), filepath.Join(dataDir, "logs")
+			},
+		},
+		{
+			name: "container data mode with missing storage falls back to data dir",
+			setup: func(t *testing.T) (string, string, string, string, string) {
+				fakeData := t.TempDir()
+				missingStorage := filepath.Join(t.TempDir(), "not-mounted")
+				setContainerTestPaths(t, fakeData, missingStorage, nil)
+				t.Setenv("FEEDWEIR_IN_CONTAINER", "true")
+				t.Setenv("FEEDWEIR_DATA_DIR", fakeData)
+				return fakeData, filepath.Join(fakeData, "assets"), filepath.Join(fakeData, "backups"), filepath.Join(fakeData, "exports"), filepath.Join(fakeData, "logs")
+			},
+		},
+		{
+			name: "zero-env container storage mount auto-detected",
+			setup: func(t *testing.T) (string, string, string, string, string) {
+				fakeData := t.TempDir()
+				fakeStorage := t.TempDir()
+				setContainerTestPaths(t, fakeData, fakeStorage, nil)
+				t.Setenv("FEEDWEIR_IN_CONTAINER", "true")
+				t.Setenv("FEEDWEIR_DATA_DIR", fakeData)
+				return fakeStorage, filepath.Join(fakeStorage, "assets"), filepath.Join(fakeStorage, "backups"), filepath.Join(fakeStorage, "exports"), filepath.Join(fakeData, "logs")
+			},
+		},
+		{
+			name: "container data dir with trailing slash still auto-detects storage",
+			setup: func(t *testing.T) (string, string, string, string, string) {
+				fakeData := t.TempDir()
+				fakeStorage := t.TempDir()
+				setContainerTestPaths(t, fakeData, fakeStorage, nil)
+				t.Setenv("FEEDWEIR_IN_CONTAINER", "true")
+				t.Setenv("FEEDWEIR_DATA_DIR", fakeData+string(filepath.Separator))
+				return fakeStorage, filepath.Join(fakeStorage, "assets"), filepath.Join(fakeStorage, "backups"), filepath.Join(fakeStorage, "exports"), filepath.Join(fakeData, "logs")
+			},
+		},
+		{
+			name: "non-container host does not auto-hijack existing storage dir",
+			setup: func(t *testing.T) (string, string, string, string, string) {
+				fakeData := t.TempDir()
+				fakeStorage := t.TempDir()
+				missingMarker := filepath.Join(t.TempDir(), "no-dockerenv")
+				setContainerTestPaths(t, fakeData, fakeStorage, []string{missingMarker})
+				t.Setenv("FEEDWEIR_DATA_DIR", fakeData)
+				return fakeData, filepath.Join(fakeData, "assets"), filepath.Join(fakeData, "backups"), filepath.Join(fakeData, "exports"), filepath.Join(fakeData, "logs")
+			},
+		},
+		{
+			name: "container storage path as regular file returns error",
+			setup: func(t *testing.T) (string, string, string, string, string) {
+				fakeData := t.TempDir()
+				fakeStorageFile := filepath.Join(t.TempDir(), "storage-file")
+				if err := os.WriteFile(fakeStorageFile, []byte("not-a-dir"), 0o644); err != nil {
+					t.Fatalf("write fake storage file: %v", err)
+				}
+				setContainerTestPaths(t, fakeData, fakeStorageFile, nil)
+				t.Setenv("FEEDWEIR_IN_CONTAINER", "true")
+				t.Setenv("FEEDWEIR_DATA_DIR", fakeData)
+				return "", "", "", "", ""
+			},
+			wantErrSubstr: "not a directory",
+		},
+		{
+			name: "container storage stat permission error returns error",
+			setup: func(t *testing.T) (string, string, string, string, string) {
+				if os.Geteuid() == 0 {
+					t.Skip("root ignores directory permission mode 0000")
+				}
+				fakeData := t.TempDir()
+				lockedParent := filepath.Join(t.TempDir(), "locked")
+				if err := os.MkdirAll(lockedParent, 0o755); err != nil {
+					t.Fatalf("mkdir locked parent: %v", err)
+				}
+				if err := os.Chmod(lockedParent, 0o000); err != nil {
+					t.Fatalf("chmod locked parent: %v", err)
+				}
+				t.Cleanup(func() {
+					_ = os.Chmod(lockedParent, 0o755)
+				})
+				setContainerTestPaths(t, fakeData, filepath.Join(lockedParent, "storage"), nil)
+				t.Setenv("FEEDWEIR_IN_CONTAINER", "true")
+				t.Setenv("FEEDWEIR_DATA_DIR", fakeData)
+				return "", "", "", "", ""
+			},
+			wantErrSubstr: "stat container storage path",
+		},
+		{
+			name: "explicit FEEDWEIR_STORAGE_DIR equal to data dir disables auto split",
+			setup: func(t *testing.T) (string, string, string, string, string) {
+				fakeData := t.TempDir()
+				fakeStorage := t.TempDir()
+				setContainerTestPaths(t, fakeData, fakeStorage, nil)
+				t.Setenv("FEEDWEIR_IN_CONTAINER", "true")
+				t.Setenv("FEEDWEIR_DATA_DIR", fakeData)
+				t.Setenv("FEEDWEIR_STORAGE_DIR", fakeData)
+				return fakeData, filepath.Join(fakeData, "assets"), filepath.Join(fakeData, "backups"), filepath.Join(fakeData, "exports"), filepath.Join(fakeData, "logs")
+			},
+		},
+		{
+			name: "explicit storage dir splits cold subdirs without touching logs",
+			setup: func(t *testing.T) (string, string, string, string, string) {
+				dataDir := t.TempDir()
+				storageDir := t.TempDir()
+				t.Setenv("FEEDWEIR_DATA_DIR", dataDir)
+				t.Setenv("FEEDWEIR_STORAGE_DIR", storageDir)
+				return storageDir, filepath.Join(storageDir, "assets"), filepath.Join(storageDir, "backups"), filepath.Join(storageDir, "exports"), filepath.Join(dataDir, "logs")
+			},
+		},
+		{
+			name: "auto-detected storage with legacy overrides warns and respects overrides",
+			setup: func(t *testing.T) (string, string, string, string, string) {
+				fakeData := t.TempDir()
+				fakeStorage := t.TempDir()
+				existingAssets := t.TempDir()
+				missingBackups := filepath.Join(t.TempDir(), "stale-backups")
+				missingExports := filepath.Join(t.TempDir(), "stale-exports")
+				setContainerTestPaths(t, fakeData, fakeStorage, nil)
+				t.Setenv("FEEDWEIR_IN_CONTAINER", "true")
+				t.Setenv("FEEDWEIR_DATA_DIR", fakeData)
+				t.Setenv("FEEDWEIR_ASSETS_DIR", existingAssets)
+				t.Setenv("FEEDWEIR_BACKUPS_DIR", missingBackups)
+				t.Setenv("FEEDWEIR_EXPORTS_DIR", missingExports)
+				return fakeStorage, existingAssets, missingBackups, missingExports, filepath.Join(fakeData, "logs")
+			},
+			wantWarningCount: 3,
+			wantWarningSubstrs: []string{
+				"FEEDWEIR_ASSETS_DIR explicitly overrides storage_dir",
+				"FEEDWEIR_BACKUPS_DIR overrides storage_dir",
+				"did not exist before startup",
+				"FEEDWEIR_EXPORTS_DIR overrides storage_dir",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnvForConfigTest(t)
+			wantStorage, wantAssets, wantBackups, wantExports, wantLogs := tc.setup(t)
+			cfg, err := Load()
+			if tc.wantErrSubstr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
+					t.Fatalf("Load() error = %v, want substring %q", err, tc.wantErrSubstr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.StorageDir != wantStorage ||
+				cfg.AssetsDir != wantAssets ||
+				cfg.BackupsDir != wantBackups ||
+				cfg.ExportsDir != wantExports ||
+				cfg.LogsDir != wantLogs {
+				t.Fatalf(
+					"got (storage=%q, assets=%q, backups=%q, exports=%q, logs=%q), want (%q, %q, %q, %q, %q)",
+					cfg.StorageDir, cfg.AssetsDir, cfg.BackupsDir, cfg.ExportsDir, cfg.LogsDir,
+					wantStorage, wantAssets, wantBackups, wantExports, wantLogs,
+				)
+			}
+			if len(cfg.Warnings) != tc.wantWarningCount {
+				t.Fatalf("len(Warnings) = %d (%v), want %d", len(cfg.Warnings), cfg.Warnings, tc.wantWarningCount)
+			}
+			joinedWarnings := strings.Join(cfg.Warnings, "\n")
+			for _, sub := range tc.wantWarningSubstrs {
+				if !strings.Contains(joinedWarnings, sub) {
+					t.Fatalf("Warnings = %q, missing substring %q", joinedWarnings, sub)
+				}
+			}
+			for _, p := range []string{cfg.DataDir, cfg.StorageDir, cfg.AssetsDir, cfg.BackupsDir, cfg.ExportsDir, cfg.LogsDir} {
+				info, statErr := os.Stat(p)
+				if statErr != nil || !info.IsDir() {
+					t.Fatalf("expected created dir %q, err=%v", p, statErr)
+				}
+			}
+		})
 	}
 }

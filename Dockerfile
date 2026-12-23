@@ -31,6 +31,7 @@ COPY --from=go-builder /feedweir /usr/local/bin/feedweir
 COPY --from=mihomo-bin /mihomo /usr/local/bin/mihomo
 
 ENV FEEDWEIR_ADDR=:8080
+ENV FEEDWEIR_IN_CONTAINER=true
 ENV FEEDWEIR_DATA_DIR=/data
 ENV FEEDWEIR_LOG_LEVEL=info
 ENV FEEDWEIR_LOG_FORMAT=text
@@ -39,6 +40,8 @@ ENV FEEDWEIR_LOG_MAX_SIZE_MB=10
 ENV FEEDWEIR_LOG_MAX_FILES=5
 ENV GOMEMLIMIT=128MiB
 ENV GOGC=40
+# MUST NOT pre-create /storage or declare VOLUME ["/storage"];
+# /storage is auto-detected at runtime only when explicitly mounted.
 VOLUME ["/data"]
 EXPOSE 8080
 

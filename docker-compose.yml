@@ -10,18 +10,15 @@ services:
     ports:
       - "${FEEDWEIR_PORT:-8080}:8080"
     volumes:
-      # 默认同在 ./data；若需「SSD 放数据库 + 机械硬盘放图片/备份」，可在 .env 分别指向不同宿主机路径
+      # 运行时热数据（主库 + WAL + 日志）；单目录模式只需保留此行
       - ${FEEDWEIR_HOST_DATA_DIR:-./data}:/data
-      - ${FEEDWEIR_HOST_ASSETS_DIR:-./data/assets}:/assets
-      - ${FEEDWEIR_HOST_BACKUPS_DIR:-./data/backups}:/backups
-      - ${FEEDWEIR_HOST_EXPORTS_DIR:-./data/exports}:/exports
+      # 可选冷热分离：取消注释并指向 HDD 父目录即可，无需额外目录环境变量；
+      # 启动时自动识别 /storage 并创建 assets/、backups/、exports/ 及后续新增保存子目录
+      # - ${FEEDWEIR_HOST_STORAGE_DIR:-./storage}:/storage
     environment:
       - TZ=Asia/Shanghai
       - FEEDWEIR_ADDR=:8080
       - FEEDWEIR_DATA_DIR=/data
-      - FEEDWEIR_ASSETS_DIR=/assets
-      - FEEDWEIR_BACKUPS_DIR=/backups
-      - FEEDWEIR_EXPORTS_DIR=/exports
       # SQLite 内存页缓存（MB，默认 8；已启用 pcache 消除 2x 槽位放大，大内存可按需调至 32~128）
       - FEEDWEIR_SQLITE_CACHE_MB=${FEEDWEIR_SQLITE_CACHE_MB:-8}
       # 仅当 /data 位于本地直连盘（非 NFS/SMB 网络挂载）时可设为 256 开启内存映射

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,6 +15,7 @@ import (
 type Config struct {
 	Addr              string
 	DataDir           string
+	StorageDir        string
 	AssetsDir         string
 	BackupsDir        string
 	ExportsDir        string
@@ -30,6 +33,7 @@ type Config struct {
 	LogsDir           string
 	LogMaxSizeMB      int
 	LogMaxFiles       int
+	Warnings          []string
 }
 
 func resolveDirEnv(envKey, fallback string) (string, error) {
@@ -98,6 +102,53 @@ func resolveProxyURLFromEnv() string {
 	return ""
 }
 
+var (
+	containerDataDir = "/data"
+	// Dockerfile MUST NOT pre-create /storage or declare VOLUME ["/storage"];
+	// /storage is auto-detected at runtime only when explicitly mounted.
+	containerStorageDir = "/storage"
+	containerEnvMarkers = []string{"/.dockerenv", "/run/.containerenv"}
+)
+
+func isContainerRuntime() bool {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("FEEDWEIR_IN_CONTAINER")), "true") {
+		return true
+	}
+	for _, marker := range containerEnvMarkers {
+		if _, err := os.Stat(marker); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveStorageRoot(absDataDir string) (string, error) {
+	if raw := strings.TrimSpace(os.Getenv("FEEDWEIR_STORAGE_DIR")); raw != "" {
+		return filepath.Abs(raw)
+	}
+	if isContainerRuntime() && absDataDir == containerDataDir {
+		info, err := os.Stat(containerStorageDir)
+		if err == nil {
+			if !info.IsDir() {
+				return "", fmt.Errorf("container storage path %q exists but is not a directory", containerStorageDir)
+			}
+			return containerStorageDir, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("stat container storage path %q: %w", containerStorageDir, err)
+		}
+	}
+	return absDataDir, nil
+}
+
+func isPathWithin(baseDir, targetDir string) bool {
+	rel, err := filepath.Rel(baseDir, targetDir)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 // Load reads environment variables and ensures required data directories exist.
 func Load() (*Config, error) {
 	addr := strings.TrimSpace(os.Getenv("FEEDWEIR_ADDR"))
@@ -108,15 +159,19 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	assetsDir, err := resolveDirEnv("FEEDWEIR_ASSETS_DIR", filepath.Join(absDataDir, "assets"))
+	storageDir, err := resolveStorageRoot(absDataDir)
 	if err != nil {
 		return nil, err
 	}
-	backupsDir, err := resolveDirEnv("FEEDWEIR_BACKUPS_DIR", filepath.Join(absDataDir, "backups"))
+	assetsDir, err := resolveDirEnv("FEEDWEIR_ASSETS_DIR", filepath.Join(storageDir, "assets"))
 	if err != nil {
 		return nil, err
 	}
-	exportsDir, err := resolveDirEnv("FEEDWEIR_EXPORTS_DIR", filepath.Join(absDataDir, "exports"))
+	backupsDir, err := resolveDirEnv("FEEDWEIR_BACKUPS_DIR", filepath.Join(storageDir, "backups"))
+	if err != nil {
+		return nil, err
+	}
+	exportsDir, err := resolveDirEnv("FEEDWEIR_EXPORTS_DIR", filepath.Join(storageDir, "exports"))
 	if err != nil {
 		return nil, err
 	}
@@ -138,9 +193,41 @@ func Load() (*Config, error) {
 	logMaxSizeMB := parseIntEnvClamped("FEEDWEIR_LOG_MAX_SIZE_MB", 10, 0, 100)
 	logMaxFiles := parseIntEnvClamped("FEEDWEIR_LOG_MAX_FILES", 5, 1, 20)
 
+	var warnings []string
+	if storageDir != absDataDir {
+		overrides := []struct {
+			envKey      string
+			resolvedDir string
+		}{
+			{envKey: "FEEDWEIR_ASSETS_DIR", resolvedDir: assetsDir},
+			{envKey: "FEEDWEIR_BACKUPS_DIR", resolvedDir: backupsDir},
+			{envKey: "FEEDWEIR_EXPORTS_DIR", resolvedDir: exportsDir},
+		}
+		for _, item := range overrides {
+			if strings.TrimSpace(os.Getenv(item.envKey)) == "" {
+				continue
+			}
+			if isPathWithin(storageDir, item.resolvedDir) {
+				continue
+			}
+			if _, statErr := os.Stat(item.resolvedDir); errors.Is(statErr, os.ErrNotExist) {
+				warnings = append(warnings, fmt.Sprintf(
+					"%s overrides storage_dir (%s) to %s which did not exist before startup; if migrating from legacy 4-mount Compose to /storage, remove %s to avoid writing into an unmounted or container-ephemeral directory",
+					item.envKey, storageDir, item.resolvedDir, item.envKey,
+				))
+			} else {
+				warnings = append(warnings, fmt.Sprintf(
+					"%s explicitly overrides storage_dir (%s) to external path %s",
+					item.envKey, storageDir, item.resolvedDir,
+				))
+			}
+		}
+	}
+
 	cfg := &Config{
 		Addr:              addr,
 		DataDir:           absDataDir,
+		StorageDir:        storageDir,
 		AssetsDir:         assetsDir,
 		BackupsDir:        backupsDir,
 		ExportsDir:        exportsDir,
@@ -158,9 +245,10 @@ func Load() (*Config, error) {
 		LogsDir:           logsDir,
 		LogMaxSizeMB:      logMaxSizeMB,
 		LogMaxFiles:       logMaxFiles,
+		Warnings:          warnings,
 	}
 
-	dirs := []string{cfg.DataDir, cfg.AssetsDir, cfg.BackupsDir, cfg.ExportsDir}
+	dirs := []string{cfg.DataDir, cfg.StorageDir, cfg.AssetsDir, cfg.BackupsDir, cfg.ExportsDir}
 	if cfg.LogMaxSizeMB > 0 {
 		dirs = append(dirs, cfg.LogsDir)
 	}

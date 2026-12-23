@@ -36,6 +36,9 @@ func main() {
 	if logErr != nil {
 		appLog.Warn("file log init failed, falling back to stderr only", "logs_dir", cfg.LogsDir, "error", applog.RedactError(logErr))
 	}
+	for _, w := range cfg.Warnings {
+		appLog.Warn("storage configuration warning", "warning", w)
+	}
 
 	store, err := db.OpenWithOptions(db.Options{
 		DataDir:     cfg.DataDir,
@@ -89,6 +92,7 @@ func main() {
 	startupAttrs := []any{
 		"addr", cfg.Addr,
 		"data_dir", cfg.DataDir,
+		"storage_dir", cfg.StorageDir,
 		"assets_dir", cfg.AssetsDir,
 		"backups_dir", cfg.BackupsDir,
 		"exports_dir", cfg.ExportsDir,

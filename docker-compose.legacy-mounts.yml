@@ -1,0 +1,12 @@
+# Legacy 4-mount override for existing .env deployments using separate host directories
+# Usage: docker compose -f docker-compose.yml -f docker-compose.legacy-mounts.yml up -d
+services:
+  feedweir:
+    volumes:
+      - ${FEEDWEIR_HOST_ASSETS_DIR:-./data/assets}:/assets
+      - ${FEEDWEIR_HOST_BACKUPS_DIR:-./data/backups}:/backups
+      - ${FEEDWEIR_HOST_EXPORTS_DIR:-./data/exports}:/exports
+    environment:
+      - FEEDWEIR_ASSETS_DIR=/assets
+      - FEEDWEIR_BACKUPS_DIR=/backups
+      - FEEDWEIR_EXPORTS_DIR=/exports
