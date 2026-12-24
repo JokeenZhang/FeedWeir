@@ -24,7 +24,7 @@ import type {
 } from '../types'
 import { clientLog } from '../utils/logger'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
-import { formatRelativeTime } from '../utils/viewConfig'
+import { formatRelativeTime, isIMEComposing } from '../utils/viewConfig'
 
 interface Props {
   open: boolean
@@ -165,7 +165,7 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && !saving && !busyId && !testingId) {
+      if (e.key === 'Escape' && !isIMEComposing(e) && !saving && !busyId && !testingId) {
         e.preventDefault()
         if (editorOpen) {
           setEditorOpen(false)

@@ -1866,18 +1866,7 @@ func TestMarkReadWatermarkQueryAndOfflineLWW(t *testing.T) {
 	assertRead(eNewer, 0)
 	assertRead(eReunread, 0)
 
-	// 3. max_entry_id watermark prevents swallowing entries with id > max_entry_id
-	rMax, err := client.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
-		fmt.Sprintf(`{"scope":"feed","target_id":%d,"max_entry_id":%d}`, feedID, eOther),
-	))
-	if err != nil || rMax.StatusCode != http.StatusOK {
-		t.Fatalf("max_entry_id mark-read failed: %v %v", err, rMax.StatusCode)
-	}
-	rMax.Body.Close()
-	assertRead(eNewer, 0)
-	assertRead(eReunread, 0)
-
-	// 4. Quote-only search query must match nothing instead of marking entire scope read
+	// 3. Quote-only search query must match nothing instead of marking entire scope read
 	rEmptyQ, err := client.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
 		fmt.Sprintf(`{"scope":"feed","target_id":%d,"q":"\"\""}`, feedID),
 	))

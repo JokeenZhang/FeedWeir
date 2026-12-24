@@ -3322,6 +3322,10 @@ func (s *Store) populateMatchSnippets(ctx context.Context, userID int64, query s
 }
 
 func extractSearchQueryTokens(raw string) []string {
+	return extractSearchQueryTokensLimit(raw, 5)
+}
+
+func extractSearchQueryTokensLimit(raw string, maxTokens int) []string {
 	fields := strings.Fields(strings.TrimSpace(raw))
 	if len(fields) == 0 {
 		return nil
@@ -3338,7 +3342,7 @@ func extractSearchQueryTokens(raw string) []string {
 		}
 		seen[low] = struct{}{}
 		tokens = append(tokens, low)
-		if len(tokens) >= 5 {
+		if maxTokens > 0 && len(tokens) >= maxTokens {
 			break
 		}
 	}
@@ -4046,7 +4050,8 @@ func containsCJK(s string) bool {
 // that supports multi-keyword CJK substring matching while using FTS5 for non-CJK tokens to avoid
 // matching raw HTML tags/attributes in content_html and fulltext_html.
 func BuildEntrySearchWhereClause(rawQuery string) (string, []any) {
-	tokens := extractSearchQueryTokens(rawQuery)
+	// Allow up to 16 tokens in SQL filtering while snippet highlighting keeps its 5-token cap.
+	tokens := extractSearchQueryTokensLimit(rawQuery, 16)
 	if len(tokens) == 0 {
 		return "", nil
 	}

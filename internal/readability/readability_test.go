@@ -220,14 +220,14 @@ func TestSanitizeHTMLRestrictsClassAttributes(t *testing.T) {
 		`<span class="fixed inset-0 text-red-500">bad-span</span>` +
 		`<pre class="hljs"><code class="language-go hljs">fmt.Println("hi")</code></pre>` +
 		`<span class="hljs-keyword">func</span>` +
-		`<code class="language-ts evil-class">const x = 1</code>`
+		`<code class="wp-block-code language-ts evil-class">const x = 1</code>`
 	out := SanitizeHTML(in)
-	for _, forbidden := range []string{"fixed", "inset-0", "z-50", "bg-white", "text-red-500", "evil-class"} {
+	for _, forbidden := range []string{"fixed", "inset-0", "z-50", "bg-white", "text-red-500", "wp-block-code", "evil-class"} {
 		if strings.Contains(out, forbidden) {
 			t.Fatalf("expected untrusted class %q stripped, got %q", forbidden, out)
 		}
 	}
-	for _, allowed := range []string{`class="hljs"`, `class="language-go hljs"`, `class="hljs-keyword"`} {
+	for _, allowed := range []string{`class="hljs"`, `class="language-go hljs"`, `class="hljs-keyword"`, `class="language-ts"`} {
 		if !strings.Contains(out, allowed) {
 			t.Fatalf("expected safe highlighting class %s preserved, got %q", allowed, out)
 		}

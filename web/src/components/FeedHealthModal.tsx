@@ -18,7 +18,7 @@ import { api } from '../api/client'
 import type { FeedHealthItem, FeedHealthReport } from '../types'
 import { clientLog } from '../utils/logger'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
-import { formatRelativeTime, proxyImageURL } from '../utils/viewConfig'
+import { formatRelativeTime, isIMEComposing, proxyImageURL } from '../utils/viewConfig'
 
 interface Props {
   open: boolean
@@ -110,7 +110,7 @@ export function FeedHealthModal({
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && !busyKey) {
+      if (e.key === 'Escape' && !isIMEComposing(e) && !busyKey) {
         e.preventDefault()
         onClose()
       }

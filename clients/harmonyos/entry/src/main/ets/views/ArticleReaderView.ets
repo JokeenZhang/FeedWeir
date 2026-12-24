@@ -348,6 +348,9 @@ export struct ArticleReaderView {
       } else if (rawUrl.startsWith('/api/media/')) {
         tokens[0] = `https://feedweir.local${rawUrl}`;
         out.push(tokens.join(' '));
+      } else if (/^(?:data:image\/|blob:)/i.test(rawUrl)) {
+        // Keep data:image/* and blob: candidates already permitted by CSP img-src.
+        out.push(tokens.join(' '));
       }
     }
     return out.join(', ');
@@ -366,20 +369,21 @@ export struct ArticleReaderView {
 
     // Route external images, video posters, and <picture><source> candidates through virtual local proxy -> MediaCache + Bearer auth.
     // Scope <source> rewrites strictly inside <picture> so <video>/<audio> streams are never sent to image-only /api/media/proxy.
+    // Match leading whitespace before src/poster/srcset so data-src/data-srcset are not accidentally rewritten.
     clean = clean.replace(
-      /(<img\b[^>]*?\bsrc\s*=\s*)(["'])(https?:\/\/[^"']+)\2/gi,
+      /(<img\b[^>]*?\ssrc\s*=\s*)(["'])(https?:\/\/[^"']+)\2/gi,
       (_match: string, prefix: string, quote: string, origUrl: string) => {
         return `${prefix}${quote}${this.proxyExternalMediaUrl(origUrl, articleUrl)}${quote}`;
       }
     );
     clean = clean.replace(
-      /(<video\b[^>]*?\bposter\s*=\s*)(["'])(https?:\/\/[^"']+)\2/gi,
+      /(<video\b[^>]*?\sposter\s*=\s*)(["'])(https?:\/\/[^"']+)\2/gi,
       (_match: string, prefix: string, quote: string, origUrl: string) => {
         return `${prefix}${quote}${this.proxyExternalMediaUrl(origUrl, articleUrl)}${quote}`;
       }
     );
     clean = clean.replace(
-      /(<img\b[^>]*?\bsrcset\s*=\s*)(["'])([^"']+)\2/gi,
+      /(<img\b[^>]*?\ssrcset\s*=\s*)(["'])([^"']+)\2/gi,
       (_match: string, prefix: string, quote: string, srcsetVal: string) => {
         const rewritten = this.rewriteSrcsetAttr(srcsetVal, articleUrl);
         return rewritten ? `${prefix}${quote}${rewritten}${quote}` : `${prefix}${quote}${quote}`;
@@ -389,13 +393,13 @@ export struct ArticleReaderView {
       /<picture\b[^>]*>[\s\S]*?<\/picture>/gi,
       (pictureBlock: string) => {
         let next = pictureBlock.replace(
-          /(<source\b[^>]*?\bsrc\s*=\s*)(["'])(https?:\/\/[^"']+)\2/gi,
+          /(<source\b[^>]*?\ssrc\s*=\s*)(["'])(https?:\/\/[^"']+)\2/gi,
           (_match: string, prefix: string, quote: string, origUrl: string) => {
             return `${prefix}${quote}${this.proxyExternalMediaUrl(origUrl, articleUrl)}${quote}`;
           }
         );
         next = next.replace(
-          /(<source\b[^>]*?\bsrcset\s*=\s*)(["'])([^"']+)\2/gi,
+          /(<source\b[^>]*?\ssrcset\s*=\s*)(["'])([^"']+)\2/gi,
           (_match: string, prefix: string, quote: string, srcsetVal: string) => {
             const rewritten = this.rewriteSrcsetAttr(srcsetVal, articleUrl);
             return rewritten ? `${prefix}${quote}${rewritten}${quote}` : `${prefix}${quote}${quote}`;

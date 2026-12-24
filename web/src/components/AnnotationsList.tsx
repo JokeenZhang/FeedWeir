@@ -11,7 +11,7 @@ import { memo, useEffect, useRef, useState } from 'react'
 import { isMacDesktopApp } from '../platform/bridge'
 import type { EntryAnnotationItem } from '../types'
 import { ANNOTATION_COLORS } from '../utils/annotations'
-import { formatRelativeTime } from '../utils/viewConfig'
+import { formatRelativeTime, isIMEComposing } from '../utils/viewConfig'
 import { MentionText } from './MentionText'
 
 interface Props {
@@ -137,7 +137,7 @@ export const AnnotationsList = memo(function AnnotationsList({
           value={searchQuery}
           onChange={(e) => onSearchChange(e.target.value)}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+            if (isIMEComposing(e)) return
             if (e.key === 'Escape') {
               e.preventDefault()
               e.stopPropagation()

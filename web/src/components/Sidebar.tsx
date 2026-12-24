@@ -41,7 +41,13 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { downloadAuthenticatedFile, isDesktopApp, isMacDesktopApp } from '../platform/bridge'
 import type { Feed, FeedDefaultView, FeedMarginNotesMode, Folder, ReadMode, RefreshBarState, ScopeState, Tag, User } from '../types'
 import { RefreshProgressLine, RefreshStatusBadge } from './RefreshProgressBar'
-import { FEED_DEFAULT_VIEW_LABELS, FEED_MARGIN_NOTES_LABELS, proxyImageURL, READ_MODE_LABELS } from '../utils/viewConfig'
+import {
+  FEED_DEFAULT_VIEW_LABELS,
+  FEED_MARGIN_NOTES_LABELS,
+  isIMEComposing,
+  proxyImageURL,
+  READ_MODE_LABELS,
+} from '../utils/viewConfig'
 
 interface Props {
   user: User
@@ -381,7 +387,7 @@ export const Sidebar = memo(function Sidebar({
       closeAll()
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+      if (e.key === 'Escape' && !isIMEComposing(e)) {
         e.stopPropagation()
         closeAll()
       }
@@ -1134,7 +1140,7 @@ export const Sidebar = memo(function Sidebar({
                 value={feedFilterQuery}
                 onChange={(e) => setFeedFilterQuery(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                  if (isIMEComposing(e)) return
                   if (e.key === 'Escape') {
                     e.preventDefault()
                     e.stopPropagation()

@@ -2518,13 +2518,13 @@ export const ArticleReader = memo(function ArticleReader({
                 setStyleMenuOpen((v) => !v)
               }}
               title="排版与主题设置"
-              className={`rounded-lg px-2 py-1.5 text-xs font-semibold hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+              className={`rounded-lg px-1.5 py-1.5 text-xs font-semibold hover:bg-stone-100 sm:px-2 dark:hover:bg-zinc-800 ${
                 styleMenuOpen ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300' : 'text-stone-600 dark:text-zinc-300'
               }`}
             >
               <span className="inline-flex items-center gap-1">
                 <Type className="h-3.5 w-3.5" />
-                Aa
+                <span className="hidden sm:inline">Aa</span>
               </span>
             </button>
             {styleMenuOpen && (

@@ -32,8 +32,8 @@ var (
 	ErrEmptyContent    = errors.New("extracted empty article content")
 
 	htmlTagRegexp   = regexp.MustCompile(`<[^>]+>`)
-	safeCodeClassRe = regexp.MustCompile(`(?i)^\s*(?:(?:language|lang|hljs)-[A-Za-z0-9_+-]+|hljs)(?:\s+(?:(?:language|lang|hljs)-[A-Za-z0-9_+-]+|hljs))*\s*$`)
-	ugcPolicy       = buildUGCPolicy()
+	safeCodeClassTokenRe = regexp.MustCompile(`(?i)^(?:(?:language|lang|hljs)-[A-Za-z0-9_+-]+|hljs)$`)
+	ugcPolicy            = buildUGCPolicy()
 
 	fallbackContentTokens = map[string]bool{
 		"entry-content":      true,
@@ -103,8 +103,9 @@ func buildUGCPolicy() *bluemonday.Policy {
 	p := bluemonday.UGCPolicy()
 	p.AllowImages()
 	p.AllowAttrs("src", "srcset", "sizes", "alt", "title", "width", "height", "loading").OnElements("img")
-	// Restrict class attributes strictly to syntax-highlighting tokens on code/pre/span to prevent Tailwind UI redressing.
-	p.AllowAttrs("class").Matching(safeCodeClassRe).OnElements("code", "pre", "span")
+	// Allow class on code/pre/span so mixed-token upstream classes reach sanitizeMediaAttrsHTML's token filter.
+	// Never allow class on div or other container elements to prevent Tailwind UI redressing.
+	p.AllowAttrs("class").OnElements("code", "pre", "span")
 	p.AllowElements("figure", "figcaption", "picture", "source", "video", "audio", "hr", "kbd", "mark", "del", "ins", "sup", "sub", "details", "summary")
 	p.AllowAttrs("src", "srcset", "sizes", "media", "type", "controls", "poster").OnElements("video", "audio", "source")
 	p.AllowURLSchemes("http", "https", "mailto")
@@ -125,7 +126,7 @@ type Result struct {
 func SanitizeHTML(raw string) string {
 	clean := ugcPolicy.Sanitize(raw)
 	lower := strings.ToLower(clean)
-	if !strings.Contains(lower, "srcset") && !strings.Contains(lower, "poster") {
+	if !strings.Contains(lower, "srcset") && !strings.Contains(lower, "poster") && !strings.Contains(lower, "class=") {
 		return clean
 	}
 	return sanitizeMediaAttrsHTML(clean)
@@ -141,10 +142,29 @@ func sanitizeMediaAttrsHTML(fragmentHTML string) string {
 	walk = func(n *html.Node) {
 		if n.Type == html.ElementNode {
 			tag := strings.ToLower(n.Data)
-			if tag == "img" || tag == "source" || tag == "video" {
+			if tag == "img" || tag == "source" || tag == "video" || tag == "code" || tag == "pre" || tag == "span" {
 				out := make([]html.Attribute, 0, len(n.Attr))
 				for _, a := range n.Attr {
 					k := strings.ToLower(a.Key)
+					if (tag == "code" || tag == "pre" || tag == "span") && k == "class" {
+						kept := make([]string, 0, 2)
+						for _, tok := range strings.Fields(a.Val) {
+							if safeCodeClassTokenRe.MatchString(tok) {
+								kept = append(kept, tok)
+							}
+						}
+						if len(kept) > 0 {
+							joined := strings.Join(kept, " ")
+							if joined != a.Val {
+								changed = true
+							}
+							a.Val = joined
+							out = append(out, a)
+						} else {
+							changed = true
+						}
+						continue
+					}
 					if (tag == "img" || tag == "source") && k == "srcset" {
 						sanitized := sanitizeSrcsetAttr(a.Val)
 						if sanitized != a.Val {

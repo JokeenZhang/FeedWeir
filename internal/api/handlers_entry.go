@@ -197,9 +197,8 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 }
 
 type markReadOptions struct {
-	Before     *time.Time
-	MaxEntryID int64
-	Query      string
+	Before *time.Time
+	Query  string
 }
 
 func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entryIDs []int64, scope string, targetID int64, opts markReadOptions) (int64, error) {
@@ -266,10 +265,6 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 			args = []any{userID, targetID, userID}
 		default:
 			return 0, nil
-		}
-		if opts.MaxEntryID > 0 {
-			where = append(where, "e.id <= ?")
-			args = append(args, opts.MaxEntryID)
 		}
 		if opts.Before != nil {
 			cutoffStr := opts.Before.UTC().Format("2006-01-02 15:04:05")
@@ -346,33 +341,23 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		EntryIDs   []int64 `json:"entry_ids"`
-		Scope      string  `json:"scope"`
-		TargetID   int64   `json:"target_id"`
-		Before     string  `json:"before"`
-		MaxEntryID int64   `json:"max_entry_id"`
-		Query      string  `json:"q"`
+		EntryIDs []int64 `json:"entry_ids"`
+		Scope    string  `json:"scope"`
+		TargetID int64   `json:"target_id"`
+		Before   string  `json:"before"`
+		Query    string  `json:"q"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
 	var opts markReadOptions
-	opts.MaxEntryID = body.MaxEntryID
 	opts.Query = body.Query
 	if rawBefore := strings.TrimSpace(body.Before); rawBefore != "" {
-		parsed, err := time.Parse(time.RFC3339Nano, rawBefore)
+		clamped, err := parseClampedRFC3339(rawBefore, time.Now().UTC())
 		if err != nil {
-			parsed, err = time.Parse(time.RFC3339, rawBefore)
-			if err != nil {
-				writeErr(w, http.StatusBadRequest, "invalid before timestamp")
-				return
-			}
-		}
-		clamped := parsed.UTC()
-		maxFuture := time.Now().UTC().Add(5 * time.Minute)
-		if clamped.After(maxFuture) {
-			clamped = maxFuture
+			writeErr(w, http.StatusBadRequest, "invalid before timestamp")
+			return
 		}
 		opts.Before = &clamped
 	}

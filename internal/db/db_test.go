@@ -2352,6 +2352,13 @@ func TestCJKMultiKeywordSearchAndNoHTMLNoise(t *testing.T) {
 			t.Fatalf("expected HTML noise token %q to return 0 results, got total=%d err=%v", noise, total, err)
 		}
 	}
+	// Queries with >5 tokens must enforce the 6th token instead of silently dropping it.
+	if _, total, err := store.ListEntries(ctx, EntryFilter{UserID: userID, Scope: "all", Query: "最新 人工 智能 芯片 架构 算力"}); err != nil || total != 1 {
+		t.Fatalf("expected 6-token matching query total=1, got total=%d err=%v", total, err)
+	}
+	if _, total, err := store.ListEntries(ctx, EntryFilter{UserID: userID, Scope: "all", Query: "最新 人工 智能 芯片 架构 不存在词"}); err != nil || total != 0 {
+		t.Fatalf("expected 6-token query with mismatching 6th token total=0, got total=%d err=%v", total, err)
+	}
 }
 
 func TestCheckpointExistingWALBusyAndClean(t *testing.T) {

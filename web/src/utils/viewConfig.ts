@@ -421,3 +421,23 @@ export function formatBytes(bytes: number): string {
   }
   return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`
 }
+
+export function shouldApplyOnlyUnread(
+  scopeType: ScopeState['scope'],
+  feedArchivedOnly: boolean,
+  useGlobalListSearch: boolean,
+): boolean {
+  return (
+    !useGlobalListSearch &&
+    !(scopeType === 'feed' && feedArchivedOnly) &&
+    scopeType !== 'read_later' &&
+    scopeType !== 'tag'
+  )
+}
+
+export function isIMEComposing(
+  e: KeyboardEvent | { nativeEvent?: KeyboardEvent; isComposing?: boolean; keyCode?: number },
+): boolean {
+  const native = 'nativeEvent' in e && e.nativeEvent ? e.nativeEvent : (e as KeyboardEvent)
+  return Boolean(native.isComposing || (e as KeyboardEvent).isComposing || native.keyCode === 229 || e.keyCode === 229)
+}

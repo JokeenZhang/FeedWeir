@@ -81,6 +81,7 @@ import { buildAppURL, parseAppURL } from './utils/urlSync'
 import {
   FEED_DEFAULT_VIEW_LABELS,
   FEED_MARGIN_NOTES_LABELS,
+  isIMEComposing,
   normalizeReadMode,
   parseJSONSafe,
   parseStartPage,
@@ -88,6 +89,7 @@ import {
   resolveViewConfig,
   safeExternalURL,
   serializeStartPage,
+  shouldApplyOnlyUnread,
 } from './utils/viewConfig'
 
 type Pane = 'sidebar' | 'list' | 'article'
@@ -196,19 +198,6 @@ function addBoundedSetItem(set: Set<number>, id: number, limit = AUX_SET_CACHE_L
     if (oldest === undefined) break
     set.delete(oldest)
   }
-}
-
-function shouldApplyOnlyUnread(
-  scopeName: ScopeState['scope'],
-  feedArchivedOnly: boolean,
-  useGlobalListSearch: boolean,
-): boolean {
-  return (
-    !useGlobalListSearch &&
-    !(scopeName === 'feed' && feedArchivedOnly) &&
-    scopeName !== 'read_later' &&
-    scopeName !== 'tag'
-  )
 }
 
 function entryMatchesCurrentScope(
@@ -2894,7 +2883,7 @@ export default function App() {
       return
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return
+      if (isIMEComposing(e)) return
       const target = e.target as HTMLElement | null
       const tag = target?.tagName
       const isEditable =

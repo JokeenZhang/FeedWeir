@@ -28,7 +28,7 @@
 - 例外：`PATCH /api/entries/{id}` 仅传入 `opened: true` 记录首次打开时间 `entries.opened_at`（用于订阅源健康度统计）时，刻意不推进 `sync_seq` 与 `updated_at`，避免触发客户端多余增量拉取。
 - `sync_meta` 与 `deleted_entries` 墓碑表严格按 `user_id` 隔离。
 - 同步接口入口：`/api/sync/bootstrap`、`/api/sync/changes`、`/api/sync/mutations` 与轻量列表 `GET /api/entries?omit_content=true`。
-- 标记已读水位与过滤（向后兼容增量字段）：`POST /api/entries/mark-read` 可选接收 `before`（RFC3339 时间水位，服务端钳制不超过 `now + 5m` 并统一规范化对比）、`max_entry_id`（可选上界 ID）与 `q`（搜索过滤条件）；`POST /api/sync/mutations` 的 `mark_scope_read` 自动以 `client_ts` 作为 `before` 水位执行 LWW 边界保护。旧版客户端不传这些字段仍保持原行为。
+- 标记已读水位与过滤（向后兼容增量字段）：`POST /api/entries/mark-read` 可选接收 `before`（RFC3339 时间水位，服务端钳制不超过 `now + 5m` 并统一规范化对比）与 `q`（搜索过滤条件）；`POST /api/sync/mutations` 的 `mark_scope_read` 自动以 `client_ts` 作为 `before` 水位执行 LWW 边界保护。旧版客户端不传这些字段仍保持原行为。
 
 ## 5. 跨端接续与规范链接定位契约（`GET /api/locate`、`POST /api/share-links` 与 `last_workspace_state`）
 

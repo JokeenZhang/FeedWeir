@@ -33,7 +33,13 @@ import { isMacDesktopApp, openExternalURL } from '../platform/bridge'
 import type { Entry, Feed, FeedDefaultView, ReadMode, RefreshBarState, ScopeState, Tag, ViewConfig } from '../types'
 import { RefreshProgressLine, RefreshStatusBadge } from './RefreshProgressBar'
 import { renderHighlightedText } from '../utils/searchHighlight'
-import { formatRelativeTime, proxyImageURL, safeExternalURL } from '../utils/viewConfig'
+import {
+  formatRelativeTime,
+  isIMEComposing,
+  proxyImageURL,
+  safeExternalURL,
+  shouldApplyOnlyUnread,
+} from '../utils/viewConfig'
 import { ViewOptionsPopover } from './ViewOptionsPopover'
 
 interface Props {
@@ -312,7 +318,7 @@ export const EntryList = memo(function EntryList({
   useEffect(() => {
     if (!menuOpen && !contextMenu && (!batchMode || viewOpen)) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+      if (e.key === 'Escape' && !isIMEComposing(e)) {
         if (contextMenu) {
           e.stopPropagation()
           setContextMenu(null)
@@ -647,11 +653,7 @@ export const EntryList = memo(function EntryList({
   const useGlobalListSearch = searchQuery.trim() !== '' && searchScope === 'all'
   const isFeedArchivedView = Boolean(scope.scope === 'feed' && feedArchivedOnly && !useGlobalListSearch)
   const effectiveOnlyUnread = Boolean(
-    viewConfig.only_unread &&
-      !isFeedArchivedView &&
-      !useGlobalListSearch &&
-      scope.scope !== 'read_later' &&
-      scope.scope !== 'tag',
+    viewConfig.only_unread && shouldApplyOnlyUnread(scope.scope, feedArchivedOnly, useGlobalListSearch),
   )
   const remainingToLoad = isSemanticActive
     ? 0
@@ -1064,7 +1066,7 @@ export const EntryList = memo(function EntryList({
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+              if (isIMEComposing(e)) return
               if (e.key === 'Escape') {
                 e.preventDefault()
                 e.stopPropagation()

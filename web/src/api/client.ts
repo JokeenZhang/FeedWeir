@@ -422,7 +422,6 @@ export const api = {
     entry_ids?: number[]
     scope?: string
     target_id?: number
-    max_entry_id?: number
     before?: string
     q?: string
   }) => request<{ ok: boolean }>('/api/entries/mark-read', { method: 'POST', body: JSON.stringify(payload) }),

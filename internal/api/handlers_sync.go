@@ -183,24 +183,32 @@ type syncMutationResult struct {
 	ConflictSkipped  bool   `json:"conflict_skipped,omitempty"`
 }
 
-func parseEffectiveClientTS(raw string, now time.Time) time.Time {
+func parseClampedRFC3339(raw string, now time.Time) (time.Time, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return now
+		return time.Time{}, errors.New("empty timestamp")
 	}
 	parsed, err := time.Parse(time.RFC3339Nano, trimmed)
 	if err != nil {
 		parsed, err = time.Parse(time.RFC3339, trimmed)
 		if err != nil {
-			return now
+			return time.Time{}, err
 		}
 	}
-	parsed = parsed.UTC()
-	maxFuture := now.Add(5 * time.Minute)
-	if parsed.After(maxFuture) {
-		return maxFuture
+	clamped := parsed.UTC()
+	maxFuture := now.UTC().Add(5 * time.Minute)
+	if clamped.After(maxFuture) {
+		clamped = maxFuture
 	}
-	return parsed
+	return clamped, nil
+}
+
+func parseEffectiveClientTS(raw string, now time.Time) time.Time {
+	clamped, err := parseClampedRFC3339(raw, now)
+	if err != nil {
+		return now
+	}
+	return clamped
 }
 
 func (s *Server) handleSyncMutations(w http.ResponseWriter, r *http.Request) {
