@@ -631,12 +631,22 @@ func (s *Server) withSameOriginCheck(next http.Handler) http.Handler {
 	})
 }
 
+type mediaContextKey string
+
+const mediaUserIDContextKey mediaContextKey = "media_user_id"
+
+func mediaUserIDFromContext(ctx context.Context) int64 {
+	uid, _ := ctx.Value(mediaUserIDContextKey).(int64)
+	return uid
+}
+
 func (s *Server) requireMediaAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
 			if u, method, _, ok := s.auth.AuthenticateRequest(r); ok && u != nil {
-				applog.SetRequestUser(r.Context(), u.ID, method)
-				next(w, r)
+				ctx := context.WithValue(r.Context(), mediaUserIDContextKey, u.ID)
+				applog.SetRequestUser(ctx, u.ID, method)
+				next(w, r.WithContext(ctx))
 				return
 			}
 			setRecordedError(w, "media unauthorized")
@@ -646,8 +656,9 @@ func (s *Server) requireMediaAuth(next http.HandlerFunc) http.HandlerFunc {
 		if r.URL.Query().Get("sig") != "" {
 			if uid, ok := s.media.VerifyMediaRequest(r.Context(), r); ok {
 				if active, err := s.auth.IsUserActive(r.Context(), uid); err == nil && active {
-					applog.SetRequestUser(r.Context(), uid, "signed")
-					next(w, r)
+					ctx := context.WithValue(r.Context(), mediaUserIDContextKey, uid)
+					applog.SetRequestUser(ctx, uid, "signed")
+					next(w, r.WithContext(ctx))
 					return
 				}
 			}
@@ -656,8 +667,9 @@ func (s *Server) requireMediaAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if u, method, _, ok := s.auth.AuthenticateRequest(r); ok && u != nil {
-			applog.SetRequestUser(r.Context(), u.ID, method)
-			next(w, r)
+			ctx := context.WithValue(r.Context(), mediaUserIDContextKey, u.ID)
+			applog.SetRequestUser(ctx, u.ID, method)
+			next(w, r.WithContext(ctx))
 			return
 		}
 		setRecordedError(w, "media unauthorized")
@@ -705,6 +717,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			"status": "degraded",
 			"app":    "feedweir",
 			"error":  "database unavailable",
+		})
+		return
+	}
+	// VACUUM INTO holds the single SQLite connection; avoid false Docker unhealthy kills during NAS backups.
+	if s.store.IsBackupInProgress() {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status":      "ok",
+			"app":         "feedweir",
+			"maintenance": "backup_in_progress",
 		})
 		return
 	}
@@ -994,6 +1015,17 @@ func (s *Server) handleSignMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]signedItem, 0, len(body.Paths))
 	for _, p := range body.Paths {
+		if u, uErr := url.Parse(strings.TrimSpace(p)); uErr == nil && u.Scheme == "" && u.Host == "" && strings.HasPrefix(u.Path, "/api/media/asset/") {
+			rel := strings.TrimPrefix(u.Path, "/api/media/asset/")
+			if db.IsValidAssetRelPath(rel) && !s.store.UserCanAccessAsset(r.Context(), user.ID, rel) {
+				applog.L("media").Warn("media sign ownership denied",
+					"req_id", applog.RequestID(r.Context()),
+					"user_id", user.ID,
+				)
+				writeErr(w, http.StatusForbidden, "无权访问该媒体资源")
+				return
+			}
+		}
 		signed, exp, err := s.media.SignMediaPath(r.Context(), user.ID, p, media.DefaultMediaSignTTL)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())

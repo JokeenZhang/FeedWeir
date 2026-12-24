@@ -918,9 +918,22 @@ func (s *Service) ArchiveEntryMediaDetailed(ctx context.Context, entryID int64, 
 	downloaded := 0
 	urlCache := make(map[string]string)
 	failedSeen := make(map[string]struct{})
+	// Pin every asset path referenced during this archive run until after tx.Commit() so concurrent GC cannot delete it.
+	var unpins []func()
+	defer func() {
+		for _, fn := range unpins {
+			fn()
+		}
+	}()
+	pinAsset := func(assetURL string) {
+		if unpin := s.store.PinAssetInFlight(assetURL); unpin != nil {
+			unpins = append(unpins, unpin)
+		}
+	}
 	fetchLocal := func(rawURL string) (string, bool) {
 		trimmed := strings.TrimSpace(rawURL)
 		if strings.HasPrefix(trimmed, "/api/media/asset/") {
+			pinAsset(trimmed)
 			stats.Skipped++
 			return trimmed, true
 		}
@@ -930,7 +943,7 @@ func (s *Service) ArchiveEntryMediaDetailed(ctx context.Context, entryID int64, 
 		if cached, ok := urlCache[trimmed]; ok {
 			return cached, cached != ""
 		}
-		localPath, ok, failReason := s.downloadAssetWithFallback(ctx, client, fallbackClient, trimmed, entry.URL, feedDir, allowPrivate, hasProxy)
+		localPath, ok, failReason := s.downloadAssetWithFallback(ctx, client, fallbackClient, trimmed, entry.URL, feedDir, allowPrivate, hasProxy, pinAsset)
 		if ok {
 			urlCache[trimmed] = localPath
 			downloaded++
@@ -960,6 +973,7 @@ func (s *Service) ArchiveEntryMediaDetailed(ctx context.Context, entryID int64, 
 			}
 			u := fields[0]
 			if strings.HasPrefix(u, "/api/media/asset/") {
+				pinAsset(u)
 				out = append(out, strings.Join(fields, " "))
 				continue
 			}
@@ -1370,7 +1384,7 @@ func (s *Service) resolveCachedAssetDiskPath(assetPath string) (string, bool) {
 	return target, true
 }
 
-func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbackClient *http.Client, rawURL, referer, feedDir string, allowPrivate, hasProxy bool) (string, bool, string) {
+func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbackClient *http.Client, rawURL, referer, feedDir string, allowPrivate, hasProxy bool, onPin func(assetPath string)) (string, bool, string) {
 	var parsed *url.URL
 	var err error
 	if hasProxy {
@@ -1391,6 +1405,9 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 		if strings.HasPrefix(entry.AssetPath, expectedPrefix) {
 			if diskPath, ok := s.resolveCachedAssetDiskPath(entry.AssetPath); ok {
 				if !entry.VerifiedAt.IsZero() && time.Since(entry.VerifiedAt) < assetURLCacheTTL {
+					if onPin != nil {
+						onPin(entry.AssetPath)
+					}
 					now := time.Now()
 					_ = os.Chtimes(diskPath, now, now)
 					return entry.AssetPath, true, ""
@@ -1424,6 +1441,9 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotModified && cached != nil && cachedDiskPath != "" {
+		if onPin != nil {
+			onPin(cached.AssetPath)
+		}
 		now := time.Now().UTC()
 		_ = os.Chtimes(cachedDiskPath, now, now)
 		_ = s.store.UpsertAssetURLCache(ctx, db.AssetURLCacheEntry{
@@ -1510,6 +1530,11 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 		_ = os.Remove(tmpName)
 		return "", false, "disk_write_error"
 	}
+	assetURL := "/api/media/asset/" + feedDir + "/" + filename
+	// Pin before moving the temp file into its final asset path so GC cannot reap it before UpsertAssetURLCache or commit.
+	if onPin != nil {
+		onPin(assetURL)
+	}
 	target := filepath.Join(subDir, filename)
 	if _, statErr := os.Stat(target); errors.Is(statErr, os.ErrNotExist) {
 		if chErr := os.Chmod(tmpName, 0o644); chErr != nil {
@@ -1528,7 +1553,6 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 		_ = os.Remove(tmpName)
 		return "", false, "disk_write_error"
 	}
-	assetURL := "/api/media/asset/" + feedDir + "/" + filename
 	_ = s.store.UpsertAssetURLCache(ctx, db.AssetURLCacheEntry{
 		SourceURL:    sourceURL,
 		AssetPath:    assetURL,

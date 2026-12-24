@@ -110,7 +110,7 @@ export function FeedHealthModal({
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busyKey) {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && !busyKey) {
         e.preventDefault()
         onClose()
       }

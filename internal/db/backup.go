@@ -48,6 +48,8 @@ type StorageStats struct {
 func (s *Store) CreateBackup(ctx context.Context, triggerType string, keepCount int) (*BackupRecord, error) {
 	s.backupMu.Lock()
 	defer s.backupMu.Unlock()
+	s.backupActive.Store(true)
+	defer s.backupActive.Store(false)
 
 	if triggerType == "" {
 		triggerType = "manual"
@@ -119,6 +121,8 @@ func (s *Store) ExportSnapshotTo(ctx context.Context, targetPath string) error {
 
 	s.backupMu.Lock()
 	defer s.backupMu.Unlock()
+	s.backupActive.Store(true)
+	defer s.backupActive.Store(false)
 
 	if err := os.Remove(absPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err

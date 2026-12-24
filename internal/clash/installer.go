@@ -204,7 +204,8 @@ func (s *Service) InstallBinary(ctx context.Context, fallbackProxyURL string) (S
 	if err := os.Chmod(tmpPath, 0o755); err != nil {
 		return Status{}, err
 	}
-	vCtx, vCancel := context.WithTimeout(ctx, 3*time.Second)
+	// Allow extra headroom under heavy parallel test or NAS CPU load.
+	vCtx, vCancel := context.WithTimeout(ctx, 5*time.Second)
 	vErr := exec.CommandContext(vCtx, tmpPath, "-v").Run()
 	vCancel()
 	if vErr != nil {
@@ -218,6 +219,9 @@ func (s *Service) InstallBinary(ctx context.Context, fallbackProxyURL string) (S
 	s.cachedBin = ""
 	s.cachedVersion = ""
 	shouldStart := !s.running && !s.closing
+	if shouldStart {
+		s.retryCount = 0
+	}
 	s.mu.Unlock()
 
 	if shouldStart {

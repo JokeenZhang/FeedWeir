@@ -1134,6 +1134,7 @@ export const Sidebar = memo(function Sidebar({
                 value={feedFilterQuery}
                 onChange={(e) => setFeedFilterQuery(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return
                   if (e.key === 'Escape') {
                     e.preventDefault()
                     e.stopPropagation()

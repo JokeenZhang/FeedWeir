@@ -2179,13 +2179,13 @@ export const ArticleReader = memo(function ArticleReader({
         inert={effectiveToolbarHidden || undefined}
         className={`relative shrink-0 ${
           anyHeaderMenuOpen ? 'z-[35]' : 'z-20'
-        } flex items-center justify-between gap-2 bg-white px-3 transition-[max-height,opacity] duration-200 dark:bg-zinc-950 ${
+        } flex items-center justify-between gap-1 bg-white px-2 transition-[max-height,opacity] duration-200 sm:gap-2 sm:px-3 dark:bg-zinc-950 ${
           effectiveToolbarHidden
             ? 'pointer-events-none max-h-0 overflow-hidden border-b-0 opacity-0'
             : 'h-12 max-h-12 overflow-visible border-b border-stone-200 opacity-100 dark:border-zinc-800'
         } ${showMacInset ? 'pl-[76px]' : ''}`}
       >
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
           <button
             type="button"
             onClick={onBackToList}
@@ -2224,7 +2224,7 @@ export const ArticleReader = memo(function ArticleReader({
           </button>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
           <div
             role="group"
             aria-label="当前文章阅读模式"
@@ -2235,7 +2235,7 @@ export const ArticleReader = memo(function ArticleReader({
               aria-pressed={readMode === 'feed'}
               onClick={() => onChangeReadMode('feed')}
               title="订阅源自带的 RSS 正文 (I)"
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium transition sm:px-2 ${
                 readMode === 'feed'
                   ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
                   : 'text-stone-600 hover:text-stone-900 dark:text-zinc-300 dark:hover:text-zinc-100'
@@ -2262,7 +2262,7 @@ export const ArticleReader = memo(function ArticleReader({
                     ? '当前原文为搜狗搜索链接，订阅源通常已包含完整正文'
                     : '从原网页重新提取正文全文（仅当前文章，I）'
               }
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition disabled:opacity-60 ${
+              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium transition disabled:opacity-60 sm:px-2 ${
                 readMode === 'fulltext'
                   ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
                   : 'text-stone-600 hover:text-stone-900 dark:text-zinc-300 dark:hover:text-zinc-100'
@@ -2277,7 +2277,7 @@ export const ArticleReader = memo(function ArticleReader({
                 aria-pressed={readMode === 'embed'}
                 onClick={() => onChangeReadMode('embed')}
                 title="内嵌源网页（仅当前文章）"
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition ${
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium transition sm:px-2 ${
                   readMode === 'embed'
                     ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
                     : 'text-stone-600 hover:text-stone-900 dark:text-zinc-300 dark:hover:text-zinc-100'
@@ -2952,6 +2952,21 @@ export const ArticleReader = memo(function ArticleReader({
                   {entry.is_media_pinned ? '取消永久离线归档' : '设为永久离线归档'}
                 </button>
 
+                {onSyncToSiYuan && (
+                  <button
+                    type="button"
+                    disabled={syncingSiYuan}
+                    onClick={() => {
+                      setMoreMenuOpen(false)
+                      onSyncToSiYuan()
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:opacity-40 xl:hidden dark:hover:bg-zinc-800"
+                  >
+                    {syncingSiYuan ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5 text-teal-600" />}
+                    推送到思源笔记
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
@@ -3367,25 +3382,7 @@ export const ArticleReader = memo(function ArticleReader({
                       改用内嵌网页
                     </button>
                   )}
-                  {onOpenShareHandoff && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMoreMenuOpen(false)
-                      const el = scrollRef.current
-                      const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : 0
-                      const scrollRatio = el && maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 0
-                      const selectedQuote = (window.getSelection()?.toString() || '').trim().slice(0, 160)
-                      onOpenShareHandoff({ scrollRatio, selectedQuote })
-                    }}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                  >
-                    <Share2 className="h-3.5 w-3.5 text-teal-600" />
-                    分享与跨端接续
-                  </button>
-                )}
-
-                {safeArticleURL && (
+                  {safeArticleURL && (
                     <button
                       type="button"
                       onClick={() => openExternalURL(safeArticleURL)}

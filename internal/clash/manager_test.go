@@ -792,3 +792,152 @@ func TestCNRulesetSyncAndInstallBinaryVerification(t *testing.T) {
 		t.Fatalf("unexpected InstallBinary result: dl=%v st=%+v", dlPath.Load(), st)
 	}
 }
+
+func TestServiceCircuitBreakerStopsFastCrashLoop(t *testing.T) {
+	if os.Getenv("FEEDWEIR_CLASH_FAKE_CRASH_HELPER") == "1" {
+		countFile := os.Getenv("FEEDWEIR_CLASH_COUNT_FILE")
+		var args []string
+		afterSep := false
+		for _, a := range os.Args[1:] {
+			if !afterSep {
+				if a == "--" {
+					afterSep = true
+				}
+				continue
+			}
+			args = append(args, a)
+		}
+		if len(args) == 1 && args[0] == "-v" {
+			fmt.Println("Mihomo Meta v1.19.35 fake-crash")
+			os.Exit(0)
+		}
+		if countFile != "" {
+			f, err := os.OpenFile(countFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+			if err == nil {
+				_, _ = f.WriteString("1\n")
+				_ = f.Close()
+			}
+		}
+		cfgPath := ""
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "-f" {
+				cfgPath = args[i+1]
+				break
+			}
+		}
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			os.Exit(2)
+		}
+		apiAddr := ""
+		for _, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "external-controller:") {
+				apiAddr = strings.TrimSpace(strings.TrimPrefix(trimmed, "external-controller:"))
+				break
+			}
+		}
+		ln, err := net.Listen("tcp", apiAddr)
+		if err != nil {
+			os.Exit(3)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/version", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"version":"v1.19.35"}`))
+		})
+		mux.HandleFunc("/providers/proxies/sub", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+		srv := &http.Server{Handler: mux}
+		go func() {
+			_ = srv.Serve(ln)
+		}()
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+		select {
+		case <-time.After(150 * time.Millisecond):
+			fmt.Fprintln(os.Stderr, "simulated post-ready crash")
+			_ = srv.Close()
+			os.Exit(1)
+		case <-sigCh:
+			_ = srv.Close()
+			os.Exit(0)
+		}
+	}
+
+	dataDir := t.TempDir()
+	store, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	countFile := filepath.Join(t.TempDir(), "launches.log")
+	wrapper := filepath.Join(t.TempDir(), "fake-crash-mihomo")
+	script := fmt.Sprintf("#!/bin/sh\nFEEDWEIR_CLASH_FAKE_CRASH_HELPER=1 FEEDWEIR_CLASH_COUNT_FILE=%s exec %s -test.run=^TestServiceCircuitBreakerStopsFastCrashLoop$ -- \"$@\"\n",
+		strconv.Quote(countFile), strconv.Quote(os.Args[0]))
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatalf("write wrapper: %v", err)
+	}
+	t.Setenv("FEEDWEIR_MIHOMO_BIN", wrapper)
+
+	svc := NewService(store, dataDir)
+	svc.stableUptimeForTest = 5 * time.Second
+	svc.retryBackoffForTest = 20 * time.Millisecond
+	svc.cnSeedDir = t.TempDir()
+	defer func() { _ = svc.Close() }()
+
+	ctx := context.Background()
+	enabled := true
+	subURL := "https://sub.example.com/clash"
+	if _, err := svc.UpdateConfig(ctx, ConfigPatch{Enabled: &enabled, SubscriptionURL: &subURL}); err != nil {
+		t.Fatalf("UpdateConfig enabled failed: %v", err)
+	}
+
+	wantLaunches := 1 + maxUnexpectedRetries
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, _ := os.ReadFile(countFile)
+		lines := strings.Fields(string(raw))
+		if len(lines) >= wantLaunches && !svc.GetStatus(ctx).Running {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	// Wait extra window to confirm automatic restarts actually stopped.
+	time.Sleep(350 * time.Millisecond)
+
+	raw, _ := os.ReadFile(countFile)
+	gotLaunches := len(strings.Fields(string(raw)))
+	if gotLaunches != wantLaunches {
+		t.Fatalf("expected circuit breaker to stop at %d launches, got %d", wantLaunches, gotLaunches)
+	}
+	st := svc.GetStatus(ctx)
+	if st.Running {
+		t.Fatalf("expected service stopped after circuit breaker trip, got running=true")
+	}
+	if strings.TrimSpace(st.LastError) == "" {
+		t.Fatalf("expected non-empty LastError after post-ready crashes")
+	}
+
+	// Verify explicit manual start (RefreshSubscription) resets retryCount and launches cleanly again.
+	beforeRecovery := gotLaunches
+	if _, err := svc.RefreshSubscription(ctx); err != nil {
+		t.Fatalf("RefreshSubscription recovery after circuit breaker failed: %v", err)
+	}
+	// Wait for the recovered run + retries to finish tripping again (1 + maxUnexpectedRetries).
+	deadline2 := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline2) {
+		raw2, _ := os.ReadFile(countFile)
+		if len(strings.Fields(string(raw2))) >= beforeRecovery+wantLaunches && !svc.GetStatus(ctx).Running {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	time.Sleep(350 * time.Millisecond)
+	raw2, _ := os.ReadFile(countFile)
+	gotAfterRecovery := len(strings.Fields(string(raw2))) - beforeRecovery
+	if gotAfterRecovery != wantLaunches {
+		t.Fatalf("expected recovery run to reset retryCount and allow %d launches, got %d", wantLaunches, gotAfterRecovery)
+	}
+}

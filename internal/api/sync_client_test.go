@@ -193,6 +193,9 @@ func TestBearerAuthTokensAndDisabledRevocation(t *testing.T) {
 	assetRel := "aa/" + strings.Repeat("a", 64) + ".png"
 	_ = os.MkdirAll(filepath.Join(store.AssetsDir, "aa"), 0o755)
 	_ = os.WriteFile(filepath.Join(store.AssetsDir, filepath.FromSlash(assetRel)), []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, 0o644)
+	if _, err := store.DB.ExecContext(context.Background(), `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (?, NULL, 'alice-aa', 'AliceImg', ?)`, createRes.User.ID, `<img src="/api/media/asset/`+assetRel+`">`); err != nil {
+		t.Fatal(err)
+	}
 	resp = doBearerJSON(t, http.MethodPost, srv.URL+"/api/media/sign", loginRes.Token, map[string]any{
 		"paths": []string{"/api/media/asset/" + assetRel},
 	})
@@ -373,6 +376,9 @@ func TestMediaHMACSigningAndSettingsIsolation(t *testing.T) {
 	assetRel := "bb/" + strings.Repeat("b", 64) + ".png"
 	_ = os.MkdirAll(filepath.Join(store.AssetsDir, "bb"), 0o755)
 	_ = os.WriteFile(filepath.Join(store.AssetsDir, filepath.FromSlash(assetRel)), []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, 0o644)
+	if _, err := store.DB.ExecContext(context.Background(), `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, NULL, 'adm-bb', 'AdmImg', ?)`, `<img src="/api/media/asset/`+assetRel+`">`); err != nil {
+		t.Fatal(err)
+	}
 
 	// Sign valid asset path
 	resp = doBearerJSON(t, http.MethodPost, srv.URL+"/api/media/sign", loginRes.Token, map[string]any{

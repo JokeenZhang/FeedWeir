@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/feedweir/feedweir/internal/applog"
@@ -58,11 +59,20 @@ type Store struct {
 	AssetsDir  string
 	BackupsDir string
 	ExportsDir string
-	backupMu    sync.Mutex
-	publicIDMu  sync.Mutex
-	publicIDKey []byte
-	closeOnce   sync.Once
-	closeErr    error
+	backupMu         sync.Mutex
+	backupActive     atomic.Bool
+	inFlightAssetsMu   sync.Mutex
+	inFlightAssets     map[string]int
+	inFlightUnpinEpoch atomic.Uint64
+	publicIDMu         sync.Mutex
+	publicIDKey      []byte
+	closeOnce        sync.Once
+	closeErr         error
+}
+
+// IsBackupInProgress reports whether SQLite VACUUM INTO backup/export is currently running.
+func (s *Store) IsBackupInProgress() bool {
+	return s != nil && s.backupActive.Load()
 }
 
 // Open initializes the SQLite database in WAL mode using dataDir for all subdirectories.
@@ -362,6 +372,16 @@ func checkpointExistingWAL(dbPath string) bool {
 		return false
 	}
 	defer tmpDB.Close()
-	_, err = tmpDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-	return err == nil
+	var busy, logPages, checkpointed int
+	err = tmpDB.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logPages, &checkpointed)
+	if err != nil || busy != 0 {
+		applog.L("db").Warn("sqlite wal checkpoint incomplete",
+			"busy", busy,
+			"log_pages", logPages,
+			"checkpointed", checkpointed,
+			"error", applog.RedactError(err),
+		)
+		return false
+	}
+	return true
 }

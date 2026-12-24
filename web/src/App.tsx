@@ -198,6 +198,19 @@ function addBoundedSetItem(set: Set<number>, id: number, limit = AUX_SET_CACHE_L
   }
 }
 
+function shouldApplyOnlyUnread(
+  scopeName: ScopeState['scope'],
+  feedArchivedOnly: boolean,
+  useGlobalListSearch: boolean,
+): boolean {
+  return (
+    !useGlobalListSearch &&
+    !(scopeName === 'feed' && feedArchivedOnly) &&
+    scopeName !== 'read_later' &&
+    scopeName !== 'tag'
+  )
+}
+
 function entryMatchesCurrentScope(
   entry: Entry,
   scope: ScopeState,
@@ -236,8 +249,7 @@ function entryMatchesCurrentScope(
     return !opts.onlyUnread || !entry.is_read
   }
   if (scope.scope === 'tag') {
-    if (!entry.tags?.some((t) => t.id === scope.targetId)) return false
-    return !opts.onlyUnread || !entry.is_read
+    return Boolean(entry.tags?.some((t) => t.id === scope.targetId))
   }
   return false
 }
@@ -268,6 +280,20 @@ function loadSavedPaneWidths(): { sidebarWidth: number; listWidth: number } {
     // ignore storage failures
   }
   return { sidebarWidth: DEFAULT_SIDEBAR_WIDTH, listWidth: DEFAULT_LIST_WIDTH }
+}
+
+function maxISOTimestamp(candidates: Array<string | undefined>): string {
+  let bestMs = -Infinity
+  let bestISO = ''
+  for (const raw of candidates) {
+    if (!raw) continue
+    const ms = Date.parse(raw)
+    if (Number.isFinite(ms) && ms > bestMs) {
+      bestMs = ms
+      bestISO = new Date(ms).toISOString()
+    }
+  }
+  return bestISO || new Date().toISOString()
 }
 
 function stripEntryContent(e: Entry): Entry {
@@ -1193,6 +1219,15 @@ export default function App() {
   )
   const onlyUnreadRef = useRef(viewConfig.only_unread)
   onlyUnreadRef.current = viewConfig.only_unread
+  const sortAscRef = useRef(viewConfig.sort_asc)
+  sortAscRef.current = viewConfig.sort_asc
+  const debouncedQueryRef = useRef(debouncedQuery)
+  debouncedQueryRef.current = debouncedQuery
+  const searchScopeRef = useRef(searchScope)
+  searchScopeRef.current = searchScope
+  const totalEntriesRef = useRef(totalEntries)
+  totalEntriesRef.current = totalEntries
+  const listLoadedAtRef = useRef<string | undefined>(undefined)
 
   const vectorAvailable = settings.vector_available === 'true'
   const isSemanticSearchActiveRef = useRef(false)
@@ -1229,12 +1264,14 @@ export default function App() {
         }
         const useGlobalListSearch = debouncedQuery.trim() !== '' && searchScope === 'all'
         const isFeedArchivedView = !useGlobalListSearch && scope.scope === 'feed' && feedArchivedOnly
+        const effectiveOnlyUnread =
+          viewConfig.only_unread && shouldApplyOnlyUnread(scope.scope, feedArchivedOnly, useGlobalListSearch)
         const res = await api.listEntries({
           scope: useGlobalListSearch ? 'all' : scope.scope,
           target_id: useGlobalListSearch ? undefined : scope.targetId,
           include_archived: useGlobalListSearch ? true : undefined,
           archived_only: isFeedArchivedView ? true : undefined,
-          only_unread: isFeedArchivedView ? false : viewConfig.only_unread,
+          only_unread: effectiveOnlyUnread,
           sort_asc: viewConfig.sort_asc,
           omit_content: true,
           q: debouncedQuery || undefined,
@@ -1242,6 +1279,13 @@ export default function App() {
           offset,
         })
         if (seq !== entryReqSeqRef.current) return
+        if (!append) {
+          // Include server entry timestamps so a lagging browser clock cannot exclude freshly loaded rows from mark-all-read.
+          listLoadedAtRef.current = maxISOTimestamp([
+            new Date().toISOString(),
+            ...res.entries.map((e) => e.created_at),
+          ])
+        }
         const nextRows = res.entries.map(stripEntryContent)
         setEntries((prev) => {
           if (!append) {
@@ -1416,17 +1460,20 @@ export default function App() {
 
           const existingIds = new Set(entriesRef.current.map((e) => e.id))
           const effectiveFeeds = hasDeltas || forceRefreshMetadata ? res.feeds : feedsRef.current
-          const hasRelevantNewEntry = res.entries.some(
+          const isGlobalSearchActive = Boolean(debouncedQueryRef.current.trim() !== '' && searchScopeRef.current === 'all')
+          const effectiveOnlyUnreadNow =
+            onlyUnreadRef.current && shouldApplyOnlyUnread(scopeRef.current.scope, feedArchivedOnlyRef.current, isGlobalSearchActive)
+          const relevantNewEntries = res.entries.filter(
             (d) =>
               !existingIds.has(d.id) &&
               entryMatchesCurrentScope(d, scopeRef.current, effectiveFeeds, {
                 feedArchivedOnly: feedArchivedOnlyRef.current,
-                onlyUnread: onlyUnreadRef.current,
+                onlyUnread: effectiveOnlyUnreadNow,
                 isSemanticSearchActive: isSemanticSearchActiveRef.current,
               }),
           )
 
-          const nextList = entriesRef.current
+          let nextList = entriesRef.current
             .filter((e) => !deletedSet.has(e.id))
             .map((e) => {
               const delta = deltaMap.get(e.id)
@@ -1451,6 +1498,46 @@ export default function App() {
                 match_snippet: e.match_snippet,
               }
             })
+
+          const canAttemptInlineMerge =
+            relevantNewEntries.length > 0 &&
+            debouncedQueryRef.current.trim() === '' &&
+            !isSemanticSearchActiveRef.current
+          if (canAttemptInlineMerge) {
+            const asc = sortAscRef.current
+            // Count only unread rows in only_unread mode so dimmed-read entries don't flip isFullyLoaded prematurely.
+            const loadedCount = effectiveOnlyUnreadNow
+              ? nextList.filter((e) => !e.is_read).length
+              : nextList.length
+            const isFullyLoaded = loadedCount >= totalEntriesRef.current
+            const tail = nextList.length > 0 ? nextList[nextList.length - 1] : null
+            const tailTime = tail ? Date.parse(tail.published_at || '') || 0 : 0
+            const inWindowNew = isFullyLoaded || !tail
+              ? relevantNewEntries
+              : relevantNewEntries.filter((d) => {
+                  const dt = Date.parse(d.published_at || '') || 0
+                  if (dt !== tailTime) return asc ? dt < tailTime : dt > tailTime
+                  return asc ? d.id < tail.id : d.id > tail.id
+                })
+            if (inWindowNew.length > 0) {
+              const merged = [...nextList, ...inWindowNew.map(stripEntryContent)]
+              merged.sort((a, b) => {
+                const ta = Date.parse(a.published_at || '') || 0
+                const tb = Date.parse(b.published_at || '') || 0
+                if (ta !== tb) return asc ? ta - tb : tb - ta
+                return asc ? a.id - b.id : b.id - a.id
+              })
+              nextList = merged
+              // Advance mark-all-read watermark to cover synced-in visible articles.
+              listLoadedAtRef.current = maxISOTimestamp([
+                listLoadedAtRef.current,
+                new Date().toISOString(),
+                ...inWindowNew.map((d) => d.created_at),
+              ])
+            }
+            // Account for all matching new entries in totalEntries so remaining count stays accurate.
+            setTotalEntries((c) => c + relevantNewEntries.length)
+          }
           entriesRef.current = nextList
           setEntries(nextList)
 
@@ -1478,7 +1565,14 @@ export default function App() {
             }
           }
 
-          if (hasRelevantNewEntry && entriesRef.current.length <= 50) {
+          // Never silently reload page 1 while reading a dimmed-read article in only_unread mode (that evicts the active row).
+          const readingDimmedInUnread = Boolean(effectiveOnlyUnreadNow && curSelected?.is_read)
+          if (
+            relevantNewEntries.length > 0 &&
+            !canAttemptInlineMerge &&
+            !readingDimmedInUnread &&
+            entriesRef.current.length <= 50
+          ) {
             void loadEntries(0, false, { silent: true })
           }
         }
@@ -2323,8 +2417,10 @@ export default function App() {
           )
         }
         const inCurrentList = entriesRef.current.some((e) => e.id === entry.id)
-        const inFeedArchivedTab = scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current
-        if (onlyUnreadRef.current && !inFeedArchivedTab && !isSemanticSearchActiveRef.current && inCurrentList) {
+        const useGlobalListSearchNow = Boolean(debouncedQueryRef.current.trim() !== '' && searchScopeRef.current === 'all')
+        const effectiveOnlyUnreadNow =
+          onlyUnreadRef.current && shouldApplyOnlyUnread(scopeRef.current.scope, feedArchivedOnlyRef.current, useGlobalListSearchNow)
+        if (effectiveOnlyUnreadNow && !isSemanticSearchActiveRef.current && inCurrentList) {
           setTotalEntries((c) => Math.max(0, c - 1))
         }
       }
@@ -2358,7 +2454,12 @@ export default function App() {
               prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: f.unread_count + 1 } : f)),
             )
           }
-          if (onlyUnreadRef.current && !(scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current) && !isSemanticSearchActiveRef.current) {
+          const useGlobalListSearchRollback = Boolean(debouncedQueryRef.current.trim() !== '' && searchScopeRef.current === 'all')
+          if (
+            onlyUnreadRef.current &&
+            shouldApplyOnlyUnread(scopeRef.current.scope, feedArchivedOnlyRef.current, useGlobalListSearchRollback) &&
+            !isSemanticSearchActiveRef.current
+          ) {
             setTotalEntries((c) => c + 1)
           }
           notifyError(err)
@@ -2415,7 +2516,12 @@ export default function App() {
               prev.map((f) => (f.id === entry.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count + delta) } : f)),
             )
           }
-          if (onlyUnreadRef.current && !(scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current) && !isSemanticSearchActiveRef.current) {
+          const useGlobalListSearchToggle = Boolean(debouncedQueryRef.current.trim() !== '' && searchScopeRef.current === 'all')
+          if (
+            onlyUnreadRef.current &&
+            shouldApplyOnlyUnread(scopeRef.current.scope, feedArchivedOnlyRef.current, useGlobalListSearchToggle) &&
+            !isSemanticSearchActiveRef.current
+          ) {
             setTotalEntries((c) => Math.max(0, c + delta))
           }
         }
@@ -2617,9 +2723,14 @@ export default function App() {
   }, [loadEntries, loadMetadata, notifyInfo, notifyError])
 
   const executeMarkAllRead = useCallback(
-    async (targetScope: ScopeState) => {
+    async (targetScope: ScopeState, opts?: { query?: string; before?: string }) => {
       try {
-        await api.markRead({ scope: targetScope.scope, target_id: targetScope.targetId })
+        await api.markRead({
+          scope: targetScope.scope,
+          target_id: targetScope.targetId,
+          q: opts?.query || undefined,
+          before: opts?.before || undefined,
+        })
         clearEntryDetailCache()
         const curSelected = selectedEntryRef.current
         if (curSelected && !curSelected.is_read) {
@@ -2642,14 +2753,17 @@ export default function App() {
   )
 
   const handleMarkScopeRead = useCallback(
-    (targetScope: ScopeState) => {
+    (targetScope: ScopeState, opts?: { query?: string; before?: string }) => {
+      const desc = opts?.query
+        ? `确定将「${targetScope.label}」中匹配「${opts.query}」的所有未读文章标记为已读吗？此操作不可撤销。`
+        : `确定将「${targetScope.label}」中的所有未读文章标记为已读吗？此操作不可撤销。`
       setActionDialog({
         kind: 'confirm',
         title: '全部标记为已读',
-        description: `确定将「${targetScope.label}」中的所有未读文章标记为已读吗？此操作不可撤销。`,
+        description: desc,
         confirmLabel: '全部标已读',
         danger: true,
-        onConfirm: () => executeMarkAllRead(targetScope),
+        onConfirm: () => executeMarkAllRead(targetScope, opts),
       })
     },
     [executeMarkAllRead],
@@ -2660,7 +2774,25 @@ export default function App() {
       notifyInfo('已归档列表不支持「全部标记为已读」，可使用批量选择处理')
       return
     }
-    handleMarkScopeRead(scopeRef.current)
+    if (isSemanticSearchActiveRef.current) {
+      notifyInfo('语义搜索结果暂不支持「全部标记为已读」，请使用批量选择处理')
+      return
+    }
+    const activeQuery = debouncedQueryRef.current.trim()
+    // Use the list snapshot timestamp as the watermark so brand-new unseen articles fetched after load aren't swallowed,
+    // without skipping older backfilled entries from newly added feeds that happen to have larger IDs.
+    const before = listLoadedAtRef.current
+    if (activeQuery && searchScopeRef.current === 'all') {
+      handleMarkScopeRead(
+        { scope: 'all', targetId: 0, label: '全部订阅源' },
+        { query: activeQuery, before },
+      )
+      return
+    }
+    handleMarkScopeRead(scopeRef.current, {
+      query: activeQuery || undefined,
+      before,
+    })
   }, [handleMarkScopeRead, notifyInfo])
 
   const handleRefreshAll = useCallback(async () => {
@@ -2762,6 +2894,7 @@ export default function App() {
       return
     }
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
       const target = e.target as HTMLElement | null
       const tag = target?.tagName
       const isEditable =
@@ -2781,15 +2914,6 @@ export default function App() {
         if (lowerMeta === 'k') {
           e.preventDefault()
           setGlobalSearchOpen(true)
-          return
-        }
-        if (lowerMeta === 'f') {
-          e.preventDefault()
-          if (fullscreen) {
-            setGlobalSearchOpen(true)
-          } else {
-            setFocusSearchSeq((n) => n + 1)
-          }
           return
         }
         if (desktopMode && lowerMeta === 'r') {
@@ -2958,6 +3082,8 @@ export default function App() {
     pageMode,
     feedbackOpen,
     globalSearchOpen,
+    shareHandoffModal,
+    locateFallback,
     unsubscribingFeed,
     editingFeed,
     archiveRulesFeed,
@@ -3470,12 +3596,12 @@ export default function App() {
   )
 
   const handleLoadMore = useCallback(() => {
-    const isFeedArchivedView =
-      scope.scope === 'feed' && feedArchivedOnly && !(debouncedQuery.trim() !== '' && searchScope === 'all')
-    const offset =
-      viewConfig.only_unread && !isFeedArchivedView
-        ? entriesRef.current.filter((e) => !e.is_read).length
-        : entriesRef.current.length
+    const useGlobalListSearch = debouncedQuery.trim() !== '' && searchScope === 'all'
+    const effectiveOnlyUnread =
+      viewConfig.only_unread && shouldApplyOnlyUnread(scope.scope, feedArchivedOnly, useGlobalListSearch)
+    const offset = effectiveOnlyUnread
+      ? entriesRef.current.filter((e) => !e.is_read).length
+      : entriesRef.current.length
     void loadEntries(offset, true)
   }, [scope.scope, feedArchivedOnly, debouncedQuery, searchScope, viewConfig.only_unread, loadEntries])
 
@@ -3988,7 +4114,12 @@ export default function App() {
       entriesRef.current = entriesRef.current.map((e) => (idSet.has(e.id) ? { ...e, is_read: false } : e))
       setEntries((prev) => prev.map((e) => (idSet.has(e.id) ? { ...e, is_read: false } : e)))
       setSelectedEntry((prev) => (prev && idSet.has(prev.id) ? { ...prev, is_read: false } : prev))
-      if (totalRestored > 0 && onlyUnreadRef.current && !(scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current)) {
+      const useGlobalListSearchBatch = Boolean(debouncedQueryRef.current.trim() !== '' && searchScopeRef.current === 'all')
+      if (
+        totalRestored > 0 &&
+        onlyUnreadRef.current &&
+        shouldApplyOnlyUnread(scopeRef.current.scope, feedArchivedOnlyRef.current, useGlobalListSearchBatch)
+      ) {
         setTotalEntries((c) => c + totalRestored)
       }
       if (activeRestored > 0) {
@@ -4045,7 +4176,11 @@ export default function App() {
           prev.map((f) => (f.id === target.feed_id ? { ...f, unread_count: Math.max(0, f.unread_count - 1) } : f)),
         )
       }
-      if (onlyUnreadRef.current && !(scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current)) {
+      const useGlobalListSearchScroll = Boolean(debouncedQueryRef.current.trim() !== '' && searchScopeRef.current === 'all')
+      if (
+        onlyUnreadRef.current &&
+        shouldApplyOnlyUnread(scopeRef.current.scope, feedArchivedOnlyRef.current, useGlobalListSearchScroll)
+      ) {
         setTotalEntries((c) => Math.max(0, c - 1))
       }
       scrollMarkQueueRef.current.add(entryId)

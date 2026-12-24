@@ -196,7 +196,13 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, entry)
 }
 
-func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entryIDs []int64, scope string, targetID int64) (int64, error) {
+type markReadOptions struct {
+	Before     *time.Time
+	MaxEntryID int64
+	Query      string
+}
+
+func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entryIDs []int64, scope string, targetID int64, opts markReadOptions) (int64, error) {
 	var targetIDs []int64
 	if len(entryIDs) > 0 {
 		placeholders := make([]string, len(entryIDs))
@@ -226,47 +232,68 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 			return 0, err
 		}
 	} else {
-		var rows *sql.Rows
-		var err error
+		var fromSQL string
+		var where []string
+		var args []any
 		switch scope {
 		case "all", "":
-			rows, err = tx.QueryContext(ctx, `
-				SELECT e.id
-				FROM entries e
-				LEFT JOIN feeds f ON f.id = e.feed_id
-				WHERE e.user_id = ? AND e.is_read = 0 AND e.archived_at IS NULL AND (f.id IS NULL OR f.archived_at IS NULL)
-			`, userID)
+			fromSQL = `FROM entries e LEFT JOIN feeds f ON f.id = e.feed_id`
+			where = []string{"e.user_id = ?", "e.is_read = 0", "e.archived_at IS NULL", "(f.id IS NULL OR f.archived_at IS NULL)"}
+			args = []any{userID}
 		case "pinned":
-			rows, err = tx.QueryContext(ctx, `
-				SELECT e.id
-				FROM entries e
-				JOIN feeds f ON f.id = e.feed_id
-				WHERE e.user_id = ? AND e.is_read = 0 AND e.archived_at IS NULL AND f.is_pinned = 1 AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL
-			`, userID)
+			fromSQL = `FROM entries e JOIN feeds f ON f.id = e.feed_id`
+			where = []string{"e.user_id = ?", "e.is_read = 0", "e.archived_at IS NULL", "f.is_pinned = 1", "f.unsubscribed_at IS NULL", "f.archived_at IS NULL"}
+			args = []any{userID}
 		case "archived":
-			rows, err = tx.QueryContext(ctx, `
-				SELECT e.id
-				FROM entries e
-				JOIN feeds f ON f.id = e.feed_id
-				WHERE e.user_id = ? AND e.is_read = 0 AND e.archived_at IS NULL AND f.archived_at IS NOT NULL AND f.unsubscribed_at IS NULL
-			`, userID)
+			fromSQL = `FROM entries e JOIN feeds f ON f.id = e.feed_id`
+			where = []string{"e.user_id = ?", "e.is_read = 0", "e.archived_at IS NULL", "f.archived_at IS NOT NULL", "f.unsubscribed_at IS NULL"}
+			args = []any{userID}
 		case "read_later":
-			rows, err = tx.QueryContext(ctx, `SELECT id FROM entries WHERE user_id = ? AND is_read_later = 1 AND is_read = 0`, userID)
+			fromSQL = `FROM entries e`
+			where = []string{"e.user_id = ?", "e.is_read_later = 1", "e.is_read = 0"}
+			args = []any{userID}
 		case "feed":
-			rows, err = tx.QueryContext(ctx, `SELECT id FROM entries WHERE user_id = ? AND feed_id = ? AND is_read = 0 AND archived_at IS NULL`, userID, targetID)
+			fromSQL = `FROM entries e`
+			where = []string{"e.user_id = ?", "e.feed_id = ?", "e.is_read = 0", "e.archived_at IS NULL"}
+			args = []any{userID, targetID}
 		case "folder":
-			rows, err = tx.QueryContext(ctx, `
-				SELECT id FROM entries
-				WHERE user_id = ? AND is_read = 0 AND archived_at IS NULL AND feed_id IN (SELECT id FROM feeds WHERE user_id = ? AND folder_id = ? AND unsubscribed_at IS NULL AND archived_at IS NULL)
-			`, userID, userID, targetID)
+			fromSQL = `FROM entries e`
+			where = []string{"e.user_id = ?", "e.is_read = 0", "e.archived_at IS NULL", "e.feed_id IN (SELECT id FROM feeds WHERE user_id = ? AND folder_id = ? AND unsubscribed_at IS NULL AND archived_at IS NULL)"}
+			args = []any{userID, userID, targetID}
 		case "tag":
-			rows, err = tx.QueryContext(ctx, `
-				SELECT id FROM entries
-				WHERE user_id = ? AND is_read = 0 AND id IN (SELECT et.entry_id FROM entry_tags et JOIN tags t ON t.id = et.tag_id WHERE et.tag_id = ? AND t.user_id = ?)
-			`, userID, targetID, userID)
+			fromSQL = `FROM entries e`
+			where = []string{"e.user_id = ?", "e.is_read = 0", "e.id IN (SELECT et.entry_id FROM entry_tags et JOIN tags t ON t.id = et.tag_id WHERE et.tag_id = ? AND t.user_id = ?)"}
+			args = []any{userID, targetID, userID}
 		default:
 			return 0, nil
 		}
+		if opts.MaxEntryID > 0 {
+			where = append(where, "e.id <= ?")
+			args = append(args, opts.MaxEntryID)
+		}
+		if opts.Before != nil {
+			cutoffStr := opts.Before.UTC().Format("2006-01-02 15:04:05")
+			// Normalize both SQLite DEFAULT CURRENT_TIMESTAMP ("YYYY-MM-DD HH:MM:SS") and RFC3339 ('T' separator) timestamps.
+			where = append(
+				where,
+				"replace(substr(COALESCE(e.created_at, e.published_at), 1, 19), 'T', ' ') <= ?",
+				"(e.read_updated_at IS NULL OR replace(substr(e.read_updated_at, 1, 19), 'T', ' ') <= ?)",
+			)
+			args = append(args, cutoffStr, cutoffStr)
+		}
+		if q := strings.TrimSpace(opts.Query); q != "" {
+			searchClause, searchArgs := db.BuildEntrySearchWhereClause(q)
+			if searchClause == "" {
+				// Non-empty query yielded no searchable tokens (e.g. quotes only): match nothing instead of marking entire scope read.
+				return 0, nil
+			}
+			where = append(where, searchClause)
+			args = append(args, searchArgs...)
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT e.id `+fromSQL+` WHERE `+strings.Join(where, " AND "),
+			args...,
+		)
 		if err != nil {
 			return 0, err
 		}
@@ -298,11 +325,14 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 	}
 	defer stmt.Close()
 
-	now := time.Now().UTC()
+	updatedTS := time.Now().UTC()
+	if opts.Before != nil {
+		updatedTS = opts.Before.UTC()
+	}
 	var lastSeq int64
 	for i, id := range targetIDs {
 		seq := firstSeq + int64(i)
-		if _, err := stmt.ExecContext(ctx, now, seq, id, userID); err != nil {
+		if _, err := stmt.ExecContext(ctx, updatedTS, seq, id, userID); err != nil {
 			return 0, err
 		}
 		lastSeq = seq
@@ -316,13 +346,35 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		EntryIDs []int64 `json:"entry_ids"`
-		Scope    string  `json:"scope"`
-		TargetID int64   `json:"target_id"`
+		EntryIDs   []int64 `json:"entry_ids"`
+		Scope      string  `json:"scope"`
+		TargetID   int64   `json:"target_id"`
+		Before     string  `json:"before"`
+		MaxEntryID int64   `json:"max_entry_id"`
+		Query      string  `json:"q"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
+	}
+	var opts markReadOptions
+	opts.MaxEntryID = body.MaxEntryID
+	opts.Query = body.Query
+	if rawBefore := strings.TrimSpace(body.Before); rawBefore != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, rawBefore)
+		if err != nil {
+			parsed, err = time.Parse(time.RFC3339, rawBefore)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid before timestamp")
+				return
+			}
+		}
+		clamped := parsed.UTC()
+		maxFuture := time.Now().UTC().Add(5 * time.Minute)
+		if clamped.After(maxFuture) {
+			clamped = maxFuture
+		}
+		opts.Before = &clamped
 	}
 
 	tx, err := s.store.DB.BeginTx(r.Context(), nil)
@@ -332,7 +384,7 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := s.markReadTx(r.Context(), tx, user.ID, body.EntryIDs, body.Scope, body.TargetID); err != nil {
+	if _, err := s.markReadTx(r.Context(), tx, user.ID, body.EntryIDs, body.Scope, body.TargetID, opts); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -390,7 +442,7 @@ func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
 		AllowPrivate:       s.cfg.AllowPrivateFeeds,
 		UserAgent:          customUA,
 		Cookie:             customCookie,
-		AllowedCookieHosts: fetcher.BuildAllowedCookieHosts(feedURL, siteURL, entry.URL),
+		AllowedCookieHosts: fetcher.BuildAllowedCookieHosts(feedURL, siteURL),
 		ScraperSelector:    scraperSelector,
 	}
 

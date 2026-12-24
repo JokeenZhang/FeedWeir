@@ -173,6 +173,23 @@ func TestProxyCheckRedirectAndSOCKS5FailClosed(t *testing.T) {
 	if _, err := socksTr.DialContext(context.Background(), "tcp", "invalid-no-port"); err == nil {
 		t.Fatalf("expected socks5 DialContext to fail closed on malformed addr")
 	}
+
+	// Internal/container/metadata hosts must be blocked for proxy mode even without local DNS resolution.
+	for _, internalHost := range []string{
+		"http://host.docker.internal/api",
+		"http://gateway.docker.internal/api",
+		"http://metadata.google.internal/computeMetadata/v1/",
+		"http://nas.lan/secret",
+		"http://service.cluster.local/metrics",
+		"http://169.254.169.254/latest/meta-data/",
+	} {
+		if _, err := ValidateURLForProxy(internalHost, false); !errors.Is(err, ErrBlockedHost) {
+			t.Fatalf("expected ValidateURLForProxy to block %s, got %v", internalHost, err)
+		}
+		if _, err := proxyClient.Get(internalHost); !errors.Is(err, ErrBlockedHost) {
+			t.Fatalf("expected proxied NewClient initial hop to block %s, got %v", internalHost, err)
+		}
+	}
 }
 
 func TestSafeDialContextPreservesErrorAndBlocksLoopback(t *testing.T) {

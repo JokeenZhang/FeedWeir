@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1329,6 +1331,10 @@ func TestGzipAPIMiddlewareAndStaticCacheHeaders(t *testing.T) {
 	setupResp, _ := rawClient.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"adm","password":"strongpassword"}`))
 	cookies := setupResp.Cookies()
 	setupResp.Body.Close()
+	// Seed feed id=1 owned by adm so per-user asset ownership check passes
+	if _, err := store.DB.ExecContext(context.Background(), `INSERT INTO feeds(id, user_id, title, feed_url) VALUES (1, 1, 'Test', 'https://example.com/test.xml')`); err != nil {
+		t.Fatal(err)
+	}
 
 	reqMedia, _ := http.NewRequest(http.MethodGet, appSrv.URL+"/api/media/asset/"+feedSub+"/"+assetFile, nil)
 	reqMedia.Header.Set("Accept-Encoding", "gzip")
@@ -1606,4 +1612,367 @@ func TestFeedArchivePinnedScopeAndOPMLPreviewFlow(t *testing.T) {
 	}
 	checkScope("scope=archived")
 	checkScope("scope=all&only_unread=true", "QuietPost")
+}
+
+func TestBatch1SecurityFixes(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := &config.Config{
+		DataDir:           dataDir,
+		AssetsDir:         store.AssetsDir,
+		BackupsDir:        store.BackupsDir,
+		ExportsDir:        store.ExportsDir,
+		AllowPrivateFeeds: true,
+	}
+
+	var mu sync.Mutex
+	var thirdPartySawCookie, sameHostSawCookie bool
+	thirdPartySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" {
+			mu.Lock()
+			thirdPartySawCookie = true
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><body><article><p>Third-party fulltext article content long enough to extract cleanly.</p></article></body></html>`))
+	}))
+	defer thirdPartySrv.Close()
+
+	sameHostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Cookie"), "secret=tok") {
+			mu.Lock()
+			sameHostSawCookie = true
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><body><article><p>Same-host fulltext article content long enough to extract cleanly.</p></article></body></html>`))
+	}))
+	defer sameHostSrv.Close()
+
+	authSvc := auth.NewService(store, false)
+	fetcherSvc := fetcher.NewService(store, "", true)
+	mediaSvc := media.NewService(store)
+	apiSrv := NewServer(cfg, store, authSvc, fetcherSvc, mediaSvc, webui.Handler())
+	defer apiSrv.Wait()
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	adminJar, _ := cookiejar.New(nil)
+	adminClient := &http.Client{Jar: adminJar}
+	bobJar, _ := cookiejar.New(nil)
+	bobClient := &http.Client{Jar: bobJar}
+
+	resp, err := adminClient.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"admin","password":"password123"}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup failed: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	resp, err = adminClient.Post(appSrv.URL+"/api/admin/users", "application/json", strings.NewReader(`{"username":"bob","password":"password123","role":"user"}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create bob failed: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	resp, err = bobClient.Post(appSrv.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"bob","password":"password123"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("bob login failed: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	// 1. handleCreateFeed must reject non-http schemes and internal feedweir:// URLs, and sanitize site_url
+	for _, badURL := range []string{"feedweir://clipper", "feedweir://custom", "javascript:alert(1)", "file:///etc/passwd"} {
+		body := fmt.Sprintf(`{"feed_url":%q,"title":"Bad"}`, badURL)
+		r, err := adminClient.Post(appSrv.URL+"/api/feeds", "application/json", strings.NewReader(body))
+		if err != nil || r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 creating feed %q, got err=%v status=%v", badURL, err, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+	rCreate, err := adminClient.Post(appSrv.URL+"/api/feeds", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"feed_url":%q,"site_url":"javascript:alert(1)","title":"CookieFeed","request_cookie":"secret=tok"}`, sameHostSrv.URL+"/feed.xml"),
+	))
+	if err != nil || rCreate.StatusCode != http.StatusCreated {
+		t.Fatalf("create CookieFeed failed: %v %v", err, rCreate.StatusCode)
+	}
+	var createdFeed db.Feed
+	_ = json.NewDecoder(rCreate.Body).Decode(&createdFeed)
+	rCreate.Body.Close()
+	if createdFeed.SiteURL != "" {
+		t.Fatalf("expected javascript: site_url sanitized to empty string, got %q", createdFeed.SiteURL)
+	}
+
+	// 2. Manual fulltext fetch must NOT send feed's request_cookie to untrusted third-party entry.URL
+	// Use "localhost" (distinct hostname from "127.0.0.1") so BuildAllowedCookieHosts differentiates the two origins.
+	thirdPartyURL := strings.Replace(thirdPartySrv.URL, "127.0.0.1", "localhost", 1) + "/post"
+	eThirdRes, err := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, url) VALUES (1, ?, 'g-third', 'ThirdParty', ?)`, createdFeed.ID, thirdPartyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eThirdID, _ := eThirdRes.LastInsertId()
+	eSameRes, err := store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, url) VALUES (1, ?, 'g-same', 'SameHost', ?)`, createdFeed.ID, sameHostSrv.URL+"/post")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eSameID, _ := eSameRes.LastInsertId()
+
+	rFT1, err := adminClient.Post(fmt.Sprintf("%s/api/entries/%d/fulltext", appSrv.URL, eThirdID), "application/json", nil)
+	if err != nil || rFT1.StatusCode != http.StatusOK {
+		t.Fatalf("fetch third-party fulltext failed: %v %v", err, rFT1.StatusCode)
+	}
+	rFT1.Body.Close()
+	rFT2, err := adminClient.Post(fmt.Sprintf("%s/api/entries/%d/fulltext", appSrv.URL, eSameID), "application/json", nil)
+	if err != nil || rFT2.StatusCode != http.StatusOK {
+		t.Fatalf("fetch same-host fulltext failed: %v %v", err, rFT2.StatusCode)
+	}
+	rFT2.Body.Close()
+
+	mu.Lock()
+	gotThird, gotSame := thirdPartySawCookie, sameHostSawCookie
+	mu.Unlock()
+	if gotThird {
+		t.Fatalf("request_cookie leaked to third-party entry.URL during manual fulltext fetch!")
+	}
+	if !gotSame {
+		t.Fatalf("expected request_cookie sent to same-host entry.URL matching feed_url")
+	}
+
+	// 3. Per-user media asset ownership enforcement on GET /api/media/asset and POST /api/media/sign
+	feedAssetRel := db.BuildFeedAssetDir(createdFeed.ID, "CookieFeed") + "/" + strings.Repeat("7", 64) + ".png"
+	legacyAssetRel := "cc/" + strings.Repeat("8", 64) + ".png"
+	for _, rel := range []string{feedAssetRel, legacyAssetRel} {
+		full := filepath.Join(store.AssetsDir, filepath.FromSlash(rel))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, 0o644)
+	}
+	_, _ = store.DB.ExecContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, content_html) VALUES (1, NULL, 'g-legacy', 'Legacy', ?)`, `<img src="/api/media/asset/`+legacyAssetRel+`">`)
+
+	for _, rel := range []string{feedAssetRel, legacyAssetRel} {
+		rA, _ := adminClient.Get(appSrv.URL + "/api/media/asset/" + rel)
+		rA.Body.Close()
+		if rA.StatusCode != http.StatusOK {
+			t.Fatalf("expected owner 200 on %s, got %d", rel, rA.StatusCode)
+		}
+		rB, _ := bobClient.Get(appSrv.URL + "/api/media/asset/" + rel)
+		rB.Body.Close()
+		if rB.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected non-owner 404 on %s, got %d", rel, rB.StatusCode)
+		}
+		rSignB, _ := bobClient.Post(appSrv.URL+"/api/media/sign", "application/json", strings.NewReader(fmt.Sprintf(`{"paths":["/api/media/asset/%s"]}`, rel)))
+		rSignB.Body.Close()
+		if rSignB.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected non-owner 403 signing %s, got %d", rel, rSignB.StatusCode)
+		}
+	}
+}
+
+func TestMarkReadWatermarkQueryAndOfflineLWW(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := &config.Config{
+		DataDir:           dataDir,
+		AssetsDir:         store.AssetsDir,
+		BackupsDir:        store.BackupsDir,
+		ExportsDir:        store.ExportsDir,
+		AllowPrivateFeeds: true,
+	}
+	authSvc := auth.NewService(store, false)
+	apiSrv := NewServer(cfg, store, authSvc, fetcher.NewService(store, "", true), media.NewService(store), webui.Handler())
+	defer apiSrv.Wait()
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	resp, err := client.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"admin","password":"password123"}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup failed: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	fRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'F1', 'https://f1.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+
+	tOld := time.Now().UTC().Add(-2 * time.Hour)
+	tMid := time.Now().UTC().Add(-1 * time.Hour)
+	tNew := time.Now().UTC().Add(-5 * time.Minute)
+
+	ins := func(guid, title string, createdAt time.Time, readUpdatedAt any) int64 {
+		res, iErr := store.DB.ExecContext(ctx, `
+			INSERT INTO entries(user_id, feed_id, guid, title, summary, content_html, is_read, created_at, published_at, read_updated_at)
+			VALUES (1, ?, ?, ?, '', '<p>body</p>', 0, ?, ?, ?)
+		`, feedID, guid, title, createdAt, createdAt, readUpdatedAt)
+		if iErr != nil {
+			t.Fatal(iErr)
+		}
+		id, _ := res.LastInsertId()
+		_ = store.SyncEntryFTS(ctx, id, title, "", "body", "")
+		return id
+	}
+
+	eMatch := ins("m1", "Rust release notes", tOld, nil)
+	eOther := ins("m2", "Go release notes", tOld, nil)
+	eNewer := ins("m3", "Brand new post", tNew, nil)
+	eReunread := ins("m4", "Marked unread later", tOld, tNew)
+
+	// 1. Query-scoped mark-read only marks entries matching "Rust"
+	rQ, err := client.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"scope":"feed","target_id":%d,"q":"Rust"}`, feedID),
+	))
+	if err != nil || rQ.StatusCode != http.StatusOK {
+		t.Fatalf("query mark-read failed: %v %v", err, rQ.StatusCode)
+	}
+	rQ.Body.Close()
+	assertRead := func(id int64, want int) {
+		t.Helper()
+		var got int
+		if err := store.DB.QueryRowContext(ctx, `SELECT is_read FROM entries WHERE id = ?`, id).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("entry %d is_read = %d, want %d", id, got, want)
+		}
+	}
+	assertRead(eMatch, 1)
+	assertRead(eOther, 0)
+	assertRead(eNewer, 0)
+	assertRead(eReunread, 0)
+
+	// 2. Offline mark_scope_read with client_ts = tMid must NOT swallow eNewer (created after tMid)
+	//    and must NOT clobber eReunread (read_updated_at > tMid).
+	rSync, err := client.Post(appSrv.URL+"/api/sync/mutations", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"mutations":[{"client_mutation_id":"ms-1","op":"mark_scope_read","scope":"feed","target_id":%d,"client_ts":%q}]}`, feedID, tMid.Format(time.RFC3339)),
+	))
+	if err != nil || rSync.StatusCode != http.StatusOK {
+		t.Fatalf("sync mark_scope_read failed: %v %v", err, rSync.StatusCode)
+	}
+	rSync.Body.Close()
+	assertRead(eOther, 1)
+	assertRead(eNewer, 0)
+	assertRead(eReunread, 0)
+
+	// 3. max_entry_id watermark prevents swallowing entries with id > max_entry_id
+	rMax, err := client.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"scope":"feed","target_id":%d,"max_entry_id":%d}`, feedID, eOther),
+	))
+	if err != nil || rMax.StatusCode != http.StatusOK {
+		t.Fatalf("max_entry_id mark-read failed: %v %v", err, rMax.StatusCode)
+	}
+	rMax.Body.Close()
+	assertRead(eNewer, 0)
+	assertRead(eReunread, 0)
+
+	// 4. Quote-only search query must match nothing instead of marking entire scope read
+	rEmptyQ, err := client.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"scope":"feed","target_id":%d,"q":"\"\""}`, feedID),
+	))
+	if err != nil || rEmptyQ.StatusCode != http.StatusOK {
+		t.Fatalf("quote-only query mark-read failed: %v %v", err, rEmptyQ.StatusCode)
+	}
+	rEmptyQ.Body.Close()
+	assertRead(eNewer, 0)
+	assertRead(eReunread, 0)
+
+	// 5. Future `before` value must be clamped to <= now+5m so read_updated_at cannot be poisoned into far future
+	farFuture := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+	rFut, err := client.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"scope":"feed","target_id":%d,"before":%q}`, feedID, farFuture),
+	))
+	if err != nil || rFut.StatusCode != http.StatusOK {
+		t.Fatalf("future before mark-read failed: %v %v", err, rFut.StatusCode)
+	}
+	rFut.Body.Close()
+	var gotUpdated time.Time
+	if err := store.DB.QueryRowContext(ctx, `SELECT read_updated_at FROM entries WHERE id = ?`, eNewer).Scan(&gotUpdated); err != nil {
+		t.Fatal(err)
+	}
+	if gotUpdated.After(time.Now().UTC().Add(10 * time.Minute)) {
+		t.Fatalf("expected read_updated_at clamped near now, got %s", gotUpdated)
+	}
+
+	// 6. RFC3339 'T'-separator created_at/read_updated_at rows are normalized consistently
+	tIso := time.Now().UTC().Add(-30 * time.Minute).Format(time.RFC3339)
+	resIso, err := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, summary, content_html, is_read, created_at, published_at)
+		VALUES (1, ?, 'm5-iso', 'ISO8601 entry', '', '<p>body</p>', 0, ?, ?)
+	`, feedID, tIso, tIso)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eIso, _ := resIso.LastInsertId()
+	rIso, err := client.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"scope":"feed","target_id":%d,"before":%q}`, feedID, time.Now().UTC().Add(-15*time.Minute).Format(time.RFC3339)),
+	))
+	if err != nil || rIso.StatusCode != http.StatusOK {
+		t.Fatalf("iso before mark-read failed: %v %v", err, rIso.StatusCode)
+	}
+	rIso.Body.Close()
+	assertRead(eIso, 1)
+}
+
+func TestHandleHealthDuringBackupInProgress(t *testing.T) {
+	dir := t.TempDir()
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	srv := NewServer(&config.Config{DataDir: dir}, store, auth.NewService(store, false), nil, nil, webui.Handler())
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("expected healthy 200 response, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Occupy the single SQLite pool slot so ExportSnapshotTo sets backupActive and waits on VACUUM INTO.
+	tx, err := store.DB.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapPath := filepath.Join(dir, "health-snap.db")
+	expErrCh := make(chan error, 1)
+	go func() {
+		expErrCh <- store.ExportSnapshotTo(context.Background(), snapPath)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !store.IsBackupInProgress() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !store.IsBackupInProgress() {
+		_ = tx.Rollback()
+		t.Fatalf("expected IsBackupInProgress=true while ExportSnapshotTo is active")
+	}
+
+	mReq := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	mRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusOK || !strings.Contains(mRec.Body.String(), `"maintenance":"backup_in_progress"`) {
+		_ = tx.Rollback()
+		t.Fatalf("expected 200 maintenance response during backup, got %d %s", mRec.Code, mRec.Body.String())
+	}
+
+	_ = tx.Rollback()
+	if expErr := <-expErrCh; expErr != nil {
+		t.Fatalf("ExportSnapshotTo failed: %v", expErr)
+	}
+	if store.IsBackupInProgress() {
+		t.Fatalf("expected IsBackupInProgress=false after ExportSnapshotTo finished")
+	}
 }

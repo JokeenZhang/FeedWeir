@@ -178,6 +178,24 @@ func CloseIdleConnections() {
 	}
 }
 
+type proxyHostCheckRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (rt proxyHostCheckRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, errors.New("missing request url")
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("unsupported url scheme %q", scheme)
+	}
+	if err := validateHostForProxy(req.URL.Hostname()); err != nil {
+		return nil, err
+	}
+	return rt.base.RoundTrip(req)
+}
+
 // NewClient builds an HTTP client supporting HTTP/HTTPS/SOCKS5 proxies and SSRF IP filtering, reusing pooled transports.
 func NewClient(opts ClientOptions) (*http.Client, error) {
 	if opts.Timeout <= 0 {
@@ -188,8 +206,14 @@ func NewClient(opts ClientOptions) (*http.Client, error) {
 		return nil, err
 	}
 
+	var rt http.RoundTripper = transport
+	if !opts.AllowPrivateIP && strings.TrimSpace(opts.ProxyURL) != "" {
+		// Validate the initial hop as well so proxied callers cannot bypass SSRF checks before redirects.
+		rt = proxyHostCheckRoundTripper{base: transport}
+	}
+
 	client := &http.Client{
-		Transport: transport,
+		Transport: rt,
 		Timeout:   opts.Timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 8 {
@@ -278,10 +302,21 @@ func validateHostStatic(host string) error {
 	}
 	h := normalizeHost(trimmed)
 	if h == "" || h == "localhost" ||
+		h == "metadata" ||
+		h == "metadata.google.internal" ||
+		h == "host.docker.internal" ||
+		h == "gateway.docker.internal" ||
 		strings.HasSuffix(h, ".localhost") ||
 		strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".localdomain") ||
 		strings.HasSuffix(h, ".internal") ||
-		strings.HasSuffix(h, ".home.arpa") {
+		strings.HasSuffix(h, ".home.arpa") ||
+		strings.HasSuffix(h, ".lan") ||
+		strings.HasSuffix(h, ".home") ||
+		strings.HasSuffix(h, ".corp") ||
+		strings.HasSuffix(h, ".intranet") ||
+		strings.HasSuffix(h, ".svc") ||
+		strings.HasSuffix(h, ".cluster.local") {
 		return ErrBlockedHost
 	}
 	if ip := net.ParseIP(h); ip != nil {

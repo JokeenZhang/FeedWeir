@@ -4,7 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -747,5 +749,293 @@ func TestWebDAVClientUsesProxyValidationAndRedactsSecrets(t *testing.T) {
 	cfg, _ := LoadUserConfig(ctx, store, 1, "", true)
 	if strings.Contains(cfg.View.LastError, "supersecretpass") {
 		t.Fatalf("proxy password leaked into stored LastError: %q", cfg.View.LastError)
+	}
+}
+
+func TestWebDAVFullRestoreClipperAndAssetIsolation(t *testing.T) {
+	ctx := context.Background()
+	dav := newMockWebDAVServer(t, "davuser", "davpass")
+
+	dstStore, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstStore.Close()
+
+	// User A owns feed id=1 and an asset file on disk
+	_, _ = dstStore.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'alice', 'h1', 'admin')`)
+	_, _ = dstStore.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (2, 'bob', 'h2', 'user')`)
+	fARes, err := dstStore.DB.ExecContext(ctx, `INSERT INTO feeds(id, user_id, title, feed_url) VALUES (1, 1, 'AlicePrivate', 'https://alice.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fAID, _ := fARes.LastInsertId()
+	aliceAssetRel := db.BuildFeedAssetDir(fAID, "AlicePrivate") + "/" + strings.Repeat("1", 64) + ".png"
+	aliceAssetFull := filepath.Join(dstStore.AssetsDir, filepath.FromSlash(aliceAssetRel))
+	_ = os.MkdirAll(filepath.Dir(aliceAssetFull), 0o755)
+	_ = os.WriteFile(aliceAssetFull, []byte("ALICE-SECRET-IMG"), 0o644)
+
+	// Bob already has an unarchived entry matching the backup feed/guid
+	fBRes, err := dstStore.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (2, 'BobBlog', 'https://bob.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fBID, _ := fBRes.LastInsertId()
+	eBRes, err := dstStore.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, content_html, is_media_archived, sync_seq)
+		VALUES (2, ?, 'bob-merge-1', 'BobMerge', '<p><img src="https://bob.example/pic.png"></p>', 0, 1)
+	`, fBID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobMergeEntryID, _ := eBRes.LastInsertId()
+
+	_ = dstStore.UpdateSettingsForUser(ctx, 2, false, map[string]string{
+		"webdav_url":      dav.srv.URL + "/dav",
+		"webdav_username": "davuser",
+		"webdav_path":     "/backups/FeedWeir",
+	})
+	_ = dstStore.SetUserSecret(ctx, 2, db.SecretWebDAVPassword, "davpass")
+
+	// Construct a ZIP exported from another server where feed ID=1 was Bob's blog (collides with Alice's feed-1!)
+	// plus a clipper feed entry and a crafted reference to Alice's asset (NOT included in ZIP).
+	zipAssetRel := "feed-1_BobBlog/" + strings.Repeat("2", 64) + ".png"
+	meta := fullArchiveMeta{
+		Folders: []db.Folder{},
+		Feeds: []db.Feed{
+			{ID: 1, Title: "BobBlog", FeedURL: "https://bob.example/rss", DefaultView: "feed"},
+			{ID: 9, Title: db.ClipperFeedTitle, FeedURL: db.ClipperFeedURL, DefaultView: "fulltext"},
+		},
+		Entries: []db.Entry{
+			{
+				ID:              101,
+				FeedID:          1,
+				FeedTitle:       "BobBlog",
+				GUID:            "bob-merge-1",
+				Title:           "BobMerge",
+				ContentHTML:     `<p><img src="/api/media/asset/` + zipAssetRel + `"></p>`,
+				ThumbnailURL:    "/api/media/asset/" + zipAssetRel,
+				IsMediaArchived: true,
+				Tags:            []db.Tag{{Name: "SyncedTag", Color: "#0d9488"}},
+				PublishedAt:     time.Now().UTC(),
+			},
+			{
+				ID:          102,
+				FeedID:      9,
+				FeedTitle:   db.ClipperFeedTitle,
+				GUID:        "https://clip.example/post",
+				URL:         "https://clip.example/post",
+				Title:       "RestoredClip",
+				ContentHTML: `<p>Clipped</p><img src="/api/media/asset/` + aliceAssetRel + `">`,
+				IsReadLater: true,
+				PublishedAt: time.Now().UTC(),
+			},
+		},
+	}
+	metaBytes, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	mf, _ := zw.Create("metadata.json")
+	_, _ = mf.Write(metaBytes)
+	af, _ := zw.Create("assets/" + zipAssetRel)
+	_, _ = af.Write([]byte("BOB-IMG-BYTES"))
+	_ = zw.Close()
+
+	zipName := "feedweir-full-bob-u2-20260101-010203.zip"
+	dav.mu.Lock()
+	dav.dirs["/dav/backups"] = true
+	dav.dirs["/dav/backups/FeedWeir"] = true
+	dav.files["/dav/backups/FeedWeir/"+zipName] = mockDAVEntry{data: buf.Bytes(), modTime: time.Now().UTC()}
+	dav.mu.Unlock()
+
+	if _, err := RestoreBackupForUserWithRole(ctx, dstStore, 2, "bob", zipName, false, "", true); err != nil {
+		t.Fatalf("RestoreBackupForUserWithRole(full) failed: %v", err)
+	}
+
+	// 1. Bob's asset must be rewritten to Bob's feed directory (NOT Alice's feed-1_*)
+	expectedBobRel := db.BuildFeedAssetDir(fBID, "BobBlog") + "/" + strings.Repeat("2", 64) + ".png"
+	if gotBytes, err := os.ReadFile(filepath.Join(dstStore.AssetsDir, filepath.FromSlash(expectedBobRel))); err != nil || string(gotBytes) != "BOB-IMG-BYTES" {
+		t.Fatalf("expected bob asset re-homed to %s, err=%v", expectedBobRel, err)
+	}
+	if _, err := os.Stat(filepath.Join(dstStore.AssetsDir, filepath.FromSlash(zipAssetRel))); !os.IsNotExist(err) {
+		t.Fatalf("bob restore wrote into alice's feed-1 directory!")
+	}
+
+	// 2. Merging existing unarchived entry must update content_html/thumbnail_url, set is_media_archived=1, and bump sync_seq
+	var mergedContent, mergedThumb string
+	var mergedArch int
+	var mergedSeq int64
+	if err := dstStore.DB.QueryRowContext(ctx, `SELECT content_html, thumbnail_url, is_media_archived, sync_seq FROM entries WHERE id = ?`, bobMergeEntryID).
+		Scan(&mergedContent, &mergedThumb, &mergedArch, &mergedSeq); err != nil {
+		t.Fatal(err)
+	}
+	if mergedArch != 1 || mergedThumb != "/api/media/asset/"+expectedBobRel || !strings.Contains(mergedContent, "/api/media/asset/"+expectedBobRel) || mergedSeq <= 1 {
+		t.Fatalf("unexpected merged entry state: arch=%d thumb=%q content=%q seq=%d", mergedArch, mergedThumb, mergedContent, mergedSeq)
+	}
+
+	// 3. Clipped entry must attach to Bob's real feedweir://clipper feed and strip Alice's unauthorized asset path
+	var clipFeedID sql.NullInt64
+	var clipFeedURL, clipContent string
+	if err := dstStore.DB.QueryRowContext(ctx, `
+		SELECT e.feed_id, COALESCE(f.feed_url, ''), e.content_html
+		FROM entries e
+		LEFT JOIN feeds f ON f.id = e.feed_id
+		WHERE e.user_id = 2 AND e.guid = 'https://clip.example/post'
+	`).Scan(&clipFeedID, &clipFeedURL, &clipContent); err != nil {
+		t.Fatal(err)
+	}
+	if !clipFeedID.Valid || clipFeedURL != db.ClipperFeedURL {
+		t.Fatalf("expected clipped entry attached to %s, got feed_id=%v url=%q", db.ClipperFeedURL, clipFeedID, clipFeedURL)
+	}
+	if strings.Contains(clipContent, aliceAssetRel) {
+		t.Fatalf("expected unauthorized cross-user asset path stripped from restored clip, got %q", clipContent)
+	}
+}
+
+func TestWebDAVTempDirUsesExportsDirAndCleansUp(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'h', 'admin')`); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := webdavTempDir(store); got != store.ExportsDir {
+		t.Fatalf("expected webdavTempDir=%q, got %q", store.ExportsDir, got)
+	}
+	if got := webdavTempDir(nil); got != "" {
+		t.Fatalf("expected empty temp dir for nil store, got %q", got)
+	}
+
+	dav := newMockWebDAVServer(t, "u", "p")
+	dav.dirs["/dav/backups"] = true
+	dav.dirs["/dav/backups/FeedWeir"] = true
+	if err := store.UpdateSettingsForUser(ctx, 1, true, map[string]string{
+		"webdav_enabled":    "true",
+		"webdav_url":        dav.srv.URL + "/dav/backups",
+		"webdav_username":   "u",
+		"webdav_path":       "/FeedWeir",
+		"webdav_mode":       "db",
+		"webdav_keep_count": "2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUserSecret(ctx, 1, db.SecretWebDAVPassword, "p"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunBackupForUserWithOptions(ctx, store, 1, "admin", BackupOptions{
+		ModeOverride: "db",
+		IsAdmin:      true,
+	}, "", true); err != nil {
+		t.Fatalf("RunBackupForUserWithOptions db failed: %v", err)
+	}
+	entries, err := os.ReadDir(store.ExportsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected ExportsDir cleaned of temp files after backup, got %d leftovers", len(entries))
+	}
+}
+
+func TestWebDAVFullRestoreRecoversMissingAssetsAndOneToManyRehome(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'alice', 'h', 'admin')`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed two destination feeds and an already-archived entry whose disk asset file was wiped.
+	f1Res, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(id, user_id, title, feed_url) VALUES (10, 1, 'FeedOne', 'https://one.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1ID, _ := f1Res.LastInsertId()
+	f2Res, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(id, user_id, title, feed_url) VALUES (20, 1, 'FeedTwo', 'https://two.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2ID, _ := f2Res.LastInsertId()
+
+	hashName := strings.Repeat("a", 64) + ".png"
+	zipAssetRel := "feed-99_Source/" + hashName
+	existingRel := db.BuildFeedAssetDir(f1ID, "FeedOne") + "/" + hashName
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, content_html, thumbnail_url, is_media_archived)
+		VALUES (1, ?, 'g-existing', 'ExistingArchived', ?, ?, 1)
+	`, f1ID, `<p><img src="/api/media/asset/`+existingRel+`"></p>`, "/api/media/asset/"+existingRel); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build an in-memory ZIP where one shared asset is referenced by both an already-archived entry (missing on disk)
+	// and a brand-new entry belonging to FeedTwo (1-to-many re-homing).
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	imgBytes := []byte("RECOVERED-PNG-PAYLOAD")
+	if err := writeZipFile(zw, "assets/"+zipAssetRel, imgBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	archiveEntries := []db.Entry{
+		{
+			ID:              1,
+			FeedID:          99,
+			FeedTitle:       "FeedOne",
+			GUID:            "g-existing",
+			Title:           "ExistingArchived",
+			ContentHTML:     `<p><img src="/api/media/asset/` + zipAssetRel + `"></p>`,
+			ThumbnailURL:    "/api/media/asset/" + zipAssetRel,
+			IsMediaArchived: true,
+		},
+		{
+			ID:              2,
+			FeedID:          100,
+			FeedTitle:       "FeedTwo",
+			GUID:            "g-new-two",
+			Title:           "NewEntryTwo",
+			ContentHTML:     `<p><img src="/api/media/asset/` + zipAssetRel + `"></p>`,
+			ThumbnailURL:    "/api/media/asset/" + zipAssetRel,
+			IsMediaArchived: true,
+		},
+	}
+	feedIDMap := map[int64]int64{99: f1ID, 100: f2ID}
+	feedTitles := map[int64]string{f1ID: "FeedOne", f2ID: "FeedTwo"}
+	zipSet := map[string]bool{zipAssetRel: true}
+	summary := &RestoreSummary{}
+
+	_, rewriteMap, err := restoreEntriesFromArchive(ctx, store, 1, archiveEntries, feedIDMap, feedTitles, zipSet, summary)
+	if err != nil {
+		t.Fatalf("restoreEntriesFromArchive failed: %v", err)
+	}
+	if err := restoreAssetsFromZIP(ctx, store.AssetsDir, zr, rewriteMap, summary); err != nil {
+		t.Fatalf("restoreAssetsFromZIP failed: %v", err)
+	}
+
+	wantExistingPath := filepath.Join(store.AssetsDir, filepath.FromSlash(existingRel))
+	wantNewTwoRel := db.BuildFeedAssetDir(f2ID, "FeedTwo") + "/" + hashName
+	wantNewTwoPath := filepath.Join(store.AssetsDir, filepath.FromSlash(wantNewTwoRel))
+	for _, p := range []string{wantExistingPath, wantNewTwoPath} {
+		got, rErr := os.ReadFile(p)
+		if rErr != nil || !bytes.Equal(got, imgBytes) {
+			t.Fatalf("expected restored asset at %s with payload, got bytes=%q err=%v", p, string(got), rErr)
+		}
 	}
 }

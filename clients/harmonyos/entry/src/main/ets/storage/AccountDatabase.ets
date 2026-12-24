@@ -589,15 +589,24 @@ export class AccountDatabase {
       const rdb = this.requireStore();
       rdb.beginTransaction();
       try {
+        // Mirror server unprotected unsubscribe: keep read-later, pinned, tagged, and annotated entries intact.
         await rdb.executeSql(
-          'DELETE FROM annotations WHERE entry_id IN (SELECT id FROM entries WHERE feed_id = ?)',
+          `DELETE FROM entries
+           WHERE feed_id = ?
+             AND is_read_later = 0
+             AND is_media_pinned = 0
+             AND id NOT IN (SELECT entry_id FROM entry_tags)
+             AND id NOT IN (SELECT entry_id FROM annotations)`,
           [feedId]
         );
+        // Detach preserved entries from the removed feed and backfill feed_title snapshot before deleting the feed row.
         await rdb.executeSql(
-          'DELETE FROM entry_tags WHERE entry_id IN (SELECT id FROM entries WHERE feed_id = ?)',
-          [feedId]
+          `UPDATE entries
+           SET feed_title = COALESCE(NULLIF(feed_title, ''), (SELECT title FROM feeds WHERE id = ?), ''),
+               feed_id = 0
+           WHERE feed_id = ?`,
+          [feedId, feedId]
         );
-        await rdb.executeSql('DELETE FROM entries WHERE feed_id = ?', [feedId]);
         await rdb.executeSql('DELETE FROM feeds WHERE id = ?', [feedId]);
         rdb.commit();
       } catch (err) {

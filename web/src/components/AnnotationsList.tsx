@@ -137,6 +137,7 @@ export const AnnotationsList = memo(function AnnotationsList({
           value={searchQuery}
           onChange={(e) => onSearchChange(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
             if (e.key === 'Escape') {
               e.preventDefault()
               e.stopPropagation()

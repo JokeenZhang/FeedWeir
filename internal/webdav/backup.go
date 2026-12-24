@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -225,7 +226,7 @@ func RunBackupForUserWithOptions(ctx context.Context, store *db.Store, userID in
 	switch mode {
 	case "db":
 		filename = fmt.Sprintf("feedweir-db-%s-%s.zip", slug, stamp)
-		snapTmp, sErr := os.CreateTemp("", "feedweir-dbsnap-*.db")
+		snapTmp, sErr := os.CreateTemp(webdavTempDir(store), "feedweir-dbsnap-*.db")
 		if sErr != nil {
 			return nil, recordFailure(sErr)
 		}
@@ -237,7 +238,7 @@ func RunBackupForUserWithOptions(ctx context.Context, store *db.Store, userID in
 			return nil, recordFailure(expErr)
 		}
 
-		zipTmp, zErr := os.CreateTemp("", "feedweir-webdav-db-*.zip")
+		zipTmp, zErr := os.CreateTemp(webdavTempDir(store), "feedweir-webdav-db-*.zip")
 		if zErr != nil {
 			return nil, recordFailure(zErr)
 		}
@@ -268,7 +269,7 @@ func RunBackupForUserWithOptions(ctx context.Context, store *db.Store, userID in
 		if prepErr != nil {
 			return nil, recordFailure(prepErr)
 		}
-		tmpFile, tmpErr := os.CreateTemp("", "feedweir-webdav-*.zip")
+		tmpFile, tmpErr := os.CreateTemp(webdavTempDir(store), "feedweir-webdav-*.zip")
 		if tmpErr != nil {
 			return nil, recordFailure(tmpErr)
 		}
@@ -495,6 +496,20 @@ type fullArchiveMeta struct {
 	EntryLinks  []db.EntryLink       `json:"entry_links,omitempty"`
 }
 
+func webdavTempDir(store *db.Store) string {
+	if store == nil || strings.TrimSpace(store.ExportsDir) == "" {
+		return ""
+	}
+	if err := os.MkdirAll(store.ExportsDir, 0o755); err != nil {
+		applog.L("webdav").Warn("exports dir unavailable; falling back to default temp dir",
+			"dir", store.ExportsDir,
+			"error", applog.RedactError(err),
+		)
+		return ""
+	}
+	return store.ExportsDir
+}
+
 func writeDBSnapshotZIP(dst io.Writer, snapPath string) error {
 	zw := zip.NewWriter(dst)
 	if err := copyFileToZip(zw, "feedweir.db", snapPath); err != nil {
@@ -539,7 +554,7 @@ func writeZipFile(zw *zip.Writer, name string, data []byte) error {
 }
 
 func restoreDBSnapshotZIP(ctx context.Context, store *db.Store, client *Client, filename string) (*RestoreSummary, error) {
-	tmpZip, err := os.CreateTemp("", "feedweir-db-restore-*.zip")
+	tmpZip, err := os.CreateTemp(webdavTempDir(store), "feedweir-db-restore-*.zip")
 	if err != nil {
 		return nil, err
 	}
@@ -576,7 +591,7 @@ func restoreDBSnapshotZIP(ctx context.Context, store *db.Store, client *Client, 
 	if err != nil {
 		return nil, err
 	}
-	tmpDB, err := os.CreateTemp("", "feedweir-db-extract-*.db")
+	tmpDB, err := os.CreateTemp(webdavTempDir(store), "feedweir-db-extract-*.db")
 	if err != nil {
 		_ = rc.Close()
 		return nil, err
@@ -609,7 +624,7 @@ func restoreDBSnapshotZIP(ctx context.Context, store *db.Store, client *Client, 
 }
 
 func restoreFullZIPArchive(ctx context.Context, store *db.Store, userID int64, client *Client, filename string) (*RestoreSummary, error) {
-	tmpZip, err := os.CreateTemp("", "feedweir-full-restore-*.zip")
+	tmpZip, err := os.CreateTemp(webdavTempDir(store), "feedweir-full-restore-*.zip")
 	if err != nil {
 		return nil, err
 	}
@@ -655,11 +670,24 @@ func restoreFullZIPArchive(ctx context.Context, store *db.Store, userID int64, c
 		return nil, err
 	}
 
-	feedIDMap, err := restoreFeedsFromArchive(ctx, store, userID, meta.Folders, meta.Feeds, summary)
+	feedIDMap, feedTitleByNewID, err := restoreFeedsFromArchive(ctx, store, userID, meta.Folders, meta.Feeds, summary)
 	if err != nil {
 		return nil, err
 	}
-	entryIDMap, allowedAssetRels, err := restoreEntriesFromArchive(ctx, store, userID, meta.Entries, feedIDMap, summary)
+	zipAssetSet := make(map[string]bool)
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || f.Mode()&os.ModeSymlink != 0 || !f.Mode().IsRegular() {
+			continue
+		}
+		if !strings.HasPrefix(f.Name, "assets/") {
+			continue
+		}
+		rel := strings.TrimPrefix(f.Name, "assets/")
+		if db.IsValidAssetRelPath(rel) {
+			zipAssetSet[rel] = true
+		}
+	}
+	entryIDMap, assetRewriteMap, err := restoreEntriesFromArchive(ctx, store, userID, meta.Entries, feedIDMap, feedTitleByNewID, zipAssetSet, summary)
 	if err != nil {
 		return nil, err
 	}
@@ -669,7 +697,7 @@ func restoreFullZIPArchive(ctx context.Context, store *db.Store, userID int64, c
 	if err := restoreEntryLinksFromArchive(ctx, store, userID, meta.EntryLinks, entryIDMap, summary); err != nil {
 		return nil, err
 	}
-	if err := restoreAssetsFromZIP(ctx, store.AssetsDir, zr, allowedAssetRels, summary); err != nil {
+	if err := restoreAssetsFromZIP(ctx, store.AssetsDir, zr, assetRewriteMap, summary); err != nil {
 		return nil, err
 	}
 	return summary, nil
@@ -802,10 +830,11 @@ func restoreFeedsFromArchive(
 	archiveFolders []db.Folder,
 	archiveFeeds []db.Feed,
 	summary *RestoreSummary,
-) (map[int64]int64, error) {
+) (map[int64]int64, map[int64]string, error) {
 	feedIDMap := make(map[int64]int64, len(archiveFeeds))
+	feedTitleByNewID := make(map[int64]string, len(archiveFeeds))
 	if len(archiveFeeds) == 0 {
-		return feedIDMap, nil
+		return feedIDMap, feedTitleByNewID, nil
 	}
 
 	archiveFolderNameByID := make(map[int64]string, len(archiveFolders))
@@ -817,7 +846,7 @@ func restoreFeedsFromArchive(
 
 	localFolders, err := loadUserFolders(ctx, store, userID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	folderIDByName := make(map[string]int64, len(localFolders))
 	for _, f := range localFolders {
@@ -827,20 +856,21 @@ func restoreFeedsFromArchive(
 	type localFeedRow struct {
 		id           int64
 		folderID     sql.NullInt64
+		title        string
 		unsubscribed bool
 	}
 	existingByCanon := make(map[string]localFeedRow)
 	rows, err := store.DB.QueryContext(ctx,
-		`SELECT id, folder_id, feed_url, unsubscribed_at IS NOT NULL FROM feeds WHERE user_id = ? ORDER BY id ASC`,
+		`SELECT id, folder_id, title, feed_url, unsubscribed_at IS NOT NULL FROM feeds WHERE user_id = ? ORDER BY id ASC`,
 		userID,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for rows.Next() {
 		var r localFeedRow
 		var fURL string
-		if scanErr := rows.Scan(&r.id, &r.folderID, &fURL, &r.unsubscribed); scanErr == nil {
+		if scanErr := rows.Scan(&r.id, &r.folderID, &r.title, &fURL, &r.unsubscribed); scanErr == nil {
 			if canon := db.CanonicalFeedURLKey(fURL); canon != "" {
 				existingByCanon[canon] = r
 			}
@@ -848,11 +878,22 @@ func restoreFeedsFromArchive(
 	}
 	_ = rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	for _, mf := range archiveFeeds {
 		rawFeedURL := strings.TrimSpace(mf.FeedURL)
+		if strings.EqualFold(rawFeedURL, db.ClipperFeedURL) {
+			clipperID, cErr := store.EnsureClipperFeed(ctx, userID)
+			if cErr != nil {
+				return nil, nil, cErr
+			}
+			if mf.ID > 0 {
+				feedIDMap[mf.ID] = clipperID
+			}
+			feedTitleByNewID[clipperID] = db.ClipperFeedTitle
+			continue
+		}
 		safeFeedURL := httputil.SafeExternalURL(rawFeedURL)
 		if safeFeedURL == "" {
 			continue
@@ -870,7 +911,7 @@ func restoreFeedsFromArchive(
 				} else {
 					res, fErr := store.DB.ExecContext(ctx, `INSERT OR IGNORE INTO folders(user_id, name) VALUES (?, ?)`, userID, fname)
 					if fErr != nil {
-						return nil, fErr
+						return nil, nil, fErr
 					}
 					if n, _ := res.RowsAffected(); n > 0 {
 						summary.CreatedFolders++
@@ -942,7 +983,7 @@ func restoreFeedsFromArchive(
 				boolToInt(mf.AutoFulltext), boolToInt(mf.UseProxy), defaultView, marginMode,
 				boolToInt(isPinnedVal), archivedAt, refreshMin, selector, userAgent, cur.id, userID,
 			); uErr != nil {
-				return nil, uErr
+				return nil, nil, uErr
 			}
 			if cur.unsubscribed {
 				summary.RestoredFeeds++
@@ -951,6 +992,7 @@ func restoreFeedsFromArchive(
 			if mf.ID > 0 {
 				feedIDMap[mf.ID] = cur.id
 			}
+			feedTitleByNewID[cur.id] = firstNonEmpty(cur.title, title)
 			continue
 		}
 
@@ -965,17 +1007,18 @@ func restoreFeedsFromArchive(
 			boolToInt(isPinnedVal), archivedAt, refreshMin, selector, userAgent,
 		)
 		if iErr != nil {
-			return nil, iErr
+			return nil, nil, iErr
 		}
 		newID, _ := res.LastInsertId()
 		_ = store.ClearUnsubscribedFeedHistory(ctx, userID, safeFeedURL)
-		existingByCanon[canon] = localFeedRow{id: newID, folderID: targetFolderID}
+		existingByCanon[canon] = localFeedRow{id: newID, folderID: targetFolderID, title: title}
 		summary.ImportedFeeds++
 		if mf.ID > 0 {
 			feedIDMap[mf.ID] = newID
 		}
+		feedTitleByNewID[newID] = title
 	}
-	return feedIDMap, nil
+	return feedIDMap, feedTitleByNewID, nil
 }
 
 func sanitizeArchiveThumbURL(raw string) string {
@@ -996,12 +1039,25 @@ func restoreEntriesFromArchive(
 	userID int64,
 	entries []db.Entry,
 	feedIDMap map[int64]int64,
+	feedTitleByNewID map[int64]string,
+	zipAssetSet map[string]bool,
 	summary *RestoreSummary,
-) (map[int64]int64, map[string]struct{}, error) {
+) (map[int64]int64, map[string]map[string]struct{}, error) {
 	entryIDMap := make(map[int64]int64, len(entries))
-	allowedAssetRels := make(map[string]struct{})
+	assetRewriteMap := make(map[string]map[string]struct{})
+	recordAssetDest := func(oldRel, destRel string) {
+		if !db.IsValidAssetRelPath(oldRel) || !db.IsValidAssetRelPath(destRel) {
+			return
+		}
+		dests := assetRewriteMap[oldRel]
+		if dests == nil {
+			dests = make(map[string]struct{})
+			assetRewriteMap[oldRel] = dests
+		}
+		dests[destRel] = struct{}{}
+	}
 	if len(entries) == 0 {
-		return entryIDMap, allowedAssetRels, nil
+		return entryIDMap, assetRewriteMap, nil
 	}
 
 	tagCache := make(map[string]int64)
@@ -1010,6 +1066,7 @@ func restoreEntriesFromArchive(
 			tagCache[tg.Name] = tg.ID
 		}
 	}
+	feedAssetDirCache := make(map[int64]string)
 
 	const batchSize = 100
 	for start := 0; start < len(entries); start += batchSize {
@@ -1034,8 +1091,80 @@ func restoreEntriesFromArchive(
 			contentHTML := readability.SanitizeHTML(me.ContentHTML)
 			fulltextHTML := readability.SanitizeHTML(me.FulltextHTML)
 			hasFulltext := me.HasFulltext && strings.TrimSpace(fulltextHTML) != ""
-			for _, rel := range db.ExtractAssetRelPaths(contentHTML, fulltextHTML, thumbURL) {
-				allowedAssetRels[rel] = struct{}{}
+
+			var destFeedDir string
+			if newFeedID > 0 {
+				if cachedDir, ok := feedAssetDirCache[newFeedID]; ok {
+					destFeedDir = cachedDir
+				} else {
+					destFeedDir = db.ResolveFeedAssetDir(store.AssetsDir, newFeedID, firstNonEmpty(feedTitleByNewID[newFeedID], me.FeedTitle))
+					feedAssetDirCache[newFeedID] = destFeedDir
+				}
+			} else {
+				destFeedDir = db.BuildFeedAssetDir(0, me.FeedTitle)
+			}
+
+			// Re-home assets present in the ZIP to the destination user's feed directory and strip unauthorized external-to-ZIP asset references.
+			type assetMapping struct {
+				oldRel  string
+				destRel string
+			}
+			var contentMappings, fulltextMappings, thumbMappings []assetMapping
+			var replPairs []string
+			seenRel := make(map[string]struct{})
+			contentRels := db.ExtractAssetRelPaths(contentHTML)
+			fulltextRels := db.ExtractAssetRelPaths(fulltextHTML)
+			thumbRels := db.ExtractAssetRelPaths(thumbURL)
+			allRels := make([]string, 0, len(contentRels)+len(fulltextRels)+len(thumbRels))
+			allRels = append(allRels, contentRels...)
+			allRels = append(allRels, fulltextRels...)
+			allRels = append(allRels, thumbRels...)
+			relToDest := make(map[string]string, len(allRels))
+			for _, oldRel := range allRels {
+				if _, seen := seenRel[oldRel]; seen {
+					continue
+				}
+				seenRel[oldRel] = struct{}{}
+				oldURL := "/api/media/asset/" + oldRel
+				if zipAssetSet[oldRel] {
+					filename := path.Base(oldRel)
+					destRel := destFeedDir + "/" + filename
+					if db.IsValidAssetRelPath(destRel) {
+						relToDest[oldRel] = destRel
+						if destRel != oldRel {
+							newURL := "/api/media/asset/" + destRel
+							replPairs = append(replPairs, oldURL, newURL)
+							if thumbURL == oldURL {
+								thumbURL = newURL
+							}
+						}
+					}
+				} else if !store.UserCanAccessAssetTx(ctx, tx, userID, oldRel) {
+					replPairs = append(replPairs, oldURL, "")
+					if thumbURL == oldURL {
+						thumbURL = ""
+					}
+				}
+			}
+			for _, oldRel := range contentRels {
+				if destRel, ok := relToDest[oldRel]; ok {
+					contentMappings = append(contentMappings, assetMapping{oldRel: oldRel, destRel: destRel})
+				}
+			}
+			for _, oldRel := range fulltextRels {
+				if destRel, ok := relToDest[oldRel]; ok {
+					fulltextMappings = append(fulltextMappings, assetMapping{oldRel: oldRel, destRel: destRel})
+				}
+			}
+			for _, oldRel := range thumbRels {
+				if destRel, ok := relToDest[oldRel]; ok {
+					thumbMappings = append(thumbMappings, assetMapping{oldRel: oldRel, destRel: destRel})
+				}
+			}
+			if len(replPairs) > 0 {
+				replacer := strings.NewReplacer(replPairs...)
+				contentHTML = replacer.Replace(contentHTML)
+				fulltextHTML = replacer.Replace(fulltextHTML)
 			}
 
 			guid := strings.TrimSpace(me.GUID)
@@ -1057,21 +1186,24 @@ func restoreEntriesFromArchive(
 
 			var localEntryID int64
 			var curRL, curArch, curPin, curHasFT int
+			var curContentHTML, curFulltextHTML, curThumbURL string
 			var lookupErr error
 			if newFeedID > 0 {
 				lookupErr = tx.QueryRowContext(ctx, `
-					SELECT id, is_read_later, is_media_archived, is_media_pinned, has_fulltext
+					SELECT id, is_read_later, is_media_archived, is_media_pinned, has_fulltext,
+					       content_html, fulltext_html, thumbnail_url
 					FROM entries
 					WHERE user_id = ? AND feed_id = ? AND guid = ?
 					LIMIT 1
-				`, userID, newFeedID, guid).Scan(&localEntryID, &curRL, &curArch, &curPin, &curHasFT)
+				`, userID, newFeedID, guid).Scan(&localEntryID, &curRL, &curArch, &curPin, &curHasFT, &curContentHTML, &curFulltextHTML, &curThumbURL)
 			} else {
 				lookupErr = tx.QueryRowContext(ctx, `
-					SELECT id, is_read_later, is_media_archived, is_media_pinned, has_fulltext
+					SELECT id, is_read_later, is_media_archived, is_media_pinned, has_fulltext,
+					       content_html, fulltext_html, thumbnail_url
 					FROM entries
 					WHERE user_id = ? AND feed_id IS NULL AND guid = ? AND url = ? AND title = ?
 					LIMIT 1
-				`, userID, guid, entryURL, me.Title).Scan(&localEntryID, &curRL, &curArch, &curPin, &curHasFT)
+				`, userID, guid, entryURL, me.Title).Scan(&localEntryID, &curRL, &curArch, &curPin, &curHasFT, &curContentHTML, &curFulltextHTML, &curThumbURL)
 			}
 
 			if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
@@ -1079,12 +1211,15 @@ func restoreEntriesFromArchive(
 				return nil, nil, lookupErr
 			}
 
+			entrySeqBumped := false
 			if errors.Is(lookupErr, sql.ErrNoRows) {
 				seq, seqErr := db.NextSyncSeqTx(ctx, tx, 1)
 				if seqErr != nil {
 					_ = tx.Rollback()
 					return nil, nil, seqErr
 				}
+				entrySeqBumped = true
+				isMediaArch := me.IsMediaArchived && (strings.Contains(contentHTML, "/api/media/asset/") || strings.Contains(fulltextHTML, "/api/media/asset/") || strings.HasPrefix(thumbURL, "/api/media/asset/"))
 				res, insErr := tx.ExecContext(ctx, `
 					INSERT INTO entries(
 						user_id, feed_id, feed_title_snapshot, guid, title, url, author, summary,
@@ -1097,7 +1232,7 @@ func restoreEntriesFromArchive(
 					contentHTML, fulltextHTML, boolToInt(hasFulltext), thumbURL,
 					enclosureURL, me.EnclosureType, me.EnclosureLength,
 					publishedAt.UTC(), boolToInt(me.IsRead), boolToInt(me.IsReadLater),
-					boolToInt(me.IsMediaArchived), boolToInt(me.IsMediaPinned),
+					boolToInt(isMediaArch), boolToInt(me.IsMediaPinned),
 					seq, updatedAt.UTC(), createdAt.UTC(),
 				)
 				if insErr != nil {
@@ -1111,48 +1246,109 @@ func restoreEntriesFromArchive(
 					_ = tx.Rollback()
 					return nil, nil, ftsErr
 				}
+				// Register all assets written by this newly inserted entry.
+				for _, m := range contentMappings {
+					recordAssetDest(m.oldRel, m.destRel)
+				}
+				for _, m := range fulltextMappings {
+					recordAssetDest(m.oldRel, m.destRel)
+				}
+				for _, m := range thumbMappings {
+					recordAssetDest(m.oldRel, m.destRel)
+				}
 				summary.RestoredEntries++
 			} else {
 				newRL := curRL != 0 || me.IsReadLater
 				newPin := curPin != 0 || me.IsMediaPinned
-				newArch := curArch != 0 || me.IsMediaArchived
 				fillFT := curHasFT == 0 && hasFulltext
-				if newRL != (curRL != 0) || newPin != (curPin != 0) || newArch != (curArch != 0) || fillFT {
+				fillContentMedia := !strings.Contains(curContentHTML, "/api/media/asset/") && strings.Contains(contentHTML, "/api/media/asset/")
+				fillFulltextMedia := curHasFT != 0 && !strings.Contains(curFulltextHTML, "/api/media/asset/") && strings.Contains(fulltextHTML, "/api/media/asset/")
+				fillThumbMedia := !strings.HasPrefix(curThumbURL, "/api/media/asset/") && strings.HasPrefix(thumbURL, "/api/media/asset/")
+				newArch := curArch != 0 || fillContentMedia || fillFulltextMedia || fillThumbMedia || (fillFT && strings.Contains(fulltextHTML, "/api/media/asset/"))
+
+				if newRL != (curRL != 0) || newPin != (curPin != 0) || newArch != (curArch != 0) || fillFT || fillContentMedia || fillFulltextMedia || fillThumbMedia {
 					seq, seqErr := db.NextSyncSeqTx(ctx, tx, 1)
 					if seqErr != nil {
 						_ = tx.Rollback()
 						return nil, nil, seqErr
 					}
-					if fillFT {
-						if _, uErr := tx.ExecContext(ctx, `
-							UPDATE entries
-							SET is_read_later = ?, is_media_pinned = ?, is_media_archived = ?,
-							    fulltext_html = ?, has_fulltext = 1, sync_seq = ?, updated_at = CURRENT_TIMESTAMP
-							WHERE id = ? AND user_id = ?
-						`, boolToInt(newRL), boolToInt(newPin), boolToInt(newArch), fulltextHTML, seq, localEntryID, userID); uErr != nil {
-							_ = tx.Rollback()
-							return nil, nil, uErr
+					entrySeqBumped = true
+					nextContent := curContentHTML
+					if fillContentMedia {
+						nextContent = contentHTML
+						for _, m := range contentMappings {
+							recordAssetDest(m.oldRel, m.destRel)
 						}
+					}
+					nextFulltext := curFulltextHTML
+					nextHasFT := curHasFT
+					if fillFT || fillFulltextMedia {
+						nextFulltext = fulltextHTML
+						nextHasFT = 1
+						for _, m := range fulltextMappings {
+							recordAssetDest(m.oldRel, m.destRel)
+						}
+					}
+					nextThumb := curThumbURL
+					if fillThumbMedia {
+						nextThumb = thumbURL
+						for _, m := range thumbMappings {
+							recordAssetDest(m.oldRel, m.destRel)
+						}
+					}
+					if _, uErr := tx.ExecContext(ctx, `
+						UPDATE entries
+						SET is_read_later = ?, is_media_pinned = ?, is_media_archived = ?,
+						    content_html = ?, fulltext_html = ?, has_fulltext = ?, thumbnail_url = ?,
+						    sync_seq = ?, updated_at = CURRENT_TIMESTAMP
+						WHERE id = ? AND user_id = ?
+					`, boolToInt(newRL), boolToInt(newPin), boolToInt(newArch),
+						nextContent, nextFulltext, nextHasFT, nextThumb,
+						seq, localEntryID, userID,
+					); uErr != nil {
+						_ = tx.Rollback()
+						return nil, nil, uErr
+					}
+					if fillFT || fillContentMedia || fillFulltextMedia {
 						if ftsErr := db.SyncEntryFTSTx(ctx, tx, localEntryID, me.Title, me.Summary,
-							readability.ExtractPlainText(contentHTML), readability.ExtractPlainText(fulltextHTML),
+							readability.ExtractPlainText(nextContent), readability.ExtractPlainText(nextFulltext),
 						); ftsErr != nil {
 							_ = tx.Rollback()
 							return nil, nil, ftsErr
 						}
-					} else {
-						if _, uErr := tx.ExecContext(ctx, `
-							UPDATE entries
-							SET is_read_later = ?, is_media_pinned = ?, is_media_archived = ?,
-							    sync_seq = ?, updated_at = CURRENT_TIMESTAMP
-							WHERE id = ? AND user_id = ?
-						`, boolToInt(newRL), boolToInt(newPin), boolToInt(newArch), seq, localEntryID, userID); uErr != nil {
-							_ = tx.Rollback()
-							return nil, nil, uErr
+					}
+				}
+				// Even when existing DB rows already contain asset references, recover any missing disk files from the ZIP
+				// (e.g. SSD /data intact while HDD /storage/assets was wiped or partially lost).
+				curByBase := make(map[string][]string)
+				curSeen := make(map[string]struct{})
+				for _, curRel := range db.ExtractAssetRelPaths(curContentHTML, curFulltextHTML, curThumbURL) {
+					if _, dup := curSeen[curRel]; dup {
+						continue
+					}
+					curSeen[curRel] = struct{}{}
+					base := path.Base(curRel)
+					curByBase[base] = append(curByBase[base], curRel)
+				}
+				recoverExisting := func(mappings []assetMapping) {
+					for _, m := range mappings {
+						for _, curRel := range curByBase[path.Base(m.oldRel)] {
+							recordAssetDest(m.oldRel, curRel)
 						}
 					}
 				}
+				if !fillContentMedia {
+					recoverExisting(contentMappings)
+				}
+				if !(fillFT || fillFulltextMedia) {
+					recoverExisting(fulltextMappings)
+				}
+				if !fillThumbMedia {
+					recoverExisting(thumbMappings)
+				}
 			}
 
+			tagsAttached := false
 			for _, tg := range me.Tags {
 				tName := strings.TrimSpace(tg.Name)
 				if tName == "" {
@@ -1178,9 +1374,19 @@ func restoreEntriesFromArchive(
 					}
 					tagCache[tName] = tagID
 				}
-				if _, etErr := tx.ExecContext(ctx, `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, localEntryID, tagID); etErr != nil {
+				etRes, etErr := tx.ExecContext(ctx, `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, localEntryID, tagID)
+				if etErr != nil {
 					_ = tx.Rollback()
 					return nil, nil, etErr
+				}
+				if n, _ := etRes.RowsAffected(); n > 0 {
+					tagsAttached = true
+				}
+			}
+			if tagsAttached && !entrySeqBumped {
+				if _, seqErr := db.TouchEntriesSyncSeqTx(ctx, tx, []int64{localEntryID}); seqErr != nil {
+					_ = tx.Rollback()
+					return nil, nil, seqErr
 				}
 			}
 
@@ -1192,7 +1398,7 @@ func restoreEntriesFromArchive(
 		}
 	}
 
-	return entryIDMap, allowedAssetRels, nil
+	return entryIDMap, assetRewriteMap, nil
 }
 
 func restoreAnnotationsFromArchive(
@@ -1418,8 +1624,8 @@ func restoreEntryLinksFromArchive(
 	return tx.Commit()
 }
 
-func restoreAssetsFromZIP(ctx context.Context, assetsDir string, zr *zip.Reader, allowedAssetRels map[string]struct{}, summary *RestoreSummary) error {
-	if strings.TrimSpace(assetsDir) == "" || zr == nil || len(allowedAssetRels) == 0 {
+func restoreAssetsFromZIP(ctx context.Context, assetsDir string, zr *zip.Reader, assetRewriteMap map[string]map[string]struct{}, summary *RestoreSummary) error {
+	if strings.TrimSpace(assetsDir) == "" || zr == nil || len(assetRewriteMap) == 0 {
 		return nil
 	}
 	absAssetsDir, err := filepath.Abs(assetsDir)
@@ -1447,66 +1653,76 @@ func restoreAssetsFromZIP(ctx context.Context, assetsDir string, zr *zip.Reader,
 		if !db.IsValidAssetRelPath(rel) {
 			continue
 		}
-		if _, referenced := allowedAssetRels[rel]; !referenced {
+		destSet, referenced := assetRewriteMap[rel]
+		if !referenced || len(destSet) == 0 {
 			continue
 		}
-		dstPath := filepath.Join(absAssetsDir, filepath.FromSlash(rel))
-		relCheck, relErr := filepath.Rel(absAssetsDir, dstPath)
-		if relErr != nil || strings.HasPrefix(relCheck, "..") {
-			continue
+		destRels := make([]string, 0, len(destSet))
+		for destRel := range destSet {
+			if db.IsValidAssetRelPath(destRel) {
+				destRels = append(destRels, destRel)
+			}
 		}
-		if _, statErr := os.Stat(dstPath); statErr == nil {
-			continue
-		}
+		sort.Strings(destRels)
+		for _, destRel := range destRels {
+			dstPath := filepath.Join(absAssetsDir, filepath.FromSlash(destRel))
+			relCheck, relErr := filepath.Rel(absAssetsDir, dstPath)
+			if relErr != nil || strings.HasPrefix(relCheck, "..") {
+				continue
+			}
+			if _, statErr := os.Stat(dstPath); statErr == nil {
+				continue
+			}
 
-		processedFiles++
-		if processedFiles > maxRestoreAssetFiles {
-			return fmt.Errorf("归档资产文件数量超过上限 (%d)", maxRestoreAssetFiles)
-		}
+			processedFiles++
+			if processedFiles > maxRestoreAssetFiles {
+				return fmt.Errorf("归档资产文件数量超过上限 (%d)", maxRestoreAssetFiles)
+			}
 
-		parentDir := filepath.Dir(dstPath)
-		if err := os.MkdirAll(parentDir, 0o755); err != nil {
-			return err
-		}
-		tmpAsset, err := os.CreateTemp(parentDir, ".restore-asset-*")
-		if err != nil {
-			return err
-		}
-		tmpAssetPath := tmpAsset.Name()
-		cleanupTmp := func() {
-			_ = tmpAsset.Close()
-			_ = os.Remove(tmpAssetPath)
-		}
+			parentDir := filepath.Dir(dstPath)
+			if err := os.MkdirAll(parentDir, 0o755); err != nil {
+				return err
+			}
+			tmpAsset, err := os.CreateTemp(parentDir, ".restore-asset-*")
+			if err != nil {
+				return err
+			}
+			tmpAssetPath := tmpAsset.Name()
+			cleanupTmp := func() {
+				_ = tmpAsset.Close()
+				_ = os.Remove(tmpAssetPath)
+			}
 
-		rc, oErr := f.Open()
-		if oErr != nil {
-			cleanupTmp()
-			return oErr
+			rc, oErr := f.Open()
+			if oErr != nil {
+				cleanupTmp()
+				return oErr
+			}
+			written, copyErr := io.CopyBuffer(tmpAsset, io.LimitReader(rc, maxSingleAssetRestoreBytes+1), copyBuf)
+			_ = rc.Close()
+			totalBytes += written
+			if copyErr != nil {
+				cleanupTmp()
+				return copyErr
+			}
+			if totalBytes > maxFullZipRestoreBytes {
+				cleanupTmp()
+				return fmt.Errorf("归档资产解压总大小超过上限 (%d MB)", maxFullZipRestoreBytes/(1024*1024))
+			}
+			if written == 0 || written > maxSingleAssetRestoreBytes {
+				cleanupTmp()
+				continue
+			}
+			if cErr := tmpAsset.Close(); cErr != nil {
+				_ = os.Remove(tmpAssetPath)
+				return cErr
+			}
+			if rnErr := os.Rename(tmpAssetPath, dstPath); rnErr != nil {
+				_ = os.Remove(tmpAssetPath)
+				return rnErr
+			}
+			summary.RestoredAssets++
 		}
-		written, copyErr := io.CopyBuffer(tmpAsset, io.LimitReader(rc, maxSingleAssetRestoreBytes+1), copyBuf)
-		_ = rc.Close()
-		totalBytes += written
-		if copyErr != nil {
-			cleanupTmp()
-			return copyErr
-		}
-		if totalBytes > maxFullZipRestoreBytes {
-			cleanupTmp()
-			return fmt.Errorf("归档资产解压总大小超过上限 (%d MB)", maxFullZipRestoreBytes/(1024*1024))
-		}
-		if written == 0 || written > maxSingleAssetRestoreBytes {
-			cleanupTmp()
-			continue
-		}
-		if cErr := tmpAsset.Close(); cErr != nil {
-			_ = os.Remove(tmpAssetPath)
-			return cErr
-		}
-		if rnErr := os.Rename(tmpAssetPath, dstPath); rnErr != nil {
-			_ = os.Remove(tmpAssetPath)
-			return rnErr
-		}
-		summary.RestoredAssets++
 	}
 	return nil
 }

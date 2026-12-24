@@ -31,8 +31,9 @@ var (
 	ErrNonHTMLResponse = errors.New("upstream response is not HTML")
 	ErrEmptyContent    = errors.New("extracted empty article content")
 
-	htmlTagRegexp = regexp.MustCompile(`<[^>]+>`)
-	ugcPolicy     = buildUGCPolicy()
+	htmlTagRegexp   = regexp.MustCompile(`<[^>]+>`)
+	safeCodeClassRe = regexp.MustCompile(`(?i)^\s*(?:(?:language|lang|hljs)-[A-Za-z0-9_+-]+|hljs)(?:\s+(?:(?:language|lang|hljs)-[A-Za-z0-9_+-]+|hljs))*\s*$`)
+	ugcPolicy       = buildUGCPolicy()
 
 	fallbackContentTokens = map[string]bool{
 		"entry-content":      true,
@@ -102,7 +103,8 @@ func buildUGCPolicy() *bluemonday.Policy {
 	p := bluemonday.UGCPolicy()
 	p.AllowImages()
 	p.AllowAttrs("src", "srcset", "sizes", "alt", "title", "width", "height", "loading").OnElements("img")
-	p.AllowAttrs("class").OnElements("code", "pre", "span", "div")
+	// Restrict class attributes strictly to syntax-highlighting tokens on code/pre/span to prevent Tailwind UI redressing.
+	p.AllowAttrs("class").Matching(safeCodeClassRe).OnElements("code", "pre", "span")
 	p.AllowElements("figure", "figcaption", "picture", "source", "video", "audio", "hr", "kbd", "mark", "del", "ins", "sup", "sub", "details", "summary")
 	p.AllowAttrs("src", "srcset", "sizes", "media", "type", "controls", "poster").OnElements("video", "audio", "source")
 	p.AllowURLSchemes("http", "https", "mailto")
@@ -1088,7 +1090,8 @@ func cloneFilteredNode(n *html.Node, pageURL *url.URL) *html.Node {
 			k := strings.ToLower(cp.Attr[i].Key)
 			if k == "src" || k == "href" || k == "poster" {
 				raw := strings.TrimSpace(cp.Attr[i].Val)
-				if raw != "" {
+				// Preserve fragment-only anchor hrefs (e.g. #fn1) instead of expanding them into full URLs.
+				if raw != "" && !(k == "href" && strings.HasPrefix(raw, "#")) {
 					if ref, err := url.Parse(raw); err == nil {
 						cp.Attr[i].Val = pageURL.ResolveReference(ref).String()
 					}

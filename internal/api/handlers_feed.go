@@ -319,6 +319,16 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "订阅地址不能为空")
 		return
 	}
+	parsedFeedURL, pErr := url.Parse(feedURL)
+	feedScheme := ""
+	if parsedFeedURL != nil {
+		feedScheme = strings.ToLower(parsedFeedURL.Scheme)
+	}
+	if pErr != nil || (feedScheme != "http" && feedScheme != "https") || parsedFeedURL.Host == "" {
+		writeErr(w, http.StatusBadRequest, "请输入有效的 http/https 订阅地址")
+		return
+	}
+	siteURL := httputil.SafeExternalURL(body.SiteURL)
 	if body.FolderID != nil {
 		var owned int
 		if err := s.store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM folders WHERE id = ? AND user_id = ?`, *body.FolderID, user.ID).Scan(&owned); err != nil || owned == 0 {
@@ -386,7 +396,7 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 		}
 		// Restore previously unsubscribed feed in place while preserving its historical entries.
 		titleArg := strings.TrimSpace(body.Title)
-		siteArg := strings.TrimSpace(body.SiteURL)
+		siteArg := siteURL
 		selArg := strings.TrimSpace(body.ScraperSelector)
 		uaArg := strings.TrimSpace(body.UserAgent)
 		cookieArg := strings.TrimSpace(body.RequestCookie)
@@ -434,7 +444,7 @@ func (s *Server) handleCreateFeed(w http.ResponseWriter, r *http.Request) {
 	res, err := s.store.DB.ExecContext(r.Context(), `
 		INSERT INTO feeds(user_id, folder_id, title, feed_url, site_url, auto_fulltext, use_proxy, default_view, margin_notes_mode, refresh_interval_min, scraper_selector, user_agent, request_cookie)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, user.ID, body.FolderID, title, feedURL, strings.TrimSpace(body.SiteURL), boolToInt(body.AutoFulltext), boolToInt(body.UseProxy), defaultView, marginNotesMode, interval, strings.TrimSpace(body.ScraperSelector), strings.TrimSpace(body.UserAgent), strings.TrimSpace(body.RequestCookie))
+	`, user.ID, body.FolderID, title, feedURL, siteURL, boolToInt(body.AutoFulltext), boolToInt(body.UseProxy), defaultView, marginNotesMode, interval, strings.TrimSpace(body.ScraperSelector), strings.TrimSpace(body.UserAgent), strings.TrimSpace(body.RequestCookie))
 	if err != nil {
 		writeErr(w, http.StatusConflict, "该订阅源已存在或参数无效")
 		return

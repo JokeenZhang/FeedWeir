@@ -288,6 +288,71 @@ export struct ArticleReaderView {
       .replace(/"/g, '&quot;');
   }
 
+  private decodeBasicHtmlEntities(raw: string): string {
+    return raw
+      .replace(/&amp;/gi, '&')
+      .replace(/&#38;|&#x26;/gi, '&')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'");
+  }
+
+  private proxyExternalMediaUrl(origUrl: string, articleUrl: string): string {
+    const decodedUrl = this.decodeBasicHtmlEntities(origUrl);
+    const refPart = articleUrl ? `&amp;ref=${encodeURIComponent(articleUrl)}` : '';
+    return `https://feedweir.local/api/media/proxy?url=${encodeURIComponent(decodedUrl)}${refPart}`;
+  }
+
+  private splitSrcsetCandidates(raw: string): string[] {
+    const parts: string[] = [];
+    let start = 0;
+    let seenSpaceInCand = false;
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw.charAt(i);
+      if (/\s/.test(ch)) {
+        if (raw.slice(start, i).trim()) {
+          seenSpaceInCand = true;
+        }
+        continue;
+      }
+      if (ch !== ',') {
+        continue;
+      }
+      const nextChar = raw.charAt(i + 1) || '';
+      const rest = raw.slice(i + 1).trimStart();
+      const looksLikeNewUrl = /^(?:https?:\/\/|\/\/|data:|javascript:)/i.test(rest);
+      if (seenSpaceInCand || /\s/.test(nextChar) || looksLikeNewUrl) {
+        const seg = raw.slice(start, i).trim();
+        if (seg) {
+          parts.push(seg);
+        }
+        start = i + 1;
+        seenSpaceInCand = false;
+      }
+    }
+    const tail = raw.slice(start).trim();
+    if (tail) {
+      parts.push(tail);
+    }
+    return parts;
+  }
+
+  private rewriteSrcsetAttr(srcsetVal: string, articleUrl: string): string {
+    const candidates = this.splitSrcsetCandidates(srcsetVal);
+    const out: string[] = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const tokens = candidates[i].split(/\s+/);
+      const rawUrl = (tokens[0] ?? '').trim();
+      if (/^https?:\/\//i.test(rawUrl)) {
+        tokens[0] = this.proxyExternalMediaUrl(rawUrl, articleUrl);
+        out.push(tokens.join(' '));
+      } else if (rawUrl.startsWith('/api/media/')) {
+        tokens[0] = `https://feedweir.local${rawUrl}`;
+        out.push(tokens.join(' '));
+      }
+    }
+    return out.join(', ');
+  }
+
   private sanitizeAndRewriteHtml(rawHtml: string, articleUrl: string): string {
     if (!rawHtml) {
       return '';
@@ -299,13 +364,44 @@ export struct ArticleReaderView {
       .replace(/\s+data-feed-id\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
       .replace(/(href|src|poster)\s*=\s*(["'])\s*(?:javascript|vbscript|data\s*:\s*text\/html):[\s\S]*?\2/gi, '$1=$2#$2');
 
-    // Route external images through virtual local proxy -> MediaCache + Bearer auth
+    // Route external images, video posters, and <picture><source> candidates through virtual local proxy -> MediaCache + Bearer auth.
+    // Scope <source> rewrites strictly inside <picture> so <video>/<audio> streams are never sent to image-only /api/media/proxy.
     clean = clean.replace(
       /(<img\b[^>]*?\bsrc\s*=\s*)(["'])(https?:\/\/[^"']+)\2/gi,
       (_match: string, prefix: string, quote: string, origUrl: string) => {
-        const refPart = articleUrl ? `&ref=${encodeURIComponent(articleUrl)}` : '';
-        const proxied = `https://feedweir.local/api/media/proxy?url=${encodeURIComponent(origUrl)}${refPart}`;
-        return `${prefix}${quote}${proxied}${quote}`;
+        return `${prefix}${quote}${this.proxyExternalMediaUrl(origUrl, articleUrl)}${quote}`;
+      }
+    );
+    clean = clean.replace(
+      /(<video\b[^>]*?\bposter\s*=\s*)(["'])(https?:\/\/[^"']+)\2/gi,
+      (_match: string, prefix: string, quote: string, origUrl: string) => {
+        return `${prefix}${quote}${this.proxyExternalMediaUrl(origUrl, articleUrl)}${quote}`;
+      }
+    );
+    clean = clean.replace(
+      /(<img\b[^>]*?\bsrcset\s*=\s*)(["'])([^"']+)\2/gi,
+      (_match: string, prefix: string, quote: string, srcsetVal: string) => {
+        const rewritten = this.rewriteSrcsetAttr(srcsetVal, articleUrl);
+        return rewritten ? `${prefix}${quote}${rewritten}${quote}` : `${prefix}${quote}${quote}`;
+      }
+    );
+    clean = clean.replace(
+      /<picture\b[^>]*>[\s\S]*?<\/picture>/gi,
+      (pictureBlock: string) => {
+        let next = pictureBlock.replace(
+          /(<source\b[^>]*?\bsrc\s*=\s*)(["'])(https?:\/\/[^"']+)\2/gi,
+          (_match: string, prefix: string, quote: string, origUrl: string) => {
+            return `${prefix}${quote}${this.proxyExternalMediaUrl(origUrl, articleUrl)}${quote}`;
+          }
+        );
+        next = next.replace(
+          /(<source\b[^>]*?\bsrcset\s*=\s*)(["'])([^"']+)\2/gi,
+          (_match: string, prefix: string, quote: string, srcsetVal: string) => {
+            const rewritten = this.rewriteSrcsetAttr(srcsetVal, articleUrl);
+            return rewritten ? `${prefix}${quote}${rewritten}${quote}` : `${prefix}${quote}${quote}`;
+          }
+        );
+        return next;
       }
     );
     return clean;
@@ -456,11 +552,16 @@ export struct ArticleReaderView {
   <script nonce="${nonce}">
     (function() {
       var imgs = Array.prototype.slice.call(document.querySelectorAll('#fw-content img'));
-      var urls = imgs.map(function(img) {
-        return img.getAttribute('src') || img.getAttribute('data-src') || '';
-      }).filter(Boolean);
-      imgs.forEach(function(img, index) {
-        img.addEventListener('click', function(ev) {
+      var items = [];
+      imgs.forEach(function(img) {
+        var u = img.getAttribute('src') || img.getAttribute('data-src') || '';
+        if (u) {
+          items.push({ img: img, url: u });
+        }
+      });
+      var urls = items.map(function(item) { return item.url; });
+      items.forEach(function(item, index) {
+        item.img.addEventListener('click', function(ev) {
           ev.preventDefault();
           ev.stopPropagation();
           if (window.feedweirBridge && urls.length > 0) {

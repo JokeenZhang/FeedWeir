@@ -142,6 +142,10 @@ func TestAccessLogNoiseControlAndQueryRedaction(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("setup status = %d, want 201", rec.Code)
 	}
+	// Seed feed id=1 owned by the admin user so asset ownership check passes
+	if _, err := store.DB.ExecContext(context.Background(), `INSERT INTO feeds(id, user_id, title, feed_url) VALUES (1, 1, 'test', 'https://example.com/feed.xml')`); err != nil {
+		t.Fatal(err)
+	}
 	cookies := rec.Result().Cookies()
 	if len(cookies) == 0 {
 		t.Fatalf("expected session cookie")
@@ -411,6 +415,9 @@ func TestSlowRequestAndAuthMethodsAndCSRFReason(t *testing.T) {
 	_ = os.MkdirAll(assetDir, 0o755)
 	assetFile := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png"
 	_ = os.WriteFile(filepath.Join(assetDir, assetFile), []byte("png"), 0o644)
+	if _, err := store.DB.ExecContext(context.Background(), `INSERT INTO feeds(id, user_id, title, feed_url) VALUES (1, ?, 'test', 'https://example.com/feed.xml')`, user.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	logs.Reset()
 	rBearer := httptest.NewRequest(http.MethodPost, "/api/folders", strings.NewReader(`{"name":"BearerFolder"}`))

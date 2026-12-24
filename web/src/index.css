@@ -68,6 +68,8 @@
   line-height: 1.78;
   word-break: break-word;
   letter-spacing: 0.005em;
+  /* Establish an isolated stacking context so article content cannot layer above app chrome. */
+  isolation: isolate;
 }
 .feedweir-prose.font-serif-reading {
   font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", Georgia, Cambria, "Times New Roman", serif;

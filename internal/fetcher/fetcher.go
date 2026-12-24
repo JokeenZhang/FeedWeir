@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -751,7 +752,14 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 		}
 	}
 
-	for _, item := range items {
+	// Load pruned GUID tombstones so retention-pruned entries still present in upstream RSS XML do not resurrect as unread.
+	prunedGUIDs, prunedErr := s.store.ListPrunedGUIDsForFeed(ctx, feed.ID)
+	if prunedErr != nil {
+		applog.L("fetcher").Warn("failed to load pruned entry guids", "feed_id", feed.ID, "user_id", feed.UserID, "error", applog.RedactError(prunedErr))
+	}
+	fetchNow := time.Now().UTC()
+
+	for itemIdx, item := range items {
 		if ctx.Err() != nil {
 			return insertedCount, ctx.Err()
 		}
@@ -763,6 +771,9 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 			guid = strings.TrimSpace(item.Title)
 		}
 		if guid == "" {
+			continue
+		}
+		if _, wasPruned := prunedGUIDs[guid]; wasPruned {
 			continue
 		}
 
@@ -806,11 +817,18 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 		encURL, encType, encLen := extractEnclosure(item)
 		encURL = httputil.SafeExternalURL(resolveLink(resolvedBase, encURL))
 
-		pub := time.Now().UTC()
+		var pub time.Time
 		if item.PublishedParsed != nil {
 			pub = item.PublishedParsed.UTC()
 		} else if item.UpdatedParsed != nil {
 			pub = item.UpdatedParsed.UTC()
+		} else {
+			// Preserve top-to-bottom feed order when upstream items omit publication dates.
+			pub = fetchNow.Add(-time.Duration(itemIdx) * time.Second)
+		}
+		// Clamp erroneous future timestamps so broken feeds cannot permanently pin items at top or escape retention pruning.
+		if pub.After(fetchNow.Add(5 * time.Minute)) {
+			pub = fetchNow
 		}
 
 		matchInput := db.ArchiveMatchInput{
@@ -1247,14 +1265,64 @@ func extractThumbnail(item *gofeed.Item, cleanContent string) string {
 	return found
 }
 
+func enclosurePathExt(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(path.Ext(u.Path))
+}
+
+func isAudioEnclosure(enc *gofeed.Enclosure) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(enc.Type)), "audio/") {
+		return true
+	}
+	switch enclosurePathExt(enc.URL) {
+	case ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVideoEnclosure(enc *gofeed.Enclosure) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(enc.Type)), "video/") {
+		return true
+	}
+	switch enclosurePathExt(enc.URL) {
+	case ".mp4", ".m4v", ".webm", ".mov":
+		return true
+	default:
+		return false
+	}
+}
+
 func extractEnclosure(item *gofeed.Item) (string, string, int64) {
+	var bestVideo, bestFallback *gofeed.Enclosure
 	for _, enc := range item.Enclosures {
-		if strings.TrimSpace(enc.URL) != "" {
+		if enc == nil || strings.TrimSpace(enc.URL) == "" {
+			continue
+		}
+		if isAudioEnclosure(enc) {
 			length, _ := strconv.ParseInt(strings.TrimSpace(enc.Length), 10, 64)
 			return strings.TrimSpace(enc.URL), strings.TrimSpace(enc.Type), length
 		}
+		if bestVideo == nil && isVideoEnclosure(enc) {
+			bestVideo = enc
+		}
+		if bestFallback == nil {
+			bestFallback = enc
+		}
 	}
-	return "", "", 0
+	chosen := bestVideo
+	if chosen == nil {
+		chosen = bestFallback
+	}
+	if chosen == nil {
+		return "", "", 0
+	}
+	length, _ := strconv.ParseInt(strings.TrimSpace(chosen.Length), 10, 64)
+	return strings.TrimSpace(chosen.URL), strings.TrimSpace(chosen.Type), length
 }
 
 func buildSummary(rawDesc, plainContent string) string {
@@ -1330,7 +1398,12 @@ func resolveHTMLRelativeURLs(rawHTML, baseRaw string) string {
 			case "a":
 				for i := range n.Attr {
 					if n.Attr[i].Key == "href" {
-						if ref, err := url.Parse(strings.TrimSpace(n.Attr[i].Val)); err == nil && !ref.IsAbs() {
+						rawVal := strings.TrimSpace(n.Attr[i].Val)
+						// Keep fragment-only anchors intact so in-page footnotes and TOC links scroll locally.
+						if rawVal == "" || strings.HasPrefix(rawVal, "#") {
+							continue
+						}
+						if ref, err := url.Parse(rawVal); err == nil && !ref.IsAbs() {
 							n.Attr[i].Val = base.ResolveReference(ref).String()
 							changed = true
 						}

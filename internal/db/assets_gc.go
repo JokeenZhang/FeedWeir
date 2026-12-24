@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -28,6 +30,134 @@ var (
 // IsValidAssetRelPath reports whether rel matches a supported asset relative path layout.
 func IsValidAssetRelPath(rel string) bool {
 	return validAssetRelRegexp.MatchString(rel)
+}
+
+func parseFeedIDFromAssetRel(rel string) (int64, bool) {
+	if !strings.HasPrefix(rel, "feed-") {
+		return 0, false
+	}
+	rest := strings.TrimPrefix(rel, "feed-")
+	end := strings.IndexAny(rest, "_/")
+	if end <= 0 {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(rest[:end], 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+type assetQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// UserCanAccessAsset reports whether userID owns the feed or an entry referencing relPath.
+func (s *Store) UserCanAccessAsset(ctx context.Context, userID int64, relPath string) bool {
+	if s == nil || s.DB == nil {
+		return false
+	}
+	return userCanAccessAssetWith(ctx, s.DB, userID, relPath)
+}
+
+// UserCanAccessAssetTx is the transaction-safe variant of UserCanAccessAsset (avoids single-connection SQLite deadlocks).
+func (s *Store) UserCanAccessAssetTx(ctx context.Context, tx *sql.Tx, userID int64, relPath string) bool {
+	if tx == nil {
+		return false
+	}
+	return userCanAccessAssetWith(ctx, tx, userID, relPath)
+}
+
+func userCanAccessAssetWith(ctx context.Context, q assetQuerier, userID int64, relPath string) bool {
+	if q == nil || userID <= 0 {
+		return false
+	}
+	rel := filepath.ToSlash(strings.TrimSpace(relPath))
+	rel = strings.TrimPrefix(rel, "/api/media/asset/")
+	if !IsValidAssetRelPath(rel) {
+		return false
+	}
+	if feedID, ok := parseFeedIDFromAssetRel(rel); ok {
+		var dummy int
+		if err := q.QueryRowContext(ctx, `SELECT 1 FROM feeds WHERE id = ? AND user_id = ? LIMIT 1`, feedID, userID).Scan(&dummy); err == nil {
+			return true
+		}
+	}
+	assetURL := "/api/media/asset/" + rel
+	likePattern := "%" + escapeLike(assetURL) + "%"
+	rows, err := q.QueryContext(ctx, `
+		SELECT content_html, fulltext_html, thumbnail_url
+		FROM entries
+		WHERE user_id = ?
+		  AND (
+			thumbnail_url = ?
+			OR content_html LIKE ? ESCAPE '\'
+			OR fulltext_html LIKE ? ESCAPE '\'
+		  )
+	`, userID, assetURL, likePattern, likePattern)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cHTML, fHTML, thumb string
+		if scanErr := rows.Scan(&cHTML, &fHTML, &thumb); scanErr != nil {
+			return false
+		}
+		if thumb == assetURL {
+			return true
+		}
+		for _, matched := range ExtractAssetRelPaths(cHTML, fHTML, thumb) {
+			if matched == rel {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// PinAssetInFlight prevents concurrent asset garbage collection from removing relPath until the returned function is called.
+func (s *Store) PinAssetInFlight(relPath string) func() {
+	if s == nil {
+		return func() {}
+	}
+	rel := filepath.ToSlash(strings.TrimSpace(relPath))
+	rel = strings.TrimPrefix(rel, "/api/media/asset/")
+	if !IsValidAssetRelPath(rel) {
+		return func() {}
+	}
+	s.inFlightAssetsMu.Lock()
+	if s.inFlightAssets == nil {
+		s.inFlightAssets = make(map[string]int)
+	}
+	s.inFlightAssets[rel]++
+	s.inFlightAssetsMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.inFlightAssetsMu.Lock()
+			if cur := s.inFlightAssets[rel]; cur <= 1 {
+				delete(s.inFlightAssets, rel)
+			} else {
+				s.inFlightAssets[rel] = cur - 1
+			}
+			// Advance epoch on unpin so concurrent GC snapshots re-check DB before deleting.
+			s.inFlightUnpinEpoch.Add(1)
+			s.inFlightAssetsMu.Unlock()
+		})
+	}
+}
+
+func (s *Store) isAssetInFlight(rel string) bool {
+	if s == nil {
+		return false
+	}
+	s.inFlightAssetsMu.Lock()
+	_, ok := s.inFlightAssets[rel]
+	s.inFlightAssetsMu.Unlock()
+	return ok
 }
 
 // BuildFeedAssetDir formats a readable, path-safe per-feed asset subdirectory name.
@@ -125,6 +255,20 @@ func (c *AssetPathCollector) Paths() []string {
 	return c.paths
 }
 
+func (s *Store) isAssetReferencedDB(ctx context.Context, assetURL string) bool {
+	likePattern := "%" + escapeLike(assetURL) + "%"
+	var dummy int
+	err := s.DB.QueryRowContext(ctx, `
+		SELECT 1 FROM entries
+		WHERE content_html LIKE ? ESCAPE '\'
+		   OR fulltext_html LIKE ? ESCAPE '\'
+		   OR thumbnail_url = ?
+		LIMIT 1
+	`, likePattern, likePattern, assetURL).Scan(&dummy)
+	// Fail-safe: treat DB query errors as referenced so GC never deletes live assets.
+	return !errors.Is(err, sql.ErrNoRows)
+}
+
 // CleanupUnreferencedAssets removes candidate relative asset files that are no longer referenced by any entry.
 func (s *Store) CleanupUnreferencedAssets(ctx context.Context, candidateRelPaths []string) int {
 	if s == nil || s.DB == nil || len(candidateRelPaths) == 0 || s.AssetsDir == "" {
@@ -154,7 +298,9 @@ func (s *Store) CleanupUnreferencedAssets(ctx context.Context, candidateRelPaths
 
 	var referenced map[string]struct{}
 	batchScan := len(candidates) >= 8
+	var epochBefore uint64
 	if batchScan {
+		epochBefore = s.inFlightUnpinEpoch.Load()
 		referenced, err = s.loadReferencedAssetSet(ctx)
 		if err != nil {
 			return 0
@@ -164,25 +310,28 @@ func (s *Store) CleanupUnreferencedAssets(ctx context.Context, candidateRelPaths
 	removed := 0
 	for _, relSlash := range candidates {
 		assetURL := "/api/media/asset/" + relSlash
+		var itemEpoch uint64
 		if batchScan {
+			itemEpoch = epochBefore
 			if _, inUse := referenced[relSlash]; inUse {
 				continue
 			}
 		} else {
-			likePattern := "%" + escapeLike(assetURL) + "%"
-			var dummy int
-			err := s.DB.QueryRowContext(ctx, `
-				SELECT 1 FROM entries
-				WHERE content_html LIKE ? ESCAPE '\'
-				   OR fulltext_html LIKE ? ESCAPE '\'
-				   OR thumbnail_url = ?
-				LIMIT 1
-			`, likePattern, likePattern, assetURL).Scan(&dummy)
-			if !errors.Is(err, sql.ErrNoRows) {
+			itemEpoch = s.inFlightUnpinEpoch.Load()
+			if s.isAssetReferencedDB(ctx, assetURL) {
 				continue
 			}
 		}
 
+		if s.isAssetInFlight(relSlash) {
+			continue
+		}
+		// Re-check DB if any in-flight pin was released after the snapshot was taken.
+		if s.inFlightUnpinEpoch.Load() != itemEpoch {
+			if s.isAssetReferencedDB(ctx, assetURL) || s.isAssetInFlight(relSlash) {
+				continue
+			}
+		}
 		if target, ok := removeAssetFileIfInside(absRoot, relSlash); ok {
 			removed++
 			s.DeleteAssetURLCacheByPath(ctx, assetURL)
@@ -254,6 +403,7 @@ func (s *Store) SweepOrphanAssets(ctx context.Context, minAge time.Duration) (in
 		return 0, 0, nil
 	}
 
+	epochBefore := s.inFlightUnpinEpoch.Load()
 	referenced, err := s.loadReferencedAssetSet(ctx)
 	if err != nil {
 		return 0, 0, err
@@ -294,6 +444,15 @@ func (s *Store) SweepOrphanAssets(ctx context.Context, minAge time.Duration) (in
 		}
 		if _, ok := referenced[relSlash]; ok {
 			return nil
+		}
+		if s.isAssetInFlight(relSlash) {
+			return nil
+		}
+		// Re-check DB if any in-flight pin was released after the snapshot was taken.
+		if s.inFlightUnpinEpoch.Load() != epochBefore {
+			if s.isAssetReferencedDB(ctx, "/api/media/asset/"+relSlash) || s.isAssetInFlight(relSlash) {
+				return nil
+			}
 		}
 		info, iErr := d.Info()
 		if iErr != nil {

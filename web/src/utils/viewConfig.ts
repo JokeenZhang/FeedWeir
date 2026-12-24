@@ -248,6 +248,8 @@ export function proxySrcset(srcset: string, referer: string): string {
 const ALLOWED_READER_URI_RE =
   /^(?:#|(?:https?|mailto):|\/api\/media\/asset\/|\/api\/media\/proxy\?|feedweir-media:\/\/localhost\/api\/media\/|http:\/\/feedweir-media\.localhost\/api\/media\/)/i
 
+const SAFE_CODE_CLASS_TOKEN_RE = /^(?:(?:language|lang|hljs)-[A-Za-z0-9_+-]+|hljs)$/i
+
 export function rewriteContentImages(html: string, referer: string, lazyLoad: boolean): string {
   if (!html) return ''
   try {
@@ -257,6 +259,22 @@ export function rewriteContentImages(html: string, referer: string, lazyLoad: bo
       ALLOWED_URI_REGEXP: ALLOWED_READER_URI_RE,
     })
     if (!frag) return ''
+    // Defense-in-depth for already-ingested entries: strip untrusted class tokens so RSS HTML cannot reuse app Tailwind utilities.
+    frag.querySelectorAll('[class]').forEach((el) => {
+      const tag = el.tagName
+      if (tag === 'CODE' || tag === 'PRE' || tag === 'SPAN') {
+        const kept = (el.getAttribute('class') || '')
+          .split(/\s+/)
+          .filter((tok) => SAFE_CODE_CLASS_TOKEN_RE.test(tok))
+        if (kept.length > 0) {
+          el.setAttribute('class', kept.join(' '))
+        } else {
+          el.removeAttribute('class')
+        }
+      } else {
+        el.removeAttribute('class')
+      }
+    })
     frag.querySelectorAll('a[href]').forEach((a) => {
       const rawHref = (a.getAttribute('href') || '').trim()
       // Keep in-page anchors and mailto links from forcing a new browser tab.

@@ -165,14 +165,19 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving && !busyId && !testingId) {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && !saving && !busyId && !testingId) {
         e.preventDefault()
-        onClose()
+        if (editorOpen) {
+          setEditorOpen(false)
+          setEditingRule(null)
+        } else {
+          onClose()
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, saving, busyId, testingId, onClose])
+  }, [open, editorOpen, saving, busyId, testingId, onClose])
 
   const openCreate = () => {
     setEditingRule(null)

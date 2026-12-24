@@ -80,6 +80,8 @@ type Service struct {
 	releaseAPIURL                 string
 	allowInsecureCNForTest        bool
 	allowInsecureInstallerForTest bool
+	stableUptimeForTest           time.Duration
+	retryBackoffForTest           time.Duration
 
 	// opMu serializes lifecycle transitions (start, stop, update config, select node, install binary, close).
 	// Lock ordering invariant: always acquire opMu before mu; never acquire opMu while holding mu.
@@ -95,6 +97,7 @@ type Service struct {
 	procReady     bool
 	closing       bool
 	retryCount    int
+	startedAt     time.Time
 	lastUpdatedAt string
 	lastError     string
 	cachedBin     string
@@ -268,7 +271,8 @@ func (s *Service) queryBinaryVersion(ctx context.Context, bin string) string {
 	}
 	s.mu.Unlock()
 
-	tCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	// Allow extra headroom under heavy parallel test or NAS CPU load.
+	tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(tCtx, bin, "-v").Output()
 	if err != nil {
@@ -338,6 +342,9 @@ func (s *Service) StartFromConfig(ctx context.Context) {
 	if !cfg.Enabled || cfg.SubscriptionURL == "" {
 		return
 	}
+	s.mu.Lock()
+	s.retryCount = 0
+	s.mu.Unlock()
 	if err := s.startProcess(cfg); err != nil && !errors.Is(err, ErrServiceClosed) {
 		msg := applog.RedactError(err)
 		s.mu.Lock()
@@ -372,6 +379,7 @@ func (s *Service) stopProcess() {
 	s.doneCh = nil
 	s.running = false
 	s.procReady = false
+	s.startedAt = time.Time{}
 	s.mixedPort = 0
 	s.ep = controllerEndpoint{}
 	s.clearRuntimeRoutingState()
@@ -499,7 +507,7 @@ func (s *Service) startProcessInternal(cfg Config, allowPostReadyCNRetry bool) e
 	}
 	s.running = true
 	s.procReady = true
-	s.retryCount = 0
+	s.startedAt = time.Now()
 	s.setRuntimeRoutingState(listenURL, cfg.Mode, cfg.RouteAll)
 	s.mu.Unlock()
 
@@ -552,10 +560,17 @@ func (s *Service) watchProcess(cmd *exec.Cmd, doneCh chan struct{}, outBuf *limi
 		return
 	}
 	wasReady := s.procReady
+	startedAt := s.startedAt
+	stableWindow := s.stableUptimeForTest
+	if stableWindow <= 0 {
+		stableWindow = 60 * time.Second
+	}
+	retryBackoffOverride := s.retryBackoffForTest
 	s.cmd = nil
 	s.doneCh = nil
 	s.running = false
 	s.procReady = false
+	s.startedAt = time.Time{}
 	s.clearRuntimeRoutingState()
 	stderrHint := outBuf.String()
 	if waitErr != nil {
@@ -570,6 +585,10 @@ func (s *Service) watchProcess(cmd *exec.Cmd, doneCh chan struct{}, outBuf *limi
 		s.mu.Unlock()
 		return
 	}
+	// Reset backoff counter only after a sustained healthy run so fast crash loops trip the breaker.
+	if !startedAt.IsZero() && time.Since(startedAt) >= stableWindow {
+		s.retryCount = 0
+	}
 	retryIdx := s.retryCount
 	s.retryCount += 1
 	s.mu.Unlock()
@@ -582,6 +601,9 @@ func (s *Service) watchProcess(cmd *exec.Cmd, doneCh chan struct{}, outBuf *limi
 	backoff := time.Duration(2*(1<<retryIdx)) * time.Second
 	if backoff > 15*time.Second {
 		backoff = 15 * time.Second
+	}
+	if retryBackoffOverride > 0 {
+		backoff = retryBackoffOverride
 	}
 	applog.L("clash").Warn("mihomo exited unexpectedly; scheduling restart", "backoff_s", backoff.Seconds())
 	timer := time.NewTimer(backoff)
@@ -928,6 +950,7 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (Status, 
 	if !next.Enabled {
 		s.stopProcess()
 		s.mu.Lock()
+		s.retryCount = 0
 		s.lastError = ""
 		s.mu.Unlock()
 		return s.GetStatus(s.baseCtx), nil
@@ -969,6 +992,9 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (Status, 
 		}
 	}
 
+	s.mu.Lock()
+	s.retryCount = 0
+	s.mu.Unlock()
 	if err := s.startProcess(next); err != nil {
 		msg := applog.RedactError(err)
 		s.mu.Lock()
@@ -1009,6 +1035,10 @@ func (s *Service) RefreshSubscription(ctx context.Context) (Status, error) {
 	}
 
 	if needStart {
+		// Reset retry counter for explicit manual refresh starts.
+		s.mu.Lock()
+		s.retryCount = 0
+		s.mu.Unlock()
 		// startProcess runs callProviderRefresh immediately after controller readiness, avoiding double upstream fetches.
 		if err := s.startProcessInternal(cfg, false); err != nil {
 			msg := applog.RedactError(err)

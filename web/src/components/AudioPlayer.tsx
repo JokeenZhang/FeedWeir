@@ -11,6 +11,64 @@ interface GlobalPodcastBarProps {
 }
 
 const SPEEDS = [0.75, 1, 1.25, 1.5, 2]
+const PODCAST_PROGRESS_KEY = 'feedweir.podcast_progress_v1'
+const MAX_PODCAST_PROGRESS_ENTRIES = 30
+
+interface PodcastProgressEntry {
+  pos: number
+  ts: number
+}
+
+function readPodcastProgressMap(): Record<string, PodcastProgressEntry> {
+  try {
+    const raw = window.localStorage.getItem(PODCAST_PROGRESS_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    return parsed as Record<string, PodcastProgressEntry>
+  } catch {
+    return {}
+  }
+}
+
+function loadPodcastProgress(entryId: number): number {
+  const rec = readPodcastProgressMap()[String(entryId)]
+  if (!rec || typeof rec.pos !== 'number' || !Number.isFinite(rec.pos) || rec.pos <= 0) {
+    return 0
+  }
+  return rec.pos
+}
+
+function savePodcastProgress(entryId: number, sec: number): void {
+  if (!Number.isFinite(sec) || sec <= 0) return
+  try {
+    const map = readPodcastProgressMap()
+    map[String(entryId)] = { pos: sec, ts: Date.now() }
+    const keys = Object.keys(map)
+    if (keys.length > MAX_PODCAST_PROGRESS_ENTRIES) {
+      keys.sort((a, b) => (map[a]?.ts || 0) - (map[b]?.ts || 0))
+      const toDrop = keys.length - MAX_PODCAST_PROGRESS_ENTRIES
+      for (let i = 0; i < toDrop; i += 1) {
+        delete map[keys[i]]
+      }
+    }
+    window.localStorage.setItem(PODCAST_PROGRESS_KEY, JSON.stringify(map))
+  } catch {
+    // ignore storage quota or privacy-mode errors
+  }
+}
+
+function clearPodcastProgress(entryId: number): void {
+  try {
+    const map = readPodcastProgressMap()
+    if (String(entryId) in map) {
+      delete map[String(entryId)]
+      window.localStorage.setItem(PODCAST_PROGRESS_KEY, JSON.stringify(map))
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function formatSec(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return '00:00'
@@ -35,10 +93,25 @@ export function GlobalPodcastBar({ track, playTrigger, onPlayingChange, onOpenEn
   const [speedIdx, setSpeedIdx] = useState(1)
 
   const lastSecRef = useRef(-1)
+  const lastSavedSecRef = useRef(-1)
+  const lastKnownProgressRef = useRef<{ entryId: number; pos: number } | null>(null)
+  const activeTrackRef = useRef<{ entryId: number; src: string }>({ entryId: track.entryId, src: track.src })
 
   useEffect(() => {
     onPlayingChange?.(playing)
   }, [playing, onPlayingChange])
+
+  useEffect(() => {
+    activeTrackRef.current = { entryId: track.entryId, src: track.src }
+    const entryId = track.entryId
+    return () => {
+      // Persist the last event-recorded position instead of reading audioRef (already nulled on unmount or rebound on src swap).
+      const snap = lastKnownProgressRef.current
+      if (snap && snap.entryId === entryId && Number.isFinite(snap.pos) && snap.pos > 5) {
+        savePodcastProgress(entryId, snap.pos)
+      }
+    }
+  }, [track.entryId, track.src])
 
   useEffect(() => {
     const el = audioRef.current
@@ -46,6 +119,7 @@ export function GlobalPodcastBar({ track, playTrigger, onPlayingChange, onOpenEn
     if (loadedSrcRef.current !== track.src) {
       loadedSrcRef.current = track.src
       lastSecRef.current = 0
+      lastSavedSecRef.current = -1
       setCurrent(0)
       setDuration(0)
       setAudioError('')
@@ -70,6 +144,75 @@ export function GlobalPodcastBar({ track, playTrigger, onPlayingChange, onOpenEn
     }
   }, [track.src, playTrigger])
 
+  const seekBy = (delta: number) => {
+    const el = audioRef.current
+    if (!el) return
+    const dur = el.duration
+    const target = el.currentTime + delta
+    el.currentTime = Number.isFinite(dur) && dur > 0 ? Math.max(0, Math.min(dur, target)) : Math.max(0, target)
+  }
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+      return
+    }
+    const ms = navigator.mediaSession
+    try {
+      if (typeof MediaMetadata !== 'undefined') {
+        ms.metadata = new MediaMetadata({
+          title: track.title,
+          artist: track.feedTitle || 'FeedWeir',
+        })
+      }
+    } catch {
+      // ignore unsupported MediaMetadata errors
+    }
+    const setHandler = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+      try {
+        ms.setActionHandler(action, handler)
+      } catch {
+        // ignore unsupported action handlers
+      }
+    }
+    setHandler('play', () => {
+      const el = audioRef.current
+      if (el && el.paused) {
+        setAudioError('')
+        void el.play().catch(() => {
+          setPlaying(false)
+          setAudioError('无法播放此音频，请检查网络或打开原文')
+        })
+      }
+    })
+    setHandler('pause', () => {
+      audioRef.current?.pause()
+    })
+    setHandler('seekbackward', (details) => {
+      seekBy(-(details?.seekOffset || 15))
+    })
+    setHandler('seekforward', (details) => {
+      seekBy(details?.seekOffset || 30)
+    })
+    setHandler('seekto', (details) => {
+      const el = audioRef.current
+      if (!el || typeof details?.seekTime !== 'number' || !Number.isFinite(details.seekTime)) return
+      const dur = el.duration
+      el.currentTime = Number.isFinite(dur) && dur > 0 ? Math.max(0, Math.min(dur, details.seekTime)) : Math.max(0, details.seekTime)
+    })
+    return () => {
+      setHandler('play', null)
+      setHandler('pause', null)
+      setHandler('seekbackward', null)
+      setHandler('seekforward', null)
+      setHandler('seekto', null)
+      try {
+        ms.metadata = null
+      } catch {
+        // ignore unsupported metadata clear
+      }
+    }
+  }, [track.entryId, track.title, track.feedTitle, track.src])
+
   const togglePlay = () => {
     const el = audioRef.current
     if (!el) return
@@ -83,12 +226,6 @@ export function GlobalPodcastBar({ track, playTrigger, onPlayingChange, onOpenEn
     } else {
       el.pause()
     }
-  }
-
-  const seekBy = (delta: number) => {
-    const el = audioRef.current
-    if (!el) return
-    el.currentTime = Math.max(0, Math.min(el.duration || 0, el.currentTime + delta))
   }
 
   const cycleSpeed = () => {
@@ -109,8 +246,23 @@ export function GlobalPodcastBar({ track, playTrigger, onPlayingChange, onOpenEn
           setPlaying(true)
           setAudioError('')
         }}
-        onPause={() => setPlaying(false)}
-        onEnded={() => setPlaying(false)}
+        onPause={(e) => {
+          setPlaying(false)
+          if (e.currentTarget.getAttribute('src') !== activeTrackRef.current.src) return
+          const pos = e.currentTarget.currentTime
+          if (Number.isFinite(pos) && pos > 5) {
+            lastKnownProgressRef.current = { entryId: activeTrackRef.current.entryId, pos }
+            savePodcastProgress(activeTrackRef.current.entryId, pos)
+          }
+        }}
+        onEnded={(e) => {
+          setPlaying(false)
+          if (e.currentTarget.getAttribute('src') !== activeTrackRef.current.src) return
+          if (lastKnownProgressRef.current?.entryId === activeTrackRef.current.entryId) {
+            lastKnownProgressRef.current = null
+          }
+          clearPodcastProgress(activeTrackRef.current.entryId)
+        }}
         onWaiting={() => setBuffering(true)}
         onCanPlay={() => setBuffering(false)}
         onError={() => {
@@ -119,16 +271,41 @@ export function GlobalPodcastBar({ track, playTrigger, onPlayingChange, onOpenEn
           setAudioError('音频加载失败')
         }}
         onTimeUpdate={(e) => {
+          if (e.currentTarget.getAttribute('src') !== activeTrackRef.current.src) return
           const next = e.currentTarget.currentTime
           const sec = Math.floor(next)
           if (sec !== lastSecRef.current) {
             lastSecRef.current = sec
             setCurrent(next)
           }
+          if (Number.isFinite(next) && next > 5) {
+            lastKnownProgressRef.current = { entryId: activeTrackRef.current.entryId, pos: next }
+          } else if (Number.isFinite(next) && next <= 5 && lastKnownProgressRef.current?.entryId === activeTrackRef.current.entryId) {
+            // Clear saved progress when user scrubs back to the start so cleanup won't restore the old position.
+            lastKnownProgressRef.current = null
+            lastSavedSecRef.current = -1
+            clearPodcastProgress(activeTrackRef.current.entryId)
+          }
+          if (sec >= 5 && (lastSavedSecRef.current < 0 || Math.abs(sec - lastSavedSecRef.current) >= 5)) {
+            lastSavedSecRef.current = sec
+            savePodcastProgress(activeTrackRef.current.entryId, next)
+          }
         }}
         onLoadedMetadata={(e) => {
-          setDuration(e.currentTarget.duration)
+          if (e.currentTarget.getAttribute('src') !== activeTrackRef.current.src) return
+          const dur = e.currentTarget.duration
+          setDuration(dur)
           e.currentTarget.playbackRate = SPEEDS[speedIdx]
+          const saved = loadPodcastProgress(activeTrackRef.current.entryId)
+          if (saved > 5 && (!Number.isFinite(dur) || dur <= 0 || saved < dur - 5)) {
+            e.currentTarget.currentTime = saved
+            lastSecRef.current = Math.floor(saved)
+            lastSavedSecRef.current = Math.floor(saved)
+            lastKnownProgressRef.current = { entryId: activeTrackRef.current.entryId, pos: saved }
+            setCurrent(saved)
+          } else {
+            lastKnownProgressRef.current = null
+          }
         }}
       />
       <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-3">

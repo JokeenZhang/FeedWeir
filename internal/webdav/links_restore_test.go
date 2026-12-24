@@ -99,11 +99,11 @@ func TestFullArchiveExportAndRestoreEntryLinksAndMentions(t *testing.T) {
 	}
 
 	summary := &RestoreSummary{Filename: "test.zip", Mode: "full"}
-	feedIDMap, err := restoreFeedsFromArchive(ctx, dstStore, dstUID, meta.Folders, meta.Feeds, summary)
+	feedIDMap, feedTitleByNewID, err := restoreFeedsFromArchive(ctx, dstStore, dstUID, meta.Folders, meta.Feeds, summary)
 	if err != nil {
 		t.Fatalf("restoreFeedsFromArchive: %v", err)
 	}
-	entryIDMap, _, err := restoreEntriesFromArchive(ctx, dstStore, dstUID, meta.Entries, feedIDMap, summary)
+	entryIDMap, _, err := restoreEntriesFromArchive(ctx, dstStore, dstUID, meta.Entries, feedIDMap, feedTitleByNewID, map[string]bool{}, summary)
 	if err != nil {
 		t.Fatalf("restoreEntriesFromArchive: %v", err)
 	}

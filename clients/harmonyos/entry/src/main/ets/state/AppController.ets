@@ -1949,11 +1949,17 @@ export class AppController {
         this.scope = { scope: 'unread', targetId: 0, label: '阅读' };
       }
       if (this.selectedEntry && this.selectedEntry.feed_id === feed.id) {
-        this.selectedEntry = null;
-        this.entryAnnotations = [];
+        const refreshed = await this.db.getEntryById(this.selectedEntry.id);
+        if (refreshed) {
+          this.selectedEntry = refreshed;
+        } else {
+          this.selectedEntry = null;
+          this.entryAnnotations = [];
+        }
       }
       await this.reloadFromLocalDb();
       this.showToast(`已退订「${feed.title}」`);
+      void this.syncNow(false);
     } catch (err) {
       this.showToast((err as Error).message || '退订失败');
     }

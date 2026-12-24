@@ -418,8 +418,14 @@ export const api = {
     request<SiYuanBatchSyncResult>('/api/siyuan/sync-protected', { method: 'POST' }),
   updateEntry: (id: number, payload: { is_read?: boolean; is_read_later?: boolean; is_archived?: boolean; opened?: boolean }) =>
     request<Entry>(`/api/entries/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
-  markRead: (payload: { entry_ids?: number[]; scope?: string; target_id?: number }) =>
-    request<{ ok: boolean }>('/api/entries/mark-read', { method: 'POST', body: JSON.stringify(payload) }),
+  markRead: (payload: {
+    entry_ids?: number[]
+    scope?: string
+    target_id?: number
+    max_entry_id?: number
+    before?: string
+    q?: string
+  }) => request<{ ok: boolean }>('/api/entries/mark-read', { method: 'POST', body: JSON.stringify(payload) }),
   fetchFulltext: (id: number, force = false) =>
     request<Entry>(`/api/entries/${id}/fulltext${force ? '?force=true' : ''}`, { method: 'POST' }),
   archiveMedia: (id: number) =>

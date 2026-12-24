@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/httputil"
 	"github.com/feedweir/feedweir/internal/media"
+	"github.com/mmcdole/gofeed"
 )
 
 func TestDiscoverAndFetchWithETagAndAutoFulltext(t *testing.T) {
@@ -496,5 +498,127 @@ func TestFetchFeedPolicyAndDynamicMediaProxy(t *testing.T) {
 
 	if proxy2Hits.Load() != 1 || proxy1Hits.Load() != 1 {
 		t.Fatalf("expected queued media job to resolve updated proxy2 dynamically, proxy1=%d proxy2=%d", proxy1Hits.Load(), proxy2Hits.Load())
+	}
+}
+
+func TestPrunedEntryNoResurrectionAndTimestampHygiene(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if _, err := store.DB.ExecContext(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES (1, 'admin', 'h', 'admin')`); err != nil {
+		t.Fatal(err)
+	}
+
+	var xmlPayload atomic.Value
+	oldPub := time.Now().UTC().AddDate(0, 0, -200).Format(time.RFC1123Z)
+	xmlPayload.Store(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>HygieneFeed</title><link>https://example.com</link>
+<item><guid>old-pruned-1</guid><title>OldPost</title><link>https://example.com/old</link><pubDate>%s</pubDate><description>Old body</description></item>
+<item><guid>future-1</guid><title>FuturePost</title><link>https://example.com/future</link><pubDate>Thu, 31 Dec 2099 23:59:59 +0000</pubDate><description>Future body</description></item>
+<item><guid>undated-top</guid><title>UndatedTop</title><link>https://example.com/u1</link><description>Top undated</description></item>
+<item><guid>undated-second</guid><title>UndatedSecond</title><link>https://example.com/u2</link><description>Second undated</description></item>
+</channel></rss>`, oldPub))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		_, _ = w.Write([]byte(xmlPayload.Load().(string)))
+	}))
+	defer srv.Close()
+
+	fRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'HygieneFeed', ?)`, srv.URL+"/rss")
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+
+	svc := NewService(store, "", true)
+	if inserted, err := svc.FetchFeed(ctx, feedID); err != nil || inserted != 4 {
+		t.Fatalf("initial FetchFeed inserted=%d err=%v, want 4", inserted, err)
+	}
+
+	// Verify future timestamp clamped and undated items preserve feed top-to-bottom order
+	var futurePub, u1Pub, u2Pub time.Time
+	_ = store.DB.QueryRowContext(ctx, `SELECT published_at FROM entries WHERE feed_id = ? AND guid = 'future-1'`, feedID).Scan(&futurePub)
+	_ = store.DB.QueryRowContext(ctx, `SELECT published_at FROM entries WHERE feed_id = ? AND guid = 'undated-top'`, feedID).Scan(&u1Pub)
+	_ = store.DB.QueryRowContext(ctx, `SELECT published_at FROM entries WHERE feed_id = ? AND guid = 'undated-second'`, feedID).Scan(&u2Pub)
+	if futurePub.After(time.Now().UTC().Add(10 * time.Minute)) {
+		t.Fatalf("expected future pubDate clamped near now, got %s", futurePub)
+	}
+	if !u1Pub.After(u2Pub) {
+		t.Fatalf("expected undated-top (%s) newer than undated-second (%s)", u1Pub, u2Pub)
+	}
+
+	// Mark old-pruned-1 read and prune (> 30 days)
+	if _, err := store.DB.ExecContext(ctx, `UPDATE entries SET is_read = 1 WHERE feed_id = ? AND guid = 'old-pruned-1'`, feedID); err != nil {
+		t.Fatal(err)
+	}
+	pruned, _, err := store.PruneOldEntriesForUser(ctx, 1, 30, 0)
+	if err != nil || pruned != 1 {
+		t.Fatalf("expected 1 pruned entry, got pruned=%d err=%v", pruned, err)
+	}
+
+	// Re-fetch with a brand new item added alongside the still-present old-pruned-1
+	xmlPayload.Store(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>HygieneFeed</title><link>https://example.com</link>
+<item><guid>brand-new-1</guid><title>BrandNew</title><link>https://example.com/new</link><description>New body</description></item>
+<item><guid>old-pruned-1</guid><title>OldPost</title><link>https://example.com/old</link><pubDate>%s</pubDate><description>Old body</description></item>
+</channel></rss>`, oldPub))
+
+	if inserted, err := svc.FetchFeedWithOptions(ctx, feedID, FetchOptions{IgnoreCache: true}); err != nil || inserted != 1 {
+		t.Fatalf("expected only brand-new-1 inserted (old-pruned-1 must not resurrect), got inserted=%d err=%v", inserted, err)
+	}
+	var oldExists int
+	_ = store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE feed_id = ? AND guid = 'old-pruned-1'`, feedID).Scan(&oldExists)
+	if oldExists != 0 {
+		t.Fatalf("pruned entry resurrected after refetch!")
+	}
+}
+
+func TestExtractEnclosurePrioritizesAudioThenVideo(t *testing.T) {
+	itemAudio := &gofeed.Item{
+		Enclosures: []*gofeed.Enclosure{
+			{URL: "https://cdn.example.com/cover.jpg", Type: "image/jpeg", Length: "1234"},
+			{URL: "https://cdn.example.com/ep1.mp3?token=1", Type: "audio/mpeg", Length: "56789"},
+		},
+	}
+	u, typ, length := extractEnclosure(itemAudio)
+	if u != "https://cdn.example.com/ep1.mp3?token=1" || typ != "audio/mpeg" || length != 56789 {
+		t.Fatalf("expected audio enclosure chosen, got url=%q type=%q len=%d", u, typ, length)
+	}
+
+	itemVideo := &gofeed.Item{
+		Enclosures: []*gofeed.Enclosure{
+			{URL: "https://cdn.example.com/poster.png", Type: "image/png", Length: "100"},
+			{URL: "https://cdn.example.com/clip.mp4", Type: "application/octet-stream", Length: "9999"},
+		},
+	}
+	u, _, length = extractEnclosure(itemVideo)
+	if u != "https://cdn.example.com/clip.mp4" || length != 9999 {
+		t.Fatalf("expected video enclosure chosen over image, got url=%q len=%d", u, length)
+	}
+
+	itemImgOnly := &gofeed.Item{
+		Enclosures: []*gofeed.Enclosure{
+			{URL: "https://cdn.example.com/only.jpg", Type: "image/jpeg", Length: "42"},
+		},
+	}
+	u, typ, length = extractEnclosure(itemImgOnly)
+	if u != "https://cdn.example.com/only.jpg" || typ != "image/jpeg" || length != 42 {
+		t.Fatalf("expected fallback image enclosure preserved, got url=%q type=%q len=%d", u, typ, length)
+	}
+}
+
+func TestResolveHTMLRelativeURLsPreservesFragmentLinks(t *testing.T) {
+	raw := `<p><a href="#fn1">Footnote</a> and <a href="./next">Next</a></p>`
+	got := resolveHTMLRelativeURLs(raw, "https://example.com/posts/hello/")
+	if !strings.Contains(got, `href="#fn1"`) {
+		t.Fatalf("expected fragment-only anchor preserved, got %q", got)
+	}
+	if !strings.Contains(got, `href="https://example.com/posts/hello/next"`) {
+		t.Fatalf("expected relative link resolved, got %q", got)
 	}
 }

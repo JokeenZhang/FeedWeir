@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1488,6 +1489,46 @@ func TestBatchCleanupUnreferencedAssets(t *testing.T) {
 	}
 }
 
+func TestPinAssetInFlightPreventsGCAndSweep(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer s.Close()
+
+	pinnedRel := "feed-9_inflight/" + strings.Repeat("e", 64) + ".png"
+	pinnedFull := filepath.Join(s.AssetsDir, filepath.FromSlash(pinnedRel))
+	if err := os.MkdirAll(filepath.Dir(pinnedFull), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pinnedFull, []byte("inflight-png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	unpin1 := s.PinAssetInFlight("/api/media/asset/" + pinnedRel)
+	unpin2 := s.PinAssetInFlight(pinnedRel)
+
+	if removed := s.CleanupUnreferencedAssets(ctx, []string{pinnedRel}); removed != 0 {
+		t.Fatalf("expected pinned asset skipped by CleanupUnreferencedAssets, removed=%d", removed)
+	}
+	if swept, _, err := s.SweepOrphanAssets(ctx, 0); err != nil || swept != 0 {
+		t.Fatalf("expected pinned asset skipped by SweepOrphanAssets, swept=%d err=%v", swept, err)
+	}
+
+	// Idempotent double unpin must keep refcount accurate while second pin is still held
+	unpin1()
+	unpin1()
+	if removed := s.CleanupUnreferencedAssets(ctx, []string{pinnedRel}); removed != 0 {
+		t.Fatalf("expected asset still pinned while second pin active, removed=%d", removed)
+	}
+
+	unpin2()
+	if removed := s.CleanupUnreferencedAssets(ctx, []string{pinnedRel}); removed != 1 {
+		t.Fatalf("expected asset deleted after all pins released, removed=%d", removed)
+	}
+}
+
 func TestDefaultCacheWatermarkAndShrinkMemory(t *testing.T) {
 	ctx := context.Background()
 	store, err := Open(t.TempDir())
@@ -2262,5 +2303,201 @@ func TestListEntriesMatchSnippetExtraction(t *testing.T) {
 	})
 	if err != nil || len(gotAll) != 1 || gotAll[0].MatchSnippet != "" {
 		t.Fatalf("expected empty match_snippet without query, got %+v err=%v", gotAll, err)
+	}
+}
+
+func TestCJKMultiKeywordSearchAndNoHTMLNoise(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	uRes, err := store.DB.ExecContext(ctx, `INSERT INTO users(username, password_hash, role) VALUES ('reader', 'h', 'admin')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, _ := uRes.LastInsertId()
+	fRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'TechFeed', 'https://tech.example.com/rss')`, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+
+	rawHTML := `<div class="hero-banner"><p>最新人工智能与芯片架构演进，聚焦 GPU 算力。</p><a href="https://example.com/api/v1">查看原文</a></div>`
+	eRes, err := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, summary, content_html, published_at)
+		VALUES (?, ?, 'cjk-1', '行业速递', '本周观察', ?, CURRENT_TIMESTAMP)
+	`, userID, feedID, rawHTML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryID, _ := eRes.LastInsertId()
+	if err := store.SyncEntryFTS(ctx, entryID, "行业速递", "本周观察", "最新人工智能与芯片架构演进，聚焦 GPU 算力。查看原文", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Multi-keyword CJK without literal space between them must match.
+	if _, total, err := store.ListEntries(ctx, EntryFilter{UserID: userID, Scope: "all", Query: "人工智能 芯片"}); err != nil || total != 1 {
+		t.Fatalf("expected CJK multi-keyword match total=1, got total=%d err=%v", total, err)
+	}
+	// Mixed CJK + ASCII must match.
+	if _, total, err := store.ListEntries(ctx, EntryFilter{UserID: userID, Scope: "all", Query: "人工智能 GPU"}); err != nil || total != 1 {
+		t.Fatalf("expected mixed CJK+ASCII match total=1, got total=%d err=%v", total, err)
+	}
+	// HTML markup / attribute / URL tokens absent from visible text must NOT match.
+	for _, noise := range []string{"div", "class", "href", "hero-banner", "api"} {
+		if _, total, err := store.ListEntries(ctx, EntryFilter{UserID: userID, Scope: "all", Query: noise}); err != nil || total != 0 {
+			t.Fatalf("expected HTML noise token %q to return 0 results, got total=%d err=%v", noise, total, err)
+		}
+	}
+}
+
+func TestCheckpointExistingWALBusyAndClean(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "waltest.db")
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: "_pragma=journal_mode(WAL)&_pragma=busy_timeout(200)",
+	}
+	writerDB, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writerDB.Close()
+	if _, err := writerDB.ExecContext(ctx, `CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items(val) VALUES ('a');`); err != nil {
+		t.Fatal(err)
+	}
+
+	// An open read transaction holding a WAL snapshot blocks TRUNCATE checkpointing (busy == 1).
+	readerDB, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readerDB.Close()
+	readTx, err := readerDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cnt int
+	if err := readTx.QueryRowContext(ctx, `SELECT COUNT(*) FROM items`).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writerDB.ExecContext(ctx, `INSERT INTO items(val) VALUES ('b')`); err != nil {
+		t.Fatal(err)
+	}
+	if checkpointExistingWAL(dbPath) {
+		t.Fatalf("expected checkpointExistingWAL to return false when a reader holds a WAL snapshot")
+	}
+
+	_ = readTx.Rollback()
+	if !checkpointExistingWAL(dbPath) {
+		t.Fatalf("expected checkpointExistingWAL to return true once WAL readers are closed")
+	}
+}
+
+func TestDeleteFeedPreservingProtectedBumpsAnnotationSyncSeq(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	seedTestUser(t, store)
+
+	fRes, err := store.DB.ExecContext(ctx, `
+		INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'Annotated Feed', 'https://example.com/rss')
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+
+	eRes, err := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, summary, content_html, published_at)
+		VALUES (1, ?, 'ann-entry-1', 'Keep Me', 'sum', '<p>hello world</p>', CURRENT_TIMESTAMP)
+	`, feedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryID, _ := eRes.LastInsertId()
+
+	aRes, err := store.DB.ExecContext(ctx, `
+		INSERT INTO entry_annotations(user_id, entry_id, view_mode, quote_text, color, note, sync_seq)
+		VALUES (1, ?, 'feed', 'hello world', 'yellow', 'important', 1)
+	`, entryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	annID, _ := aRes.LastInsertId()
+
+	if err := store.DeleteFeedPreservingProtected(ctx, 1, feedID); err != nil {
+		t.Fatalf("DeleteFeedPreservingProtected failed: %v", err)
+	}
+
+	var gotFeedID sql.NullInt64
+	var gotSnapshot string
+	if err := store.DB.QueryRowContext(ctx, `SELECT feed_id, feed_title_snapshot FROM entries WHERE id = ?`, entryID).Scan(&gotFeedID, &gotSnapshot); err != nil {
+		t.Fatalf("expected protected entry preserved: %v", err)
+	}
+	if gotFeedID.Valid || gotSnapshot != "Annotated Feed" {
+		t.Fatalf("unexpected preserved entry state: feed_id=%v snapshot=%q", gotFeedID, gotSnapshot)
+	}
+
+	var gotAnnSeq int64
+	if err := store.DB.QueryRowContext(ctx, `SELECT sync_seq FROM entry_annotations WHERE id = ?`, annID).Scan(&gotAnnSeq); err != nil {
+		t.Fatal(err)
+	}
+	if gotAnnSeq <= 1 {
+		t.Fatalf("expected annotation sync_seq bumped > 1, got %d", gotAnnSeq)
+	}
+}
+
+func TestAssetGCUnpinEpochPreventsPostCommitDeletion(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	seedTestUser(t, store)
+
+	fRes, err := store.DB.ExecContext(ctx, `
+		INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'MediaFeed', 'https://example.com/media')
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+
+	rel := BuildFeedAssetDir(feedID, "MediaFeed") + "/" + strings.Repeat("b", 64) + ".png"
+	fullPath := filepath.Join(store.AssetsDir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullPath, []byte("PNG"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	epochBefore := store.inFlightUnpinEpoch.Load()
+	unpin := store.PinAssetInFlight(rel)
+	// Commit a DB reference while pinned, then release the pin so epoch advances.
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, content_html, is_media_archived)
+		VALUES (1, ?, 'gc-epoch-1', 'Pinned', ?, 1)
+	`, feedID, `<img src="/api/media/asset/`+rel+`">`); err != nil {
+		t.Fatal(err)
+	}
+	unpin()
+
+	if store.inFlightUnpinEpoch.Load() <= epochBefore {
+		t.Fatalf("expected inFlightUnpinEpoch to advance after unpin")
+	}
+	if !store.isAssetReferencedDB(ctx, "/api/media/asset/"+rel) {
+		t.Fatalf("expected asset detected as referenced in DB")
+	}
+	if removed, _, err := store.SweepOrphanAssets(ctx, 0); err != nil || removed != 0 {
+		t.Fatalf("expected SweepOrphanAssets to keep committed asset, removed=%d err=%v", removed, err)
+	}
+	if removed := store.CleanupUnreferencedAssets(ctx, []string{rel}); removed != 0 {
+		t.Fatalf("expected CleanupUnreferencedAssets to keep committed asset, removed=%d", removed)
+	}
+	if _, err := os.Stat(fullPath); err != nil {
+		t.Fatalf("expected asset file to remain on disk: %v", err)
 	}
 }

@@ -236,5 +236,22 @@ func (s *Server) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMediaAsset(w http.ResponseWriter, r *http.Request) {
-	s.media.ServeAsset(w, r, r.PathValue("prefix"), r.PathValue("file"))
+	prefix := r.PathValue("prefix")
+	filename := r.PathValue("file")
+	rel := prefix + "/" + filename
+	if !db.IsValidAssetRelPath(rel) {
+		http.Error(w, "invalid asset path", http.StatusBadRequest)
+		return
+	}
+	uid := mediaUserIDFromContext(r.Context())
+	if uid <= 0 || !s.store.UserCanAccessAsset(r.Context(), uid, rel) {
+		applog.L("media").Warn("media asset access denied",
+			"req_id", applog.RequestID(r.Context()),
+			"user_id", uid,
+		)
+		setRecordedError(w, "asset not found")
+		http.Error(w, "asset not found", http.StatusNotFound)
+		return
+	}
+	s.media.ServeAsset(w, r, prefix, filename)
 }

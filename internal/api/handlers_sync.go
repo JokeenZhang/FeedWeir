@@ -456,7 +456,12 @@ func (s *Server) handleSyncMutations(w http.ResponseWriter, r *http.Request) {
 		case "mark_scope_read":
 			switch m.Scope {
 			case "", "all", "pinned", "archived", "read_later", "feed", "folder", "tag":
-				seq, err := s.markReadTx(ctx, tx, user.ID, nil, m.Scope, m.TargetID)
+				var mrOpts markReadOptions
+				if strings.TrimSpace(m.ClientTS) != "" {
+					effTS := parseEffectiveClientTS(m.ClientTS, now)
+					mrOpts.Before = &effTS
+				}
+				seq, err := s.markReadTx(ctx, tx, user.ID, nil, m.Scope, m.TargetID, mrOpts)
 				if err != nil {
 					writeErr(w, http.StatusInternalServerError, err.Error())
 					return

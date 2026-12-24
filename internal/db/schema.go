@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/feedweir/feedweir/internal/applog"
@@ -379,6 +380,13 @@ CREATE INDEX IF NOT EXISTS idx_asset_url_cache_asset_path ON asset_url_cache(ass
 
 CREATE INDEX IF NOT EXISTS idx_deleted_entries_user_seq ON deleted_entries(user_id, sync_seq);
 
+CREATE TABLE IF NOT EXISTS pruned_entry_guids (
+	feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+	guid TEXT NOT NULL,
+	pruned_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (feed_id, guid)
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
 	title,
 	summary,
@@ -435,6 +443,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.ensureSiYuanTables(ctx); err != nil {
 			return err
 		}
+		if err := s.ensurePrunedEntryGUIDsTable(ctx); err != nil {
+			return err
+		}
 		if err := s.ensurePerformanceIndexes(ctx); err != nil {
 			return err
 		}
@@ -483,6 +494,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		if err := s.ensureSiYuanTables(ctx); err != nil {
+			return err
+		}
+		if err := s.ensurePrunedEntryGUIDsTable(ctx); err != nil {
 			return err
 		}
 		if err := s.ensurePerformanceIndexes(ctx); err != nil {
@@ -2496,6 +2510,64 @@ func (s *Store) DeleteFeedPreservingProtected(ctx context.Context, userID, feedI
 			}
 		}
 		protStmt.Close()
+
+		// Bump sync_seq for annotations attached to preserved entries in chunks to stay below SQLite's bind variable limit.
+		const chunkSize = 500
+		var annIDs []int64
+		for start := 0; start < len(protectedIDs); start += chunkSize {
+			end := start + chunkSize
+			if end > len(protectedIDs) {
+				end = len(protectedIDs)
+			}
+			batch := protectedIDs[start:end]
+			placeholders := strings.TrimRight(strings.Repeat("?,", len(batch)), ",")
+			annArgs := make([]any, 0, len(batch)+1)
+			annArgs = append(annArgs, userID)
+			for _, id := range batch {
+				annArgs = append(annArgs, id)
+			}
+			annRows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+				SELECT id FROM entry_annotations
+				WHERE user_id = ? AND entry_id IN (%s)
+				ORDER BY id ASC
+			`, placeholders), annArgs...)
+			if err != nil {
+				return err
+			}
+			for annRows.Next() {
+				var aid int64
+				if err := annRows.Scan(&aid); err != nil {
+					annRows.Close()
+					return err
+				}
+				annIDs = append(annIDs, aid)
+			}
+			annRows.Close()
+			if err := annRows.Err(); err != nil {
+				return err
+			}
+		}
+		if len(annIDs) > 0 {
+			firstAnnSeq, err := NextSyncSeqTx(ctx, tx, int64(len(annIDs)))
+			if err != nil {
+				return err
+			}
+			annStmt, err := tx.PrepareContext(ctx, `
+				UPDATE entry_annotations
+				SET sync_seq = ?, updated_at = CURRENT_TIMESTAMP
+				WHERE id = ? AND user_id = ?
+			`)
+			if err != nil {
+				return err
+			}
+			for i, aid := range annIDs {
+				if _, err := annStmt.ExecContext(ctx, firstAnnSeq+int64(i), aid, userID); err != nil {
+					annStmt.Close()
+					return err
+				}
+			}
+			annStmt.Close()
+		}
 	}
 
 	assets, err := deleteFeedEntriesTx(ctx, tx, userID, feedID)
@@ -2854,7 +2926,7 @@ func (s *Store) pruneOldEntriesFiltered(ctx context.Context, userID int64, readR
 	}
 
 	query := fmt.Sprintf(`
-		SELECT id, user_id, content_html, fulltext_html, thumbnail_url FROM entries
+		SELECT id, user_id, feed_id, guid, content_html, fulltext_html, thumbnail_url FROM entries
 		WHERE %sis_read_later = 0
 		  AND is_media_pinned = 0
 		  AND id NOT IN (SELECT entry_id FROM entry_tags)
@@ -2871,13 +2943,15 @@ func (s *Store) pruneOldEntriesFiltered(ctx context.Context, userID int64, readR
 	type pruneCandidate struct {
 		id     int64
 		userID int64
+		feedID sql.NullInt64
+		guid   string
 	}
 	var candidates []pruneCandidate
 	var assets AssetPathCollector
 	for rows.Next() {
 		var c pruneCandidate
 		var cHTML, fHTML, thumb string
-		if err := rows.Scan(&c.id, &c.userID, &cHTML, &fHTML, &thumb); err != nil {
+		if err := rows.Scan(&c.id, &c.userID, &c.feedID, &c.guid, &cHTML, &fHTML, &thumb); err != nil {
 			rows.Close()
 			return 0, 0, err
 		}
@@ -2919,12 +2993,34 @@ func (s *Store) pruneOldEntriesFiltered(ctx context.Context, userID int64, readR
 			continue
 		}
 		deleted += n
+		if c.feedID.Valid && c.feedID.Int64 > 0 && strings.TrimSpace(c.guid) != "" {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT OR IGNORE INTO pruned_entry_guids(feed_id, guid) VALUES (?, ?)`,
+				c.feedID.Int64, strings.TrimSpace(c.guid),
+			); err != nil {
+				return 0, 0, err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE rowid = ?`, c.id); err != nil {
 			return 0, 0, err
 		}
 		deletedRefs = append(deletedRefs, DeletedEntryRef{UserID: c.userID, EntryID: c.id})
 	}
 	if _, err := RecordDeletedEntriesTx(ctx, tx, deletedRefs); err != nil {
+		return 0, 0, err
+	}
+	// Bound pruned_entry_guids growth so long-running NAS instances don't accumulate tombstones forever.
+	tombstoneDays := readRetentionDays * 3
+	if unreadRetentionDays*3 > tombstoneDays {
+		tombstoneDays = unreadRetentionDays * 3
+	}
+	if tombstoneDays < 180 {
+		tombstoneDays = 180
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM pruned_entry_guids WHERE pruned_at < datetime('now', ?)`,
+		fmt.Sprintf("-%d days", tombstoneDays),
+	); err != nil {
 		return 0, 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -3098,25 +3194,9 @@ func (s *Store) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, int, e
 
 	q := strings.TrimSpace(f.Query)
 	if q != "" {
-		like := "%" + escapeLike(q) + "%"
-		ftsExpr := buildFTSQuery(q)
-		if ftsExpr != "" {
-			where = append(where, `(
-				e.id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?)
-				OR e.title LIKE ? ESCAPE '\'
-				OR e.summary LIKE ? ESCAPE '\'
-				OR e.content_html LIKE ? ESCAPE '\'
-				OR e.fulltext_html LIKE ? ESCAPE '\'
-			)`)
-			args = append(args, ftsExpr, like, like, like, like)
-		} else {
-			where = append(where, `(
-				e.title LIKE ? ESCAPE '\'
-				OR e.summary LIKE ? ESCAPE '\'
-				OR e.content_html LIKE ? ESCAPE '\'
-				OR e.fulltext_html LIKE ? ESCAPE '\'
-			)`)
-			args = append(args, like, like, like, like)
+		if searchClause, searchArgs := BuildEntrySearchWhereClause(q); searchClause != "" {
+			where = append(where, searchClause)
+			args = append(args, searchArgs...)
 		}
 	}
 
@@ -3916,6 +3996,78 @@ func loadTagsForEntriesQuery(ctx context.Context, q rowQuerier, entryIDs []int64
 func escapeLike(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return r.Replace(s)
+}
+
+func (s *Store) ensurePrunedEntryGUIDsTable(ctx context.Context) error {
+	_, err := s.DB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS pruned_entry_guids (
+			feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+			guid TEXT NOT NULL,
+			pruned_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (feed_id, guid)
+		)
+	`)
+	return err
+}
+
+// ListPrunedGUIDsForFeed returns the set of entry GUIDs previously deleted by retention pruning for feedID.
+func (s *Store) ListPrunedGUIDsForFeed(ctx context.Context, feedID int64) (map[string]struct{}, error) {
+	out := make(map[string]struct{})
+	if s == nil || s.DB == nil || feedID <= 0 {
+		return out, nil
+	}
+	rows, err := s.DB.QueryContext(ctx, `SELECT guid FROM pruned_entry_guids WHERE feed_id = ?`, feedID)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var guid string
+		if scanErr := rows.Scan(&guid); scanErr != nil {
+			return out, scanErr
+		}
+		if guid != "" {
+			out[guid] = struct{}{}
+		}
+	}
+	return out, rows.Err()
+}
+
+func containsCJK(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildEntrySearchWhereClause builds an AND-combined SQL WHERE predicate (aliasing entries as e)
+// that supports multi-keyword CJK substring matching while using FTS5 for non-CJK tokens to avoid
+// matching raw HTML tags/attributes in content_html and fulltext_html.
+func BuildEntrySearchWhereClause(rawQuery string) (string, []any) {
+	tokens := extractSearchQueryTokens(rawQuery)
+	if len(tokens) == 0 {
+		return "", nil
+	}
+	clauses := make([]string, 0, len(tokens))
+	args := make([]any, 0, len(tokens)*4)
+	for _, tok := range tokens {
+		like := "%" + escapeLike(tok) + "%"
+		if containsCJK(tok) {
+			clauses = append(clauses, `(e.title LIKE ? ESCAPE '\' OR e.summary LIKE ? ESCAPE '\' OR e.content_html LIKE ? ESCAPE '\' OR e.fulltext_html LIKE ? ESCAPE '\')`)
+			args = append(args, like, like, like, like)
+			continue
+		}
+		if ftsExpr := buildFTSQuery(tok); ftsExpr != "" {
+			clauses = append(clauses, `(e.id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?) OR e.title LIKE ? ESCAPE '\' OR e.summary LIKE ? ESCAPE '\')`)
+			args = append(args, ftsExpr, like, like)
+		} else {
+			clauses = append(clauses, `(e.title LIKE ? ESCAPE '\' OR e.summary LIKE ? ESCAPE '\')`)
+			args = append(args, like, like)
+		}
+	}
+	return "(" + strings.Join(clauses, " AND ") + ")", args
 }
 
 func buildFTSQuery(raw string) string {

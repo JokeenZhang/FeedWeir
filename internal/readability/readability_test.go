@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"golang.org/x/net/html"
 )
 
 func TestSanitizeAndExtractPlainTextBlocksRawTextXSS(t *testing.T) {
@@ -210,5 +212,44 @@ func TestCustomSelectorSameHostCookieStripAndRenderer(t *testing.T) {
 	})
 	if err != nil || thirdPartySawCookie {
 		t.Fatalf("expected cross-host redirect to strip Cookie, err=%v sawCookie=%v", err, thirdPartySawCookie)
+	}
+}
+
+func TestSanitizeHTMLRestrictsClassAttributes(t *testing.T) {
+	in := `<div class="fixed inset-0 z-50 bg-white">spoof</div>` +
+		`<span class="fixed inset-0 text-red-500">bad-span</span>` +
+		`<pre class="hljs"><code class="language-go hljs">fmt.Println("hi")</code></pre>` +
+		`<span class="hljs-keyword">func</span>` +
+		`<code class="language-ts evil-class">const x = 1</code>`
+	out := SanitizeHTML(in)
+	for _, forbidden := range []string{"fixed", "inset-0", "z-50", "bg-white", "text-red-500", "evil-class"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("expected untrusted class %q stripped, got %q", forbidden, out)
+		}
+	}
+	for _, allowed := range []string{`class="hljs"`, `class="language-go hljs"`, `class="hljs-keyword"`} {
+		if !strings.Contains(out, allowed) {
+			t.Fatalf("expected safe highlighting class %s preserved, got %q", allowed, out)
+		}
+	}
+}
+
+func TestCloneFilteredNodePreservesFragmentHref(t *testing.T) {
+	doc, err := html.Parse(strings.NewReader(`<p><a href="#fn1">1</a> <a href="/about">About</a></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageURL, _ := url.Parse("https://example.com/blog/post")
+	cloned := cloneFilteredNode(doc, pageURL)
+	var out strings.Builder
+	if err := html.Render(&out, cloned); err != nil {
+		t.Fatal(err)
+	}
+	rendered := out.String()
+	if !strings.Contains(rendered, `href="#fn1"`) {
+		t.Fatalf("expected fragment href preserved, got %q", rendered)
+	}
+	if !strings.Contains(rendered, `href="https://example.com/about"`) {
+		t.Fatalf("expected relative href resolved, got %q", rendered)
 	}
 }

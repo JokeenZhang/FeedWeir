@@ -227,6 +227,40 @@ export const EntryList = memo(function EntryList({
   const [batchTagId, setBatchTagId] = useState<string>('')
   const [batchSubmitting, setBatchSubmitting] = useState(false)
   const programmaticScrollRef = useRef(false)
+  const programmaticScrollUntilRef = useRef(0)
+  const programmaticScrollRaf1Ref = useRef<number | null>(null)
+  const programmaticScrollRaf2Ref = useRef<number | null>(null)
+  const runProgrammaticScroll = useCallback((fn: () => void) => {
+    if (programmaticScrollRaf1Ref.current !== null) {
+      window.cancelAnimationFrame(programmaticScrollRaf1Ref.current)
+      programmaticScrollRaf1Ref.current = null
+    }
+    if (programmaticScrollRaf2Ref.current !== null) {
+      window.cancelAnimationFrame(programmaticScrollRaf2Ref.current)
+      programmaticScrollRaf2Ref.current = null
+    }
+    programmaticScrollRef.current = true
+    programmaticScrollUntilRef.current = performance.now() + 80
+    fn()
+    // Wait two frames plus a short time guard so delayed scroll events never trigger scroll-mark-read.
+    programmaticScrollRaf1Ref.current = window.requestAnimationFrame(() => {
+      programmaticScrollRaf1Ref.current = null
+      programmaticScrollRaf2Ref.current = window.requestAnimationFrame(() => {
+        programmaticScrollRaf2Ref.current = null
+        programmaticScrollRef.current = false
+      })
+    })
+  }, [])
+  useEffect(() => {
+    return () => {
+      if (programmaticScrollRaf1Ref.current !== null) {
+        window.cancelAnimationFrame(programmaticScrollRaf1Ref.current)
+      }
+      if (programmaticScrollRaf2Ref.current !== null) {
+        window.cancelAnimationFrame(programmaticScrollRaf2Ref.current)
+      }
+    }
+  }, [])
   const [contextMenu, setContextMenu] = useState<{ entryId: number; x: number; y: number } | null>(null)
   const [tagSubmenuOpen, setTagSubmenuOpen] = useState(false)
   const viewTriggerRef = useRef<HTMLButtonElement | null>(null)
@@ -431,13 +465,12 @@ export const EntryList = memo(function EntryList({
     seenAboveRef.current.clear()
     setScrollTop(0)
     if (listContainerRef.current) {
-      programmaticScrollRef.current = true
-      listContainerRef.current.scrollTop = 0
-      window.requestAnimationFrame(() => {
-        programmaticScrollRef.current = false
+      const root = listContainerRef.current
+      runProgrammaticScroll(() => {
+        root.scrollTop = 0
       })
     }
-  }, [scope.scope, scope.targetId, viewConfig.sort_asc, viewConfig.only_unread, searchQuery, searchScope, searchMode, feedArchivedOnly])
+  }, [scope.scope, scope.targetId, viewConfig.sort_asc, viewConfig.only_unread, searchQuery, searchScope, searchMode, feedArchivedOnly, runProgrammaticScroll])
 
   const markReadOnScrollRef = useRef(viewConfig.mark_read_on_scroll)
   markReadOnScrollRef.current = viewConfig.mark_read_on_scroll
@@ -476,7 +509,7 @@ export const EntryList = memo(function EntryList({
       if (!root) return
       const st = root.scrollTop
       setScrollTop(st)
-      if (!programmaticScrollRef.current) {
+      if (!programmaticScrollRef.current && performance.now() >= programmaticScrollUntilRef.current) {
         checkScrollMarkRead(st)
       }
     })
@@ -506,22 +539,18 @@ export const EntryList = memo(function EntryList({
     const curTop = root.scrollTop
     const curBottom = curTop + root.clientHeight
     if (top < curTop) {
-      programmaticScrollRef.current = true
-      root.scrollTop = top
-      setScrollTop(top)
-      window.requestAnimationFrame(() => {
-        programmaticScrollRef.current = false
+      runProgrammaticScroll(() => {
+        root.scrollTop = top
+        setScrollTop(top)
       })
     } else if (bottom > curBottom && root.clientHeight > 0) {
       const nextTop = Math.max(0, bottom - root.clientHeight)
-      programmaticScrollRef.current = true
-      root.scrollTop = nextTop
-      setScrollTop(nextTop)
-      window.requestAnimationFrame(() => {
-        programmaticScrollRef.current = false
+      runProgrammaticScroll(() => {
+        root.scrollTop = nextTop
+        setScrollTop(nextTop)
       })
     }
-  }, [selectedEntryId])
+  }, [selectedEntryId, runProgrammaticScroll])
 
   const batchSelectedSet = useMemo(() => new Set(batchSelected), [batchSelected])
 
@@ -615,10 +644,15 @@ export const EntryList = memo(function EntryList({
 
   const isSemanticActive = Boolean(vectorAvailable && searchMode === 'semantic' && searchQuery.trim() !== '')
   const activeHighlightQuery = isSemanticActive ? '' : searchQuery.trim()
-  const isFeedArchivedView = Boolean(
-    scope.scope === 'feed' && feedArchivedOnly && !(searchQuery.trim() !== '' && searchScope === 'all'),
+  const useGlobalListSearch = searchQuery.trim() !== '' && searchScope === 'all'
+  const isFeedArchivedView = Boolean(scope.scope === 'feed' && feedArchivedOnly && !useGlobalListSearch)
+  const effectiveOnlyUnread = Boolean(
+    viewConfig.only_unread &&
+      !isFeedArchivedView &&
+      !useGlobalListSearch &&
+      scope.scope !== 'read_later' &&
+      scope.scope !== 'tag',
   )
-  const effectiveOnlyUnread = Boolean(viewConfig.only_unread && !isFeedArchivedView)
   const remainingToLoad = isSemanticActive
     ? 0
     : effectiveOnlyUnread
@@ -1030,6 +1064,7 @@ export const EntryList = memo(function EntryList({
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
               if (e.key === 'Escape') {
                 e.preventDefault()
                 e.stopPropagation()
@@ -1239,7 +1274,7 @@ export const EntryList = memo(function EntryList({
                   返回活跃文章
                 </button>
               </>
-            ) : viewConfig.only_unread ? (
+            ) : effectiveOnlyUnread ? (
               <>
                 <p>当前范围已全部读完</p>
                 <button
