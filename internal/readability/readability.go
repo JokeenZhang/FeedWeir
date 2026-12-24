@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -73,6 +74,12 @@ var (
 		"data-original",
 		"data-actualsrc",
 		"data-lazy-src",
+		"data-orig-src",
+		"data-lazyload",
+		"data-hi-res-src",
+		"data-large-file",
+		"data-medium-file",
+		"data-full-src",
 		"data-echo",
 		"data-url",
 	}
@@ -511,10 +518,16 @@ func NormalizeImages(rawHTML string, pageURL *url.URL) string {
 				if normalizeVideoPosterNode(n, pageURL) {
 					changed = true
 				}
+			} else if tag == "noscript" {
+				if unwrapNoscriptImages(n, pageURL) {
+					changed = true
+				}
 			}
 		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
+		for c := n.FirstChild; c != nil; {
+			next := c.NextSibling
 			walk(c)
+			c = next
 		}
 	}
 	walk(doc)
@@ -566,15 +579,120 @@ func findHTMLBody(n *html.Node) *html.Node {
 
 func isLazyPlaceholderURL(raw string) bool {
 	s := strings.TrimSpace(strings.ToLower(raw))
-	if s == "" || strings.HasPrefix(s, "data:") {
+	if s == "" || s == "about:blank" || strings.HasPrefix(s, "data:") {
 		return true
 	}
-	for _, marker := range []string{"blank.", "spacer.", "placeholder", "loading.", "grey.gif", "gray.gif", "1x1."} {
-		if strings.Contains(s, marker) {
+	parsedPath := s
+	if u, err := url.Parse(s); err == nil && u.Path != "" {
+		parsedPath = strings.ToLower(u.Path)
+	}
+	if strings.Contains(parsedPath, "/lazy/") {
+		return true
+	}
+	base := path.Base(parsedPath)
+	for _, exactOrPrefix := range []string{
+		"blank.", "spacer.", "placeholder", "loading.", "load.gif",
+		"grey.gif", "gray.gif", "1x1.", "default.png", "default.jpg",
+		"default.gif", "default.webp", "transparent.", "empty.", "pixel.", "spinner",
+	} {
+		if base == exactOrPrefix || strings.HasPrefix(base, exactOrPrefix) {
 			return true
 		}
 	}
 	return false
+}
+
+func getAttrVal(n *html.Node, key string) string {
+	for _, a := range n.Attr {
+		if strings.EqualFold(a.Key, key) {
+			return strings.TrimSpace(a.Val)
+		}
+	}
+	return ""
+}
+
+func setAttrVal(n *html.Node, key, val string) {
+	for i := range n.Attr {
+		if strings.EqualFold(n.Attr[i].Key, key) {
+			n.Attr[i].Val = val
+			return
+		}
+	}
+	n.Attr = append(n.Attr, html.Attribute{Key: key, Val: val})
+}
+
+func findPrevNonWhitespaceSibling(n *html.Node) *html.Node {
+	for p := n.PrevSibling; p != nil; p = p.PrevSibling {
+		if p.Type == html.TextNode && strings.TrimSpace(p.Data) == "" {
+			continue
+		}
+		return p
+	}
+	return nil
+}
+
+// unwrapNoscriptImages rescues real <img> fallbacks nested inside <noscript> (common on WordPress lazy-loaders)
+// before Bluemonday strips <noscript> containers.
+func unwrapNoscriptImages(noscript *html.Node, pageURL *url.URL) bool {
+	if noscript == nil || noscript.Parent == nil {
+		return false
+	}
+	var imgs []*html.Node
+	var collect func(*html.Node)
+	collect = func(cur *html.Node) {
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			// golang.org/x/net/html defaults to scripting=true and parses <noscript> contents as raw text.
+			if c.Type == html.TextNode && strings.Contains(strings.ToLower(c.Data), "<img") {
+				if fragDoc, err := html.Parse(strings.NewReader(c.Data)); err == nil {
+					collect(fragDoc)
+				}
+				continue
+			}
+			if c.Type == html.ElementNode && strings.EqualFold(c.Data, "img") {
+				normalizeImgNode(c, pageURL)
+				src := getAttrVal(c, "src")
+				srcset := getAttrVal(c, "srcset")
+				if (src != "" && !isLazyPlaceholderURL(src)) || srcset != "" {
+					imgs = append(imgs, c)
+				}
+				continue
+			}
+			collect(c)
+		}
+	}
+	collect(noscript)
+	if len(imgs) == 0 {
+		return false
+	}
+
+	changed := false
+	prev := findPrevNonWhitespaceSibling(noscript)
+	if prev != nil && prev.Type == html.ElementNode && strings.EqualFold(prev.Data, "img") {
+		prevSrc := getAttrVal(prev, "src")
+		first := imgs[0]
+		firstSrc := getAttrVal(first, "src")
+		if (isLazyPlaceholderURL(prevSrc) || (pageURL != nil && prevSrc == pageURL.String())) && (firstSrc != "" || getAttrVal(first, "srcset") != "") {
+			if firstSrc != "" {
+				setAttrVal(prev, "src", firstSrc)
+			}
+			if firstSrcset := getAttrVal(first, "srcset"); firstSrcset != "" && getAttrVal(prev, "srcset") == "" {
+				setAttrVal(prev, "srcset", firstSrcset)
+			}
+			imgs = imgs[1:]
+			changed = true
+		} else if prevSrc != "" && prevSrc == firstSrc {
+			imgs = imgs[1:]
+		}
+	}
+
+	for _, img := range imgs {
+		if img.Parent != nil {
+			img.Parent.RemoveChild(img)
+		}
+		noscript.Parent.InsertBefore(img, noscript)
+		changed = true
+	}
+	return changed
 }
 
 func resolveMaybeRelativeURL(raw string, pageURL *url.URL) string {
@@ -719,7 +837,8 @@ func normalizeImgNode(n *html.Node, pageURL *url.URL) bool {
 		}
 	}
 
-	if lazyVal != "" && isLazyPlaceholderURL(srcVal) {
+	srcIsSelfPage := pageURL != nil && srcVal != "" && srcVal == pageURL.String()
+	if lazyVal != "" && (isLazyPlaceholderURL(srcVal) || srcIsSelfPage) {
 		resolved := resolveMaybeRelativeURL(lazyVal, pageURL)
 		if srcIdx >= 0 {
 			n.Attr[srcIdx].Val = resolved

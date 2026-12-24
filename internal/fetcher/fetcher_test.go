@@ -622,3 +622,14 @@ func TestResolveHTMLRelativeURLsPreservesFragmentLinks(t *testing.T) {
 		t.Fatalf("expected relative link resolved, got %q", got)
 	}
 }
+
+func TestResolveHTMLRelativeURLsPreservesEmptyMediaAttrs(t *testing.T) {
+	raw := `<p><img src="" data-src="https://cdn.example.com/a.jpg"><video poster="" controls></video></p>`
+	got := resolveHTMLRelativeURLs(raw, "https://example.com/posts/hello/")
+	if strings.Contains(got, `src="https://example.com/posts/hello/"`) {
+		t.Fatalf("expected empty img src preserved instead of rewritten to article URL, got %q", got)
+	}
+	if strings.Contains(got, `poster="https://example.com/posts/hello/"`) {
+		t.Fatalf("expected empty video poster preserved instead of rewritten to article URL, got %q", got)
+	}
+}

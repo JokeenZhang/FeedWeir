@@ -51,6 +51,7 @@ import type { AnnotationColor, Entry, EntryAnnotation, EntryLinksResult, Feed, F
 import { ANNOTATION_COLORS, applyAnnotationsToDOM, captureSelectionAnchor, type SelectionAnchor } from '../utils/annotations'
 import { extractArticleToc, findActiveTocId, type TocItem } from '../utils/articleToc'
 import { highlightCodeBlocks } from '../utils/highlight'
+import { clientLog } from '../utils/logger'
 import { applySearchHighlightsToDOM, clearSearchHighlights, renderHighlightedText } from '../utils/searchHighlight'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 import {
@@ -911,6 +912,112 @@ export const ArticleReader = memo(function ArticleReader({
   }, [entry?.id, entry?.url, entry?.has_fulltext, entry?.fulltext_html, entry?.content_html, readMode, lazyLoad])
 
   const proseHTMLObj = useMemo(() => ({ __html: renderedHTML }), [renderedHTML])
+
+  // Recover from broken srcset/<picture> candidates or proxy failures and record sanitized client warnings.
+  useEffect(() => {
+    const container = proseRef.current
+    if (!container || readMode === 'embed') return
+    const safeHost = (raw: string | null): string => {
+      if (!raw) return ''
+      try {
+        const u = new URL(raw, window.location.origin)
+        return `${u.protocol}//${u.host}`
+      } catch {
+        return ''
+      }
+    }
+    const isMediaProxyPath = (raw: string): boolean => {
+      if (!raw) return false
+      try {
+        const u = new URL(raw, window.location.origin)
+        return u.pathname === '/api/media/proxy'
+      } catch {
+        return false
+      }
+    }
+    const isPrivateOrLocalClientURL = (raw: string): boolean => {
+      try {
+        const u = new URL(raw)
+        const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+        if (
+          h === 'localhost' ||
+          h.endsWith('.localhost') ||
+          h.endsWith('.local') ||
+          h.endsWith('.internal') ||
+          h.endsWith('.lan') ||
+          h === '::1' ||
+          h.startsWith('fc') ||
+          h.startsWith('fd') ||
+          h.startsWith('fe80:')
+        ) {
+          return true
+        }
+        const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
+        if (m) {
+          const a = Number(m[1])
+          const b = Number(m[2])
+          if (a === 0 || a === 10 || a === 127) return true
+          if (a === 169 && b === 254) return true
+          if (a === 172 && b >= 16 && b <= 31) return true
+          if (a === 192 && b === 168) return true
+          if (a === 100 && b >= 64 && b <= 127) return true
+        }
+        return false
+      } catch {
+        return true
+      }
+    }
+    const onImgError = (ev: Event) => {
+      const target = ev.target
+      if (!(target instanceof HTMLImageElement)) return
+      const curAttrSrc = (target.getAttribute('src') || '').trim()
+      const origSrc = (target.getAttribute('data-orig-src') || '').trim()
+      const stage = target.dataset.fwImgStage || '0'
+      const isProxied = isMediaProxyPath(curAttrSrc)
+      if (isProxied) {
+        target.dataset.fwImgWasProxied = '1'
+      }
+      const parentPic = target.parentElement?.tagName === 'PICTURE' ? target.parentElement : null
+      const hasResponsiveAlt = target.hasAttribute('srcset') || Boolean(parentPic?.querySelector('source'))
+
+      if (stage === '0' && hasResponsiveAlt) {
+        target.dataset.fwImgStage = '1'
+        target.removeAttribute('srcset')
+        if (parentPic) {
+          parentPic.querySelectorAll('source').forEach((s) => s.remove())
+        }
+        if (curAttrSrc) {
+          target.src = curAttrSrc
+          return
+        }
+      }
+
+      if (
+        stage !== '2' &&
+        (isProxied || target.dataset.fwImgWasProxied === '1') &&
+        /^https?:\/\//i.test(origSrc) &&
+        !isPrivateOrLocalClientURL(origSrc)
+      ) {
+        target.dataset.fwImgStage = '2'
+        target.referrerPolicy = 'no-referrer'
+        target.removeAttribute('srcset')
+        target.src = origSrc
+        return
+      }
+
+      if (target.dataset.fwImgFailed === '1') return
+      target.dataset.fwImgFailed = '1'
+      if (origSrc && !target.title) {
+        target.title = '图片加载失败，点击可查看原图'
+      }
+      clientLog.warn(
+        'reader',
+        `image load failed entry_id=${entry?.id ?? 0} stage=${stage} orig_host=${safeHost(origSrc) || '-'} is_asset=${curAttrSrc.includes('/api/media/asset/')} is_proxied=${target.dataset.fwImgWasProxied === '1'}`,
+      )
+    }
+    container.addEventListener('error', onImgError, true)
+    return () => container.removeEventListener('error', onImgError, true)
+  }, [renderedHTML, entry?.id, readMode])
 
   const activeModeKey: 'feed' | 'fulltext' = readMode === 'fulltext' && entry?.has_fulltext ? 'fulltext' : 'feed'
   const otherModeKey: 'feed' | 'fulltext' = activeModeKey === 'fulltext' ? 'feed' : 'fulltext'

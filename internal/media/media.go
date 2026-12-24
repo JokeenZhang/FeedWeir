@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -60,12 +61,24 @@ var (
 	allowedImageMIMEs = map[string]string{
 		"image/jpeg":               "jpg",
 		"image/jpg":                "jpg",
+		"image/pjpeg":              "jpg",
 		"image/png":                "png",
+		"image/x-png":              "png",
 		"image/gif":                "gif",
 		"image/webp":               "webp",
 		"image/avif":               "avif",
+		"image/bmp":                "bmp",
 		"image/x-icon":             "ico",
 		"image/vnd.microsoft.icon": "ico",
+	}
+	blockedMediaContentTypes = map[string]bool{
+		"text/html":              true,
+		"application/xhtml+xml":  true,
+		"image/svg+xml":          true,
+		"text/javascript":        true,
+		"application/javascript": true,
+		"text/xml":               true,
+		"application/xml":        true,
 	}
 )
 
@@ -546,6 +559,121 @@ func (s *Service) runThumbFlight(ctx context.Context, key string, flight *thumbF
 	flight.ok = true
 }
 
+func redactedPathExt(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	ext := strings.ToLower(path.Ext(u.Path))
+	if len(ext) < 2 || len(ext) > 9 || ext[0] != '.' {
+		return ""
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return ""
+		}
+	}
+	return ext
+}
+
+func isAVIFPrefix(data []byte) bool {
+	if len(data) < 12 || string(data[4:8]) != "ftyp" {
+		return false
+	}
+	boxSize := int(data[0])<<24 | int(data[1])<<16 | int(data[2])<<8 | int(data[3])
+	limit := len(data)
+	if boxSize >= 12 && boxSize < limit {
+		limit = boxSize
+	}
+	if limit > 64 {
+		limit = 64
+	}
+	// Major brand sits at offset 8; compatible brands follow at 4-byte aligned offsets starting at 16.
+	if limit >= 12 {
+		major := string(data[8:12])
+		if major == "avif" || major == "avis" {
+			return true
+		}
+	}
+	for off := 16; off+4 <= limit; off += 4 {
+		brand := string(data[off : off+4])
+		if brand == "avif" || brand == "avis" {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeRasterMIME(m string) string {
+	switch m {
+	case "image/jpg", "image/pjpeg":
+		return "image/jpeg"
+	case "image/x-png":
+		return "image/png"
+	default:
+		return m
+	}
+}
+
+func parseSafeMediaType(contentType string) string {
+	mt, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		mt = strings.Split(contentType, ";")[0]
+	}
+	return strings.ToLower(strings.TrimSpace(mt))
+}
+
+func detectSafeRasterImage(data []byte, contentType string) (string, string) {
+	mediaType := parseSafeMediaType(contentType)
+	if blockedMediaContentTypes[mediaType] {
+		return "", ""
+	}
+	if isAVIFPrefix(data) {
+		return "image/avif", "avif"
+	}
+	sniffed := strings.ToLower(http.DetectContentType(data))
+	if ext, ok := allowedImageMIMEs[sniffed]; ok {
+		return normalizeRasterMIME(sniffed), ext
+	}
+	// Accept declared AVIF even when the prefix is shorter than expected, provided header is not blocked.
+	if mediaType == "image/avif" {
+		return "image/avif", "avif"
+	}
+	return "", ""
+}
+
+func imageFallbackReferer(target *url.URL) string {
+	if target == nil {
+		return ""
+	}
+	h := strings.ToLower(target.Hostname())
+	switch {
+	case strings.HasSuffix(h, ".sinaimg.cn"):
+		return "https://weibo.com/"
+	case strings.HasSuffix(h, ".hdslb.com"):
+		return "https://www.bilibili.com/"
+	case strings.HasSuffix(h, ".qpic.cn"), strings.HasSuffix(h, ".qlogo.cn"):
+		return "https://mp.weixin.qq.com/"
+	case strings.HasSuffix(h, ".zhimg.com"):
+		return "https://www.zhihu.com/"
+	case strings.HasSuffix(h, ".byteimg.com"):
+		return "https://juejin.cn/"
+	default:
+		return target.Scheme + "://" + target.Host + "/"
+	}
+}
+
+func shouldRetryRefererStatus(statusCode int) bool {
+	switch statusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusNotFound, http.StatusPreconditionFailed, http.StatusTeapot:
+		return true
+	default:
+		return false
+	}
+}
+
 func shouldRetryMediaProxyWithFallback(err error, statusCode int) bool {
 	if errors.Is(err, httputil.ErrBlockedHost) || errors.Is(err, context.Canceled) {
 		return false
@@ -553,7 +681,14 @@ func shouldRetryMediaProxyWithFallback(err error, statusCode int) bool {
 	if err != nil {
 		return true
 	}
-	return statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests || (statusCode >= 500 && statusCode <= 599)
+	switch statusCode {
+	case http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusPreconditionFailed, http.StatusTeapot,
+		http.StatusTooManyRequests, http.StatusUnavailableForLegalReasons:
+		return true
+	default:
+		return statusCode >= 500 && statusCode <= 599
+	}
 }
 
 // ProxyImage streams a remote image safely with SSRF protection and anti-hotlink Referer header.
@@ -562,7 +697,7 @@ func (s *Service) ProxyImage(w http.ResponseWriter, r *http.Request, proxyURL st
 }
 
 // ProxyImageWithFallback streams a remote image using primaryProxy and retries once via fallbackProxy
-// when a direct request fails with a retryable network error or HTTP 403/429/5xx.
+// when a direct request fails with a retryable network error or anti-hotlink / 429 / 5xx status.
 func (s *Service) ProxyImageWithFallback(w http.ResponseWriter, r *http.Request, primaryProxy, fallbackProxy string) {
 	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
 	if rawURL == "" {
@@ -571,6 +706,7 @@ func (s *Service) ProxyImageWithFallback(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	redactedHost := applog.RedactURL(rawURL)
+	pathExt := redactedPathExt(rawURL)
 	primaryProxy = strings.TrimSpace(primaryProxy)
 	fallbackProxy = strings.TrimSpace(fallbackProxy)
 	hasAnyProxy := primaryProxy != "" || fallbackProxy != ""
@@ -588,7 +724,14 @@ func (s *Service) ProxyImageWithFallback(w http.ResponseWriter, r *http.Request,
 		if errors.Is(err, httputil.ErrBlockedHost) {
 			status = http.StatusForbidden
 		}
-		applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "host", redactedHost, "status", status, "reason", applog.RedactError(err))
+		applog.L("media").Warn("media proxy failed",
+			"req_id", applog.RequestID(r.Context()),
+			"host", redactedHost,
+			"path_ext", pathExt,
+			"via_proxy", primaryProxy != "",
+			"status", status,
+			"reason", applog.RedactError(err),
+		)
 		http.Error(w, err.Error(), status)
 		return
 	}
@@ -603,13 +746,14 @@ func (s *Service) ProxyImageWithFallback(w http.ResponseWriter, r *http.Request,
 	const accept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
 	referer := strings.TrimSpace(r.URL.Query().Get("ref"))
 	if referer == "" {
-		referer = parsed.Scheme + "://" + parsed.Host + "/"
+		referer = imageFallbackReferer(parsed)
 	}
+	refererHost := applog.RedactURL(referer)
 
-	doAttempt := func(pURL string) (*http.Response, error) {
+	doAttempt := func(pURL string, timeout time.Duration) (*http.Response, error) {
 		client, cErr := httputil.NewClient(httputil.ClientOptions{
 			ProxyURL:       pURL,
-			Timeout:        20 * time.Second,
+			Timeout:        timeout,
 			AllowPrivateIP: false,
 		})
 		if cErr != nil {
@@ -618,7 +762,13 @@ func (s *Service) ProxyImageWithFallback(w http.ResponseWriter, r *http.Request,
 		return doImageRequestWithRetry(r.Context(), client, parsed, referer, ua, accept, "", "")
 	}
 
-	resp, err := doAttempt(primaryProxy)
+	usedProxy := primaryProxy != ""
+	initialTimeout := 20 * time.Second
+	if primaryProxy == "" && fallbackProxy != "" {
+		// Fail over faster when a direct connection stalls on a blocked host and a fallback proxy is available.
+		initialTimeout = 10 * time.Second
+	}
+	resp, err := doAttempt(primaryProxy, initialTimeout)
 	if primaryProxy == "" && fallbackProxy != "" {
 		status := 0
 		if resp != nil {
@@ -628,6 +778,8 @@ func (s *Service) ProxyImageWithFallback(w http.ResponseWriter, r *http.Request,
 			applog.L("media").Info("media proxy direct fetch failed, retrying via proxy",
 				"req_id", applog.RequestID(r.Context()),
 				"host", redactedHost,
+				"path_ext", pathExt,
+				"referer_host", refererHost,
 				"proxy_host", applog.RedactURL(fallbackProxy),
 				"direct_status", status,
 				"direct_error", applog.RedactError(err),
@@ -635,7 +787,8 @@ func (s *Service) ProxyImageWithFallback(w http.ResponseWriter, r *http.Request,
 			if resp != nil {
 				resp.Body.Close()
 			}
-			resp, err = doAttempt(fallbackProxy)
+			usedProxy = true
+			resp, err = doAttempt(fallbackProxy, 20*time.Second)
 		}
 	}
 	if err != nil {
@@ -645,14 +798,30 @@ func (s *Service) ProxyImageWithFallback(w http.ResponseWriter, r *http.Request,
 			status = http.StatusForbidden
 			msg = err.Error()
 		}
-		applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "host", redactedHost, "status", status, "reason", applog.RedactError(err))
+		applog.L("media").Warn("media proxy failed",
+			"req_id", applog.RequestID(r.Context()),
+			"host", redactedHost,
+			"path_ext", pathExt,
+			"referer_host", refererHost,
+			"via_proxy", usedProxy,
+			"status", status,
+			"reason", applog.RedactError(err),
+		)
 		http.Error(w, msg, status)
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-		applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "host", redactedHost, "status", http.StatusBadGateway, "upstream_status", resp.StatusCode)
+		applog.L("media").Warn("media proxy failed",
+			"req_id", applog.RequestID(r.Context()),
+			"host", redactedHost,
+			"path_ext", pathExt,
+			"referer_host", refererHost,
+			"via_proxy", usedProxy,
+			"status", http.StatusBadGateway,
+			"upstream_status", resp.StatusCode,
+		)
 		http.Error(w, fmt.Sprintf("upstream status %d", resp.StatusCode), http.StatusBadGateway)
 		return
 	}
@@ -665,30 +834,66 @@ func (s *Service) ProxyImageWithFallback(w http.ResponseWriter, r *http.Request,
 	var prefixBuf [512]byte
 	n, readErr := io.ReadFull(resp.Body, prefixBuf[:])
 	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
-		applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "host", redactedHost, "status", http.StatusBadGateway, "reason", "read upstream prefix failed")
+		applog.L("media").Warn("media proxy failed",
+			"req_id", applog.RequestID(r.Context()),
+			"host", redactedHost,
+			"path_ext", pathExt,
+			"referer_host", refererHost,
+			"via_proxy", usedProxy,
+			"status", http.StatusBadGateway,
+			"reason", "read upstream prefix failed",
+			"error", applog.RedactError(readErr),
+		)
 		http.Error(w, "failed reading upstream image", http.StatusBadGateway)
 		return
 	}
 	sniffed := strings.ToLower(http.DetectContentType(prefixBuf[:n]))
 
-	safeMIME := ""
-	if _, ok := allowedImageMIMEs[mediaType]; ok {
-		if mediaType == "image/avif" || strings.HasPrefix(sniffed, "image/") {
-			safeMIME = mediaType
-		}
-	} else if (mediaType == "" || mediaType == "application/octet-stream") && allowedImageMIMEs[sniffed] != "" {
-		safeMIME = sniffed
-	}
+	safeMIME, _ := detectSafeRasterImage(prefixBuf[:n], rawCT)
 	if safeMIME == "" {
-		applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "host", redactedHost, "status", http.StatusUnsupportedMediaType, "reason", "non-raster content-type", "content_type", mediaType, "sniffed", sniffed)
+		applog.L("media").Warn("media proxy failed",
+			"req_id", applog.RequestID(r.Context()),
+			"host", redactedHost,
+			"path_ext", pathExt,
+			"referer_host", refererHost,
+			"via_proxy", usedProxy,
+			"status", http.StatusUnsupportedMediaType,
+			"reason", "non-raster content-type",
+			"content_type", mediaType,
+			"sniffed", sniffed,
+		)
 		http.Error(w, "upstream response is not a safe raster image", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	if resp.ContentLength > maxImageBytes {
+		applog.L("media").Warn("media proxy failed",
+			"req_id", applog.RequestID(r.Context()),
+			"host", redactedHost,
+			"path_ext", pathExt,
+			"referer_host", refererHost,
+			"via_proxy", usedProxy,
+			"status", http.StatusRequestEntityTooLarge,
+			"reason", "image exceeds max size",
+			"content_length", resp.ContentLength,
+		)
+		http.Error(w, "image exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
 		return
 	}
 
 	if wantThumb {
 		rawBytes, readThumbErr := readBoundedImageBytes(prefixBuf[:n], resp.Body, maxImageBytes)
 		if readThumbErr != nil {
-			applog.L("media").Warn("media proxy failed", "req_id", applog.RequestID(r.Context()), "host", redactedHost, "status", http.StatusBadGateway, "reason", "upstream read failed")
+			applog.L("media").Warn("media proxy failed",
+				"req_id", applog.RequestID(r.Context()),
+				"host", redactedHost,
+				"path_ext", pathExt,
+				"referer_host", refererHost,
+				"via_proxy", usedProxy,
+				"status", http.StatusBadGateway,
+				"reason", "upstream read failed",
+				"error", applog.RedactError(readThumbErr),
+			)
 			http.Error(w, "upstream read failed", http.StatusBadGateway)
 			return
 		}
@@ -711,9 +916,38 @@ func (s *Service) ProxyImageWithFallback(w http.ResponseWriter, r *http.Request,
 	}
 
 	writeMediaSecurityHeaders(w, safeMIME, "private, max-age=604800")
-	_, _ = w.Write(prefixBuf[:n])
-	if maxImageBytes > n {
-		_, _ = io.Copy(w, io.LimitReader(resp.Body, int64(maxImageBytes-n)))
+	_, wErr := w.Write(prefixBuf[:n])
+	var written int64
+	var copyErr error
+	truncated := false
+	if wErr == nil && maxImageBytes > n {
+		remaining := int64(maxImageBytes - n)
+		written, copyErr = io.Copy(w, io.LimitReader(resp.Body, remaining))
+		if copyErr == nil && written == remaining {
+			var probe [1]byte
+			pn, probeErr := resp.Body.Read(probe[:])
+			if pn > 0 {
+				truncated = true
+			} else if probeErr != nil && probeErr != io.EOF {
+				copyErr = probeErr
+			}
+		}
+	}
+	if (wErr != nil && r.Context().Err() == nil) || (copyErr != nil && r.Context().Err() == nil) || truncated {
+		firstErr := wErr
+		if firstErr == nil {
+			firstErr = copyErr
+		}
+		applog.L("media").Warn("media proxy stream incomplete",
+			"req_id", applog.RequestID(r.Context()),
+			"host", redactedHost,
+			"path_ext", pathExt,
+			"referer_host", refererHost,
+			"via_proxy", usedProxy,
+			"bytes_written", int64(n)+written,
+			"truncated", truncated,
+			"error", applog.RedactError(firstErr),
+		)
 	}
 }
 
@@ -754,11 +988,15 @@ func (s *Service) ServeAsset(w http.ResponseWriter, r *http.Request, prefix, fil
 		thumbBytes, thumbCT, ok := s.getOrBuildThumbnail(r.Context(), rel, func() ([]byte, string, bool) {
 			f, openErr := os.Open(target)
 			if openErr != nil {
+				applog.L("media").Warn("media asset thumbnail open failed", "asset_rel", rel, "error", applog.RedactError(openErr))
 				return nil, "", false
 			}
 			rawBytes, readErr := io.ReadAll(io.LimitReader(f, maxImageBytes+1))
 			_ = f.Close()
 			if readErr != nil || len(rawBytes) == 0 || len(rawBytes) > maxImageBytes {
+				if r.Context().Err() == nil {
+					applog.L("media").Warn("media asset thumbnail read failed", "asset_rel", rel, "bytes", len(rawBytes), "error", applog.RedactError(readErr))
+				}
 				return nil, "", false
 			}
 			sniffed := strings.ToLower(http.DetectContentType(rawBytes))
@@ -772,6 +1010,16 @@ func (s *Service) ServeAsset(w http.ResponseWriter, r *http.Request, prefix, fil
 		if r.Context().Err() != nil {
 			return
 		}
+	}
+	info, statErr := os.Stat(target)
+	if statErr != nil || info.IsDir() {
+		applog.L("media").Warn("media asset missing on disk",
+			"req_id", applog.RequestID(r.Context()),
+			"asset_rel", rel,
+			"error", applog.RedactError(statErr),
+		)
+		http.NotFound(w, r)
+		return
 	}
 	writeMediaSecurityHeaders(w, "", "private, max-age=31536000, immutable")
 	http.ServeFile(w, r, target)
@@ -1315,23 +1563,37 @@ func doImageRequestWithRetry(ctx context.Context, client *http.Client, target *u
 		return req, nil
 	}
 
-	req, err := makeReq(referer)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if referer != "" && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusBadRequest) {
-		resp.Body.Close()
-		retryReq, rErr := makeReq("")
-		if rErr != nil {
-			return nil, rErr
+	candidates := make([]string, 0, 3)
+	addCandidate := func(ref string) {
+		for _, existing := range candidates {
+			if existing == ref {
+				return
+			}
 		}
-		return client.Do(retryReq)
+		candidates = append(candidates, ref)
 	}
-	return resp, nil
+	addCandidate(referer)
+	addCandidate("")
+	addCandidate(imageFallbackReferer(target))
+
+	var lastResp *http.Response
+	for i, ref := range candidates {
+		req, err := makeReq(ref)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if i < len(candidates)-1 && shouldRetryRefererStatus(resp.StatusCode) {
+			resp.Body.Close()
+			continue
+		}
+		lastResp = resp
+		break
+	}
+	return lastResp, nil
 }
 
 func isHTTPURL(raw string) bool {
@@ -1341,7 +1603,10 @@ func isHTTPURL(raw string) bool {
 
 func isLazyAttrKey(k string) bool {
 	switch k {
-	case "data-src", "data-original", "data-actualsrc", "data-lazy-src", "data-echo", "data-url":
+	case "data-src", "data-original", "data-actualsrc", "data-lazy-src",
+		"data-orig-src", "data-lazyload", "data-hi-res-src",
+		"data-large-file", "data-medium-file", "data-full-src",
+		"data-echo", "data-url":
 		return true
 	default:
 		return false
@@ -1393,6 +1658,12 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 		parsed, err = httputil.ValidateURL(rawURL, allowPrivate)
 	}
 	if err != nil {
+		applog.L("media").Warn("media archive image failed",
+			"host", applog.RedactURL(rawURL),
+			"path_ext", redactedPathExt(rawURL),
+			"reason", "validate_url",
+			"error", applog.RedactError(err),
+		)
 		return "", false, "validate_url"
 	}
 	sourceURL := parsed.String()
@@ -1423,19 +1694,31 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 	}
 
 	if referer == "" {
-		referer = parsed.Scheme + "://" + parsed.Host + "/"
+		referer = imageFallbackReferer(parsed)
 	}
 	const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	const accept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
 
 	resp, err := doImageRequestWithRetry(ctx, client, parsed, referer, ua, accept, condETag, condLastMod)
-	if ((err != nil && !errors.Is(err, httputil.ErrBlockedHost)) || (resp != nil && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500))) && fallbackClient != nil {
+	if fallbackClient != nil {
+		status := 0
 		if resp != nil {
-			resp.Body.Close()
+			status = resp.StatusCode
 		}
-		resp, err = doImageRequestWithRetry(ctx, fallbackClient, parsed, referer, ua, accept, condETag, condLastMod)
+		if shouldRetryMediaProxyWithFallback(err, status) {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			resp, err = doImageRequestWithRetry(ctx, fallbackClient, parsed, referer, ua, accept, condETag, condLastMod)
+		}
 	}
 	if err != nil {
+		applog.L("media").Warn("media archive image failed",
+			"host", applog.RedactURL(sourceURL),
+			"path_ext", redactedPathExt(sourceURL),
+			"reason", "http_error",
+			"error", applog.RedactError(err),
+		)
 		return "", false, "http_error"
 	}
 	defer resp.Body.Close()
@@ -1457,21 +1740,58 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", false, fmt.Sprintf("http_status_%d", resp.StatusCode)
+		reason := fmt.Sprintf("http_status_%d", resp.StatusCode)
+		applog.L("media").Warn("media archive image failed",
+			"host", applog.RedactURL(sourceURL),
+			"path_ext", redactedPathExt(sourceURL),
+			"reason", reason,
+			"upstream_status", resp.StatusCode,
+		)
+		return "", false, reason
 	}
 
 	// Sniff first 512 bytes before streaming the rest to disk to reject non-images early.
 	var prefixBuf [512]byte
 	nPrefix, readErr := io.ReadFull(resp.Body, prefixBuf[:])
 	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		applog.L("media").Warn("media archive image failed",
+			"host", applog.RedactURL(sourceURL),
+			"path_ext", redactedPathExt(sourceURL),
+			"reason", "read_error",
+			"error", applog.RedactError(readErr),
+		)
 		return "", false, "read_error"
 	}
 	if nPrefix == 0 {
+		applog.L("media").Warn("media archive image failed",
+			"host", applog.RedactURL(sourceURL),
+			"path_ext", redactedPathExt(sourceURL),
+			"reason", "read_error",
+			"error", "empty response body",
+		)
 		return "", false, "read_error"
 	}
-	ext := detectSafeExtension(prefixBuf[:nPrefix], resp.Header.Get("Content-Type"))
+	rawCT := resp.Header.Get("Content-Type")
+	ext := detectSafeExtension(prefixBuf[:nPrefix], rawCT)
 	if ext == "" {
+		applog.L("media").Warn("media archive image failed",
+			"host", applog.RedactURL(sourceURL),
+			"path_ext", redactedPathExt(sourceURL),
+			"reason", "unsupported_mime",
+			"content_type", parseSafeMediaType(rawCT),
+			"sniffed", strings.ToLower(http.DetectContentType(prefixBuf[:nPrefix])),
+		)
 		return "", false, "unsupported_mime"
+	}
+
+	logArchiveDiskOrReadErr := func(reason string, cause error, bytes int64) {
+		applog.L("media").Warn("media archive image failed",
+			"host", applog.RedactURL(sourceURL),
+			"path_ext", redactedPathExt(sourceURL),
+			"reason", reason,
+			"bytes", bytes,
+			"error", applog.RedactError(cause),
+		)
 	}
 
 	tmpDir := s.store.AssetsDir
@@ -1479,10 +1799,12 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 		tmpDir = filepath.Join(s.store.AssetsDir, feedDir)
 	}
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		logArchiveDiskOrReadErr("disk_write_error", err, 0)
 		return "", false, "disk_write_error"
 	}
 	tmp, tmpErr := os.CreateTemp(tmpDir, ".tmp-*")
 	if tmpErr != nil {
+		logArchiveDiskOrReadErr("disk_write_error", tmpErr, 0)
 		return "", false, "disk_write_error"
 	}
 	tmpName := tmp.Name()
@@ -1497,6 +1819,7 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 	wn, wErr := mw.Write(prefixBuf[:nPrefix])
 	if wErr != nil {
 		cleanupTmp()
+		logArchiveDiskOrReadErr("disk_write_error", wErr, totalBytes)
 		return "", false, "disk_write_error"
 	}
 	totalBytes += int64(wn)
@@ -1506,16 +1829,19 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 		copied, cErr := io.CopyBuffer(mw, io.LimitReader(resp.Body, int64(maxImageBytes+1-nPrefix)), buf)
 		if cErr != nil {
 			cleanupTmp()
+			logArchiveDiskOrReadErr("read_error", cErr, totalBytes+copied)
 			return "", false, "read_error"
 		}
 		totalBytes += copied
 	}
 	if totalBytes == 0 || totalBytes > maxImageBytes {
 		cleanupTmp()
+		logArchiveDiskOrReadErr("read_error", fmt.Errorf("invalid image size: %d", totalBytes), totalBytes)
 		return "", false, "read_error"
 	}
 	if cErr := tmp.Close(); cErr != nil {
 		_ = os.Remove(tmpName)
+		logArchiveDiskOrReadErr("disk_write_error", cErr, totalBytes)
 		return "", false, "disk_write_error"
 	}
 
@@ -1528,6 +1854,7 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 	subDir := filepath.Join(s.store.AssetsDir, feedDir)
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		_ = os.Remove(tmpName)
+		logArchiveDiskOrReadErr("disk_write_error", err, totalBytes)
 		return "", false, "disk_write_error"
 	}
 	assetURL := "/api/media/asset/" + feedDir + "/" + filename
@@ -1539,10 +1866,12 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 	if _, statErr := os.Stat(target); errors.Is(statErr, os.ErrNotExist) {
 		if chErr := os.Chmod(tmpName, 0o644); chErr != nil {
 			_ = os.Remove(tmpName)
+			logArchiveDiskOrReadErr("disk_write_error", chErr, totalBytes)
 			return "", false, "disk_write_error"
 		}
 		if rErr := os.Rename(tmpName, target); rErr != nil {
 			_ = os.Remove(tmpName)
+			logArchiveDiskOrReadErr("disk_write_error", rErr, totalBytes)
 			return "", false, "disk_write_error"
 		}
 	} else if statErr == nil {
@@ -1551,6 +1880,7 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 		_ = os.Chtimes(target, now, now)
 	} else {
 		_ = os.Remove(tmpName)
+		logArchiveDiskOrReadErr("disk_write_error", statErr, totalBytes)
 		return "", false, "disk_write_error"
 	}
 	_ = s.store.UpsertAssetURLCache(ctx, db.AssetURLCacheEntry{
@@ -1564,16 +1894,8 @@ func (s *Service) downloadAssetWithFallback(ctx context.Context, client, fallbac
 }
 
 func detectSafeExtension(data []byte, contentType string) string {
-	mediaType, _, _ := mime.ParseMediaType(contentType)
-	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
-	sniffed := strings.ToLower(http.DetectContentType(data))
-	if ext, ok := allowedImageMIMEs[sniffed]; ok {
-		return ext
-	}
-	if mediaType == "image/avif" {
-		return "avif"
-	}
-	return ""
+	_, ext := detectSafeRasterImage(data, contentType)
+	return ext
 }
 
 func findBody(n *html.Node) *html.Node {

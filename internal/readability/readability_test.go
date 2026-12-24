@@ -253,3 +253,48 @@ func TestCloneFilteredNodePreservesFragmentHref(t *testing.T) {
 		t.Fatalf("expected relative href resolved, got %q", rendered)
 	}
 }
+
+func TestNormalizeImagesUnwrapsNoscriptAndExtraLazyAttrs(t *testing.T) {
+	pageURL, _ := url.Parse("https://example.com/post/1")
+	raw := `<img src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==">` +
+		`<noscript><img src="/imgs/real.jpg" srcset="/imgs/real-2x.jpg 2x"></noscript>` +
+		`<img src="https://example.com/post/1" data-orig-src="/imgs/healed.png">` +
+		`<img data-hi-res-src="https://cdn.example.com/hires.webp">`
+	got := NormalizeImages(raw, pageURL)
+	clean := SanitizeHTML(got)
+	for _, want := range []string{
+		`src="https://example.com/imgs/real.jpg"`,
+		`srcset="https://example.com/imgs/real-2x.jpg 2x"`,
+		`src="https://example.com/imgs/healed.png"`,
+		`src="https://cdn.example.com/hires.webp"`,
+	} {
+		if !strings.Contains(clean, want) {
+			t.Fatalf("expected %s preserved after NormalizeImages+SanitizeHTML, got %q", want, clean)
+		}
+	}
+	if strings.Contains(clean, "data:image/gif") {
+		t.Fatalf("expected placeholder gif replaced by noscript image, got %q", clean)
+	}
+	// Verify normal filenames containing substrings like "pixel", "default", "empty", or "/lazy-" are NOT falsely treated as placeholders.
+	for _, validURL := range []string{
+		"https://cdn.example.com/google-pixel.jpg",
+		"https://cdn.example.com/download.gif",
+		"https://cdn.example.com/theme-default.png",
+		"https://cdn.example.com/lazy-loading-guide.png",
+		"https://cdn.example.com/non-empty.jpg",
+	} {
+		if isLazyPlaceholderURL(validURL) {
+			t.Fatalf("expected %q NOT to be treated as a lazy placeholder", validURL)
+		}
+	}
+	for _, fakeURL := range []string{
+		"https://cdn.example.com/blank.gif",
+		"https://cdn.example.com/default.png",
+		"https://cdn.example.com/assets/lazy/img.png",
+		"about:blank",
+	} {
+		if !isLazyPlaceholderURL(fakeURL) {
+			t.Fatalf("expected %q to be treated as a lazy placeholder", fakeURL)
+		}
+	}
+}

@@ -1070,3 +1070,82 @@ func TestDownsampleNRGBADirectFastPaths(t *testing.T) {
 		t.Fatalf("unexpected Gray center pixel: %+v", gc)
 	}
 }
+
+func TestDetectSafeRasterImage(t *testing.T) {
+	avifMagic := []byte{0x00, 0x00, 0x00, 0x1c, 'f', 't', 'y', 'p', 'a', 'v', 'i', 'f', 0x00, 0x00, 0x00, 0x00}
+	pngMagic := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01}
+	bmpMagic := []byte{'B', 'M', 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	htmlBytes := []byte("<html><body>error</body></html>")
+	svgBytes := []byte("<svg xmlns='http://www.w3.org/2000/svg'></svg>")
+
+	if m, ext := detectSafeRasterImage(avifMagic, "application/octet-stream"); m != "image/avif" || ext != "avif" {
+		t.Fatalf("expected AVIF detected from magic bytes, got %q %q", m, ext)
+	}
+	if m, ext := detectSafeRasterImage(pngMagic, "binary/octet-stream"); m != "image/png" || ext != "png" {
+		t.Fatalf("expected PNG detected under binary/octet-stream, got %q %q", m, ext)
+	}
+	if m, ext := detectSafeRasterImage(pngMagic, "text/plain"); m != "image/png" || ext != "png" {
+		t.Fatalf("expected PNG detected under text/plain, got %q %q", m, ext)
+	}
+	if m, ext := detectSafeRasterImage(pngMagic, "image/x-png"); m != "image/png" || ext != "png" {
+		t.Fatalf("expected PNG normalized under image/x-png, got %q %q", m, ext)
+	}
+	if m, ext := detectSafeRasterImage(bmpMagic, "image/bmp"); m != "image/bmp" || ext != "bmp" {
+		t.Fatalf("expected BMP accepted, got %q %q", m, ext)
+	}
+	if m, ext := detectSafeRasterImage(htmlBytes, "image/png"); m != "" || ext != "" {
+		t.Fatalf("expected HTML rejected even with image/png header, got %q %q", m, ext)
+	}
+	if m, ext := detectSafeRasterImage(pngMagic, "text/html"); m != "" || ext != "" {
+		t.Fatalf("expected text/html header rejected, got %q %q", m, ext)
+	}
+	if m, ext := detectSafeRasterImage(svgBytes, "image/svg+xml"); m != "" || ext != "" {
+		t.Fatalf("expected SVG rejected, got %q %q", m, ext)
+	}
+	if m, ext := detectSafeRasterImage(pngMagic, "text/html; charset="); m != "" || ext != "" {
+		t.Fatalf("expected malformed text/html header rejected, got %q %q", m, ext)
+	}
+}
+
+func TestDoImageRequestMultiRefererRetry(t *testing.T) {
+	pngMagic := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02}
+	var seenRefs []string
+	var mu sync.Mutex
+	var imgSrvURL string
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ref := r.Header.Get("Referer")
+		mu.Lock()
+		seenRefs = append(seenRefs, ref)
+		mu.Unlock()
+		if ref != imgSrvURL+"/" {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		w.Header().Set("Content-Type", "binary/octet-stream")
+		_, _ = w.Write(pngMagic)
+	}))
+	defer imgSrv.Close()
+	imgSrvURL = imgSrv.URL
+
+	parsed, err := http.NewRequest(http.MethodGet, imgSrv.URL+"/pic.png", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := doImageRequestWithRetry(context.Background(), imgSrv.Client(), parsed.URL, "https://article.example.com/post", "ua", "image/*", "", "")
+	if err != nil {
+		t.Fatalf("doImageRequestWithRetry failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on 3rd fallback Referer, got %d (refs=%v)", resp.StatusCode, seenRefs)
+	}
+	if len(seenRefs) != 3 || seenRefs[0] != "https://article.example.com/post" || seenRefs[1] != "" || seenRefs[2] != imgSrv.URL+"/" {
+		t.Fatalf("unexpected Referer retry sequence: %v", seenRefs)
+	}
+
+	// Verify detectSafeRasterImage accepts the response bytes with binary/octet-stream header.
+	body, _ := io.ReadAll(resp.Body)
+	if m, _ := detectSafeRasterImage(body, resp.Header.Get("Content-Type")); m != "image/png" {
+		t.Fatalf("expected image/png, got %q", m)
+	}
+}

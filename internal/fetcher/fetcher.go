@@ -1380,7 +1380,12 @@ func resolveHTMLRelativeURLs(rawHTML, baseRaw string) string {
 			case "img", "source":
 				for i := range n.Attr {
 					if n.Attr[i].Key == "src" {
-						if ref, err := url.Parse(strings.TrimSpace(n.Attr[i].Val)); err == nil && !ref.IsAbs() {
+						rawVal := strings.TrimSpace(n.Attr[i].Val)
+						// Leave empty src untouched so readability.NormalizeImages can promote data-src instead of turning it into the article URL.
+						if rawVal == "" {
+							continue
+						}
+						if ref, err := url.Parse(rawVal); err == nil && !ref.IsAbs() {
 							n.Attr[i].Val = base.ResolveReference(ref).String()
 							changed = true
 						}
@@ -1389,7 +1394,11 @@ func resolveHTMLRelativeURLs(rawHTML, baseRaw string) string {
 			case "video":
 				for i := range n.Attr {
 					if strings.EqualFold(n.Attr[i].Key, "poster") {
-						if ref, err := url.Parse(strings.TrimSpace(n.Attr[i].Val)); err == nil && !ref.IsAbs() {
+						rawVal := strings.TrimSpace(n.Attr[i].Val)
+						if rawVal == "" {
+							continue
+						}
+						if ref, err := url.Parse(rawVal); err == nil && !ref.IsAbs() {
 							n.Attr[i].Val = base.ResolveReference(ref).String()
 							changed = true
 						}
