@@ -483,6 +483,18 @@ export function getDarkPreset(id?: string): ThemePreset {
   return (id && DARK_MAP.get(id)) || DARK_MAP.get(DEFAULT_DARK_THEME_ID)!
 }
 
+export function getThemePresetById(id?: string): ThemePreset | null {
+  if (!id) return null
+  return LIGHT_MAP.get(id) ?? DARK_MAP.get(id) ?? null
+}
+
+export function resolvePaperPreset(settings: SettingsMap, themeState: ResolvedThemeState): ThemePreset | null {
+  if (themeState.eink) return null
+  const raw = (settings.reader_paper_theme || '').trim()
+  if (!raw) return null
+  return getThemePresetById(raw)
+}
+
 export interface ResolvedThemeState {
   mode: 'auto' | 'light' | 'dark'
   isDark: boolean
@@ -565,7 +577,12 @@ export function applyThemeToDocument(state: ResolvedThemeState): void {
   root.style.setProperty('--fw-surface-subtle', p.surfaceSubtle)
   root.style.setProperty('--fw-text', p.text)
   root.style.setProperty('--fw-muted', p.muted)
+  root.style.setProperty('--fw-text-primary', p.text)
+  root.style.setProperty('--fw-text-secondary', p.muted)
+  root.style.setProperty('--fw-text-tertiary', `color-mix(in srgb, ${p.muted} 68%, ${p.bg})`)
   root.style.setProperty('--fw-border', p.border)
+  root.style.setProperty('--fw-border-subtle', `color-mix(in srgb, ${p.border} 62%, transparent)`)
+  root.style.setProperty('--fw-border-strong', p.border)
   root.style.setProperty('--fw-accent', p.accent)
   root.style.setProperty('--fw-accent-soft', p.accentSoft)
   root.style.setProperty('--fw-code-bg', p.codeBg)

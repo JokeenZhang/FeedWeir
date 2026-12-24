@@ -18,7 +18,7 @@ export function ShortcutsModal({ open, onClose }: Props) {
         title: '全局导航',
         items: [
           ['?', '打开 / 关闭快捷键说明'],
-          ['Cmd/Ctrl + K', '全局搜索全部文章与笔记（含归档）'],
+          ['Cmd/Ctrl + K', '打开命令面板与全局搜索（支持 > 快捷命令与源直达）'],
           ['/', '在当前列表中筛选搜索'],
           ['A', '添加订阅'],
           ['J / K', '下一篇 / 上一篇列表条目'],
@@ -44,6 +44,8 @@ export function ShortcutsModal({ open, onClose }: Props) {
           ['Shift + M', '当前列表全部标记为已读'],
           [',', '切换当前文章已读 / 未读'],
           ['Y', '切换「稍后阅读」标记'],
+          ['E', '折叠 / 恢复当前文章（低噪隐藏）'],
+          ['F', '切换「永久珍藏」（免自动清理 · 本地存图）'],
           ['Shift + V', desktop ? '用默认浏览器批量打开前 10 篇未读' : '批量打开前 10 篇未读原文'],
         ],
       },
@@ -51,6 +53,7 @@ export function ShortcutsModal({ open, onClose }: Props) {
         title: '文章正文',
         items: [
           ['N / P', '下一篇 / 上一篇文章'],
+          ['Space / Shift + Space', '正文向下 / 向上翻页（到底自动下一篇）'],
           ['I', '加载网页全文 / 切换 Feed 原文'],
           ['V', desktop ? '在默认浏览器打开源网页' : '在新标签页打开源网页'],
           ['T', '切换语音朗读 (TTS)'],

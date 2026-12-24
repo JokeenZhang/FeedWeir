@@ -269,11 +269,11 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
                 if (checked) setIsPinned(false)
               }}
             />
-            <span>归档此订阅源（继续收新，但不计入全部与未读）</span>
+            <span>移入低噪区（继续收新，但不计入全部与未读）</span>
           </label>
           <label className="flex cursor-pointer items-center gap-2">
             <input type="checkbox" checked={autoFulltext} onChange={(e) => setAutoFulltext(e.target.checked)} />
-            <span>抓取新文章时后台预存网页全文（离线归档推荐）</span>
+            <span>抓取新文章时后台预存网页全文（永久珍藏推荐）</span>
           </label>
           <div className="flex flex-wrap items-center gap-2 pl-5 text-xs">
             <button
@@ -324,12 +324,12 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
           {onOpenArchiveRules && (
             <div className="flex items-center justify-between gap-2 rounded-xl border border-stone-200/80 bg-stone-50/70 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-950/50">
               <div className="min-w-0">
-                <div className="font-medium text-stone-700 dark:text-zinc-200">指定文章归档规则</div>
+                <div className="font-medium text-stone-700 dark:text-zinc-200">低噪折叠规则</div>
                 <div className="text-[11px] text-stone-500 dark:text-zinc-400">
                   {(feed.archive_rules_count ?? 0) > 0
                     ? `已启用 ${feed.archive_rules_count} 条规则`
                     : '按关键词/正则/短文自动折叠低信息量文章'}
-                  {(feed.archived_entry_count ?? 0) > 0 ? ` · 已归档 ${feed.archived_entry_count} 篇` : ''}
+                  {(feed.archived_entry_count ?? 0) > 0 ? ` · 已折叠 ${feed.archived_entry_count} 篇` : ''}
                 </div>
               </div>
               <button
@@ -337,7 +337,7 @@ export function FeedEditModal({ feed, folders, globalDefaultReadMode = 'feed', o
                 disabled={saving}
                 onClick={() => {
                   if (isDirty) {
-                    setError('当前订阅设置尚未保存，请先点击右下角「保存」后再管理归档规则')
+                    setError('当前订阅设置尚未保存，请先点击右下角「保存」后再管理低噪折叠规则')
                     return
                   }
                   onClose()

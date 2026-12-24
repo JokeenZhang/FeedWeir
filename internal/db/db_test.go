@@ -624,9 +624,37 @@ func TestEnsureFeedColumnsAndDefaultReadModeSetting(t *testing.T) {
 		{"retention_days": "-1"},
 		{"archive_all_media": "maybe"},
 		{"show_reading_progress": "yes"},
+		{"reader_paper_theme": "neon-invalid"},
+		{"reader_toolbar_pins": "not-json"},
+		{"reader_toolbar_pins": "null"},
+		{"reader_toolbar_pins": `["archive_media","siyuan","share","tts"]`},
+		{"reader_toolbar_pins": `["archive_media","archive_media"]`},
+		{"reader_toolbar_pins": `["unknown_pin"]`},
+		{"onboarding_dismissed": "maybe"},
 	} {
 		if err := store.UpdateSettingsForUser(ctx, 1, true, badRet); !errors.Is(err, ErrInvalidSetting) {
 			t.Fatalf("expected ErrInvalidSetting for %+v, got %v", badRet, err)
+		}
+	}
+	defaultsMap, err := store.GetEffectiveSettings(ctx, 1, true)
+	if err != nil {
+		t.Fatalf("GetEffectiveSettings failed: %v", err)
+	}
+	if defaultsMap["onboarding_dismissed"] != "false" {
+		t.Fatalf("expected default onboarding_dismissed=false, got %q", defaultsMap["onboarding_dismissed"])
+	}
+	for _, goodPaperPins := range []map[string]string{
+		{"reader_paper_theme": ""},
+		{"reader_paper_theme": "warm-sand"},
+		{"reader_paper_theme": "zinc-dark"},
+		{"reader_toolbar_pins": ""},
+		{"reader_toolbar_pins": "[]"},
+		{"reader_toolbar_pins": `["archive_media","tts","fullscreen"]`},
+		{"onboarding_dismissed": "true"},
+		{"onboarding_dismissed": "false"},
+	} {
+		if err := store.UpdateSettingsForUser(ctx, 1, true, goodPaperPins); err != nil {
+			t.Fatalf("expected valid paper/toolbar setting %+v accepted, got %v", goodPaperPins, err)
 		}
 	}
 }

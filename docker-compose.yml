@@ -1,7 +1,9 @@
 services:
   feedweir:
-    build: .
-    image: feedweir:latest
+    # 默认使用 GitHub Container Registry 预构建多架构镜像（amd64 + arm64）；
+    # 如需从本地源码构建，可取消下方 build 注释并将 image 改为 feedweir:latest
+    image: ${FEEDWEIR_IMAGE:-ghcr.io/jokeenzhang/feedweir:latest}
+    # build: .
     container_name: feedweir
     restart: unless-stopped
     # 如有需要可取消注释，将容器文件属主匹配 NAS 宿主机 UID/GID（查看方式: id）

@@ -5,6 +5,8 @@ import { ActionDialog, type ActionDialogConfig } from './components/ActionDialog
 import { ArticleReader } from './components/ArticleReader'
 import { GlobalPodcastBar } from './components/AudioPlayer'
 import { EntryList } from './components/EntryList'
+import type { CommandPaletteItem } from './components/GlobalSearchModal'
+import { OnboardingGuide } from './components/OnboardingGuide'
 import { Sidebar } from './components/Sidebar'
 import { AuthPage } from './pages/AuthPage'
 import type { SettingsSection } from './pages/SettingsPage'
@@ -77,6 +79,7 @@ import {
   parseLocatorURL,
 } from './utils/handoff'
 import { clientLog } from './utils/logger'
+import { clearOfflineUserCaches } from './utils/pwa'
 import { buildAppURL, parseAppURL } from './utils/urlSync'
 import {
   FEED_DEFAULT_VIEW_LABELS,
@@ -134,6 +137,8 @@ function parseWorkspaceState(raw: string | undefined): ExtendedWorkspaceState | 
   const scope = parsed.scope
   if (
     scope !== 'all' &&
+    scope !== 'today' &&
+    scope !== 'history' &&
     scope !== 'pinned' &&
     scope !== 'archived' &&
     scope !== 'read_later' &&
@@ -212,6 +217,14 @@ function entryMatchesCurrentScope(
   const feed = feeds.find((f) => f.id === entry.feed_id)
   if (scope.scope === 'all') {
     if (entry.is_archived || feed?.is_archived) return false
+    return !opts.onlyUnread || !entry.is_read
+  }
+  if (scope.scope === 'today') {
+    if (entry.is_archived || feed?.is_archived) return false
+    const startOfDay = new Date()
+    startOfDay.setHours(0, 0, 0, 0)
+    const ts = Date.parse(entry.published_at || entry.created_at || '')
+    if (!Number.isFinite(ts) || ts < startOfDay.getTime()) return false
     return !opts.onlyUnread || !entry.is_read
   }
   if (scope.scope === 'pinned') {
@@ -420,6 +433,7 @@ export default function App() {
   const [actionDialog, setActionDialog] = useState<ActionDialogConfig | null>(null)
   const [ttsToggleSeq, setTtsToggleSeq] = useState(0)
   const [focusSearchSeq, setFocusSearchSeq] = useState(0)
+  const [readerPageScrollReq, setReaderPageScrollReq] = useState<{ seq: number; dir: 1 | -1 } | null>(null)
   const [loadingFulltext, setLoadingFulltext] = useState(false)
   const [fulltextError, setFulltextError] = useState<{ entryId: number; message: string } | null>(null)
   const [loadingEntryDetail, setLoadingEntryDetail] = useState(false)
@@ -622,7 +636,7 @@ export default function App() {
   )
 
   const resetSessionState = useCallback(
-    (clearURL = false) => {
+    (clearURL = false, clearOfflineCache = false) => {
       sessionEpochRef.current += 1
       syncSeqRef.current = 0
       syncInitializedRef.current = false
@@ -641,6 +655,9 @@ export default function App() {
       clearScrollMarkQueue()
       clearWorkspaceSyncTimers()
       clearRefreshProgressTimers()
+      if (clearOfflineCache) {
+        void clearOfflineUserCaches()
+      }
       setRefreshStatus(null)
       refreshStatusRef.current = null
       setRefreshSummary(null)
@@ -763,7 +780,7 @@ export default function App() {
     const handleUnauthorized = () => {
       if (unauthorizedHandlingRef.current) return
       unauthorizedHandlingRef.current = true
-      resetSessionState(true)
+      resetSessionState(true, true)
       setUser(null)
       setHasUser(true)
       setSwitchingServer(false)
@@ -1129,7 +1146,12 @@ export default function App() {
       .authStatus()
       .then((res) => {
         setHasUser(res.has_user)
-        setUser(res.authenticated ? res.user : null)
+        if (res.authenticated && res.user) {
+          setUser(res.user)
+        } else {
+          void clearOfflineUserCaches()
+          setUser(null)
+        }
       })
       .catch((err) => {
         setAuthError((err as Error).message || '无法连接到 FeedWeir 服务端')
@@ -1255,14 +1277,22 @@ export default function App() {
         const isFeedArchivedView = !useGlobalListSearch && scope.scope === 'feed' && feedArchivedOnly
         const effectiveOnlyUnread =
           viewConfig.only_unread && shouldApplyOnlyUnread(scope.scope, feedArchivedOnly, useGlobalListSearch)
+        const effectiveScope = useGlobalListSearch ? 'all' : scope.scope
+        let sinceISO: string | undefined
+        if (effectiveScope === 'today') {
+          const startOfDay = new Date()
+          startOfDay.setHours(0, 0, 0, 0)
+          sinceISO = startOfDay.toISOString()
+        }
         const res = await api.listEntries({
-          scope: useGlobalListSearch ? 'all' : scope.scope,
+          scope: effectiveScope,
           target_id: useGlobalListSearch ? undefined : scope.targetId,
           include_archived: useGlobalListSearch ? true : undefined,
           archived_only: isFeedArchivedView ? true : undefined,
           only_unread: effectiveOnlyUnread,
           sort_asc: viewConfig.sort_asc,
           omit_content: true,
+          since: sinceISO,
           q: debouncedQuery || undefined,
           limit: 50,
           offset,
@@ -2144,8 +2174,12 @@ export default function App() {
               targetScope = { scope: 'all', targetId: 0, label: '全部订阅源' }
             } else if (ws.scope === 'pinned') {
               targetScope = { scope: 'pinned', targetId: 0, label: '特别关注' }
+            } else if (ws.scope === 'today') {
+              targetScope = { scope: 'today', targetId: 0, label: '今日' }
+            } else if (ws.scope === 'history') {
+              targetScope = { scope: 'history', targetId: 0, label: '最近阅读' }
             } else if (ws.scope === 'archived') {
-              targetScope = { scope: 'archived', targetId: 0, label: '归档订阅' }
+              targetScope = { scope: 'archived', targetId: 0, label: '低噪订阅' }
             } else if (ws.scope === 'read_later') {
               targetScope = { scope: 'read_later', targetId: 0, label: '稍后阅读' }
             } else if (ws.scope === 'annotations') {
@@ -2413,6 +2447,7 @@ export default function App() {
           setTotalEntries((c) => Math.max(0, c - 1))
         }
       }
+      const prevSelectedId = selectedEntryIdRef.current
       setFocusAnnotation(null)
       openEntryWithDefaultMode(nextEntry)
       const alreadyTrackedOpen = openedEntryIdsRef.current.has(entry.id)
@@ -2454,7 +2489,7 @@ export default function App() {
           notifyError(err)
           void loadMetadata()
         }
-      } else if (!alreadyTrackedOpen) {
+      } else if (!alreadyTrackedOpen || prevSelectedId !== entry.id) {
         addBoundedSetItem(openedEntryIdsRef.current, entry.id)
         void api.updateEntry(entry.id, { opened: true }).catch((err) => {
           openedEntryIdsRef.current.delete(entry.id)
@@ -2567,7 +2602,7 @@ export default function App() {
           setSelectedEntry((prev) => (prev?.id === updated.id ? mergeEntryStateWithDetail(prev, updated) : prev))
         }
         await Promise.all([loadEntries(0, false), loadMetadata()])
-        notifyInfo(nextArchived ? '已将该文章归档折叠（可在该订阅「已归档」找回）' : '已移出归档，恢复到活跃列表')
+        notifyInfo(nextArchived ? '已折叠此文章（可在该订阅「已折叠」找回）' : '已取消折叠，恢复到活跃列表')
       } catch (err) {
         if (sessionEpochRef.current === epoch) notifyError(err)
       }
@@ -2592,7 +2627,7 @@ export default function App() {
           setLoadingEntryDetail(false)
           setSelectedEntry(res.entry)
         }
-        notifyInfo(unpin ? '已取消永久离线归档' : '已设为永久离线归档（免自动清理）')
+        notifyInfo(unpin ? '已取消永久珍藏' : '已设为永久珍藏（免自动清理 · 本地存图）')
       } catch (err) {
         if (sessionEpochRef.current === epoch) {
           notifyError(err)
@@ -2712,13 +2747,20 @@ export default function App() {
   }, [loadEntries, loadMetadata, notifyInfo, notifyError])
 
   const executeMarkAllRead = useCallback(
-    async (targetScope: ScopeState, opts?: { query?: string; before?: string }) => {
+    async (targetScope: ScopeState, opts?: { query?: string; before?: string; since?: string }) => {
       try {
+        let sinceISO = opts?.since
+        if (!sinceISO && targetScope.scope === 'today') {
+          const startOfDay = new Date()
+          startOfDay.setHours(0, 0, 0, 0)
+          sinceISO = startOfDay.toISOString()
+        }
         await api.markRead({
           scope: targetScope.scope,
           target_id: targetScope.targetId,
           q: opts?.query || undefined,
           before: opts?.before || undefined,
+          since: sinceISO,
         })
         clearEntryDetailCache()
         const curSelected = selectedEntryRef.current
@@ -2760,7 +2802,7 @@ export default function App() {
 
   const handleMarkAllRead = useCallback(() => {
     if (scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current) {
-      notifyInfo('已归档列表不支持「全部标记为已读」，可使用批量选择处理')
+      notifyInfo('已折叠列表不支持「全部标记为已读」，可使用批量选择处理')
       return
     }
     if (isSemanticSearchActiveRef.current) {
@@ -3005,10 +3047,26 @@ export default function App() {
           e.preventDefault()
           void handleToggleRead(selectedEntry)
         }
+      } else if (e.key === ' ') {
+        if (!isInteractiveTarget && selectedEntry && readMode !== 'embed') {
+          e.preventDefault()
+          const dir: 1 | -1 = e.shiftKey ? -1 : 1
+          setReaderPageScrollReq((prev) => ({ seq: (prev?.seq ?? 0) + 1, dir }))
+        }
       } else if (key === 'y') {
         if (selectedEntry) {
           e.preventDefault()
           void handleToggleReadLater(selectedEntry)
+        }
+      } else if (key === 'e' && !e.shiftKey) {
+        if (selectedEntry && !inAnnotations) {
+          e.preventDefault()
+          void handleToggleArchiveEntry(selectedEntry)
+        }
+      } else if (key === 'f' && !e.shiftKey) {
+        if (selectedEntry) {
+          e.preventDefault()
+          void handleArchiveMedia(selectedEntry)
         }
       } else if (key === 'i') {
         if (selectedEntry) {
@@ -3099,6 +3157,8 @@ export default function App() {
     handleMarkAboveRead,
     handleToggleRead,
     handleToggleReadLater,
+    handleToggleArchiveEntry,
+    handleArchiveMedia,
     handleFetchFulltext,
     handleChangeReadMode,
     readMode,
@@ -3210,7 +3270,7 @@ export default function App() {
         setHasUser(res.has_user)
         if (res.authenticated && res.user) {
           switchSnapshotRef.current = null
-          resetSessionState(true)
+          resetSessionState(true, true)
           setSwitchingServer(false)
           setUser(res.user)
         } else if (profile.token) {
@@ -3288,7 +3348,7 @@ export default function App() {
         profileName: draft.name.trim() || probed.url,
       })
       if (changedEndpoints) {
-        resetSessionState(true)
+        resetSessionState(true, true)
         setUser(null)
       }
       await authenticateProbedProfile(seq, probed.url, draft.id, nextProfileToken)
@@ -3344,6 +3404,52 @@ export default function App() {
     [loadMetadata, loadEntries, notifyInfo, notifyError],
   )
 
+  const handleMoveFeed = useCallback(
+    async (
+      feed: Feed,
+      target:
+        | { kind: 'folder'; folderId: number }
+        | { kind: 'unfoldered' }
+        | { kind: 'pin' }
+        | { kind: 'archive' },
+    ) => {
+      try {
+        if (target.kind === 'folder') {
+          await api.updateFeed(feed.id, { folder_id: target.folderId, is_archived: false })
+          const folderName = folders.find((f) => f.id === target.folderId)?.name || '目标文件夹'
+          notifyInfo(`已将「${feed.title}」移入「${folderName}」`)
+        } else if (target.kind === 'unfoldered') {
+          await api.updateFeed(feed.id, { clear_folder: true, is_archived: false })
+          notifyInfo(`已将「${feed.title}」移至未分类`)
+        } else if (target.kind === 'pin') {
+          await api.updateFeed(feed.id, { is_pinned: true, is_archived: false })
+          notifyInfo(`已将「${feed.title}」加入特别关注`)
+        } else if (target.kind === 'archive') {
+          await api.updateFeed(feed.id, { is_archived: true, is_pinned: false })
+          notifyInfo(`已将「${feed.title}」移入低噪区`)
+        }
+        await Promise.all([loadMetadata(), loadEntries(0, false, { silent: true })])
+      } catch (err) {
+        notifyError(err)
+      }
+    },
+    [folders, loadMetadata, loadEntries, notifyInfo, notifyError],
+  )
+
+  const nextUnreadFeed = useMemo(() => {
+    if (scope.scope === 'all' || scope.scope === 'today' || scope.scope === 'history' || scope.scope === 'read_later' || scope.scope === 'archived' || scope.scope === 'annotations') {
+      return null
+    }
+    const candidate = feeds.find((f) => {
+      if (f.is_archived || f.unread_count <= 0) return false
+      if (scope.scope === 'feed' && f.id === scope.targetId) return false
+      if (scope.scope === 'folder' && f.folder_id === scope.targetId) return false
+      if (scope.scope === 'pinned' && f.is_pinned) return false
+      return true
+    })
+    return candidate ? { id: candidate.id, title: candidate.title, unread_count: candidate.unread_count } : null
+  }, [feeds, scope.scope, scope.targetId])
+
   const handleToggleArchiveFeed = useCallback(
     async (feed: Feed) => {
       try {
@@ -3351,13 +3457,13 @@ export default function App() {
         await api.updateFeed(feed.id, { is_archived: nextArchived })
         await loadMetadata()
         const curScope = scopeRef.current.scope
-        if (curScope === 'all' || curScope === 'folder' || curScope === 'pinned' || curScope === 'archived') {
+        if (curScope === 'all' || curScope === 'today' || curScope === 'folder' || curScope === 'pinned' || curScope === 'archived') {
           void loadEntries(0, false)
         }
         notifyInfo(
           nextArchived
-            ? `已归档「${feed.title}」（不再计入全部与未读）`
-            : `已将「${feed.title}」移出归档，恢复正常订阅`,
+            ? `已将「${feed.title}」移入低噪区（不再计入全部与未读）`
+            : `已将「${feed.title}」移出低噪区，恢复正常订阅`,
         )
       } catch (err) {
         notifyError(err)
@@ -3954,6 +4060,28 @@ export default function App() {
     [handleSelectScope],
   )
 
+  const handleMarkReadAndJumpNext = useCallback(async () => {
+    const hasUnread = entriesRef.current.some((e) => !e.is_read)
+    try {
+      if (hasUnread) {
+        const activeQuery = debouncedQueryRef.current.trim()
+        const markScope =
+          activeQuery && searchScopeRef.current === 'all'
+            ? { scope: 'all' as const, targetId: 0, label: '全部订阅源' }
+            : scopeRef.current
+        await executeMarkAllRead(markScope, {
+          query: activeQuery || undefined,
+          before: listLoadedAtRef.current,
+        })
+      }
+      if (nextUnreadFeed) {
+        handleSelectScope({ scope: 'feed', targetId: nextUnreadFeed.id, label: nextUnreadFeed.title })
+      }
+    } catch {
+      // executeMarkAllRead already surfaced error toast
+    }
+  }, [executeMarkAllRead, nextUnreadFeed, handleSelectScope])
+
   const handleToggleSidebarCollapse = useCallback(() => setSidebarCollapsed((v) => !v), [])
   const handleExpandSidebar = useCallback(() => setSidebarCollapsed(false), [])
   const handleToggleFailedFeedBadge = useCallback(
@@ -4212,7 +4340,7 @@ export default function App() {
     try {
       await api.logout()
     } finally {
-      resetSessionState(true)
+      resetSessionState(true, true)
       setDesktopAuthNotice('')
       setUser(null)
     }
@@ -4262,6 +4390,175 @@ export default function App() {
     }
     return null
   }, [refreshStatus, singleRefreshTarget, refreshSummary, sidebarVisible])
+
+  const handleJumpToFolder = useCallback(
+    (folderId: number, folderName: string) => {
+      handleSelectScope({ scope: 'folder', targetId: folderId, label: folderName })
+    },
+    [handleSelectScope],
+  )
+
+  const handleDismissOnboarding = useCallback(() => {
+    void handleCommitSettings({ onboarding_dismissed: 'true' }).catch(notifyError)
+  }, [handleCommitSettings, notifyError])
+
+  const showOnboarding = metadataReady && feeds.length === 0 && settings.onboarding_dismissed !== 'true'
+
+  const paletteCommands = useMemo<CommandPaletteItem[]>(() => {
+    const isDarkNow = themeState.isDark
+    const isEinkNow = themeState.eink
+    return [
+      {
+        id: 'nav-today',
+        group: '导航',
+        label: '前往「今日」',
+        keywords: 'today 今天 最新',
+        run: () => handleSelectScope({ scope: 'today', targetId: 0, label: '今日' }),
+      },
+      {
+        id: 'nav-all',
+        group: '导航',
+        label: '前往「全部」',
+        keywords: 'all 全部文章',
+        run: () => handleSelectScope({ scope: 'all', targetId: 0, label: '全部' }),
+      },
+      {
+        id: 'nav-read-later',
+        group: '导航',
+        label: '前往「稍后阅读」',
+        keywords: 'read later 书签 收藏',
+        run: () => handleSelectScope({ scope: 'read_later', targetId: 0, label: '稍后阅读' }),
+      },
+      {
+        id: 'nav-annotations',
+        group: '导航',
+        label: '前往「划线与笔记」',
+        keywords: 'annotations 批注 笔记 划线',
+        run: () => handleSelectScope({ scope: 'annotations', targetId: 0, label: '划线与笔记' }),
+      },
+      {
+        id: 'nav-history',
+        group: '导航',
+        label: '前往「最近阅读」',
+        keywords: 'history 历史 最近',
+        run: () => handleSelectScope({ scope: 'history', targetId: 0, label: '最近阅读' }),
+      },
+      {
+        id: 'act-add-feed',
+        group: '操作',
+        label: '添加订阅源',
+        shortcut: 'A',
+        keywords: 'add feed rss 新建',
+        run: () => handleOpenAddFeed('feed'),
+      },
+      {
+        id: 'act-clip-web',
+        group: '操作',
+        label: '剪藏网页到稍后阅读',
+        keywords: 'clip url 网页',
+        run: () => handleOpenAddFeed('clip'),
+      },
+      {
+        id: 'act-import-opml',
+        group: '操作',
+        label: '导入 OPML 订阅列表',
+        keywords: 'opml import 导入',
+        run: () => handleOpenAddFeed('opml'),
+      },
+      {
+        id: 'act-refresh',
+        group: '操作',
+        label: '刷新当前订阅 / 全部刷新',
+        shortcut: 'R',
+        keywords: 'refresh reload 刷新',
+        run: () => {
+          void handleRefresh()
+        },
+      },
+      {
+        id: 'act-mark-all-read',
+        group: '操作',
+        label: '当前列表全部标为已读',
+        shortcut: 'Shift+M',
+        keywords: 'mark all read 已读 清零',
+        run: () => {
+          void handleMarkAllRead()
+        },
+      },
+      {
+        id: 'theme-toggle-polarity',
+        group: '外观',
+        label: isDarkNow ? '切换到浅色模式' : '切换到深色模式',
+        keywords: 'theme light dark 浅色 深色 暗黑',
+        run: () => {
+          void handleCommitSettings({ theme_mode: isDarkNow ? 'light' : 'dark' }).catch(notifyError)
+        },
+      },
+      {
+        id: 'theme-toggle-eink',
+        group: '外观',
+        label: isEinkNow ? '关闭电子墨水屏模式' : '开启电子墨水屏模式',
+        keywords: 'eink 墨水屏 黑白',
+        run: () => {
+          void handleCommitSettings({ eink_mode: isEinkNow ? 'false' : 'true' }).catch(notifyError)
+        },
+      },
+      {
+        id: 'mgmt-ingest-rules',
+        group: '管理与设置',
+        label: '打开入库与过滤规则',
+        keywords: 'rules ingest webhook 折叠 规则',
+        run: () => setIngestRulesOpen(true),
+      },
+      {
+        id: 'mgmt-feed-health',
+        group: '管理与设置',
+        label: '打开订阅源健康度体检',
+        keywords: 'health 体检 异常 失败',
+        run: () => setFeedHealthOpen(true),
+      },
+      {
+        id: 'mgmt-recovery',
+        group: '管理与设置',
+        label: '网络恢复与历史补图',
+        keywords: 'recovery 恢复 补图 诊断',
+        run: () => handleOpenSettings('safety'),
+      },
+      {
+        id: 'mgmt-theme-settings',
+        group: '管理与设置',
+        label: '外观与独立纸面设置',
+        keywords: 'theme paper 主题 纸面 暖沙',
+        run: () => handleOpenSettings('theme'),
+      },
+      {
+        id: 'mgmt-settings',
+        group: '管理与设置',
+        label: '打开设置中心',
+        keywords: 'settings 配置',
+        run: () => handleOpenSettings('reader'),
+      },
+      {
+        id: 'mgmt-shortcuts',
+        group: '管理与设置',
+        label: '查看全部键盘快捷键',
+        shortcut: '?',
+        keywords: 'shortcuts keyboard 快捷键 帮助',
+        run: () => handleOpenShortcuts(),
+      },
+    ]
+  }, [
+    themeState.isDark,
+    themeState.eink,
+    handleSelectScope,
+    handleOpenAddFeed,
+    handleRefresh,
+    handleMarkAllRead,
+    handleCommitSettings,
+    notifyError,
+    handleOpenSettings,
+    handleOpenShortcuts,
+  ])
 
   const entryFeed = useMemo(
     () => (selectedEntry && selectedEntry.feed_id > 0 ? feeds.find((f) => f.id === selectedEntry.feed_id) ?? null : null),
@@ -4324,18 +4621,20 @@ export default function App() {
       <AuthPage
         hasUser={hasUser}
         onAuthenticated={(u) => {
-          setHasUser(true)
-          setSwitchingServer(false)
-          setUser(u)
-          setDesktopAuthNotice('')
-          if (desktopMode && desktopConfigRef.current.activeProfileId) {
-            void updateDesktopConfig((cur) => ({
-              ...cur,
-              profiles: cur.profiles.map((p) =>
-                p.id === cur.activeProfileId ? { ...p, username: u.username } : p,
-              ),
-            }))
-          }
+          void clearOfflineUserCaches().finally(() => {
+            setHasUser(true)
+            setSwitchingServer(false)
+            setUser(u)
+            setDesktopAuthNotice('')
+            if (desktopMode && desktopConfigRef.current.activeProfileId) {
+              void updateDesktopConfig((cur) => ({
+                ...cur,
+                profiles: cur.profiles.map((p) =>
+                  p.id === cur.activeProfileId ? { ...p, username: u.username } : p,
+                ),
+              }))
+            }
+          })
         }}
         desktop={
           desktopMode
@@ -4463,6 +4762,7 @@ export default function App() {
             onUnsubscribeFeed={setUnsubscribingFeed}
             onTogglePinFeed={handleTogglePinFeed}
             onToggleArchiveFeed={handleToggleArchiveFeed}
+            onMoveFeed={(feed, target) => void handleMoveFeed(feed, target)}
             onRefreshFeed={handleRefreshSingleFeed}
             onMarkScopeRead={handleMarkScopeRead}
             onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
@@ -4573,18 +4873,34 @@ export default function App() {
               isStartPage={(settings.start_page || 'all') === startPageSerialized}
               onSetStartPage={handleSetStartPage}
               onLoadMore={handleLoadMore}
+              infiniteScrollEnabled={settings.list_infinite_scroll !== 'false'}
+              nextUnreadFeed={nextUnreadFeed}
+              onMarkReadAndJumpNext={() => void handleMarkReadAndJumpNext()}
               onScrollMarkRead={handleScrollMarkRead}
               activeFeed={activeFeed}
               feedArchivedOnly={feedArchivedOnly}
               onFeedArchivedOnlyChange={setFeedArchivedOnly}
-              globalDefaultReadMode={globalDefaultReadMode}
-              onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
               onEditFeed={setEditingFeed}
               onShareFeed={(feed) => setShareHandoffModal({ mode: 'share-feed', feed })}
               onOpenArchiveRules={setArchiveRulesFeed}
               onTogglePinFeed={handleTogglePinFeed}
               onToggleArchiveFeed={handleToggleArchiveFeed}
               onUnsubscribeFeed={setUnsubscribingFeed}
+              einkMode={settings.eink_mode === 'true'}
+              mobileOnboardingNode={
+                showOnboarding ? (
+                  <OnboardingGuide
+                    isAdmin={user?.role === 'admin'}
+                    settings={settings}
+                    onOpenAddFeed={handleOpenAddFeed}
+                    onOpenSettings={handleOpenSettings}
+                    onQuickSelectTheme={async (patch) => {
+                      await handleCommitSettings(patch).catch(notifyError)
+                    }}
+                    onDismiss={handleDismissOnboarding}
+                  />
+                ) : undefined
+              }
             />
           )
         )}
@@ -4624,6 +4940,11 @@ export default function App() {
             onChangeReadMode={handleChangeReadMode}
             hasPrev={scope.scope !== 'annotations' && selectedIndex > 0}
             hasNext={scope.scope !== 'annotations' && selectedIndex >= 0 && selectedIndex < entries.length - 1}
+            nextEntry={
+              scope.scope !== 'annotations' && selectedIndex >= 0 && selectedIndex < entries.length - 1
+                ? entries[selectedIndex + 1]
+                : null
+            }
             loadingFulltext={loadingFulltext}
             fulltextError={fulltextError}
             onDismissFulltextError={() => setFulltextError(null)}
@@ -4684,6 +5005,21 @@ export default function App() {
             onOpenThemeSettings={handleOpenThemeSettings}
             onPlayPodcast={handlePlayPodcast}
             onOverlayStateChange={setReaderOverlayOpen}
+            pageScrollReq={readerPageScrollReq}
+            emptyStateNode={
+              showOnboarding ? (
+                <OnboardingGuide
+                  isAdmin={user?.role === 'admin'}
+                  settings={settings}
+                  onOpenAddFeed={handleOpenAddFeed}
+                  onOpenSettings={handleOpenSettings}
+                  onQuickSelectTheme={async (patch) => {
+                    await handleCommitSettings(patch).catch(notifyError)
+                  }}
+                  onDismiss={handleDismissOnboarding}
+                />
+              ) : undefined
+            }
           />
         )}
       </div>
@@ -4729,6 +5065,14 @@ export default function App() {
             onOpenFeedback={handleOpenFeedback}
             desktopCloseToTray={desktopConfig.closeToTray ?? true}
             onToggleCloseToTray={desktopMode ? handleToggleCloseToTray : undefined}
+            onOpenIngestRules={() => {
+              setPageMode('reader')
+              setIngestRulesOpen(true)
+            }}
+            onOpenFeedHealth={() => {
+              setPageMode('reader')
+              setFeedHealthOpen(true)
+            }}
             connectionLabel={connectionLabel}
           />
         </Suspense>
@@ -4763,6 +5107,10 @@ export default function App() {
             open={globalSearchOpen}
             vectorAvailable={vectorAvailable}
             archivedFeedIds={archivedFeedIds}
+            feeds={feeds}
+            folders={folders}
+            tags={tags}
+            commands={paletteCommands}
             onClose={() => setGlobalSearchOpen(false)}
             onSelectEntry={(entry, highlightQuery) => {
               setReaderSearchHighlight(highlightQuery ? { entryId: entry.id, query: highlightQuery } : null)
@@ -4772,6 +5120,9 @@ export default function App() {
               setReaderSearchHighlight(null)
               void handleSelectAnnotation(item)
             }}
+            onJumpToFeed={handleJumpToFeed}
+            onJumpToFolder={handleJumpToFolder}
+            onJumpToTag={handleSelectTagScope}
           />
         </Suspense>
       )}

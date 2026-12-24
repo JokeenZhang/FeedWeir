@@ -25,7 +25,8 @@
 ## 4. 按用户隔离的增量同步契约
 
 - `entries` 维护 `updated_at` 与单调递增 `sync_seq`；所有文章写入、删除、归档与过期清理路径须在同一事务内原子推进 `sync_seq`。
-- 例外：`PATCH /api/entries/{id}` 仅传入 `opened: true` 记录首次打开时间 `entries.opened_at`（用于订阅源健康度统计）时，刻意不推进 `sync_seq` 与 `updated_at`，避免触发客户端多余增量拉取。
+- 例外：`PATCH /api/entries/{id}` 仅传入 `opened: true` 记录首次打开时间 `entries.opened_at` 与最近打开时间 `entries.last_opened_at`（分别用于订阅源健康度统计与「最近阅读」`scope=history` 排序）时，刻意不推进 `sync_seq` 与 `updated_at`，避免触发客户端多余增量拉取。
+- 列表与标已读增量范围：`GET /api/entries` 新增 `scope=today`（支持可选 `since` RFC3339 时间下界，默认最近 24 小时，仅包含活跃未折叠文章）与 `scope=history`（按 `COALESCE(last_opened_at, opened_at) DESC` 排序，严格按 `user_id` 隔离）；`POST /api/entries/mark-read` 同步支持 `scope="today"` 及可选 `since`（RFC3339）。
 - `sync_meta` 与 `deleted_entries` 墓碑表严格按 `user_id` 隔离。
 - 同步接口入口：`/api/sync/bootstrap`、`/api/sync/changes`、`/api/sync/mutations` 与轻量列表 `GET /api/entries?omit_content=true`。
 - 标记已读水位与过滤（向后兼容增量字段）：`POST /api/entries/mark-read` 可选接收 `before`（RFC3339 时间水位，服务端钳制不超过 `now + 5m` 并统一规范化对比）与 `q`（搜索过滤条件）；`POST /api/sync/mutations` 的 `mark_scope_read` 自动以 `client_ts` 作为 `before` 水位执行 LWW 边界保护。旧版客户端不传这些字段仍保持原行为。

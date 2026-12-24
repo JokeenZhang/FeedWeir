@@ -48,6 +48,7 @@ import {
   resolveMediaURL,
 } from '../platform/bridge'
 import type { AnnotationColor, Entry, EntryAnnotation, EntryLinksResult, Feed, FeedDefaultView, FeedMarginNotesMode, PodcastTrack, ReadMode, SettingsMap, Tag } from '../types'
+import { resolvePaperPreset, resolveThemeState } from '../themes/presets'
 import { ANNOTATION_COLORS, applyAnnotationsToDOM, captureSelectionAnchor, type SelectionAnchor } from '../utils/annotations'
 import { extractArticleToc, findActiveTocId, type TocItem } from '../utils/articleToc'
 import { highlightCodeBlocks } from '../utils/highlight'
@@ -59,7 +60,7 @@ import {
   ANNOTATION_MARK_STYLE_LABELS,
   type AnnotationDisplayMode,
   type AnnotationMarkStyle,
-  FEED_DEFAULT_VIEW_LABELS,
+  estimateReadingStats,
   FEED_MARGIN_NOTES_LABELS,
   formatRelativeTime,
   getAnnotationDisplayMode,
@@ -68,6 +69,7 @@ import {
   isMarginNotesEnabled,
   isReaderTocEnabled,
   isSearchProxyURL,
+  parseReaderToolbarPins,
   READ_MODE_LABELS,
   rewriteContentImages,
   safeEmbedURL,
@@ -89,6 +91,7 @@ interface Props {
   onChangeReadMode: (mode: ReadMode) => void
   hasPrev: boolean
   hasNext: boolean
+  nextEntry?: Entry | null
   loadingFulltext: boolean
   fulltextError?: { entryId: number; message: string } | null
   onDismissFulltextError?: () => void
@@ -134,6 +137,8 @@ interface Props {
   onOpenThemeSettings?: () => void
   onPlayPodcast: (track: PodcastTrack) => void
   onOverlayStateChange?: (blocking: boolean) => void
+  pageScrollReq?: { seq: number; dir: 1 | -1 } | null
+  emptyStateNode?: React.ReactNode
 }
 
 const READER_SIDE_PANEL_TAB_KEY = 'feedweir.reader_side_panel_tab'
@@ -224,6 +229,7 @@ export const ArticleReader = memo(function ArticleReader({
   onChangeReadMode,
   hasPrev,
   hasNext,
+  nextEntry = null,
   loadingFulltext,
   fulltextError = null,
   onDismissFulltextError,
@@ -269,11 +275,16 @@ export const ArticleReader = memo(function ArticleReader({
   onOpenThemeSettings,
   onPlayPodcast,
   onOverlayStateChange,
+  pageScrollReq = null,
+  emptyStateNode,
 }: Props) {
   const mainRef = useRef<HTMLElement | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const articleTitleRef = useRef<HTMLDivElement | null>(null)
   const proseRef = useRef<HTMLDivElement | null>(null)
   const bodyWrapRef = useRef<HTMLDivElement | null>(null)
+  const [showStickyTitle, setShowStickyTitle] = useState(false)
+  const edgeSwipeRef = useRef<{ x: number; y: number } | null>(null)
   const marginRailRef = useRef<HTMLDivElement | null>(null)
   const marginCardRefs = useRef<Map<number, HTMLDivElement>>(new Map())
   const progressFillRef = useRef<HTMLDivElement | null>(null)
@@ -312,7 +323,9 @@ export const ArticleReader = memo(function ArticleReader({
   const copiedTimerRef = useRef<number | null>(null)
   const tagMenuRef = useRef<HTMLDivElement | null>(null)
   const styleMenuRef = useRef<HTMLDivElement | null>(null)
+  const mobileStyleBtnRef = useRef<HTMLButtonElement | null>(null)
   const moreMenuRef = useRef<HTMLDivElement | null>(null)
+  const lastHandledPageScrollSeqRef = useRef(0)
   const anyHeaderMenuOpen = tagMenuOpen || styleMenuOpen || moreMenuOpen
   const anyHeaderMenuOpenRef = useRef(anyHeaderMenuOpen)
   anyHeaderMenuOpenRef.current = anyHeaderMenuOpen
@@ -537,8 +550,34 @@ export const ArticleReader = memo(function ArticleReader({
   const clickToPage = settings.click_to_page === 'true'
   const wrapCode = settings.wrap_code_blocks !== 'false'
   const customCSS = settings.custom_css || ''
+  const prefersDark =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false
+  const resolvedTheme = useMemo(() => resolveThemeState(settings, prefersDark), [settings, prefersDark])
+  const paperPreset = useMemo(() => resolvePaperPreset(settings, resolvedTheme), [settings, resolvedTheme])
+  const paperStyleVars = useMemo(() => {
+    if (!paperPreset) return undefined
+    return {
+      ['--fw-paper-bg' as string]: paperPreset.bg,
+      ['--fw-paper-surface' as string]: paperPreset.surface,
+      ['--fw-paper-text' as string]: paperPreset.text,
+      ['--fw-paper-secondary' as string]: paperPreset.muted,
+      ['--fw-paper-tertiary' as string]: `color-mix(in srgb, ${paperPreset.muted} 68%, ${paperPreset.bg})`,
+      ['--fw-paper-border' as string]: paperPreset.border,
+      ['--fw-paper-accent' as string]: paperPreset.accent,
+      ['--fw-paper-accent-soft' as string]: paperPreset.accentSoft,
+      ['--fw-paper-code-bg' as string]: paperPreset.codeBg,
+    } as React.CSSProperties
+  }, [paperPreset])
+  const pinnedToolbarIds = useMemo(
+    () => parseReaderToolbarPins(settings.reader_toolbar_pins),
+    [settings.reader_toolbar_pins],
+  )
+  const pinnedToolbarSet = useMemo(() => new Set(pinnedToolbarIds), [pinnedToolbarIds])
 
   useEffect(() => {
+    setShowStickyTitle(false)
     toolbarHiddenRef.current = false
     setToolbarHidden(false)
     if (progressFillRef.current) {
@@ -757,7 +796,7 @@ export const ArticleReader = memo(function ArticleReader({
       const target = e.target as Node | null
       if (!target) return
       if (tagMenuOpen && tagMenuRef.current?.contains(target)) return
-      if (styleMenuOpen && styleMenuRef.current?.contains(target)) return
+      if (styleMenuOpen && (styleMenuRef.current?.contains(target) || mobileStyleBtnRef.current?.contains(target))) return
       if (moreMenuOpen && moreMenuRef.current?.contains(target)) return
       closeAll()
     }
@@ -910,6 +949,37 @@ export const ArticleReader = memo(function ArticleReader({
         : entry.content_html || ''
     return rewriteContentImages(raw, entry.url, lazyLoad)
   }, [entry?.id, entry?.url, entry?.has_fulltext, entry?.fulltext_html, entry?.content_html, readMode, lazyLoad])
+
+  const readingStats = useMemo(() => {
+    if (!entry || readMode === 'embed') return { chars: 0, minutes: 0, label: '' }
+    const raw =
+      readMode === 'fulltext' && entry.has_fulltext && entry.fulltext_html
+        ? entry.fulltext_html
+        : entry.content_html || entry.summary || ''
+    return estimateReadingStats(raw)
+  }, [entry?.id, entry?.has_fulltext, entry?.fulltext_html, entry?.content_html, entry?.summary, readMode])
+
+  // Reveal compact single-line title in toolbar once the in-flow article title scrolls out of view.
+  useEffect(() => {
+    const root = scrollRef.current
+    const target = articleTitleRef.current
+    if (!root || !target || !entry || readMode === 'embed' || typeof IntersectionObserver === 'undefined') {
+      setShowStickyTitle(false)
+      return
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        const hit = entries[0]
+        if (!hit) return
+        setShowStickyTitle(
+          Boolean(hit.rootBounds && !hit.isIntersecting && hit.boundingClientRect.bottom <= hit.rootBounds.top + 8),
+        )
+      },
+      { root, threshold: 0 },
+    )
+    io.observe(target)
+    return () => io.disconnect()
+  }, [entry?.id, readMode])
 
   const proseHTMLObj = useMemo(() => ({ __html: renderedHTML }), [renderedHTML])
 
@@ -2217,20 +2287,44 @@ export const ArticleReader = memo(function ArticleReader({
     return () => obs.disconnect()
   }, [showMarginRail, recomputeMarginPositions, highlightLayoutSeq, fontSize, lineHeight, contentWidthRaw, isResizing, dragPanelWidth])
 
+  const pageScrollCtxRef = useRef({ entry, readMode, hasNext, onNext })
+  pageScrollCtxRef.current = { entry, readMode, hasNext, onNext }
+
+  useEffect(() => {
+    if (!pageScrollReq || pageScrollReq.seq === lastHandledPageScrollSeqRef.current) return
+    lastHandledPageScrollSeqRef.current = pageScrollReq.seq
+    const ctx = pageScrollCtxRef.current
+    if (!ctx.entry || ctx.readMode === 'embed') return
+    const el = scrollRef.current
+    if (!el) return
+    if (pageScrollReq.dir === 1 && el.scrollTop + el.clientHeight >= el.scrollHeight - 24 && ctx.hasNext) {
+      ctx.onNext()
+      return
+    }
+    const step = Math.round(el.clientHeight * 0.85)
+    el.scrollBy({ top: pageScrollReq.dir * step, behavior: 'smooth' })
+  }, [pageScrollReq])
+
   if (!entry) {
     const emptyMacDesktop = isMacDesktopApp()
     return (
       <main
         className={`relative ${
           fullscreen ? 'flex' : 'hidden md:flex'
-        } min-w-0 flex-1 flex-col items-center justify-center bg-stone-50/50 text-stone-400 dark:bg-zinc-950`}
+        } min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto bg-stone-50/50 text-stone-400 dark:bg-zinc-950`}
       >
         {emptyMacDesktop && (
           <div data-tauri-drag-region className="absolute inset-x-0 top-0 h-10" />
         )}
-        <img src="/icon.svg" alt="" className="mb-3 h-12 w-12 opacity-40" />
-        <p className="text-sm">选择一篇文章开始从容阅读</p>
-        <p className="mt-1 text-xs">按 ? 查看全部快捷键 · J/K 切换条目</p>
+        {emptyStateNode ? (
+          emptyStateNode
+        ) : (
+          <>
+            <img src="/icon.svg" alt="" className="mb-3 h-12 w-12 opacity-40" />
+            <p className="text-sm">选择一篇文章开始从容阅读</p>
+            <p className="mt-1 text-xs">按 ? 查看全部快捷键 · J/K 切换条目</p>
+          </>
+        )}
         {fullscreen && (
           <button
             type="button"
@@ -2265,7 +2359,36 @@ export const ArticleReader = memo(function ArticleReader({
   )
 
   return (
-    <main ref={mainRef} className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-white dark:bg-zinc-950">
+    <main
+      ref={mainRef}
+      onTouchStart={(e) => {
+        if (e.touches.length !== 1 || lightboxURL || noteModal) {
+          edgeSwipeRef.current = null
+          return
+        }
+        const t = e.touches[0]
+        if (t.clientX <= 24) {
+          edgeSwipeRef.current = { x: t.clientX, y: t.clientY }
+        } else {
+          edgeSwipeRef.current = null
+        }
+      }}
+      onTouchEnd={(e) => {
+        const start = edgeSwipeRef.current
+        edgeSwipeRef.current = null
+        if (!start || e.changedTouches.length !== 1) return
+        const t = e.changedTouches[0]
+        const dx = t.clientX - start.x
+        const dy = t.clientY - start.y
+        if (dx >= 80 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+          onBackToList()
+        }
+      }}
+      onTouchCancel={() => {
+        edgeSwipeRef.current = null
+      }}
+      className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-white dark:bg-zinc-950"
+    >
       {customCSS && <style>{customCSS}</style>}
 
       {effectiveToolbarHidden && (
@@ -2395,7 +2518,24 @@ export const ArticleReader = memo(function ArticleReader({
               </button>
             )}
           </div>
+        </div>
 
+        {/* Sticky single-line article title revealed after scrolling past the in-flow title */}
+        <div className="hidden min-w-0 flex-1 justify-center px-2 lg:flex">
+          <button
+            type="button"
+            tabIndex={showStickyTitle && readMode !== 'embed' ? 0 : -1}
+            onClick={() => scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+            title={entry.title}
+            className={`max-w-full truncate rounded-md px-2 py-1 text-xs font-medium text-stone-700 transition-opacity duration-150 hover:bg-stone-100 dark:text-zinc-200 dark:hover:bg-zinc-800 ${
+              showStickyTitle && readMode !== 'embed' ? 'opacity-100' : 'pointer-events-none opacity-0'
+            }`}
+          >
+            {entry.title}
+          </button>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
           <button
             type="button"
             onClick={onToggleReadLater}
@@ -2489,25 +2629,27 @@ export const ArticleReader = memo(function ArticleReader({
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={onArchiveMedia}
-            disabled={archivingMedia}
-            title={
-              entry.is_media_pinned
-                ? '已永久离线归档（免自动清理，点击取消）'
-                : '设为永久离线归档（免自动清理并本地保存全部配图）'
-            }
-            className={`hidden rounded-lg p-1.5 hover:bg-stone-100 xl:inline-flex dark:hover:bg-zinc-800 ${
-              entry.is_media_pinned
-                ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400'
-                : 'text-stone-500'
-            }`}
-          >
-            {archivingMedia ? <Loader2 className="h-4 w-4 animate-spin" /> : <Archive className="h-4 w-4" />}
-          </button>
+          {pinnedToolbarSet.has('archive_media') && (
+            <button
+              type="button"
+              onClick={onArchiveMedia}
+              disabled={archivingMedia}
+              title={
+                entry.is_media_pinned
+                  ? '已设为永久珍藏（免自动清理 · 本地存图，点击取消）'
+                  : '设为永久珍藏（免自动清理并本地保存全部配图）'
+              }
+              className={`hidden rounded-lg p-1.5 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800 ${
+                entry.is_media_pinned
+                  ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400'
+                  : 'text-stone-500'
+              }`}
+            >
+              {archivingMedia ? <Loader2 className="h-4 w-4 animate-spin" /> : <Archive className="h-4 w-4" />}
+            </button>
+          )}
 
-          {onOpenShareHandoff && (
+          {pinnedToolbarSet.has('share') && onOpenShareHandoff && (
             <button
               type="button"
               onClick={() => {
@@ -2519,19 +2661,19 @@ export const ArticleReader = memo(function ArticleReader({
               }}
               title="分享与跨端接续"
               aria-label="分享与跨端接续"
-              className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 xl:inline-flex dark:hover:bg-zinc-800"
+              className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800"
             >
               <Share2 className="h-4 w-4" />
             </button>
           )}
 
-          {onSyncToSiYuan && (
+          {pinnedToolbarSet.has('siyuan') && onSyncToSiYuan && (
             <button
               type="button"
               onClick={onSyncToSiYuan}
               disabled={syncingSiYuan}
               title="推送当前文章与批注到思源笔记"
-              className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-50 xl:inline-flex dark:hover:bg-zinc-800"
+              className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-50 sm:inline-flex dark:hover:bg-zinc-800"
             >
               {syncingSiYuan ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
             </button>
@@ -2602,16 +2744,18 @@ export const ArticleReader = memo(function ArticleReader({
             )
           })()}
 
-          <button
-            type="button"
-            onClick={toggleSpeech}
-            title="语音朗读 (T)"
-            className={`hidden rounded-lg p-1.5 hover:bg-stone-100 xl:inline-flex dark:hover:bg-zinc-800 ${
-              speaking ? 'text-teal-600' : 'text-stone-500'
-            }`}
-          >
-            {speaking ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-          </button>
+          {pinnedToolbarSet.has('tts') && (
+            <button
+              type="button"
+              onClick={toggleSpeech}
+              title="语音朗读 (T)"
+              className={`hidden rounded-lg p-1.5 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800 ${
+                speaking ? 'text-teal-600' : 'text-stone-500'
+              }`}
+            >
+              {speaking ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+            </button>
+          )}
 
           {/* Typography Aa Popover */}
           <div ref={styleMenuRef} className="relative">
@@ -2817,9 +2961,44 @@ export const ArticleReader = memo(function ArticleReader({
                       ))}
                     </div>
                   </div>
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <span className="font-medium text-stone-500">阅读纸面</span>
+                      <span className="text-[10px] text-stone-400">
+                        {paperPreset ? paperPreset.name : '跟随外壳'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {[
+                        { id: '', label: '跟随外壳' },
+                        { id: 'pure-white', label: '纯白' },
+                        { id: 'warm-sand', label: '暖沙' },
+                        { id: 'parchment', label: '羊皮' },
+                        { id: 'zinc-dark', label: '炭灰' },
+                        { id: 'oled-black', label: '纯黑' },
+                      ].map((opt) => {
+                        const active = !einkMode && (settings.reader_paper_theme || '') === opt.id
+                        return (
+                          <button
+                            key={opt.id || 'follow'}
+                            type="button"
+                            disabled={einkMode}
+                            onClick={() => onUpdateReadingStyle({ reader_paper_theme: opt.id })}
+                            className={`rounded-lg border px-1.5 py-1 text-[11px] font-medium disabled:opacity-45 ${
+                              active
+                                ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
+                                : 'border-stone-200 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
                   <div className="border-t border-stone-100 pt-2.5 dark:border-zinc-800">
                     <label className="flex cursor-pointer items-center justify-between gap-2">
-                      <span className="font-medium text-stone-500">滚动时固定顶部工具栏与标题栏</span>
+                      <span className="font-medium text-stone-500">滚动时固定顶部工具栏</span>
                       <input
                         type="checkbox"
                         checked={!hideToolbarOnScroll}
@@ -2845,14 +3024,16 @@ export const ArticleReader = memo(function ArticleReader({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={onToggleFullscreen}
-            title="切换全屏 (U)"
-            className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 lg:inline-flex dark:hover:bg-zinc-800"
-          >
-            {fullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
-          </button>
+          {pinnedToolbarSet.has('fullscreen') && (
+            <button
+              type="button"
+              onClick={onToggleFullscreen}
+              title="切换全屏 (U)"
+              className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 md:inline-flex dark:hover:bg-zinc-800"
+            >
+              {fullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            </button>
+          )}
 
           {/* More actions menu */}
           <div ref={moreMenuRef} className="relative">
@@ -2880,51 +3061,6 @@ export const ArticleReader = memo(function ArticleReader({
               >
                 {entryFeed && (
                   <>
-                    <div className="border-b border-stone-100 px-3 py-2 dark:border-zinc-800">
-                      <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-zinc-400">
-                        <span className="truncate font-medium">「{entryFeed.title}」默认阅读模式</span>
-                        {(entryFeed.default_view || 'global') === 'global' && (
-                          <span className="shrink-0 text-[10px]">全局: {READ_MODE_LABELS[globalDefaultReadMode]}</span>
-                        )}
-                      </div>
-                      {canRememberCurrentMode && onQuickUpdateFeedDefaultView && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMoreMenuOpen(false)
-                            onQuickUpdateFeedDefaultView(entryFeed, readMode)
-                          }}
-                          className="mb-1.5 flex w-full items-center justify-center gap-1 rounded-lg bg-teal-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-teal-700"
-                        >
-                          <Check className="h-3 w-3" />
-                          将「{READ_MODE_LABELS[readMode]}」设为默认
-                        </button>
-                      )}
-                      {onQuickUpdateFeedDefaultView && (
-                        <div className="grid grid-cols-2 gap-1">
-                          {(['global', 'feed', 'fulltext', 'embed'] as const).map((mode) => {
-                            const active = (entryFeed.default_view || 'global') === mode
-                            return (
-                              <button
-                                key={mode}
-                                type="button"
-                                onClick={() => {
-                                  setMoreMenuOpen(false)
-                                  onQuickUpdateFeedDefaultView(entryFeed, mode)
-                                }}
-                                className={`rounded-lg border px-1.5 py-1 text-[11px] font-medium transition ${
-                                  active
-                                    ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                                    : 'border-stone-200 text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800'
-                                }`}
-                              >
-                                {FEED_DEFAULT_VIEW_LABELS[mode]}
-                              </button>
-                            )
-                          })}
-                        </div>
-                      )}
-                    </div>
                     {onQuickUpdateFeedMarginNotes && (
                       <div className="border-b border-stone-100 px-3 py-2 dark:border-zinc-800">
                         <div className="mb-1.5 text-[11px] text-stone-500 dark:text-zinc-400">此源文章边注</div>
@@ -2965,6 +3101,19 @@ export const ArticleReader = memo(function ArticleReader({
                         编辑此订阅源设置
                       </button>
                     )}
+                    {onQuickUpdateFeedDefaultView && (entryFeed.default_view || 'global') !== 'global' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false)
+                          onQuickUpdateFeedDefaultView(entryFeed, 'global')
+                        }}
+                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5 text-stone-500" />
+                        默认阅读模式恢复跟随全局
+                      </button>
+                    )}
                   </>
                 )}
 
@@ -2998,7 +3147,9 @@ export const ArticleReader = memo(function ArticleReader({
                       const selectedQuote = (window.getSelection()?.toString() || '').trim().slice(0, 160)
                       onOpenShareHandoff({ scrollRatio, selectedQuote })
                     }}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                    className={`flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+                      pinnedToolbarSet.has('share') ? 'sm:hidden' : ''
+                    }`}
                   >
                     <Share2 className="h-3.5 w-3.5 text-teal-600" />
                     分享与跨端接续
@@ -3053,10 +3204,12 @@ export const ArticleReader = memo(function ArticleReader({
                     setMoreMenuOpen(false)
                     onArchiveMedia()
                   }}
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:opacity-40 xl:hidden dark:hover:bg-zinc-800"
+                  className={`flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-zinc-800 ${
+                    pinnedToolbarSet.has('archive_media') ? 'sm:hidden' : ''
+                  }`}
                 >
                   <Archive className={`h-3.5 w-3.5 ${entry.is_media_pinned ? 'text-emerald-600' : ''}`} />
-                  {entry.is_media_pinned ? '取消永久离线归档' : '设为永久离线归档'}
+                  {entry.is_media_pinned ? '取消永久珍藏' : '设为永久珍藏'}
                 </button>
 
                 {onSyncToSiYuan && (
@@ -3067,7 +3220,9 @@ export const ArticleReader = memo(function ArticleReader({
                       setMoreMenuOpen(false)
                       onSyncToSiYuan()
                     }}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:opacity-40 xl:hidden dark:hover:bg-zinc-800"
+                    className={`flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-zinc-800 ${
+                      pinnedToolbarSet.has('siyuan') ? 'sm:hidden' : ''
+                    }`}
                   >
                     {syncingSiYuan ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5 text-teal-600" />}
                     推送到思源笔记
@@ -3149,7 +3304,9 @@ export const ArticleReader = memo(function ArticleReader({
                     setMoreMenuOpen(false)
                     toggleSpeech()
                   }}
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 xl:hidden dark:hover:bg-zinc-800"
+                  className={`flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+                    pinnedToolbarSet.has('tts') ? 'sm:hidden' : ''
+                  }`}
                 >
                   {speaking ? <VolumeX className="h-3.5 w-3.5 text-teal-600" /> : <Volume2 className="h-3.5 w-3.5" />}
                   {speaking ? '停止语音朗读 (T)' : '语音朗读 (T)'}
@@ -3161,7 +3318,9 @@ export const ArticleReader = memo(function ArticleReader({
                     setMoreMenuOpen(false)
                     onToggleFullscreen()
                   }}
-                  className="hidden w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 md:flex lg:hidden dark:hover:bg-zinc-800"
+                  className={`hidden w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+                    pinnedToolbarSet.has('fullscreen') ? '' : 'md:flex'
+                  }`}
                 >
                   {fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
                   {fullscreen ? '退出全屏 (U)' : '进入全屏 (U)'}
@@ -3190,6 +3349,15 @@ export const ArticleReader = memo(function ArticleReader({
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-stone-50 px-4 py-1.5 text-xs text-stone-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
             <span className="truncate">内嵌源网页视图 · 若页面因站点防嵌入策略显示空白，可一键切换：</span>
             <div className="flex items-center gap-2 shrink-0">
+              {canRememberCurrentMode && entryFeed && onQuickUpdateFeedDefaultView && (
+                <button
+                  type="button"
+                  onClick={() => onQuickUpdateFeedDefaultView(entryFeed, 'embed')}
+                  className="rounded-md border border-teal-300 bg-teal-50 px-2 py-0.5 font-medium text-teal-700 hover:bg-teal-100 dark:border-teal-800 dark:bg-teal-950/50 dark:text-teal-300"
+                >
+                  设为本源默认
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -3232,168 +3400,6 @@ export const ArticleReader = memo(function ArticleReader({
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-            {/* Pinned Article Title & Metadata Header (collapses together with toolbar when hide_toolbar_on_scroll is enabled) */}
-            <header
-              inert={effectiveToolbarHidden || undefined}
-              className={`shrink-0 bg-white px-5 transition-[max-height,padding,opacity] duration-200 sm:px-10 dark:bg-zinc-950 ${
-                effectiveToolbarHidden
-                  ? 'pointer-events-none max-h-0 overflow-hidden border-b-0 py-0 opacity-0'
-                  : 'max-h-[45vh] overflow-y-auto border-b border-stone-200/80 py-3.5 opacity-100 sm:py-4 dark:border-zinc-800'
-              }`}
-            >
-              <div className={showMarginRail ? 'mx-auto flex items-start justify-center gap-6' : ''}>
-                <div
-                  className={showMarginRail ? 'min-w-0 flex-1' : 'mx-auto'}
-                  style={{ maxWidth: isAdaptiveWidth ? '100%' : `${contentWidth}px` }}
-                >
-                  <h1
-                    title={entry.title}
-                    className="line-clamp-2 text-lg font-bold leading-snug tracking-tight text-stone-900 sm:text-2xl dark:text-zinc-50"
-                  >
-                    {safeArticleURL ? (
-                      <a
-                        href={safeArticleURL}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={(e) => handleExternalAnchorClick(e, safeArticleURL)}
-                        className="hover:text-teal-600 dark:hover:text-teal-400"
-                      >
-                        {renderHighlightedText(entry.title, trimmedSearchHighlight)}
-                      </a>
-                    ) : (
-                      renderHighlightedText(entry.title, trimmedSearchHighlight)
-                    )}
-                  </h1>
-                  <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-stone-500 dark:text-zinc-400">
-                    <div className="inline-flex items-center gap-1">
-                      {canJumpToFeed && onJumpToFeed && entry.feed_id > 0 ? (
-                        <button
-                          type="button"
-                          onClick={() => onJumpToFeed(entry.feed_id, entry.feed_title, { keepEntry: true })}
-                          title={`在左侧定位订阅源：${entry.feed_title}`}
-                          className="font-medium text-teal-700 hover:underline dark:text-teal-400"
-                        >
-                          {entry.feed_title}
-                        </button>
-                      ) : (
-                        <span className="font-medium text-teal-700 dark:text-teal-400">{entry.feed_title}</span>
-                      )}
-                      {entryFeed && !entryFeed.is_archived && onTogglePinFeed && (
-                        <button
-                          type="button"
-                          onClick={() => onTogglePinFeed(entryFeed)}
-                          title={entryFeed.is_pinned ? `取消特别关注「${entryFeed.title}」` : `将「${entryFeed.title}」加入特别关注（置顶）`}
-                          aria-label={entryFeed.is_pinned ? '取消特别关注此订阅源' : '加入特别关注此订阅源'}
-                          aria-pressed={entryFeed.is_pinned}
-                          className={`rounded p-0.5 transition hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-                            entryFeed.is_pinned
-                              ? 'text-teal-600 dark:text-teal-400'
-                              : 'text-stone-400 hover:text-teal-700 dark:hover:text-teal-300'
-                          }`}
-                        >
-                          <Pin className={`h-3.5 w-3.5 ${entryFeed.is_pinned ? 'fill-current' : ''}`} />
-                        </button>
-                      )}
-                      {entryFeed?.is_archived && (
-                        <span className="rounded bg-stone-200/80 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-zinc-800 dark:text-zinc-400">
-                          已归档源
-                        </span>
-                      )}
-                      {entryFeed && onEditFeed && (
-                        <button
-                          type="button"
-                          onClick={() => onEditFeed(entryFeed)}
-                          title={`编辑「${entryFeed.title}」订阅源设置`}
-                          aria-label="编辑此订阅源设置"
-                          className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-teal-700 dark:hover:bg-zinc-800 dark:hover:text-teal-300"
-                        >
-                          <Settings2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                    {canRememberCurrentMode && entryFeed && onQuickUpdateFeedDefaultView && (
-                      <button
-                        type="button"
-                        onClick={() => onQuickUpdateFeedDefaultView(entryFeed, readMode)}
-                        title={`将「${READ_MODE_LABELS[readMode]}」设为「${entryFeed.title}」的默认阅读模式`}
-                        className="inline-flex items-center gap-1 rounded-full border border-teal-300/80 bg-teal-50/70 px-2 py-0.5 text-[11px] font-medium text-teal-700 hover:bg-teal-100/80 dark:border-teal-800 dark:bg-teal-950/40 dark:text-teal-300 dark:hover:bg-teal-950/70"
-                      >
-                        设为「{entryFeed.title}」默认
-                      </button>
-                    )}
-                    {entry.author && <span>作者：{entry.author}</span>}
-                    <span>{new Date(entry.published_at).toLocaleString('zh-CN')}</span>
-                    {entry.is_media_pinned ? (
-                      <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                        永久离线归档（免清理）
-                      </span>
-                    ) : (
-                      entry.is_media_archived && (
-                        <span className="rounded bg-teal-100 px-1.5 py-0.5 text-[11px] text-teal-800 dark:bg-teal-950 dark:text-teal-300">
-                          图片已转内链
-                        </span>
-                      )
-                    )}
-                    {entry.tags.map((t) => (
-                      <span
-                        key={t.id}
-                        className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium text-white"
-                        style={{ backgroundColor: t.color }}
-                      >
-                        {onSelectTagScope ? (
-                          <button
-                            type="button"
-                            onClick={() => onSelectTagScope(t)}
-                            title={`查看「${t.name}」标签下的全部文章`}
-                            className="hover:underline"
-                          >
-                            {t.name}
-                          </button>
-                        ) : (
-                          <span>{t.name}</span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onToggleTag(t.id, true)}
-                          title={`移除标签「${t.name}」`}
-                          aria-label={`移除标签 ${t.name}`}
-                          className="rounded-full p-0.5 opacity-80 hover:bg-black/20 hover:opacity-100"
-                        >
-                          <X className="h-2.5 w-2.5" />
-                        </button>
-                      </span>
-                    ))}
-                    {otherModeAnnotations.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
-                            onFetchFulltext()
-                          } else {
-                            onChangeReadMode(otherModeKey)
-                          }
-                        }}
-                        className="inline-flex items-center gap-1 rounded-full border border-amber-300/80 bg-amber-50/80 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100/80 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-950/70"
-                      >
-                        <Highlighter className="h-3 w-3" />
-                        {otherModeKey === 'fulltext' ? '提取全文' : 'RSS原文'}中有 {otherModeAnnotations.length} 条划线 · 切换查看
-                      </button>
-                    )}
-                    {annotationsLoadErr && (
-                      <button
-                        type="button"
-                        onClick={() => loadAnnotationsForEntry(entry.id)}
-                        className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300 dark:hover:bg-red-950/70"
-                      >
-                        划线加载失败 · 点击重试
-                      </button>
-                    )}
-                  </div>
-                </div>
-                {showMarginRail && <div aria-hidden="true" className="w-56 shrink-0" />}
-              </div>
-            </header>
-
             {showReadingProgress && (
               <div className="fw-progress-track pointer-events-none h-0.5 w-full shrink-0 overflow-hidden">
                 <div
@@ -3461,10 +3467,175 @@ export const ArticleReader = memo(function ArticleReader({
 
               <div
                 ref={scrollRef}
+                data-fw-paper={paperPreset ? 'custom' : undefined}
+                data-fw-paper-mode={paperPreset?.mode}
+                style={paperStyleVars}
                 onScroll={handleScroll}
                 onClick={handleInkClick}
-                className="min-h-0 min-w-0 flex-1 overflow-y-auto px-5 pb-8 pt-5 sm:px-10"
+                className="min-h-0 min-w-0 flex-1 overflow-y-auto px-5 pb-10 pt-6 sm:px-10 sm:pt-8"
               >
+                {/* In-flow article title & metadata (scrolls naturally with paper; positioned above bodyWrapRef so marginRail coordinates stay exact) */}
+                <div
+                  ref={articleTitleRef}
+                  className={showMarginRail ? 'mx-auto mb-6 flex items-start justify-center gap-6' : 'mb-6'}
+                >
+                  <div
+                    className={
+                      showMarginRail
+                        ? 'fw-paper-divider min-w-0 flex-1 border-b border-stone-200/80 pb-5 dark:border-zinc-800'
+                        : 'fw-paper-divider mx-auto border-b border-stone-200/80 pb-5 dark:border-zinc-800'
+                    }
+                    style={{ maxWidth: isAdaptiveWidth ? '100%' : `${contentWidth}px` }}
+                  >
+                    <h1 className="fw-paper-title text-xl font-bold leading-snug tracking-tight text-stone-900 sm:text-[1.7rem] dark:text-zinc-50">
+                      {safeArticleURL ? (
+                        <a
+                          href={safeArticleURL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => handleExternalAnchorClick(e, safeArticleURL)}
+                          className="hover:text-teal-600 dark:hover:text-teal-400"
+                        >
+                          {renderHighlightedText(entry.title, trimmedSearchHighlight)}
+                        </a>
+                      ) : (
+                        renderHighlightedText(entry.title, trimmedSearchHighlight)
+                      )}
+                    </h1>
+                    <div className="fw-paper-meta mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-stone-500 dark:text-zinc-400">
+                      <div className="inline-flex items-center gap-1">
+                        {canJumpToFeed && onJumpToFeed && entry.feed_id > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => onJumpToFeed(entry.feed_id, entry.feed_title, { keepEntry: true })}
+                            title={`在左侧定位订阅源：${entry.feed_title}`}
+                            className="fw-paper-accent font-medium text-teal-700 hover:underline dark:text-teal-400"
+                          >
+                            {entry.feed_title}
+                          </button>
+                        ) : (
+                          <span className="fw-paper-accent font-medium text-teal-700 dark:text-teal-400">{entry.feed_title}</span>
+                        )}
+                        {entryFeed && !entryFeed.is_archived && onTogglePinFeed && (
+                          <button
+                            type="button"
+                            onClick={() => onTogglePinFeed(entryFeed)}
+                            title={entryFeed.is_pinned ? `取消特别关注「${entryFeed.title}」` : `将「${entryFeed.title}」加入特别关注（置顶）`}
+                            aria-label={entryFeed.is_pinned ? '取消特别关注此订阅源' : '加入特别关注此订阅源'}
+                            aria-pressed={entryFeed.is_pinned}
+                            className={`rounded p-0.5 transition hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+                              entryFeed.is_pinned
+                                ? 'fw-paper-accent text-teal-600 dark:text-teal-400'
+                                : 'fw-paper-muted text-stone-400 hover:text-teal-700 dark:hover:text-teal-300'
+                            }`}
+                          >
+                            <Pin className={`h-3.5 w-3.5 ${entryFeed.is_pinned ? 'fill-current' : ''}`} />
+                          </button>
+                        )}
+                        {entryFeed?.is_archived && (
+                          <span className="rounded bg-stone-200/80 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-zinc-800 dark:text-zinc-400">
+                            低噪源
+                          </span>
+                        )}
+                        {entryFeed && onEditFeed && (
+                          <button
+                            type="button"
+                            onClick={() => onEditFeed(entryFeed)}
+                            title={`编辑「${entryFeed.title}」订阅源设置`}
+                            aria-label="编辑此订阅源设置"
+                            className="fw-paper-muted rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-teal-700 dark:hover:bg-zinc-800 dark:hover:text-teal-300"
+                          >
+                            <Settings2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      {canRememberCurrentMode && entryFeed && onQuickUpdateFeedDefaultView && (
+                        <button
+                          type="button"
+                          onClick={() => onQuickUpdateFeedDefaultView(entryFeed, readMode)}
+                          title={`将「${READ_MODE_LABELS[readMode]}」设为「${entryFeed.title}」的默认阅读模式`}
+                          className="inline-flex items-center gap-1 rounded-full border border-teal-300/80 bg-teal-50/70 px-2 py-0.5 text-[11px] font-medium text-teal-700 hover:bg-teal-100/80 dark:border-teal-800 dark:bg-teal-950/40 dark:text-teal-300 dark:hover:bg-teal-950/70"
+                        >
+                          将「{READ_MODE_LABELS[readMode]}」设为本源默认
+                        </button>
+                      )}
+                      {entry.author && <span>作者：{entry.author}</span>}
+                      <span>{new Date(entry.published_at).toLocaleString('zh-CN')}</span>
+                      {readingStats.chars > 0 && (
+                        <span className="fw-paper-muted tabular-nums">
+                          {readingStats.label}
+                        </span>
+                      )}
+                      {entry.is_media_pinned ? (
+                        <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                          永久珍藏（免清理）
+                        </span>
+                      ) : (
+                        entry.is_media_archived && (
+                          <span className="rounded bg-teal-100 px-1.5 py-0.5 text-[11px] text-teal-800 dark:bg-teal-950 dark:text-teal-300">
+                            图片已转内链
+                          </span>
+                        )
+                      )}
+                      {entry.tags.map((t) => (
+                        <span
+                          key={t.id}
+                          className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium text-white"
+                          style={{ backgroundColor: t.color }}
+                        >
+                          {onSelectTagScope ? (
+                            <button
+                              type="button"
+                              onClick={() => onSelectTagScope(t)}
+                              title={`查看「${t.name}」标签下的全部文章`}
+                              className="hover:underline"
+                            >
+                              {t.name}
+                            </button>
+                          ) : (
+                            <span>{t.name}</span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onToggleTag(t.id, true)}
+                            title={`移除标签「${t.name}」`}
+                            aria-label={`移除标签 ${t.name}`}
+                            className="rounded-full p-0.5 opacity-80 hover:bg-black/20 hover:opacity-100"
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        </span>
+                      ))}
+                      {otherModeAnnotations.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
+                              onFetchFulltext()
+                            } else {
+                              onChangeReadMode(otherModeKey)
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-300/80 bg-amber-50/80 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100/80 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-950/70"
+                        >
+                          <Highlighter className="h-3 w-3" />
+                          {otherModeKey === 'fulltext' ? '提取全文' : 'RSS原文'}中有 {otherModeAnnotations.length} 条划线 · 切换查看
+                        </button>
+                      )}
+                      {annotationsLoadErr && (
+                        <button
+                          type="button"
+                          onClick={() => loadAnnotationsForEntry(entry.id)}
+                          className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300 dark:hover:bg-red-950/70"
+                        >
+                          划线加载失败 · 点击重试
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {showMarginRail && <div aria-hidden="true" className="w-56 shrink-0" />}
+                </div>
+
                 <div ref={bodyWrapRef} className={showMarginRail ? 'mx-auto flex items-start justify-center gap-6' : ''}>
                   <article
                     className={showMarginRail ? 'min-w-0 flex-1' : 'mx-auto'}
@@ -3582,6 +3753,84 @@ export const ArticleReader = memo(function ArticleReader({
               <p>{entry.summary || '（无正文内容）'}</p>
             </div>
           )}
+
+          {/* End-of-article reading footer & next-entry preview card */}
+          {!loadingContent && !(readMode === 'fulltext' && loadingFulltext && !entry.has_fulltext) && (
+            <footer className="fw-paper-divider mt-10 border-t border-stone-200/80 pt-6 text-xs dark:border-zinc-800">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onToggleReadLater}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-medium transition ${
+                    entry.is_read_later
+                      ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                      : 'fw-paper-card border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800'
+                  }`}
+                >
+                  <Bookmark className={`h-3.5 w-3.5 ${entry.is_read_later ? 'fill-current' : ''}`} />
+                  {entry.is_read_later ? '已加入稍后阅读' : '稍后阅读'}
+                </button>
+                <button
+                  type="button"
+                  disabled={archivingMedia}
+                  onClick={onArchiveMedia}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-medium transition disabled:opacity-50 ${
+                    entry.is_media_pinned
+                      ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                      : 'fw-paper-card border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800'
+                  }`}
+                >
+                  {archivingMedia ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
+                  {entry.is_media_pinned ? '已永久珍藏' : '永久珍藏'}
+                </button>
+                {onSyncToSiYuan && (
+                  <button
+                    type="button"
+                    disabled={syncingSiYuan}
+                    onClick={onSyncToSiYuan}
+                    className="fw-paper-card inline-flex items-center gap-1.5 rounded-xl border border-stone-200 bg-stone-50 px-3 py-1.5 font-medium text-stone-700 transition hover:bg-stone-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    {syncingSiYuan ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                    推送思源
+                  </button>
+                )}
+                {safeArticleURL && (
+                  <a
+                    href={safeArticleURL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => handleExternalAnchorClick(e, safeArticleURL)}
+                    className="fw-paper-card inline-flex items-center gap-1.5 rounded-xl border border-stone-200 bg-stone-50 px-3 py-1.5 font-medium text-stone-700 transition hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    打开原文
+                  </a>
+                )}
+              </div>
+
+              {hasNext && nextEntry ? (
+                <button
+                  type="button"
+                  onClick={onNext}
+                  className="fw-paper-card group mt-4 flex w-full items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-stone-50/80 px-4 py-3.5 text-left transition hover:border-teal-500/60 hover:bg-teal-50/40 dark:border-zinc-800 dark:bg-zinc-900/70 dark:hover:border-teal-700 dark:hover:bg-teal-950/30"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="fw-paper-muted text-[11px] text-stone-500 dark:text-zinc-400">
+                      下一篇 · {nextEntry.feed_title} · {formatRelativeTime(nextEntry.published_at)}
+                    </div>
+                    <div className="fw-paper-title mt-1 line-clamp-2 text-sm font-semibold text-stone-900 dark:text-zinc-100">
+                      {nextEntry.title}
+                    </div>
+                  </div>
+                  <ChevronRight className="fw-paper-accent h-4 w-4 shrink-0 text-stone-400 transition group-hover:translate-x-0.5 group-hover:text-teal-600 dark:group-hover:text-teal-400" />
+                </button>
+              ) : (
+                <div className="fw-paper-muted mt-4 text-center text-[11px] text-stone-400 dark:text-zinc-500">
+                  已读至当前列表末尾
+                </div>
+              )}
+            </footer>
+          )}
               </article>
 
               {showMarginRail && (
@@ -3608,7 +3857,7 @@ export const ArticleReader = memo(function ArticleReader({
                           e.stopPropagation()
                           handleJumpToAnnotation(ann)
                         }}
-                        className={`absolute left-0 right-0 cursor-pointer rounded-xl border bg-white/95 p-2.5 text-xs shadow-xs transition hover:border-teal-500/70 dark:bg-zinc-900/95 ${
+                        className={`fw-paper-margin-card absolute left-0 right-0 cursor-pointer rounded-xl border bg-white/95 p-2.5 text-xs shadow-xs transition hover:border-teal-500/70 dark:bg-zinc-900/95 ${
                           isActive
                             ? 'border-amber-500 ring-2 ring-amber-400/40 dark:border-amber-400'
                             : 'border-stone-200/90 dark:border-zinc-800'
@@ -3635,12 +3884,12 @@ export const ArticleReader = memo(function ArticleReader({
                                 note: '',
                               })
                             }}
-                            className="rounded px-1 py-0.5 text-[10px] text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                            className="fw-paper-muted rounded px-1 py-0.5 text-[10px] text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
                           >
                             {commentList.length > 0 || ann.note ? '编辑/追记' : '写笔记'}
                           </button>
                         </div>
-                        <div className="line-clamp-2 border-l-2 border-amber-400 pl-1.5 text-[11px] leading-snug text-stone-600 dark:text-zinc-300">
+                        <div className="fw-paper-margin-quote line-clamp-2 border-l-2 border-amber-400 pl-1.5 text-[11px] leading-snug text-stone-600 dark:text-zinc-300">
                           {ann.quote_text}
                         </div>
                         {commentList.length > 0 ? (
@@ -3648,7 +3897,7 @@ export const ArticleReader = memo(function ArticleReader({
                             {commentList.map((c) => (
                               <div
                                 key={c.id}
-                                className="rounded-md bg-stone-50 px-2 py-1 text-[11px] leading-snug text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-200"
+                                className="fw-paper-margin-note rounded-md bg-stone-50 px-2 py-1 text-[11px] leading-snug text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-200"
                               >
                                 <div className="line-clamp-3 whitespace-pre-wrap">
                                   <MentionText text={c.content} onOpenEntry={onOpenLinkedEntry} />
@@ -3657,7 +3906,7 @@ export const ArticleReader = memo(function ArticleReader({
                             ))}
                           </div>
                         ) : ann.note ? (
-                          <div className="mt-1.5 line-clamp-3 rounded-md bg-stone-50 px-2 py-1 text-[11px] leading-snug text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-200">
+                          <div className="fw-paper-margin-note mt-1.5 line-clamp-3 rounded-md bg-stone-50 px-2 py-1 text-[11px] leading-snug text-stone-700 dark:bg-zinc-800/80 dark:text-zinc-200">
                             <MentionText text={ann.note} onOpenEntry={onOpenLinkedEntry} />
                           </div>
                         ) : null}
@@ -4146,6 +4395,102 @@ export const ArticleReader = memo(function ArticleReader({
             )}
           </div>
         </div>
+      )}
+
+      {/* Mobile bottom thumb bar (auto-hides with reader chrome, sits above safe area and GlobalPodcastBar) */}
+      {!fullscreen && (
+        <nav
+          aria-label="移动端快捷阅读栏"
+          inert={effectiveToolbarHidden || undefined}
+          className={`shrink-0 border-stone-200 bg-white/95 backdrop-blur-sm transition-[max-height,opacity] duration-200 md:hidden dark:border-zinc-800 dark:bg-zinc-950/95 ${
+            effectiveToolbarHidden
+              ? 'pointer-events-none max-h-0 overflow-hidden border-t-0 opacity-0'
+              : 'max-h-24 border-t pb-[env(safe-area-inset-bottom)] opacity-100'
+          }`}
+        >
+          <div className="grid grid-cols-5 items-center px-1">
+            <button
+              type="button"
+              disabled={!hasPrev}
+              onClick={onPrev}
+              aria-label="上一篇"
+              className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-stone-600 disabled:opacity-35 dark:text-zinc-300"
+            >
+              <ChevronUp className="h-4 w-4" />
+              <span>上一篇</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (readMode === 'fulltext') {
+                  onChangeReadMode('feed')
+                } else if (entry.has_fulltext) {
+                  onChangeReadMode('fulltext')
+                } else {
+                  onFetchFulltext()
+                }
+              }}
+              aria-label={readMode === 'fulltext' ? '切回原文' : '提取全文'}
+              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+                readMode === 'fulltext'
+                  ? 'text-teal-700 dark:text-teal-300'
+                  : 'text-stone-600 dark:text-zinc-300'
+              }`}
+            >
+              {loadingFulltext ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : readMode === 'fulltext' ? (
+                <FileText className="h-4 w-4" />
+              ) : (
+                <BookOpen className="h-4 w-4" />
+              )}
+              <span>{readMode === 'fulltext' ? '原文' : '全文'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleReadLater}
+              aria-label={entry.is_read_later ? '取消稍后阅读' : '稍后阅读'}
+              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+                entry.is_read_later
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-stone-600 dark:text-zinc-300'
+              }`}
+            >
+              <Bookmark className={`h-4 w-4 ${entry.is_read_later ? 'fill-amber-500 text-amber-500' : ''}`} />
+              <span>稍后读</span>
+            </button>
+            <button
+              ref={mobileStyleBtnRef}
+              type="button"
+              onClick={() => {
+                toolbarHiddenRef.current = false
+                setToolbarHidden(false)
+                setTagMenuOpen(false)
+                setMoreMenuOpen(false)
+                setStyleMenuOpen((v) => !v)
+              }}
+              aria-label="排版设置"
+              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+                styleMenuOpen
+                  ? 'text-teal-700 dark:text-teal-300'
+                  : 'text-stone-600 dark:text-zinc-300'
+              }`}
+            >
+              <Type className="h-4 w-4" />
+              <span>排版</span>
+            </button>
+            <button
+              type="button"
+              disabled={!hasNext}
+              onClick={onNext}
+              aria-label="下一篇"
+              className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-stone-600 disabled:opacity-35 dark:text-zinc-300"
+            >
+              <ChevronDown className="h-4 w-4" />
+              <span>下一篇</span>
+            </button>
+          </div>
+        </nav>
       )}
     </main>
   )

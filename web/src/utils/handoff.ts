@@ -22,7 +22,7 @@ export interface DeviceIdentity {
 }
 
 export interface ExtendedWorkspaceState {
-  scope: 'all' | 'pinned' | 'archived' | 'read_later' | 'feed' | 'folder' | 'tag' | 'annotations'
+  scope: 'all' | 'today' | 'history' | 'pinned' | 'archived' | 'read_later' | 'feed' | 'folder' | 'tag' | 'annotations'
   target_id: number
   entry_id: number
   updated_at: number

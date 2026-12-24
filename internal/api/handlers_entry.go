@@ -37,6 +37,16 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request) {
 	omitContent := q.Get("omit_content") == "true" || q.Get("omit_content") == "1"
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
+	var since *time.Time
+	if rawSince := strings.TrimSpace(q.Get("since")); rawSince != "" {
+		parsedSince, pErr := time.Parse(time.RFC3339, rawSince)
+		if pErr != nil {
+			writeErr(w, http.StatusBadRequest, "invalid since timestamp")
+			return
+		}
+		sinceUTC := parsedSince.UTC()
+		since = &sinceUTC
+	}
 
 	entries, total, err := s.store.ListEntries(r.Context(), db.EntryFilter{
 		UserID:          user.ID,
@@ -47,6 +57,7 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request) {
 		ArchivedOnly:    archivedOnly,
 		SortAsc:         sortAsc,
 		OmitContent:     omitContent,
+		Since:           since,
 		Query:           q.Get("q"),
 		Limit:           limit,
 		Offset:          offset,
@@ -165,9 +176,9 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 		}
 		changed = true
 	}
-	// Record opened_at without bumping sync_seq so HarmonyOS incremental sync stays quiet.
+	// Record opened_at/last_opened_at without bumping sync_seq so HarmonyOS incremental sync stays quiet.
 	if body.Opened != nil && *body.Opened {
-		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET opened_at = COALESCE(opened_at, ?) WHERE id = ? AND user_id = ?`, now, id, user.ID); err != nil {
+		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET opened_at = COALESCE(opened_at, ?), last_opened_at = ? WHERE id = ? AND user_id = ?`, now, now, id, user.ID); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -198,6 +209,7 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 
 type markReadOptions struct {
 	Before *time.Time
+	Since  *time.Time
 	Query  string
 }
 
@@ -239,6 +251,20 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 			fromSQL = `FROM entries e LEFT JOIN feeds f ON f.id = e.feed_id`
 			where = []string{"e.user_id = ?", "e.is_read = 0", "e.archived_at IS NULL", "(f.id IS NULL OR f.archived_at IS NULL)"}
 			args = []any{userID}
+		case "today":
+			fromSQL = `FROM entries e LEFT JOIN feeds f ON f.id = e.feed_id`
+			cutoff := time.Now().UTC().Add(-24 * time.Hour)
+			if opts.Since != nil {
+				cutoff = opts.Since.UTC()
+			}
+			where = []string{
+				"e.user_id = ?",
+				"e.is_read = 0",
+				"e.archived_at IS NULL",
+				"(f.id IS NULL OR f.archived_at IS NULL)",
+				"replace(substr(e.published_at, 1, 19), 'T', ' ') >= ?",
+			}
+			args = []any{userID, cutoff.Format("2006-01-02 15:04:05")}
 		case "pinned":
 			fromSQL = `FROM entries e JOIN feeds f ON f.id = e.feed_id`
 			where = []string{"e.user_id = ?", "e.is_read = 0", "e.archived_at IS NULL", "f.is_pinned = 1", "f.unsubscribed_at IS NULL", "f.archived_at IS NULL"}
@@ -263,6 +289,10 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 			fromSQL = `FROM entries e`
 			where = []string{"e.user_id = ?", "e.is_read = 0", "e.id IN (SELECT et.entry_id FROM entry_tags et JOIN tags t ON t.id = et.tag_id WHERE et.tag_id = ? AND t.user_id = ?)"}
 			args = []any{userID, targetID, userID}
+		case "history":
+			fromSQL = `FROM entries e`
+			where = []string{"e.user_id = ?", "e.is_read = 0", "(e.last_opened_at IS NOT NULL OR e.opened_at IS NOT NULL)"}
+			args = []any{userID}
 		default:
 			return 0, nil
 		}
@@ -345,6 +375,7 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		Scope    string  `json:"scope"`
 		TargetID int64   `json:"target_id"`
 		Before   string  `json:"before"`
+		Since    string  `json:"since"`
 		Query    string  `json:"q"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
@@ -360,6 +391,15 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		opts.Before = &clamped
+	}
+	if rawSince := strings.TrimSpace(body.Since); rawSince != "" {
+		parsedSince, err := time.Parse(time.RFC3339, rawSince)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid since timestamp")
+			return
+		}
+		sinceUTC := parsedSince.UTC()
+		opts.Since = &sinceUTC
 	}
 
 	tx, err := s.store.DB.BeginTx(r.Context(), nil)

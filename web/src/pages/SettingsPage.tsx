@@ -9,7 +9,9 @@ import {
   Database,
   Download,
   FileArchive,
+  Filter,
   HardDrive,
+  HeartPulse,
   KeyRound,
   Loader2,
   LogOut,
@@ -19,6 +21,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -70,6 +73,8 @@ import {
   getAnnotationDisplayMode,
   getAnnotationMarkStyle,
   isReaderTocEnabled,
+  parseReaderToolbarPins,
+  READER_TOOLBAR_PIN_OPTIONS,
 } from '../utils/viewConfig'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 
@@ -88,8 +93,43 @@ interface Props {
   onOpenFeedback?: () => void
   desktopCloseToTray?: boolean
   onToggleCloseToTray?: (next: boolean) => Promise<void> | void
+  onOpenIngestRules?: () => void
+  onOpenFeedHealth?: () => void
   connectionLabel?: string
 }
+
+interface SettingsSearchEntry {
+  id: string
+  label: string
+  sectionLabel: string
+  keywords: string
+  target: SettingsSection | 'ingest_rules' | 'feed_health'
+  adminOnly?: boolean
+}
+
+const SETTINGS_SEARCH_INDEX: ReadonlyArray<SettingsSearchEntry> = [
+  { id: 'theme-mode', label: '浅色 / 深色与 32 套主题', sectionLabel: '外观与纸面', keywords: '主题 配色 深色 浅色 跟随系统 theme', target: 'theme' },
+  { id: 'paper-theme', label: '独立阅读纸面配色', sectionLabel: '外观与纸面', keywords: '纸面 暖沙 护眼 正文 背景 paper', target: 'theme' },
+  { id: 'eink-mode', label: '电子墨水屏模式', sectionLabel: '外观与纸面', keywords: '墨水屏 eink 黑白 高对比度', target: 'theme' },
+  { id: 'custom-css', label: '自定义阅读 CSS', sectionLabel: '外观与纸面', keywords: 'css 样式 自定义', target: 'theme' },
+  { id: 'typography', label: '字号、字体、行距与栏宽', sectionLabel: '阅读与排版', keywords: '字号 字体 行高 宽度 衬线 等宽', target: 'reader' },
+  { id: 'toolbar-pins', label: '阅读器顶栏固定按钮', sectionLabel: '阅读与排版', keywords: '顶栏 固定 按钮 pin 槽位 tts 分享', target: 'reader' },
+  { id: 'scroll-chrome', label: '滚动隐藏工具栏与目录', sectionLabel: '阅读与排版', keywords: '滚动 隐藏 工具栏 目录 进度条 批注 边注', target: 'reader' },
+  { id: 'start-page', label: '默认启动页面', sectionLabel: '阅读与排版', keywords: '启动页 首页 今日 全部 最近阅读 start', target: 'reader' },
+  { id: 'infinite-scroll', label: '列表滚底自动加载', sectionLabel: '阅读与排版', keywords: '自动加载 翻页 分页 无限滚动', target: 'reader' },
+  { id: 'ai-vector', label: '向量语义搜索与 Embedding', sectionLabel: 'AI、剪藏与集成', keywords: 'ai 向量 语义 embedding 搜索', target: 'ai' },
+  { id: 'clipper', label: '浏览器剪藏与令牌', sectionLabel: 'AI、剪藏与集成', keywords: '剪藏 clipper 浏览器 扩展', target: 'ai' },
+  { id: 'siyuan', label: '思源笔记同步', sectionLabel: 'AI、剪藏与集成', keywords: '思源 siyuan 笔记 同步', target: 'ai' },
+  { id: 'mcp', label: 'MCP 接口与读写权限', sectionLabel: 'AI、剪藏与集成', keywords: 'mcp api 助手 读写', target: 'ai' },
+  { id: 'ingest-rules', label: '入库与低噪折叠规则', sectionLabel: '快捷入口', keywords: '规则 过滤 webhook 折叠 入库', target: 'ingest_rules' },
+  { id: 'feed-health', label: '订阅源健康度体检', sectionLabel: '快捷入口', keywords: '健康 体检 失败 异常 失效', target: 'feed_health' },
+  { id: 'retention', label: '文章保留天数与自动清理', sectionLabel: '数据与备份', keywords: '保留 清理 过期 天数 永久珍藏 媒体', target: 'safety' },
+  { id: 'backup-webdav', label: '备份、WebDAV 与便携导出', sectionLabel: '数据与备份', keywords: '备份 webdav 导出 zip opml 恢复', target: 'safety' },
+  { id: 'network-recovery', label: '网络恢复与历史补图', sectionLabel: '数据与备份', keywords: '恢复 补图 诊断 日志 抓取失败', target: 'safety' },
+  { id: 'proxy-clash', label: '抓取代理、Clash 与渲染服务', sectionLabel: '抓取与代理', keywords: '代理 proxy clash playwright 刷新', target: 'fetcher', adminOnly: true },
+  { id: 'users', label: '用户管理与配额', sectionLabel: '用户管理', keywords: '用户 账号 管理员 密码 配额', target: 'users', adminOnly: true },
+  { id: 'account', label: '修改密码、退出与客户端信息', sectionLabel: '账号与客户端', keywords: '密码 退出 版本 客户端 托盘', target: 'account' },
+]
 
 const GLOBAL_FETCHER_KEYS = [
   'proxy_url',
@@ -129,6 +169,8 @@ export function SettingsPage({
   onOpenFeedback,
   desktopCloseToTray = true,
   onToggleCloseToTray,
+  onOpenIngestRules,
+  onOpenFeedHealth,
   connectionLabel,
 }: Props) {
   const isAdmin = user.role === 'admin'
@@ -138,6 +180,7 @@ export function SettingsPage({
     version: getWebAppVersion(),
   }))
   const [section, setSection] = useState<SettingsSection>(initialSection)
+  const [settingsSearch, setSettingsSearch] = useState('')
   const [form, setForm] = useState<SettingsMap>(settings)
   const [saving, setSaving] = useState(false)
   const [savingTheme, setSavingTheme] = useState(false)
@@ -498,7 +541,7 @@ export function SettingsPage({
     setDialogConfig({
       kind: 'confirm',
       title: '清理我的过期普通文章？',
-      description: `将按当前已保存的保留策略清理超期普通文章并回收无引用图片（稍后阅读、标签与永久归档文章始终免删）。${
+      description: `将按当前已保存的保留策略清理超期普通文章并回收无引用图片（稍后阅读、标签与永久珍藏文章始终免删）。${
         hasUnsaved ? '注意：你修改的个人保留天数尚未保存，本次清理将按已保存策略执行。' : ''
       }`,
       confirmLabel: '立即清理',
@@ -556,10 +599,10 @@ export function SettingsPage({
     const confirmMsg =
       cleanup === 'all'
         ? `确定彻底删除「${feed.title}」及名下全部 ${feed.entry_count ?? 0} 篇文章（含收藏和标签）吗？不可恢复。`
-        : `确定移除「${feed.title}」并清理普通文章吗？（仅保留稍后阅读、带标签或永久归档文章）`
+        : `确定移除「${feed.title}」并清理普通文章吗？（仅保留稍后阅读、带标签或永久珍藏文章）`
     setDialogConfig({
       kind: 'confirm',
-      title: cleanup === 'all' ? `彻底删除「${feed.title}」` : `清理归档源「${feed.title}」`,
+      title: cleanup === 'all' ? `彻底删除「${feed.title}」` : `清理已退订保留源「${feed.title}」`,
       description: confirmMsg,
       confirmLabel: cleanup === 'all' ? '彻底删除' : '清理并移除',
       danger: cleanup === 'all',
@@ -570,11 +613,11 @@ export function SettingsPage({
         clearNotice()
         try {
           await api.deleteFeed(feed.id, cleanup)
-          showInfo(cleanup === 'all' ? `已彻底清除「${feed.title}」全部数据` : `已清理并移除归档源「${feed.title}」`)
+          showInfo(cleanup === 'all' ? `已彻底清除「${feed.title}」全部数据` : `已清理并移除已退订保留源「${feed.title}」`)
           await loadSafetyData()
           onFeedsChanged?.()
         } catch (err) {
-          showError((err as Error).message || '清理归档源失败')
+          showError((err as Error).message || '清理已退订保留源失败')
           throw err
         } finally {
           workingFeedIdsRef.current.delete(feed.id)
@@ -783,7 +826,7 @@ export function SettingsPage({
         const parts = [
           `更新个人设置 ${res.restored_settings} 项`,
           `新增订阅 ${res.imported_feeds} 个`,
-          `恢复归档订阅 ${res.restored_feeds} 个`,
+          `恢复低噪 / 已退订订阅 ${res.restored_feeds} 个`,
           `恢复标签 ${res.restored_tags} 个`,
         ]
         if ((res.restored_entries ?? 0) > 0) {
@@ -1092,29 +1135,118 @@ export function SettingsPage({
     }
   }
 
-  const navGroups = [
+  const navGroups: Array<{
+    heading: string
+    items: Array<{
+      id: SettingsSection | 'ingest_rules' | 'feed_health'
+      label: string
+      Icon: typeof Palette
+      onClick: () => void
+      isActive: boolean
+    }>
+  }> = [
     {
-      heading: '个人设置',
+      heading: '阅读体验',
       items: [
-        { id: 'safety' as const, label: isAdmin ? '数据与备份' : '个人数据与导出', Icon: ShieldCheck },
-        { id: 'theme' as const, label: '外观主题', Icon: Palette },
-        { id: 'reader' as const, label: '阅读与排版', Icon: BookOpen },
-        { id: 'ai' as const, label: 'AI 与 MCP', Icon: Sparkles },
-        { id: 'account' as const, label: '账号与客户端', Icon: KeyRound },
+        {
+          id: 'theme',
+          label: '外观与纸面',
+          Icon: Palette,
+          onClick: () => handleSelectSection('theme'),
+          isActive: section === 'theme',
+        },
+        {
+          id: 'reader',
+          label: '阅读与排版',
+          Icon: BookOpen,
+          onClick: () => handleSelectSection('reader'),
+          isActive: section === 'reader',
+        },
       ],
     },
-    ...(isAdmin
-      ? [
-          {
-            heading: '系统管理',
-            items: [
-              { id: 'users' as const, label: '用户管理', Icon: Users },
-              { id: 'fetcher' as const, label: '抓取与代理', Icon: RefreshCw },
-            ],
-          },
-        ]
-      : []),
+    {
+      heading: '知识与自动化',
+      items: [
+        {
+          id: 'ai',
+          label: 'AI、剪藏与集成',
+          Icon: Sparkles,
+          onClick: () => handleSelectSection('ai'),
+          isActive: section === 'ai',
+        },
+        ...(onOpenIngestRules
+          ? [
+              {
+                id: 'ingest_rules' as const,
+                label: '入库与过滤规则',
+                Icon: Filter,
+                onClick: () => runWithUnsavedGuard(() => onOpenIngestRules()),
+                isActive: false,
+              },
+            ]
+          : []),
+        ...(onOpenFeedHealth
+          ? [
+              {
+                id: 'feed_health' as const,
+                label: '订阅源健康度',
+                Icon: HeartPulse,
+                onClick: () => runWithUnsavedGuard(() => onOpenFeedHealth()),
+                isActive: false,
+              },
+            ]
+          : []),
+      ],
+    },
+    {
+      heading: '数据与系统',
+      items: [
+        {
+          id: 'safety',
+          label: isAdmin ? '数据与备份' : '个人数据与导出',
+          Icon: ShieldCheck,
+          onClick: () => handleSelectSection('safety'),
+          isActive: section === 'safety',
+        },
+        ...(isAdmin
+          ? [
+              {
+                id: 'fetcher' as const,
+                label: '抓取与代理',
+                Icon: RefreshCw,
+                onClick: () => handleSelectSection('fetcher'),
+                isActive: section === 'fetcher',
+              },
+              {
+                id: 'users' as const,
+                label: '用户管理',
+                Icon: Users,
+                onClick: () => handleSelectSection('users'),
+                isActive: section === 'users',
+              },
+            ]
+          : []),
+        {
+          id: 'account',
+          label: '账号与客户端',
+          Icon: KeyRound,
+          onClick: () => handleSelectSection('account'),
+          isActive: section === 'account',
+        },
+      ],
+    },
   ]
+
+  const searchQueryTrimmed = settingsSearch.trim().toLowerCase()
+  const searchResults = searchQueryTrimmed
+    ? SETTINGS_SEARCH_INDEX.filter((item) => {
+        if (item.adminOnly && !isAdmin) return false
+        if (item.target === 'ingest_rules' && !onOpenIngestRules) return false
+        if (item.target === 'feed_health' && !onOpenFeedHealth) return false
+        const hay = `${item.label} ${item.sectionLabel} ${item.keywords}`.toLowerCase()
+        return hay.includes(searchQueryTrimmed)
+      })
+    : []
 
   return (
     <div
@@ -1191,7 +1323,58 @@ export function SettingsPage({
 
         <div className="mx-auto flex min-h-0 w-full flex-1 flex-col gap-5 overflow-y-auto p-4 md:flex-row md:gap-0 md:overflow-hidden md:p-0">
           {/* Left Nav */}
-          <nav className="flex shrink-0 flex-wrap gap-1 md:h-full md:w-56 md:flex-col md:overflow-y-auto md:border-r md:border-stone-200/80 md:p-5 dark:md:border-zinc-800/80">
+          <nav className="flex shrink-0 flex-wrap gap-1 md:h-full md:w-60 md:flex-col md:overflow-y-auto md:border-r md:border-stone-200/80 md:p-4 dark:md:border-zinc-800/80">
+            <div className="relative mb-2 w-full">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-stone-400 dark:text-zinc-500" />
+              <input
+                type="text"
+                value={settingsSearch}
+                onChange={(e) => setSettingsSearch(e.target.value)}
+                placeholder="搜索设置项…"
+                aria-label="搜索设置项"
+                className="w-full rounded-lg border border-stone-200 bg-white py-1.5 pl-8 pr-7 text-xs text-stone-800 outline-none transition placeholder:text-stone-400 focus:border-teal-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500"
+              />
+              {settingsSearch && (
+                <button
+                  type="button"
+                  onClick={() => setSettingsSearch('')}
+                  aria-label="清空搜索"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-stone-400 hover:text-stone-600 dark:hover:text-zinc-200"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+              {searchQueryTrimmed && (
+                <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-64 overflow-y-auto rounded-xl border border-stone-200 bg-white p-1 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+                  {searchResults.length === 0 ? (
+                    <div className="px-3 py-3 text-center text-xs text-stone-400 dark:text-zinc-500">
+                      未找到匹配的设置项
+                    </div>
+                  ) : (
+                    searchResults.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setSettingsSearch('')
+                          if (item.target === 'ingest_rules') {
+                            runWithUnsavedGuard(() => onOpenIngestRules?.())
+                          } else if (item.target === 'feed_health') {
+                            runWithUnsavedGuard(() => onOpenFeedHealth?.())
+                          } else {
+                            handleSelectSection(item.target)
+                          }
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition hover:bg-stone-100 dark:hover:bg-zinc-800"
+                      >
+                        <span className="truncate font-medium text-stone-800 dark:text-zinc-100">{item.label}</span>
+                        <span className="shrink-0 text-[10px] text-stone-400 dark:text-zinc-500">{item.sectionLabel}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
             {navGroups.map((group, groupIdx) => (
               <div
                 key={group.heading}
@@ -1200,19 +1383,19 @@ export function SettingsPage({
                 <div className="hidden px-3 pb-1 pt-0.5 text-[11px] font-semibold uppercase tracking-wider text-stone-400 md:block dark:text-zinc-500">
                   {group.heading}
                 </div>
-                {group.items.map(({ id, label, Icon }) => (
+                {group.items.map(({ id, label, Icon, onClick, isActive }) => (
                   <button
                     key={id}
                     type="button"
-                    onClick={() => handleSelectSection(id)}
-                    className={`flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition ${
-                      section === id
+                    onClick={onClick}
+                    className={`flex items-center gap-2.5 rounded-xl px-3.5 py-2 text-left text-sm font-medium transition ${
+                      isActive
                         ? 'bg-teal-600 text-white shadow-sm'
                         : 'text-stone-600 hover:bg-stone-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800'
                     }`}
                   >
                     <Icon className="h-4 w-4 shrink-0" />
-                    {label}
+                    <span className="truncate">{label}</span>
                   </button>
                 ))}
               </div>
@@ -1244,7 +1427,7 @@ export function SettingsPage({
                   {isAdmin ? (
                     <>
                       <StatCard label="SQLite 主库" value={formatBytes(stats.db_bytes)} sub={`${stats.entry_count} 篇文章`} />
-                      <StatCard label="全站受保护文章" value={String(stats.protected_count)} sub="稍后阅读/标签/笔记/永久归档免删" />
+                      <StatCard label="全站受保护文章" value={String(stats.protected_count)} sub="稍后阅读/标签/笔记/永久珍藏免删" />
                       <StatCard label="本地图片资产" value={formatBytes(stats.assets_bytes)} sub={`${stats.assets_count} 个本地文件`} />
                       <StatCard label="热备份快照" value={String(stats.backups_count)} sub={formatBytes(stats.backups_bytes)} />
                     </>
@@ -1252,7 +1435,7 @@ export function SettingsPage({
                     <>
                       <StatCard label="我的订阅源" value={String(stats.feed_count)} sub="独立订阅空间" />
                       <StatCard label="我的文章" value={String(stats.entry_count)} sub={`未读 ${stats.unread_count} 篇`} />
-                      <StatCard label="受保护文章" value={String(stats.protected_count)} sub="稍后阅读/标签/笔记/永久归档免删" />
+                      <StatCard label="受保护文章" value={String(stats.protected_count)} sub="稍后阅读/标签/笔记/永久珍藏免删" />
                       <StatCard label="已转内链文章" value={String(stats.media_archived_count)} sub="配图已存本地" />
                     </>
                   )}
@@ -1459,7 +1642,7 @@ export function SettingsPage({
                         }}
                         className="w-full rounded-lg border border-stone-300 px-2.5 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-800"
                       >
-                        <option value="protected">仅受保护文章图片（推荐：稍后阅读 / 标签 / 笔记 / 永久归档）</option>
+                        <option value="protected">仅受保护文章图片（推荐：稍后阅读 / 标签 / 笔记 / 永久珍藏）</option>
                         <option value="none">不打包图片（最小体积，仅保留文字与订阅结构）</option>
                         <option value="all">打包全部本地缓存图片（体积较大）</option>
                       </select>
@@ -1580,7 +1763,7 @@ export function SettingsPage({
                       )}
                     </h2>
                     <p className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
-                      留空跟随全站默认；填 <code className="rounded bg-stone-100 px-1 dark:bg-zinc-800">0</code> 表示不自动清理；或填 <code className="rounded bg-stone-100 px-1 dark:bg-zinc-800">3~3650</code> 天。受保护文章（稍后阅读 / 标签 / 永久离线归档）始终免删。
+                      留空跟随全站默认；填 <code className="rounded bg-stone-100 px-1 dark:bg-zinc-800">0</code> 表示不自动清理；或填 <code className="rounded bg-stone-100 px-1 dark:bg-zinc-800">3~3650</code> 天。受保护文章（稍后阅读 / 标签 / 永久珍藏）始终免删。
                     </p>
                   </div>
                   {retentionPolicy && (
@@ -1649,10 +1832,10 @@ export function SettingsPage({
                   <div>
                     <h2 className="flex items-center gap-2 text-base font-semibold">
                       <Archive className="h-4 w-4 text-teal-600" />
-                      已退订归档源 ({unsubscribedFeeds.length})
+                      已退订保留源 ({unsubscribedFeeds.length})
                     </h2>
                     <p className="text-xs text-stone-500 dark:text-zinc-400">
-                      退订时选择「保留全部历史数据」的订阅源会归档于此；恢复订阅或重新导入 OPML 时将自动无损衔接历史文章且不重复抓取。
+                      退订时选择「保留全部历史数据」的订阅源会暂存于此；恢复订阅或重新导入 OPML 时将自动无损衔接历史文章且不重复抓取。
                     </p>
                   </div>
                 </div>
@@ -1745,7 +1928,7 @@ export function SettingsPage({
                           onChange={(e) => setVal('retention_days', e.target.value)}
                           className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
                         />
-                        <p className="mt-1 text-[11px] text-stone-400">仅「稍后阅读」、带标签与手动「永久离线归档」的文章免于自动清理；清理文章时同步回收其独占的本地图片。</p>
+                        <p className="mt-1 text-[11px] text-stone-400">仅「稍后阅读」、带标签与手动「永久珍藏」的文章免于自动清理；清理文章时同步回收其独占的本地图片。</p>
                       </div>
                       <div>
                         <label className="mb-1 block text-xs text-stone-500">普通未读文章保留天数（0 = 不清理，最小 3 天，默认 180）</label>
@@ -2254,6 +2437,76 @@ export function SettingsPage({
                   })}
                 </div>
               </div>
+
+              <div className="rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-semibold text-stone-900 dark:text-zinc-100">独立阅读纸面配色</h3>
+                    <p className="text-xs text-stone-500 dark:text-zinc-400">
+                      可将正文阅读区域与工作台外壳解耦（例如「深邃炭灰」外壳搭配「护眼暖沙」纸面）；电子墨水屏模式始终优先使用黑白高对比度。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={savingTheme || themeState.eink}
+                    onClick={() => void applyThemePatch({ reader_paper_theme: '' }, '阅读纸面已恢复跟随外壳主题')}
+                    className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition disabled:opacity-50 ${
+                      !(form.reader_paper_theme || '').trim()
+                        ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
+                        : 'border-stone-200 text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                    }`}
+                  >
+                    跟随外壳主题
+                  </button>
+                </div>
+                {themeState.eink && (
+                  <p className="mb-3 rounded-lg bg-stone-100 px-3 py-2 text-xs text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
+                    当前已开启电子墨水屏模式，纸面配色暂不生效；关闭墨水屏模式后即可应用所选纸面。
+                  </p>
+                )}
+                <div className="space-y-3">
+                  <div className="grid grid-cols-4 gap-2.5 sm:grid-cols-4">
+                    {LIGHT_THEME_PRESETS.slice(0, 8).map((preset) => {
+                      const selected = !themeState.eink && (form.reader_paper_theme || '') === preset.id
+                      return (
+                        <ThemeSwatchCard
+                          key={`paper-${preset.id}`}
+                          preset={preset}
+                          selected={selected}
+                          preferred={selected}
+                          disabled={savingTheme || themeState.eink}
+                          onSelect={() =>
+                            void applyThemePatch(
+                              { reader_paper_theme: preset.id },
+                              `阅读纸面已切换为「${preset.name}」`,
+                            )
+                          }
+                        />
+                      )
+                    })}
+                  </div>
+                  <div className="grid grid-cols-4 gap-2.5 sm:grid-cols-4">
+                    {DARK_THEME_PRESETS.slice(0, 4).map((preset) => {
+                      const selected = !themeState.eink && (form.reader_paper_theme || '') === preset.id
+                      return (
+                        <ThemeSwatchCard
+                          key={`paper-${preset.id}`}
+                          preset={preset}
+                          selected={selected}
+                          preferred={selected}
+                          disabled={savingTheme || themeState.eink}
+                          onSelect={() =>
+                            void applyThemePatch(
+                              { reader_paper_theme: preset.id },
+                              `阅读纸面已切换为「${preset.name}」`,
+                            )
+                          }
+                        />
+                      )
+                    })}
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 
@@ -2355,6 +2608,8 @@ export function SettingsPage({
                     className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
                   >
                     <option value="all">全部订阅源（无历史则默认）</option>
+                    <option value="today">今日文章</option>
+                    <option value="history">最近阅读</option>
                     <option value="last">恢复上次阅读位置</option>
                     <option value="pinned">特别关注（置顶订阅）</option>
                     <option value="read_later">稍后阅读</option>
@@ -2409,6 +2664,14 @@ export function SettingsPage({
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
+                    checked={form.list_infinite_scroll !== 'false'}
+                    onChange={(e) => void commitReaderPatch({ list_infinite_scroll: String(e.target.checked) })}
+                  />
+                  <span>文章列表滚底自动加载下一页</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
                     checked={form.show_feed_icons !== 'false'}
                     onChange={(e) => void commitReaderPatch({ show_feed_icons: String(e.target.checked) })}
                   />
@@ -2436,7 +2699,7 @@ export function SettingsPage({
                     checked={form.hide_toolbar_on_scroll === 'true'}
                     onChange={(e) => void commitReaderPatch({ hide_toolbar_on_scroll: String(e.target.checked) })}
                   />
-                  <span>向下滚动正文时隐藏顶部工具栏与标题栏（默认固定展示）</span>
+                  <span>向下滚动正文时隐藏顶部工具栏（默认固定展示）</span>
                 </label>
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
@@ -2462,6 +2725,57 @@ export function SettingsPage({
                   />
                   <span>代码块自动换行</span>
                 </label>
+              </div>
+
+              <div className="rounded-xl border border-stone-200/80 bg-stone-50/60 p-3.5 dark:border-zinc-800 dark:bg-zinc-950/40">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-stone-700 dark:text-zinc-200">
+                    阅读器顶栏固定按钮（最多 3 项）
+                  </span>
+                  <span className="text-[11px] text-stone-500 dark:text-zinc-400">
+                    已固定 {parseReaderToolbarPins(form.reader_toolbar_pins).length} / 3
+                  </span>
+                </div>
+                <p className="mb-2.5 text-[11px] text-stone-500 dark:text-zinc-400">
+                  未勾选的动作仍会保留在阅读器右上角「更多」菜单中，保持顶栏清爽专注。
+                </p>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {READER_TOOLBAR_PIN_OPTIONS.map((opt) => {
+                    const currentPins = parseReaderToolbarPins(form.reader_toolbar_pins)
+                    const checked = currentPins.includes(opt.id)
+                    const disabled = savingReader || (!checked && currentPins.length >= 3)
+                    return (
+                      <label
+                        key={opt.id}
+                        className={`flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 text-xs transition ${
+                          checked
+                            ? 'border-teal-500/70 bg-teal-50/60 dark:border-teal-700 dark:bg-teal-950/40'
+                            : 'border-stone-200 bg-white dark:border-zinc-800 dark:bg-zinc-900'
+                        } ${disabled ? 'cursor-not-allowed opacity-55' : ''}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={disabled}
+                          onChange={(e) => {
+                            const nextPins = e.target.checked
+                              ? [...currentPins, opt.id].slice(0, 3)
+                              : currentPins.filter((id) => id !== opt.id)
+                            void commitReaderPatch(
+                              { reader_toolbar_pins: JSON.stringify(nextPins) },
+                              '已更新阅读器顶栏固定按钮',
+                            )
+                          }}
+                          className="mt-0.5 accent-teal-600"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-medium text-stone-800 dark:text-zinc-200">{opt.label}</div>
+                          <div className="text-[11px] text-stone-500 dark:text-zinc-400">{opt.desc}</div>
+                        </div>
+                      </label>
+                    )
+                  })}
+                </div>
               </div>
 
               <div>
@@ -2823,7 +3137,7 @@ export function SettingsPage({
               </p>
             ) : (
               <p className="mt-1.5 leading-relaxed">
-                恢复过程为无损合并：将恢复个人阅读/主题/视图设置、导入并恢复已归档的订阅源与文件夹、恢复标签定义；不会删除当前已有的文章，也不会覆盖当前的 WebDAV 连接与密码配置。
+                恢复过程为无损合并：将恢复个人阅读/主题/视图设置、导入并恢复已低噪或已退订的订阅源与文件夹、恢复标签定义；不会删除当前已有的文章，也不会覆盖当前的 WebDAV 连接与密码配置。
               </p>
             )}
           </div>

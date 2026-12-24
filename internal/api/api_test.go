@@ -6,11 +6,13 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1963,5 +1965,228 @@ func TestHandleHealthDuringBackupInProgress(t *testing.T) {
 	}
 	if store.IsBackupInProgress() {
 		t.Fatalf("expected IsBackupInProgress=false after ExportSnapshotTo finished")
+	}
+}
+
+func TestTodayAndHistoryScopesAndSettings(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := &config.Config{
+		DataDir:           dataDir,
+		AssetsDir:         store.AssetsDir,
+		BackupsDir:        store.BackupsDir,
+		ExportsDir:        store.ExportsDir,
+		AllowPrivateFeeds: true,
+	}
+	authSvc := auth.NewService(store, false)
+	apiSrv := NewServer(cfg, store, authSvc, fetcher.NewService(store, "", true), media.NewService(store), webui.Handler())
+	defer apiSrv.Wait()
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	jarA, _ := cookiejar.New(nil)
+	clientA := &http.Client{Jar: jarA}
+	resp, err := clientA.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"admin","password":"password123"}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup failed: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	// Create second user for isolation check.
+	rCreate, err := clientA.Post(appSrv.URL+"/api/admin/users", "application/json", strings.NewReader(`{"username":"bob","password":"password123","role":"user"}`))
+	if err != nil || rCreate.StatusCode != http.StatusCreated {
+		t.Fatalf("create user bob failed: %v %v", err, rCreate.StatusCode)
+	}
+	rCreate.Body.Close()
+
+	fRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'Active', 'https://a.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeFeedID, _ := fRes.LastInsertId()
+
+	mRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url, archived_at) VALUES (1, 'Muted', 'https://m.example/rss', CURRENT_TIMESTAMP)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutedFeedID, _ := mRes.LastInsertId()
+
+	now := time.Now().UTC()
+	recent := now.Add(-2 * time.Hour)
+	old := now.Add(-48 * time.Hour)
+
+	ins := func(feedID int64, guid, title string, pub time.Time) int64 {
+		res, iErr := store.DB.ExecContext(ctx, `
+			INSERT INTO entries(user_id, feed_id, guid, title, summary, content_html, is_read, published_at, created_at)
+			VALUES (1, ?, ?, ?, '', '<p>body</p>', 0, ?, ?)
+		`, feedID, guid, title, pub.Format(time.RFC3339), pub.Format(time.RFC3339))
+		if iErr != nil {
+			t.Fatal(iErr)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+
+	eRecent := ins(activeFeedID, "t1", "Recent Post", recent)
+	eOld := ins(activeFeedID, "t2", "Old Post", old)
+	eFolded := ins(activeFeedID, "t4", "Folded Recent Post", recent)
+	if _, err := store.DB.ExecContext(ctx, `UPDATE entries SET archived_at = CURRENT_TIMESTAMP WHERE id = ?`, eFolded); err != nil {
+		t.Fatal(err)
+	}
+	_ = ins(mutedFeedID, "t3", "Muted Recent Post", recent)
+
+	sinceStr := now.Add(-6 * time.Hour).Format(time.RFC3339)
+
+	// Invalid since returns 400 on GET and mark-read.
+	rBad, err := clientA.Get(appSrv.URL + "/api/entries?scope=today&since=not-a-date")
+	if err != nil || rBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid since, got %v %v", rBad.StatusCode, err)
+	}
+	rBad.Body.Close()
+	rBadMR, err := clientA.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(`{"scope":"today","since":"bad-ts"}`))
+	if err != nil || rBadMR.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid mark-read since, got %v %v", rBadMR.StatusCode, err)
+	}
+	rBadMR.Body.Close()
+
+	// Today scope excludes old, folded, and muted-feed entries (both explicit since and default 24h window).
+	for _, queryURL := range []string{
+		appSrv.URL + "/api/entries?scope=today&since=" + url.QueryEscape(sinceStr),
+		appSrv.URL + "/api/entries?scope=today",
+	} {
+		rToday, err := clientA.Get(queryURL)
+		if err != nil || rToday.StatusCode != http.StatusOK {
+			t.Fatalf("today list failed (%s): %v %v", queryURL, err, rToday.StatusCode)
+		}
+		var todayPayload struct {
+			Entries []db.Entry `json:"entries"`
+			Total   int        `json:"total"`
+		}
+		if err := json.NewDecoder(rToday.Body).Decode(&todayPayload); err != nil {
+			t.Fatal(err)
+		}
+		rToday.Body.Close()
+		if todayPayload.Total != 1 || len(todayPayload.Entries) != 1 || todayPayload.Entries[0].ID != eRecent {
+			t.Fatalf("expected only eRecent (%d) in today scope (%s), got total=%d entries=%+v", eRecent, queryURL, todayPayload.Total, todayPayload.Entries)
+		}
+	}
+
+	// Mark eRecent and eOld opened; then re-open eRecent and confirm opened_at stays frozen while last_opened_at advances and sync_seq stays unchanged.
+	patchOpened := func(id int64) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/api/entries/%d", appSrv.URL, id), strings.NewReader(`{"opened":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		r, pErr := clientA.Do(req)
+		if pErr != nil || r.StatusCode != http.StatusOK {
+			t.Fatalf("patch opened %d failed: %v %v", id, pErr, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+	var seqBefore int64
+	_ = store.DB.QueryRowContext(ctx, `SELECT sync_seq FROM entries WHERE id = ?`, eRecent).Scan(&seqBefore)
+	patchOpened(eRecent)
+	var firstOpenedAt string
+	_ = store.DB.QueryRowContext(ctx, `SELECT COALESCE(opened_at, '') FROM entries WHERE id = ?`, eRecent).Scan(&firstOpenedAt)
+	time.Sleep(15 * time.Millisecond)
+	patchOpened(eOld)
+	time.Sleep(15 * time.Millisecond)
+	patchOpened(eRecent)
+	var seqAfter int64
+	var openedAfter string
+	_ = store.DB.QueryRowContext(ctx, `SELECT sync_seq, COALESCE(opened_at, '') FROM entries WHERE id = ?`, eRecent).Scan(&seqAfter, &openedAfter)
+	if seqAfter != seqBefore {
+		t.Fatalf("expected opened=true not to bump sync_seq: before=%d after=%d", seqBefore, seqAfter)
+	}
+	if firstOpenedAt == "" || openedAfter != firstOpenedAt {
+		t.Fatalf("expected opened_at to stay frozen on re-open: before=%q after=%q", firstOpenedAt, openedAfter)
+	}
+
+	rHist, err := clientA.Get(appSrv.URL + "/api/entries?scope=history")
+	if err != nil || rHist.StatusCode != http.StatusOK {
+		t.Fatalf("history list failed: %v %v", err, rHist.StatusCode)
+	}
+	var histPayload struct {
+		Entries []db.Entry `json:"entries"`
+		Total   int        `json:"total"`
+	}
+	if err := json.NewDecoder(rHist.Body).Decode(&histPayload); err != nil {
+		t.Fatal(err)
+	}
+	rHist.Body.Close()
+	if histPayload.Total != 2 || histPayload.Entries[0].ID != eRecent || histPayload.Entries[1].ID != eOld {
+		t.Fatalf("expected history ordered [eRecent=%d, eOld=%d], got %+v", eRecent, eOld, histPayload.Entries)
+	}
+
+	// Mark today scope read marks only eRecent read.
+	rMR, err := clientA.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"scope":"today","since":"%s"}`, sinceStr),
+	))
+	if err != nil || rMR.StatusCode != http.StatusOK {
+		t.Fatalf("today mark-read failed: %v %v", err, rMR.StatusCode)
+	}
+	rMR.Body.Close()
+	var readRecent, readOld int
+	_ = store.DB.QueryRowContext(ctx, `SELECT is_read FROM entries WHERE id = ?`, eRecent).Scan(&readRecent)
+	_ = store.DB.QueryRowContext(ctx, `SELECT is_read FROM entries WHERE id = ?`, eOld).Scan(&readOld)
+	if readRecent != 1 || readOld != 0 {
+		t.Fatalf("expected eRecent read=1, eOld read=0; got %d, %d", readRecent, readOld)
+	}
+
+	// Mark history scope read marks remaining opened unread entry (eOld) read.
+	rMRHist, err := clientA.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(`{"scope":"history"}`))
+	if err != nil || rMRHist.StatusCode != http.StatusOK {
+		t.Fatalf("history mark-read failed: %v %v", err, rMRHist.StatusCode)
+	}
+	rMRHist.Body.Close()
+	_ = store.DB.QueryRowContext(ctx, `SELECT is_read FROM entries WHERE id = ?`, eOld).Scan(&readOld)
+	if readOld != 1 {
+		t.Fatalf("expected eOld read=1 after history mark-read, got %d", readOld)
+	}
+
+	// Second user bob sees empty history (strict multi-user isolation).
+	jarB, _ := cookiejar.New(nil)
+	clientB := &http.Client{Jar: jarB}
+	rLoginB, err := clientB.Post(appSrv.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"bob","password":"password123"}`))
+	if err != nil || rLoginB.StatusCode != http.StatusOK {
+		t.Fatalf("login bob failed: %v %v", err, rLoginB.StatusCode)
+	}
+	rLoginB.Body.Close()
+	rHistB, err := clientB.Get(appSrv.URL + "/api/entries?scope=history")
+	if err != nil || rHistB.StatusCode != http.StatusOK {
+		t.Fatalf("bob history failed: %v %v", err, rHistB.StatusCode)
+	}
+	var histB struct {
+		Total int `json:"total"`
+	}
+	_ = json.NewDecoder(rHistB.Body).Decode(&histB)
+	rHistB.Body.Close()
+	if histB.Total != 0 {
+		t.Fatalf("expected bob history total=0, got %d", histB.Total)
+	}
+
+	// New user settings list_infinite_scroll, start_page=today|history, and last_workspace_state validate cleanly.
+	if err := store.UpdateSettingsForUser(ctx, 1, true, map[string]string{
+		"list_infinite_scroll": "false",
+		"start_page":           "today",
+		"last_workspace_state": `{"scope":"today","target_id":0,"label":"今日"}`,
+	}); err != nil {
+		t.Fatalf("expected today start_page & workspace valid, got %v", err)
+	}
+	if err := store.UpdateSettingsForUser(ctx, 1, true, map[string]string{
+		"start_page":           "history",
+		"last_workspace_state": `{"scope":"history","target_id":0,"label":"最近阅读"}`,
+	}); err != nil {
+		t.Fatalf("expected history start_page & workspace valid, got %v", err)
+	}
+	if err := store.UpdateSettingsForUser(ctx, 1, true, map[string]string{
+		"list_infinite_scroll": "maybe",
+	}); !errors.Is(err, db.ErrInvalidSetting) {
+		t.Fatalf("expected ErrInvalidSetting for list_infinite_scroll=maybe, got %v", err)
 	}
 }

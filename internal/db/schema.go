@@ -149,7 +149,7 @@ func isValidFontFamily(v string) bool {
 }
 
 func isValidStartPage(v string) bool {
-	if v == "all" || v == "last" || v == "read_later" || v == "pinned" {
+	if v == "all" || v == "last" || v == "read_later" || v == "pinned" || v == "today" || v == "history" {
 		return true
 	}
 	for _, prefix := range []string{"feed:", "folder:", "tag:"} {
@@ -247,6 +247,7 @@ CREATE TABLE IF NOT EXISTS entries (
 	is_media_pinned INTEGER NOT NULL DEFAULT 0,
 	archived_at DATETIME,
 	opened_at DATETIME,
+	last_opened_at DATETIME,
 	sync_seq INTEGER NOT NULL DEFAULT 0,
 	read_updated_at DATETIME,
 	read_later_updated_at DATETIME,
@@ -1062,6 +1063,7 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 	hasReadLaterUpdatedAt := false
 	hasArchivedAt := false
 	hasOpenedAt := false
+	hasLastOpenedAt := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
@@ -1085,6 +1087,8 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 				hasArchivedAt = true
 			case "opened_at":
 				hasOpenedAt = true
+			case "last_opened_at":
+				hasLastOpenedAt = true
 			}
 		}
 	}
@@ -1143,12 +1147,18 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 			return err
 		}
 	}
+	if !hasLastOpenedAt {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN last_opened_at DATETIME`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 func (s *Store) ensureSyncTables(ctx context.Context) error {
 	if _, err := s.DB.ExecContext(ctx, `
 		CREATE INDEX IF NOT EXISTS idx_entries_user_sync_seq ON entries(user_id, sync_seq);
+		CREATE INDEX IF NOT EXISTS idx_entries_user_last_opened ON entries(user_id, last_opened_at);
 		CREATE TABLE IF NOT EXISTS sync_meta (
 			key TEXT PRIMARY KEY,
 			value INTEGER NOT NULL DEFAULT 0
@@ -1621,6 +1631,10 @@ func userSettingDefaults() map[string]string {
 		"collapsed_folder_ids":     "[]",
 		"last_workspace_state":     "",
 		"mcp_write_enabled":        "false",
+		"reader_paper_theme":       "",
+		"reader_toolbar_pins":      "",
+		"list_infinite_scroll":     "true",
+		"onboarding_dismissed":     "false",
 	}
 }
 
@@ -1914,11 +1928,38 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 				}
 			}
 		}
-		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge" || k == "reader_toc_enabled" || k == "hide_toolbar_on_scroll" || k == "mcp_write_enabled" || k == "embedding_enabled") && v != "true" && v != "false" {
+		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge" || k == "reader_toc_enabled" || k == "hide_toolbar_on_scroll" || k == "mcp_write_enabled" || k == "embedding_enabled" || k == "list_infinite_scroll" || k == "onboarding_dismissed") && v != "true" && v != "false" {
 			return fmt.Errorf("%w: invalid boolean setting %s=%q", ErrInvalidSetting, k, v)
 		}
 		if k == "reader_side_panel_tab" && v != "" && v != "toc" && v != "annotations" {
 			return fmt.Errorf("%w: invalid reader_side_panel_tab %q", ErrInvalidSetting, v)
+		}
+		if k == "reader_paper_theme" && v != "" && !isValidLightTheme(v) && !isValidDarkTheme(v) {
+			return fmt.Errorf("%w: invalid reader_paper_theme %q", ErrInvalidSetting, v)
+		}
+		if k == "reader_toolbar_pins" && v != "" {
+			if len(v) > 256 {
+				return fmt.Errorf("%w: reader_toolbar_pins too large", ErrInvalidSetting)
+			}
+			var pins []string
+			if err := json.Unmarshal([]byte(v), &pins); err != nil || pins == nil {
+				return fmt.Errorf("%w: invalid reader_toolbar_pins JSON", ErrInvalidSetting)
+			}
+			if len(pins) > 3 {
+				return fmt.Errorf("%w: reader_toolbar_pins allows at most 3 items", ErrInvalidSetting)
+			}
+			seenPins := make(map[string]struct{}, len(pins))
+			for _, pin := range pins {
+				switch pin {
+				case "archive_media", "siyuan", "share", "tts", "fullscreen":
+				default:
+					return fmt.Errorf("%w: invalid reader_toolbar_pins item %q", ErrInvalidSetting, pin)
+				}
+				if _, dup := seenPins[pin]; dup {
+					return fmt.Errorf("%w: duplicate reader_toolbar_pins item %q", ErrInvalidSetting, pin)
+				}
+				seenPins[pin] = struct{}{}
+			}
 		}
 		if k == "annotation_mark_style" && v != "underline" && v != "highlight" && v != "wavy" {
 			return fmt.Errorf("%w: invalid annotation_mark_style %q", ErrInvalidSetting, v)
@@ -1989,7 +2030,7 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 					return fmt.Errorf("%w: invalid entry_title in last_workspace_state", ErrInvalidSetting)
 				}
 				switch ws.Scope {
-				case "", "all", "pinned", "archived", "read_later", "feed", "folder", "tag", "annotations":
+				case "", "all", "today", "history", "pinned", "archived", "read_later", "feed", "folder", "tag", "annotations":
 				default:
 					return fmt.Errorf("%w: invalid last_workspace_state scope %q", ErrInvalidSetting, ws.Scope)
 				}
@@ -3129,13 +3170,14 @@ type Entry struct {
 // EntryFilter specifies query filters for listing entries.
 type EntryFilter struct {
 	UserID          int64
-	Scope           string // "all", "pinned", "archived", "read_later", "tag", "folder", "feed"
+	Scope           string // "all", "today", "history", "pinned", "archived", "read_later", "tag", "folder", "feed"
 	TargetID        int64
 	OnlyUnread      bool
 	IncludeArchived bool
 	ArchivedOnly    bool
 	SortAsc         bool
 	OmitContent     bool
+	Since           *time.Time
 	Query           string
 	Limit           int
 	Offset          int
@@ -3163,6 +3205,16 @@ func (s *Store) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, int, e
 		if !f.IncludeArchived {
 			where = append(where, "(f.id IS NULL OR f.archived_at IS NULL) AND e.archived_at IS NULL")
 		}
+	case "today":
+		where = append(where, "(f.id IS NULL OR f.archived_at IS NULL) AND e.archived_at IS NULL")
+		cutoff := time.Now().UTC().Add(-24 * time.Hour)
+		if f.Since != nil {
+			cutoff = f.Since.UTC()
+		}
+		where = append(where, "replace(substr(e.published_at, 1, 19), 'T', ' ') >= ?")
+		args = append(args, cutoff.Format("2006-01-02 15:04:05"))
+	case "history":
+		where = append(where, "COALESCE(e.last_opened_at, e.opened_at) IS NOT NULL")
 	case "pinned":
 		where = append(where, "f.is_pinned = 1 AND f.unsubscribed_at IS NULL AND f.archived_at IS NULL AND e.archived_at IS NULL")
 	case "archived":
@@ -3219,14 +3271,18 @@ func (s *Store) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, int, e
 	if f.OmitContent {
 		cols = entrySelectColumnsNoContent
 	}
+	orderExpr := fmt.Sprintf("e.published_at %s, e.id %s", orderDir, orderDir)
+	if f.Scope == "history" {
+		orderExpr = fmt.Sprintf("COALESCE(e.last_opened_at, e.opened_at) %s, e.id %s", orderDir, orderDir)
+	}
 	listSQL := fmt.Sprintf(`
 		SELECT %s
 		FROM entries e
 		LEFT JOIN feeds f ON f.id = e.feed_id
 		%s
-		ORDER BY e.published_at %s, e.id %s
+		ORDER BY %s
 		LIMIT ? OFFSET ?
-	`, cols, whereClause, orderDir, orderDir)
+	`, cols, whereClause, orderExpr)
 
 	listArgs := append(append([]any{}, args...), f.Limit, f.Offset)
 	rows, err := s.DB.QueryContext(ctx, listSQL, listArgs...)

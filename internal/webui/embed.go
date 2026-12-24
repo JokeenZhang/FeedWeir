@@ -32,7 +32,7 @@ func Handler() http.Handler {
 			_ = f.Close()
 			if strings.HasPrefix(cleanPath, "assets/") {
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-			} else if cleanPath == "index.html" {
+			} else if cleanPath == "index.html" || cleanPath == "sw.js" || cleanPath == "manifest.webmanifest" {
 				w.Header().Set("Cache-Control", "no-cache")
 			}
 			fileServer.ServeHTTP(w, r)

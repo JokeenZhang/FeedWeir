@@ -382,7 +382,7 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
     const out: string[] = []
     if (rule.action_drop) out.push('直接丢弃')
     if (rule.action_mark_read) out.push('标为已读')
-    if (rule.action_archive) out.push('自动归档')
+    if (rule.action_archive) out.push('自动低噪折叠')
     if (rule.action_read_later) out.push('稍后阅读')
     if (rule.action_pin_media) out.push('永久保护')
     if (rule.action_tags?.length) out.push(`标签: ${rule.action_tags.join('/')}`)
@@ -641,7 +641,7 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
                       checked={draft.action_archive && !draft.action_read_later && !draft.action_pin_media}
                       onChange={(e) => setDraft((d) => ({ ...d, action_archive: e.target.checked }))}
                     />
-                    <span>自动归档折叠</span>
+                    <span>自动低噪折叠</span>
                   </label>
                   <label className="flex cursor-pointer items-center gap-1.5">
                     <input
@@ -671,7 +671,7 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
                         }))
                       }
                     />
-                    <span>永久离线保护</span>
+                    <span>永久珍藏</span>
                   </label>
                 </div>
 

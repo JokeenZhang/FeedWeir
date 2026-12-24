@@ -23,8 +23,12 @@ function parseScopeFromParams(sp: URLSearchParams): ScopeState | undefined {
       return target > 0 ? { scope: 'tag', targetId: target, label: '标签' } : undefined
     case 'pinned':
       return { scope: 'pinned', targetId: 0, label: '特别关注' }
+    case 'today':
+      return { scope: 'today', targetId: 0, label: '今日' }
+    case 'history':
+      return { scope: 'history', targetId: 0, label: '最近阅读' }
     case 'archived':
-      return { scope: 'archived', targetId: 0, label: '归档订阅' }
+      return { scope: 'archived', targetId: 0, label: '低噪订阅' }
     case 'read_later':
       return { scope: 'read_later', targetId: 0, label: '稍后阅读' }
     case 'annotations':
@@ -141,12 +145,20 @@ export function parseAppURL(pathname: string, search: string): ParsedRoute {
     }
   }
 
+  if (cleanPath === '/today') {
+    return { pageMode: 'reader', scope: { scope: 'today', targetId: 0, label: '今日' } }
+  }
+
+  if (cleanPath === '/history') {
+    return { pageMode: 'reader', scope: { scope: 'history', targetId: 0, label: '最近阅读' } }
+  }
+
   if (cleanPath === '/pinned') {
     return { pageMode: 'reader', scope: { scope: 'pinned', targetId: 0, label: '特别关注' } }
   }
 
   if (cleanPath === '/archived') {
-    return { pageMode: 'reader', scope: { scope: 'archived', targetId: 0, label: '归档订阅' } }
+    return { pageMode: 'reader', scope: { scope: 'archived', targetId: 0, label: '低噪订阅' } }
   }
 
   if (cleanPath === '/read-later') {
@@ -181,6 +193,12 @@ export function buildAppURL(
   }
   if (scope.scope === 'tag' && scope.targetId > 0) {
     return `/tags/${scope.targetId}`
+  }
+  if (scope.scope === 'today') {
+    return '/today'
+  }
+  if (scope.scope === 'history') {
+    return '/history'
   }
   if (scope.scope === 'pinned') {
     return '/pinned'

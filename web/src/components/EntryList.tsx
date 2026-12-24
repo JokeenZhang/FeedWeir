@@ -1,6 +1,7 @@
 import {
   Archive,
   ArchiveRestore,
+  ArrowRight,
   Bookmark,
   Check,
   CheckCheck,
@@ -10,6 +11,7 @@ import {
   ChevronRight,
   Circle,
   ExternalLink,
+  EyeOff,
   Filter,
   Headphones,
   Home,
@@ -18,6 +20,7 @@ import {
   PanelLeftOpen,
   Pin,
   RefreshCw,
+  Rss,
   Search,
   Settings2,
   Share2,
@@ -28,14 +31,15 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { isMacDesktopApp, openExternalURL } from '../platform/bridge'
-import type { Entry, Feed, FeedDefaultView, ReadMode, RefreshBarState, ScopeState, Tag, ViewConfig } from '../types'
+import type { Entry, Feed, RefreshBarState, ScopeState, Tag, ViewConfig } from '../types'
 import { RefreshProgressLine, RefreshStatusBadge } from './RefreshProgressBar'
 import { renderHighlightedText } from '../utils/searchHighlight'
 import {
   formatRelativeTime,
   isIMEComposing,
+  normalizeViewLayout,
   proxyImageURL,
   safeExternalURL,
   shouldApplyOnlyUnread,
@@ -81,18 +85,21 @@ interface Props {
   isStartPage: boolean
   onSetStartPage: () => void
   onLoadMore: () => void
+  infiniteScrollEnabled?: boolean
+  nextUnreadFeed?: { id: number; title: string; unread_count: number } | null
+  onMarkReadAndJumpNext?: () => void
   onScrollMarkRead: (entryId: number) => Promise<boolean> | boolean | void
   activeFeed?: Feed | null
   feedArchivedOnly?: boolean
   onFeedArchivedOnlyChange?: (archivedOnly: boolean) => void
-  globalDefaultReadMode?: ReadMode
-  onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
   onEditFeed?: (feed: Feed) => void
   onShareFeed?: (feed: Feed) => void
   onOpenArchiveRules?: (feed: Feed) => void
   onTogglePinFeed?: (feed: Feed) => void
   onToggleArchiveFeed?: (feed: Feed) => void
   onUnsubscribeFeed?: (feed: Feed) => void
+  einkMode?: boolean
+  mobileOnboardingNode?: ReactNode
 }
 
 const DEFAULT_ROW_HEIGHT = 104
@@ -121,55 +128,123 @@ function clampMenuPos(rawX: number, rawY: number, menuW: number, menuH: number):
   }
 }
 
-function useLongPressContextMenu() {
+function useTouchSwipeAndLongPress({
+  enabled,
+  onLongPress,
+  onSwipeLeft,
+  onSwipeRight,
+}: {
+  enabled: boolean
+  onLongPress: (x: number, y: number) => void
+  onSwipeLeft: () => void
+  onSwipeRight: () => void
+}) {
   const timerRef = useRef<number | null>(null)
-  const startRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
-  const firedRef = useRef(false)
+  const startRef = useRef<{ x: number; y: number; pointerId: number } | null>(null)
+  const modeRef = useRef<'idle' | 'pending' | 'swipe' | 'scroll'>('idle')
+  const swipeXRef = useRef(0)
+  const suppressClickRef = useRef(false)
+  const [swipeX, setSwipeX] = useState(0)
 
-  const clear = useCallback(() => {
+  const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current)
       timerRef.current = null
     }
   }, [])
 
-  useEffect(() => clear, [clear])
+  const resetGesture = useCallback(() => {
+    clearTimer()
+    startRef.current = null
+    modeRef.current = 'idle'
+    swipeXRef.current = 0
+    setSwipeX(0)
+  }, [clearTimer])
 
-  return useCallback(
-    (onTrigger: (x: number, y: number) => void) => ({
-      onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
-        if (e.pointerType === 'mouse') return
-        const target = e.target as HTMLElement | null
-        if (target?.closest('button, a, input')) return
-        clear()
-        firedRef.current = false
-        const cx = e.clientX
-        const cy = e.clientY
-        startRef.current = { x: cx, y: cy }
-        timerRef.current = window.setTimeout(() => {
-          timerRef.current = null
-          firedRef.current = true
-          onTrigger(cx, cy)
-        }, 450)
-      },
-      onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
-        if (timerRef.current === null) return
-        if (Math.hypot(e.clientX - startRef.current.x, e.clientY - startRef.current.y) > 8) {
-          clear()
+  useEffect(() => clearTimer, [clearTimer])
+
+  const handlers = {
+    onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerType === 'mouse') return
+      const target = e.target as HTMLElement | null
+      if (target?.closest('button, a, input')) return
+      clearTimer()
+      suppressClickRef.current = false
+      const cx = e.clientX
+      const cy = e.clientY
+      startRef.current = { x: cx, y: cy, pointerId: e.pointerId }
+      modeRef.current = 'pending'
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null
+        if (modeRef.current === 'pending') {
+          suppressClickRef.current = true
+          modeRef.current = 'idle'
+          startRef.current = null
+          onLongPress(cx, cy)
         }
-      },
-      onPointerUp: clear,
-      onPointerCancel: clear,
-      onClickCapture: (e: React.MouseEvent<HTMLElement>) => {
-        if (firedRef.current) {
-          firedRef.current = false
-          e.preventDefault()
-          e.stopPropagation()
+      }, 450)
+    },
+    onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
+      const start = startRef.current
+      if (!start || start.pointerId !== e.pointerId) return
+      const dx = e.clientX - start.x
+      const dy = e.clientY - start.y
+      if (modeRef.current === 'pending') {
+        if (Math.hypot(dx, dy) > 8) {
+          clearTimer()
         }
-      },
-    }),
-    [clear],
-  )
+        if (!enabled) {
+          if (Math.hypot(dx, dy) > 8) {
+            modeRef.current = 'scroll'
+          }
+          return
+        }
+        if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+          modeRef.current = 'swipe'
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId)
+          } catch {
+            // ignore pointer capture failures on synthetic touch events
+          }
+        } else if (Math.abs(dy) > 10) {
+          modeRef.current = 'scroll'
+          return
+        }
+      }
+      if (modeRef.current === 'swipe') {
+        const clamped = Math.max(-96, Math.min(96, dx))
+        swipeXRef.current = clamped
+        setSwipeX(clamped)
+      }
+    },
+    onPointerUp: (e: React.PointerEvent<HTMLElement>) => {
+      const start = startRef.current
+      if (!start || start.pointerId !== e.pointerId) return
+      const wasSwipe = modeRef.current === 'swipe'
+      const finalX = swipeXRef.current
+      resetGesture()
+      if (wasSwipe) {
+        suppressClickRef.current = true
+        if (finalX >= 72) {
+          onSwipeRight()
+        } else if (finalX <= -72) {
+          onSwipeLeft()
+        }
+      }
+    },
+    onPointerCancel: () => {
+      resetGesture()
+    },
+    onClickCapture: (e: React.MouseEvent<HTMLElement>) => {
+      if (suppressClickRef.current) {
+        suppressClickRef.current = false
+        e.preventDefault()
+        e.stopPropagation()
+      }
+    },
+  }
+
+  return { swipeX, handlers }
 }
 
 export const EntryList = memo(function EntryList({
@@ -211,18 +286,21 @@ export const EntryList = memo(function EntryList({
   isStartPage,
   onSetStartPage,
   onLoadMore,
+  infiniteScrollEnabled = true,
+  nextUnreadFeed = null,
+  onMarkReadAndJumpNext,
   onScrollMarkRead,
   activeFeed,
   feedArchivedOnly = false,
   onFeedArchivedOnlyChange,
-  globalDefaultReadMode = 'feed',
-  onQuickUpdateFeedDefaultView,
   onEditFeed,
   onShareFeed,
   onOpenArchiveRules,
   onTogglePinFeed,
   onToggleArchiveFeed,
   onUnsubscribeFeed,
+  einkMode = false,
+  mobileOnboardingNode,
 }: Props) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [viewOpen, setViewOpen] = useState(false)
@@ -275,6 +353,8 @@ export const EntryList = memo(function EntryList({
   const tagSubmenuRef = useRef<HTMLDivElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const listContainerRef = useRef<HTMLDivElement | null>(null)
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null)
+  const activeLayout = normalizeViewLayout(viewConfig.layout)
 
   useEffect(() => {
     if (focusSearchSeq <= 0) return
@@ -346,12 +426,13 @@ export const EntryList = memo(function EntryList({
   const scrollRafRef = useRef<number | null>(null)
   const prevSelectedIdRef = useRef<number | null>(null)
 
-  const layoutSig = `${viewConfig.summary_lines}|${viewConfig.show_thumbnail}|${batchMode}|${containerWidth}|${scope.scope}|${scope.targetId}`
+  const layoutSig = `${activeLayout}|${viewConfig.summary_lines}|${viewConfig.show_thumbnail}|${batchMode}|${containerWidth}|${scope.scope}|${scope.targetId}`
   const rowHeightsRef = useRef<Map<number, number>>(new Map())
   const [heightVersion, setHeightVersion] = useState(0)
   const heightBumpRafRef = useRef<number | null>(null)
   const rowObserverRef = useRef<ResizeObserver | null>(null)
   const rowNodesRef = useRef<Map<number, HTMLElement>>(new Map())
+  const gridCardRefs = useRef<Map<number, HTMLElement>>(new Map())
 
   useEffect(() => {
     rowHeightsRef.current.clear()
@@ -478,6 +559,17 @@ export const EntryList = memo(function EntryList({
     }
   }, [scope.scope, scope.targetId, viewConfig.sort_asc, viewConfig.only_unread, searchQuery, searchScope, searchMode, feedArchivedOnly, runProgrammaticScroll])
 
+  const bindGridCardRef = useCallback((entryId: number, el: HTMLDivElement | null) => {
+    if (el) {
+      gridCardRefs.current.set(entryId, el)
+    } else {
+      gridCardRefs.current.delete(entryId)
+    }
+  }, [])
+
+  const activeLayoutRef = useRef(activeLayout)
+  activeLayoutRef.current = activeLayout
+
   const markReadOnScrollRef = useRef(viewConfig.mark_read_on_scroll)
   markReadOnScrollRef.current = viewConfig.mark_read_on_scroll
   const onScrollMarkReadRef = useRef(onScrollMarkRead)
@@ -486,8 +578,30 @@ export const EntryList = memo(function EntryList({
   const checkScrollMarkRead = useCallback((curScrollTop: number) => {
     if (!markReadOnScrollRef.current || curScrollTop <= 0) return
     const curEntries = entriesRef.current
+    if (curEntries.length === 0) return
+    if (activeLayoutRef.current === 'grid') {
+      const root = listContainerRef.current
+      if (!root) return
+      const rootTop = root.getBoundingClientRect().top
+      for (let i = 0; i < curEntries.length; i += 1) {
+        const e = curEntries[i]
+        const card = gridCardRefs.current.get(e.id)
+        if (!card) continue
+        if (card.getBoundingClientRect().bottom <= rootTop + 2) {
+          if (!seenAboveRef.current.has(e.id) && !e.is_read) {
+            seenAboveRef.current.add(e.id)
+            void Promise.resolve(onScrollMarkReadRef.current(e.id)).then((ok) => {
+              if (ok === false) {
+                seenAboveRef.current.delete(e.id)
+              }
+            })
+          }
+        }
+      }
+      return
+    }
     const curOffsets = offsetsRef.current
-    if (curEntries.length === 0 || curOffsets.length !== curEntries.length) return
+    if (curOffsets.length !== curEntries.length) return
     const cutoffIdx = findIndexForOffset(curOffsets, curScrollTop)
     for (let i = 0; i <= cutoffIdx; i += 1) {
       const e = curEntries[i]
@@ -529,16 +643,28 @@ export const EntryList = memo(function EntryList({
     }
   }, [])
 
-  // Keep keyboard-selected row visible inside virtualized list (only on selection change)
+  // Keep keyboard-selected row visible inside virtualized list or grid (only on selection change)
   useLayoutEffect(() => {
     if (prevSelectedIdRef.current === selectedEntryId) return
     prevSelectedIdRef.current = selectedEntryId
     if (!selectedEntryId || !listContainerRef.current) return
+    const root = listContainerRef.current
+    if (activeLayout === 'grid') {
+      const el = root.querySelector(`[data-entry-id="${selectedEntryId}"]`) as HTMLElement | null
+      if (!el) return
+      const elRect = el.getBoundingClientRect()
+      const cRect = root.getBoundingClientRect()
+      if (elRect.top < cRect.top || elRect.bottom > cRect.bottom) {
+        runProgrammaticScroll(() => {
+          el.scrollIntoView({ block: 'nearest' })
+        })
+      }
+      return
+    }
     const curEntries = entriesRef.current
     const curOffsets = offsetsRef.current
     const idx = curEntries.findIndex((e) => e.id === selectedEntryId)
     if (idx < 0 || idx >= curOffsets.length) return
-    const root = listContainerRef.current
     const top = curOffsets[idx] ?? 0
     const rowH = rowHeightsRef.current.get(selectedEntryId) ?? DEFAULT_ROW_HEIGHT
     const bottom = top + rowH
@@ -556,7 +682,7 @@ export const EntryList = memo(function EntryList({
         setScrollTop(nextTop)
       })
     }
-  }, [selectedEntryId, runProgrammaticScroll])
+  }, [selectedEntryId, activeLayout, runProgrammaticScroll])
 
   const batchSelectedSet = useMemo(() => new Set(batchSelected), [batchSelected])
 
@@ -660,6 +786,40 @@ export const EntryList = memo(function EntryList({
     : effectiveOnlyUnread
       ? Math.max(0, total - entries.filter((e) => !e.is_read).length)
       : Math.max(0, total - entries.length)
+
+  const onLoadMoreRef = useRef(onLoadMore)
+  onLoadMoreRef.current = onLoadMore
+  useEffect(() => {
+    if (!infiniteScrollEnabled || remainingToLoad <= 0 || loading) return
+    const root = listContainerRef.current
+    const sentinel = loadMoreSentinelRef.current
+    if (!root || !sentinel || typeof IntersectionObserver === 'undefined') return
+    let fired = false
+    const io = new IntersectionObserver(
+      (items) => {
+        if (!fired && items[0]?.isIntersecting) {
+          fired = true
+          onLoadMoreRef.current()
+        }
+      },
+      { root, rootMargin: '200px' },
+    )
+    io.observe(sentinel)
+    return () => io.disconnect()
+  }, [infiniteScrollEnabled, remainingToLoad, loading, entries.length])
+
+  const hasUnreadInLoaded = useMemo(() => entries.some((e) => !e.is_read), [entries])
+  const showCompletionCard = Boolean(
+    !loading &&
+      !batchMode &&
+      remainingToLoad === 0 &&
+      entries.length > 0 &&
+      !isSemanticActive &&
+      !isFeedArchivedView &&
+      scope.scope !== 'read_later' &&
+      scope.scope !== 'history' &&
+      (hasUnreadInLoaded || nextUnreadFeed),
+  )
   const hasSelectedInList = Boolean(selectedEntryId && entries.some((e) => e.id === selectedEntryId))
   const hasActiveViewFilter = Boolean(
     isCustomFeed ||
@@ -771,12 +931,9 @@ export const EntryList = memo(function EntryList({
               config={viewConfig}
               isCustomFeed={isCustomFeed}
               deviceKey={deviceKey}
-              activeFeed={activeFeed}
-              globalDefaultReadMode={globalDefaultReadMode}
               onClose={handleCloseViewOptions}
               onChange={onUpdateViewConfig}
               onResetToGlobal={onResetFeedOverride}
-              onQuickUpdateFeedDefaultView={onQuickUpdateFeedDefaultView}
             />
           </div>
           <div ref={moreMenuWrapRef} className="relative">
@@ -836,7 +993,7 @@ export const EntryList = memo(function EntryList({
                         >
                           <span className="flex items-center gap-2">
                             <Filter className="h-3.5 w-3.5 text-teal-600" />
-                            指定文章归档规则
+                            低噪折叠规则
                           </span>
                           {(activeFeed.archive_rules_count ?? 0) > 0 && (
                             <span className="rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
@@ -870,12 +1027,12 @@ export const EntryList = memo(function EntryList({
                           {activeFeed.is_archived ? (
                             <>
                               <ArchiveRestore className="h-3.5 w-3.5 text-teal-600" />
-                              移出归档（恢复订阅）
+                              移出低噪区（恢复订阅）
                             </>
                           ) : (
                             <>
                               <Archive className="h-3.5 w-3.5 text-stone-500" />
-                              归档此订阅源
+                              移入低噪区（静音）
                             </>
                           )}
                         </button>
@@ -946,7 +1103,7 @@ export const EntryList = memo(function EntryList({
         onFeedArchivedOnlyChange &&
         ((activeFeed.archived_entry_count ?? 0) > 0 || feedArchivedOnly) && (
           <div className="flex items-center justify-between gap-2 border-b border-stone-200/80 bg-stone-50/70 px-3 py-1.5 text-xs dark:border-zinc-800 dark:bg-zinc-900/60">
-            <div role="tablist" aria-label="订阅文章归档切换" className="inline-flex items-center gap-1 rounded-lg bg-stone-200/60 p-0.5 dark:bg-zinc-800">
+            <div role="tablist" aria-label="订阅文章折叠切换" className="inline-flex items-center gap-1 rounded-lg bg-stone-200/60 p-0.5 dark:bg-zinc-800">
               <button
                 type="button"
                 role="tab"
@@ -972,7 +1129,7 @@ export const EntryList = memo(function EntryList({
                 }`}
               >
                 <Archive className="h-3 w-3" />
-                <span>已归档</span>
+                <span>已折叠</span>
                 {(activeFeed.archived_entry_count ?? 0) > 0 && (
                   <span className="tabular-nums opacity-80">({activeFeed.archived_entry_count})</span>
                 )}
@@ -1084,7 +1241,7 @@ export const EntryList = memo(function EntryList({
               vectorAvailable && searchMode === 'semantic'
                 ? '语义搜索：输入自然语言问题或主题…'
                 : searchScope === 'all'
-                  ? '全库搜索全部文章（含归档）…'
+                  ? '全库搜索全部文章（含已折叠与低噪）…'
                   : '全文搜索标题、摘要与已存正文…'
             }
             autoFocus
@@ -1113,7 +1270,7 @@ export const EntryList = memo(function EntryList({
                 type="button"
                 aria-pressed={searchScope === 'all'}
                 onClick={() => onSearchScopeChange('all')}
-                title="检索全部订阅源文章（含归档）"
+                title="检索全部订阅源文章（含已折叠与低噪）"
                 className={`rounded-md px-1.5 py-0.5 font-medium transition ${
                   searchScope === 'all'
                     ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
@@ -1235,12 +1392,21 @@ export const EntryList = memo(function EntryList({
             <Loader2 className="h-5 w-5 animate-spin" />
           </div>
         ) : entries.length === 0 ? (
+          mobileOnboardingNode && !searchQuery.trim() && scope.scope !== 'archived' ? (
+            <>
+              <div className="md:hidden">{mobileOnboardingNode}</div>
+              <div className="hidden h-52 flex-col items-center justify-center px-6 text-center text-sm text-stone-400 md:flex">
+                <p>当前列表暂无文章</p>
+                <p className="mt-1 text-xs">右侧引导可快速导入订阅源或选择阅读风格</p>
+              </div>
+            </>
+          ) : (
           <div className="flex h-52 flex-col items-center justify-center px-6 text-center text-sm text-stone-400">
             {searchQuery.trim() ? (
               <>
                 <p>
                   {searchScope === 'all'
-                    ? `在全部文章（含归档）中没有匹配「${searchQuery.trim()}」的文章`
+                    ? `在全部文章（含已折叠与低噪）中没有匹配「${searchQuery.trim()}」的文章`
                     : `在当前范围没有匹配「${searchQuery.trim()}」的文章`}
                 </p>
                 <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
@@ -1250,7 +1416,7 @@ export const EntryList = memo(function EntryList({
                       onClick={() => onSearchScopeChange('all')}
                       className="rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700"
                     >
-                      在全部文章（含归档）中搜索
+                      在全部文章（含已折叠与低噪）中搜索
                     </button>
                   )}
                   <button
@@ -1267,7 +1433,7 @@ export const EntryList = memo(function EntryList({
               </>
             ) : feedArchivedOnly && onFeedArchivedOnlyChange ? (
               <>
-                <p>该订阅源暂无已归档文章</p>
+                <p>该订阅源暂无已折叠文章</p>
                 <button
                   type="button"
                   onClick={() => onFeedArchivedOnlyChange(false)}
@@ -1289,8 +1455,8 @@ export const EntryList = memo(function EntryList({
               </>
             ) : scope.scope === 'archived' ? (
               <>
-                <p>暂无归档订阅的文章</p>
-                <p className="mt-1 text-xs">右键任意订阅源选择「归档此订阅源」即可移入此处</p>
+                <p>暂无低噪订阅的文章</p>
+                <p className="mt-1 text-xs">右键任意订阅源选择「移入低噪区（静音）」即可移入此处</p>
               </>
             ) : (
               <>
@@ -1298,6 +1464,33 @@ export const EntryList = memo(function EntryList({
                 <p className="mt-1 text-xs">试试点击右上角刷新或添加新订阅源</p>
               </>
             )}
+          </div>
+          )
+        ) : activeLayout === 'grid' ? (
+          <div className={`grid gap-2.5 p-2.5 ${containerWidth >= 420 ? 'grid-cols-2' : 'grid-cols-1'}`}>
+            {entries.map((entry) => (
+              <EntryRow
+                key={entry.id}
+                entry={entry}
+                layout="grid"
+                selected={entry.id === selectedEntryId}
+                isChecked={batchSelectedSet.has(entry.id)}
+                batchMode={batchMode}
+                showThumbnail={viewConfig.show_thumbnail}
+                summaryLines={viewConfig.summary_lines}
+                highlightQuery={activeHighlightQuery}
+                einkMode={einkMode}
+                canJumpToFeed={Boolean(onJumpToFeed && entry.feed_id > 0 && !(scope.scope === 'feed' && scope.targetId === entry.feed_id))}
+                onBindRef={bindGridCardRef}
+                onRowClick={handleRowClick}
+                onToggleBatch={toggleBatchId}
+                onToggleRead={onToggleRead}
+                onToggleReadLater={onToggleReadLater}
+                onToggleArchiveEntry={onToggleArchiveEntry}
+                onOpenMenu={handleOpenEntryContextMenu}
+                onJumpToFeed={onJumpToFeed}
+              />
+            ))}
           </div>
         ) : (
           <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
@@ -1309,17 +1502,21 @@ export const EntryList = memo(function EntryList({
                 <EntryRow
                   key={entry.id}
                   entry={entry}
+                  layout={activeLayout}
                   selected={entry.id === selectedEntryId}
                   isChecked={batchSelectedSet.has(entry.id)}
                   batchMode={batchMode}
                   showThumbnail={viewConfig.show_thumbnail}
                   summaryLines={viewConfig.summary_lines}
                   highlightQuery={activeHighlightQuery}
+                  einkMode={einkMode}
                   canJumpToFeed={Boolean(onJumpToFeed && entry.feed_id > 0 && !(scope.scope === 'feed' && scope.targetId === entry.feed_id))}
                   onBindRef={bindRowRef}
                   onRowClick={handleRowClick}
                   onToggleBatch={toggleBatchId}
                   onToggleRead={onToggleRead}
+                  onToggleReadLater={onToggleReadLater}
+                  onToggleArchiveEntry={onToggleArchiveEntry}
                   onOpenMenu={handleOpenEntryContextMenu}
                   onJumpToFeed={onJumpToFeed}
                 />
@@ -1329,7 +1526,7 @@ export const EntryList = memo(function EntryList({
         )}
 
         {remainingToLoad > 0 && (
-          <div className="p-3 text-center">
+          <div ref={loadMoreSentinelRef} className="p-3 text-center">
             <button
               type="button"
               onClick={onLoadMore}
@@ -1338,6 +1535,39 @@ export const EntryList = memo(function EntryList({
             >
               {loading ? '加载中…' : `显示更多 (剩余 ${remainingToLoad})`}
             </button>
+          </div>
+        )}
+
+        {showCompletionCard && (
+          <div className="m-3 rounded-2xl border border-stone-200/80 bg-stone-50/80 p-3.5 text-center dark:border-zinc-800 dark:bg-zinc-900/60">
+            <p className="text-xs text-stone-500 dark:text-zinc-400">
+              {hasUnreadInLoaded ? '已加载当前范围全部文章' : '当前范围未读已清零'}
+            </p>
+            <div className="mt-2.5 flex flex-col gap-1.5">
+              {onMarkReadAndJumpNext && nextUnreadFeed ? (
+                <button
+                  type="button"
+                  onClick={onMarkReadAndJumpNext}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-teal-600 px-3 py-2 text-xs font-medium text-white hover:bg-teal-700"
+                >
+                  <span className="truncate">
+                    {hasUnreadInLoaded
+                      ? `全部标已读并进入「${nextUnreadFeed.title}」`
+                      : `进入下一个未读源「${nextUnreadFeed.title}」`}
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+                </button>
+              ) : hasUnreadInLoaded ? (
+                <button
+                  type="button"
+                  onClick={onMarkAllRead}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-teal-600 px-3 py-2 text-xs font-medium text-white hover:bg-teal-700"
+                >
+                  <CheckCheck className="h-3.5 w-3.5" />
+                  当前列表全部标为已读
+                </button>
+              ) : null}
+            </div>
           </div>
         )}
       </div>
@@ -1420,7 +1650,7 @@ export const EntryList = memo(function EntryList({
                 className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
               >
                 <span className="pl-5">
-                  {contextMenuEntry.is_archived ? '移出归档（恢复活跃）' : '归档此文章（低噪折叠）'}
+                  {contextMenuEntry.is_archived ? '取消折叠（恢复活跃）' : '折叠此文章（低噪隐藏）'}
                 </span>
                 {contextMenuEntry.is_archived ? (
                   <ArchiveRestore className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
@@ -1496,34 +1726,111 @@ export const EntryList = memo(function EntryList({
   )
 })
 
+function HoverQuickActions({
+  entry,
+  onToggleRead,
+  onToggleReadLater,
+  onToggleArchiveEntry,
+}: {
+  entry: Entry
+  onToggleRead: (entry: Entry) => void
+  onToggleReadLater?: (entry: Entry) => void
+  onToggleArchiveEntry?: (entry: Entry) => void
+}) {
+  const safeUrl = safeExternalURL(entry.url)
+  return (
+    <div
+      onClick={(e) => e.stopPropagation()}
+      className="pointer-events-none absolute right-2 top-2 z-10 hidden items-center gap-0.5 rounded-lg border border-stone-200/90 bg-white/95 p-0.5 opacity-0 shadow-sm backdrop-blur-xs transition-opacity [@media(hover:hover)]:flex [@media(hover:hover)]:group-hover:pointer-events-auto [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:pointer-events-auto [@media(hover:hover)]:group-focus-within:opacity-100 dark:border-zinc-700 dark:bg-zinc-900/95"
+    >
+      <button
+        type="button"
+        title={entry.is_read ? '标记为未读 (,)' : '标记为已读 (,)'}
+        aria-label={entry.is_read ? '标记为未读' : '标记为已读'}
+        onClick={() => onToggleRead(entry)}
+        className={`rounded-md p-1 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+          entry.is_read ? 'text-stone-400' : 'text-teal-600 dark:text-teal-400'
+        }`}
+      >
+        {entry.is_read ? <Circle className="h-3.5 w-3.5" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+      </button>
+      {onToggleReadLater && (
+        <button
+          type="button"
+          title={entry.is_read_later ? '取消稍后阅读 (Y)' : '加入稍后阅读 (Y)'}
+          aria-label={entry.is_read_later ? '取消稍后阅读' : '加入稍后阅读'}
+          onClick={() => onToggleReadLater(entry)}
+          className={`rounded-md p-1 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+            entry.is_read_later ? 'text-amber-500' : 'text-stone-500 dark:text-zinc-400'
+          }`}
+        >
+          <Bookmark className={`h-3.5 w-3.5 ${entry.is_read_later ? 'fill-current' : ''}`} />
+        </button>
+      )}
+      {onToggleArchiveEntry && (
+        <button
+          type="button"
+          title={entry.is_archived ? '取消折叠（恢复活跃）' : '折叠此文章（低噪隐藏）'}
+          aria-label={entry.is_archived ? '取消折叠此文章' : '折叠此文章'}
+          onClick={() => onToggleArchiveEntry(entry)}
+          className={`rounded-md p-1 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+            entry.is_archived ? 'text-teal-600 dark:text-teal-400' : 'text-stone-500 dark:text-zinc-400'
+          }`}
+        >
+          {entry.is_archived ? <ArchiveRestore className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+        </button>
+      )}
+      {safeUrl && (
+        <button
+          type="button"
+          title="在新页面打开原文 (V)"
+          aria-label="在新页面打开原文"
+          onClick={() => openExternalURL(safeUrl)}
+          className="rounded-md p-1 text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+        >
+          <ExternalLink className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
+  )
+}
+
 const EntryRow = memo(function EntryRow({
   entry,
+  layout,
   selected,
   isChecked,
   batchMode,
   showThumbnail,
   summaryLines,
   highlightQuery,
+  einkMode = false,
   canJumpToFeed,
   onBindRef,
   onRowClick,
   onToggleBatch,
   onToggleRead,
+  onToggleReadLater,
+  onToggleArchiveEntry,
   onOpenMenu,
   onJumpToFeed,
 }: {
   entry: Entry
+  layout: 'list' | 'magazine' | 'grid'
   selected: boolean
   isChecked: boolean
   batchMode: boolean
   showThumbnail: boolean
   summaryLines: number
   highlightQuery: string
+  einkMode?: boolean
   canJumpToFeed: boolean
   onBindRef: (entryId: number, el: HTMLDivElement | null) => void
   onRowClick: (entry: Entry) => void
   onToggleBatch: (id: number) => void
   onToggleRead: (entry: Entry) => void
+  onToggleReadLater?: (entry: Entry) => void
+  onToggleArchiveEntry?: (entry: Entry) => void
   onOpenMenu: (entry: Entry, x: number, y: number) => void
   onJumpToFeed?: (feedId: number, feedTitle: string) => void
 }) {
@@ -1531,28 +1838,234 @@ const EntryRow = memo(function EntryRow({
   const hasAudio =
     entry.enclosure_url &&
     (entry.enclosure_type.startsWith('audio/') || /\.(mp3|m4a|aac|ogg|opus|wav)(\?|$)/i.test(entry.enclosure_url))
-  const rowRef = useCallback((el: HTMLDivElement | null) => onBindRef(entry.id, el), [onBindRef, entry.id])
-  const bindLongPress = useLongPressContextMenu()
+  const rowRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      onBindRef(entry.id, el)
+    },
+    [onBindRef, entry.id],
+  )
+  const swipeEnabled = layout !== 'grid' && !batchMode && !einkMode
+  const rowGesture = useTouchSwipeAndLongPress({
+    enabled: swipeEnabled,
+    onLongPress: (x, y) => onOpenMenu(entry, x, y),
+    onSwipeLeft: () => onToggleRead(entry),
+    onSwipeRight: () => {
+      if (onToggleReadLater) {
+        onToggleReadLater(entry)
+      }
+    },
+  })
   const isReadDimmed = entry.is_read && !(selected && !batchMode)
+  const swipeCue =
+    swipeEnabled && (rowGesture.swipeX > 12 || rowGesture.swipeX < -12) ? (
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-0 flex items-center ${layout === 'list' ? 'px-4' : 'px-5'} text-xs font-medium text-white ${
+          rowGesture.swipeX > 12 ? 'justify-start bg-amber-500/90' : 'justify-end bg-teal-600/90'
+        }`}
+      >
+        {rowGesture.swipeX > 12 ? (
+          <span className="inline-flex items-center gap-1.5">
+            <Bookmark className={layout === 'list' ? 'h-3.5 w-3.5' : 'h-4 w-4'} />
+            {entry.is_read_later ? '取消稍后读' : '稍后阅读'}
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1.5">
+            <CheckCircle2 className={layout === 'list' ? 'h-3.5 w-3.5' : 'h-4 w-4'} />
+            {entry.is_read ? '标记未读' : '标记已读'}
+          </span>
+        )}
+      </div>
+    ) : null
+
+  if (layout === 'list') {
+    return (
+      <div ref={rowRef} data-entry-id={entry.id} className="relative overflow-hidden">
+        {swipeCue}
+        <div
+          onClick={() => onRowClick(entry)}
+          onContextMenu={(e) => {
+            e.preventDefault()
+            onOpenMenu(entry, e.clientX, e.clientY)
+          }}
+          {...rowGesture.handlers}
+          style={
+            swipeEnabled
+              ? {
+                  transform: rowGesture.swipeX ? `translateX(${rowGesture.swipeX}px)` : undefined,
+                  touchAction: 'pan-y',
+                }
+              : undefined
+          }
+          className={`group relative flex h-11 cursor-pointer select-none items-center gap-2 px-3 transition-colors ${
+            selected && !batchMode
+              ? 'fw-entry-selected'
+              : isChecked
+                ? 'bg-teal-50/70 dark:bg-teal-950/30'
+                : 'bg-white hover:bg-stone-50 dark:bg-zinc-950 dark:hover:bg-zinc-900/60'
+          }`}
+        >
+        {!batchMode && (
+          <HoverQuickActions
+            entry={entry}
+            onToggleRead={onToggleRead}
+            onToggleReadLater={onToggleReadLater}
+            onToggleArchiveEntry={onToggleArchiveEntry}
+          />
+        )}
+        {batchMode ? (
+          <input
+            type="checkbox"
+            checked={isChecked}
+            onChange={() => onToggleBatch(entry.id)}
+            onClick={(e) => e.stopPropagation()}
+            className="shrink-0"
+          />
+        ) : (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              onToggleRead(entry)
+            }}
+            title={entry.is_read ? '标记为未读 (,)' : '标记为已读 (,)'}
+            aria-label={entry.is_read ? '标记为未读' : '标记为已读'}
+            className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-opacity ${
+              entry.is_read
+                ? 'text-stone-400 opacity-0 hover:bg-stone-200/70 group-hover:opacity-100 focus:opacity-100 dark:hover:bg-zinc-800'
+                : 'text-teal-600 opacity-100 hover:bg-teal-100/70 dark:text-teal-400 dark:hover:bg-teal-950/60'
+            }`}
+          >
+            <Circle className={`h-2.5 w-2.5 ${entry.is_read ? '' : 'fill-current'}`} />
+          </button>
+        )}
+        <span className={`hidden max-w-[92px] shrink-0 truncate text-[11px] text-stone-500 sm:inline dark:text-zinc-400 ${isReadDimmed ? 'opacity-65' : ''}`}>
+          {entry.feed_title}
+        </span>
+        <span className={`min-w-0 flex-1 truncate text-[13px] font-medium text-stone-900 dark:text-zinc-100 ${isReadDimmed ? 'opacity-65' : ''}`}>
+          {renderHighlightedText(entry.title, highlightQuery)}
+        </span>
+        <span className={`flex shrink-0 items-center gap-1 text-[11px] text-stone-400 dark:text-zinc-500 ${isReadDimmed ? 'opacity-65' : ''}`}>
+          {entry.is_read_later && <Bookmark className="h-3 w-3 fill-amber-500 text-amber-500" />}
+          {entry.is_media_pinned && <ShieldCheck className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />}
+          {hasAudio && <Headphones className="h-3 w-3 text-teal-600" />}
+          <span className="tabular-nums">{formatRelativeTime(entry.published_at)}</span>
+        </span>
+        </div>
+      </div>
+    )
+  }
+
+  if (layout === 'grid') {
+    return (
+      <div
+        ref={rowRef}
+        data-entry-id={entry.id}
+        onClick={() => onRowClick(entry)}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          onOpenMenu(entry, e.clientX, e.clientY)
+        }}
+        {...rowGesture.handlers}
+        className={`group relative flex cursor-pointer select-none flex-col overflow-hidden rounded-xl border transition ${
+          selected && !batchMode
+            ? 'fw-entry-selected border-teal-500/70'
+            : isChecked
+              ? 'border-teal-400 bg-teal-50/70 dark:bg-teal-950/30'
+              : 'border-stone-200/80 bg-white hover:border-stone-300 dark:border-zinc-800 dark:bg-zinc-900/70 dark:hover:border-zinc-700'
+        }`}
+      >
+        {!batchMode && (
+          <HoverQuickActions
+            entry={entry}
+            onToggleRead={onToggleRead}
+            onToggleReadLater={onToggleReadLater}
+            onToggleArchiveEntry={onToggleArchiveEntry}
+          />
+        )}
+        {batchMode && (
+          <input
+            type="checkbox"
+            checked={isChecked}
+            onChange={() => onToggleBatch(entry.id)}
+            onClick={(e) => e.stopPropagation()}
+            className="absolute left-2 top-2 z-10 shrink-0"
+          />
+        )}
+        {showThumbnail && (
+          <div className={`relative aspect-[16/10] w-full overflow-hidden bg-stone-100 dark:bg-zinc-800 ${isReadDimmed ? 'opacity-75' : ''}`}>
+            {thumb ? (
+              <img
+                src={thumb}
+                alt=""
+                loading="lazy"
+                decoding="async"
+                className="h-full w-full object-cover"
+                onError={(e) => {
+                  e.currentTarget.style.display = 'none'
+                }}
+              />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center text-stone-300 dark:text-zinc-600">
+                <Rss className="h-6 w-6" />
+              </div>
+            )}
+          </div>
+        )}
+        <div className="flex flex-1 flex-col justify-between gap-1.5 p-2.5">
+          <h3 className={`line-clamp-2 text-[13px] font-medium leading-snug text-stone-900 dark:text-zinc-100 ${isReadDimmed ? 'opacity-65' : ''}`}>
+            {renderHighlightedText(entry.title, highlightQuery)}
+          </h3>
+          <div className={`flex items-center justify-between gap-1.5 text-[11px] text-stone-500 dark:text-zinc-400 ${isReadDimmed ? 'opacity-65' : ''}`}>
+            <span className="inline-flex min-w-0 items-center gap-1">
+              {!entry.is_read && <Circle className="h-2 w-2 shrink-0 fill-teal-600 text-teal-600 dark:fill-teal-400 dark:text-teal-400" />}
+              <span className="truncate">{entry.feed_title}</span>
+            </span>
+            <span className="inline-flex shrink-0 items-center gap-1 tabular-nums">
+              {entry.is_read_later && <Bookmark className="h-2.5 w-2.5 fill-amber-500 text-amber-500" />}
+              {entry.is_media_pinned && <ShieldCheck className="h-2.5 w-2.5 text-emerald-600 dark:text-emerald-400" />}
+              <span>{formatRelativeTime(entry.published_at)}</span>
+            </span>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   return (
-    <div
-      ref={rowRef}
-      data-entry-id={entry.id}
-      onClick={() => onRowClick(entry)}
-      onContextMenu={(e) => {
-        e.preventDefault()
-        onOpenMenu(entry, e.clientX, e.clientY)
-      }}
-      {...bindLongPress((x, y) => onOpenMenu(entry, x, y))}
-      className={`group cursor-pointer select-none px-3.5 py-3 transition-colors ${
-        selected && !batchMode
-          ? 'fw-entry-selected'
-          : isChecked
-            ? 'bg-teal-50/70 dark:bg-teal-950/30'
-            : 'hover:bg-stone-50 dark:hover:bg-zinc-900/60'
-      }`}
-    >
+    <div ref={rowRef} data-entry-id={entry.id} className="relative overflow-hidden">
+      {swipeCue}
+      <div
+        onClick={() => onRowClick(entry)}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          onOpenMenu(entry, e.clientX, e.clientY)
+        }}
+        {...rowGesture.handlers}
+        style={
+          swipeEnabled
+            ? {
+                transform: rowGesture.swipeX ? `translateX(${rowGesture.swipeX}px)` : undefined,
+                touchAction: 'pan-y',
+              }
+            : undefined
+        }
+        className={`group relative cursor-pointer select-none px-3.5 py-3 transition-colors ${
+          selected && !batchMode
+            ? 'fw-entry-selected'
+            : isChecked
+              ? 'bg-teal-50/70 dark:bg-teal-950/30'
+              : 'bg-white hover:bg-stone-50 dark:bg-zinc-950 dark:hover:bg-zinc-900/60'
+        }`}
+      >
+      {!batchMode && (
+        <HoverQuickActions
+          entry={entry}
+          onToggleRead={onToggleRead}
+          onToggleReadLater={onToggleReadLater}
+          onToggleArchiveEntry={onToggleArchiveEntry}
+        />
+      )}
       <div className="flex items-start justify-between gap-2.5">
         {batchMode && (
           <input
@@ -1613,12 +2126,12 @@ const EntryRow = memo(function EntryRow({
               <span className="ml-auto inline-flex shrink-0 items-center gap-1">
                 {entry.is_archived && (
                   <span
-                    title="已按规则或手动归档折叠"
-                    aria-label="已归档折叠"
+                    title="已按规则或手动低噪折叠"
+                    aria-label="已低噪折叠"
                     className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-zinc-800 dark:text-zinc-300"
                   >
                     <Archive className="h-2.5 w-2.5" />
-                    <span>已归档</span>
+                    <span>已折叠</span>
                   </span>
                 )}
                 {entry.is_read_later && (
@@ -1633,12 +2146,12 @@ const EntryRow = memo(function EntryRow({
                 )}
                 {entry.is_media_pinned && (
                   <span
-                    title="已永久离线归档（免自动清理）"
-                    aria-label="已永久离线归档"
+                    title="已设为永久珍藏（免自动清理 · 本地存图）"
+                    aria-label="永久珍藏"
                     className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
                   >
                     <ShieldCheck className="h-2.5 w-2.5" />
-                    <span>离线珍藏</span>
+                    <span>永久珍藏</span>
                   </span>
                 )}
                 {typeof entry.score === 'number' && (
@@ -1706,6 +2219,7 @@ const EntryRow = memo(function EntryRow({
             }}
           />
         )}
+      </div>
       </div>
     </div>
   )

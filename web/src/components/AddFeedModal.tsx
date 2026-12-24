@@ -41,7 +41,7 @@ const STATUS_BADGE: Record<OPMLPreviewStatus, { label: string; className: string
     className: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300',
   },
   archived: {
-    label: '已归档',
+    label: '低噪中',
     className: 'bg-stone-200 text-stone-700 dark:bg-zinc-800 dark:text-zinc-300',
   },
   unsubscribed: {
@@ -326,7 +326,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
       const res = await api.importSelectedOPML(payload)
       const parts: string[] = []
       if (res.imported_feeds > 0) parts.push(`新增 ${res.imported_feeds} 个`)
-      if (res.unarchived_feeds > 0) parts.push(`移出归档 ${res.unarchived_feeds} 个`)
+      if (res.unarchived_feeds > 0) parts.push(`移出低噪区 ${res.unarchived_feeds} 个`)
       if (res.restored_feeds > 0) parts.push(`恢复已退订 ${res.restored_feeds} 个`)
       if (res.created_folders > 0) parts.push(`新建文件夹 ${res.created_folders} 个`)
       if (res.skipped_feeds > 0) parts.push(`跳过 ${res.skipped_feeds} 个`)
@@ -653,7 +653,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
                 <span>如该链接已剪藏，重新抓取并覆盖正文</span>
               </label>
               <p className="pt-1 text-[11px] leading-relaxed text-stone-500 dark:text-zinc-500">
-                剪藏文章会自动提取全文、后台本地化配图，并默认加入「稍后阅读」且永久离线保护（不被定期清理）。
+                剪藏文章会自动提取全文、后台本地化配图，并默认加入「稍后阅读」且设为永久珍藏（免自动清理 · 本地存图）。
               </p>
             </div>
 
@@ -709,7 +709,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
                     { id: 'all', label: `全部 (${opmlPreview.summary.total})` },
                     { id: 'new', label: `新增 (${opmlPreview.summary.new_count})` },
                     { id: 'active', label: `已订阅 (${opmlPreview.summary.active_count})` },
-                    { id: 'archived', label: `已归档 (${opmlPreview.summary.archived_count})` },
+                    { id: 'archived', label: `低噪中 (${opmlPreview.summary.archived_count})` },
                     { id: 'unsubscribed', label: `已退订 (${opmlPreview.summary.unsubscribed_count})` },
                   ] as Array<{ id: PreviewFilter; label: string }>
                 ).map((pill) => (
@@ -854,7 +854,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
                                     )}
                                     {item.status === 'archived' && checked && (
                                       <span className="text-[10px] text-teal-700 dark:text-teal-400">
-                                        导入将移出归档恢复订阅
+                                        导入将移出低噪区恢复订阅
                                       </span>
                                     )}
                                     {item.status === 'unsubscribed' && (
@@ -916,7 +916,7 @@ export function AddFeedModal({ open, initialTab = 'feed', folders, globalDefault
         ) : (
           <div className="space-y-4 overflow-y-auto">
             <p className="text-sm text-stone-600 dark:text-zinc-400">
-              支持上传从 FreshRSS、Inoreader、Feedly 等导出的标准 OPML（`.opml` / `.xml`）文件。上传后会先展示预览清单（标明新增 / 已订阅 / 已归档 / 已退订），勾选确认后再导入。
+              支持上传从 FreshRSS、Inoreader、Feedly 等导出的标准 OPML（`.opml` / `.xml`）文件。上传后会先展示预览清单（标明新增 / 已订阅 / 低噪中 / 已退订），勾选确认后再导入。
             </p>
             <label
               onDragOver={(e) => {

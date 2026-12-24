@@ -369,6 +369,7 @@ export const api = {
     archived_only?: boolean
     sort_asc?: boolean
     omit_content?: boolean
+    since?: string
     q?: string
     limit?: number
     offset?: number
@@ -381,6 +382,7 @@ export const api = {
     if (params.archived_only) sp.set('archived_only', 'true')
     if (params.sort_asc) sp.set('sort_asc', 'true')
     if (params.omit_content) sp.set('omit_content', 'true')
+    if (params.since) sp.set('since', params.since)
     if (params.q) sp.set('q', params.q)
     if (params.limit) sp.set('limit', String(params.limit))
     if (params.offset) sp.set('offset', String(params.offset))
@@ -423,6 +425,7 @@ export const api = {
     scope?: string
     target_id?: number
     before?: string
+    since?: string
     q?: string
   }) => request<{ ok: boolean }>('/api/entries/mark-read', { method: 'POST', body: JSON.stringify(payload) }),
   fetchFulltext: (id: number, force = false) =>

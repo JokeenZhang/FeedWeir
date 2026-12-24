@@ -268,7 +268,7 @@ export function SiYuanSettingsCard({ onConfigChanged, onNotifyInfo, onNotifyErro
                   checked={autoOnArchiveMedia}
                   onChange={(e) => setAutoOnArchiveMedia(e.target.checked)}
                 />
-                <span>永久离线归档</span>
+                <span>永久珍藏</span>
               </label>
               <label className="flex cursor-pointer items-center gap-1.5">
                 <input

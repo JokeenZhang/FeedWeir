@@ -21,6 +21,14 @@ export function parseJSONSafe<T>(raw: string | undefined, fallback: T): T {
   }
 }
 
+export type ActiveViewLayout = 'list' | 'magazine' | 'grid'
+
+export function normalizeViewLayout(raw: string | undefined): ActiveViewLayout {
+  if (raw === 'list') return 'list'
+  if (raw === 'grid' || raw === 'columns') return 'grid'
+  return 'magazine'
+}
+
 export function resolveViewConfig(
   settings: SettingsMap,
   scope: ScopeState,
@@ -28,18 +36,20 @@ export function resolveViewConfig(
 ): { config: ViewConfig; isCustomFeed: boolean; deviceKey: 'desktop' | 'mobile' } {
   const deviceKey = isMobile ? 'mobile' : 'desktop'
   const globalKey = isMobile ? 'view_mobile_global' : 'view_desktop_global'
+  const parsedGlobal = parseJSONSafe<Partial<ViewConfig>>(settings[globalKey], {})
   const globalCfg: ViewConfig = {
     ...DEFAULT_VIEW_CONFIG,
-    ...parseJSONSafe<Partial<ViewConfig>>(settings[globalKey], {}),
-    layout: 'magazine',
+    ...parsedGlobal,
+    layout: normalizeViewLayout(parsedGlobal.layout),
   }
 
   if (scope.scope === 'feed' && scope.targetId > 0) {
     const overrides = parseJSONSafe<Record<string, Partial<ViewConfig>>>(settings.view_feed_overrides, {})
     const overrideKey = `${deviceKey}:${scope.targetId}`
     if (overrides[overrideKey]) {
+      const merged = { ...globalCfg, ...overrides[overrideKey] }
       return {
-        config: { ...globalCfg, ...overrides[overrideKey], layout: 'magazine' },
+        config: { ...merged, layout: normalizeViewLayout(merged.layout) },
         isCustomFeed: true,
         deviceKey,
       }
@@ -365,6 +375,8 @@ export function rewriteContentImages(html: string, referer: string, lazyLoad: bo
 }
 
 export function serializeStartPage(scope: ScopeState): string {
+  if (scope.scope === 'today') return 'today'
+  if (scope.scope === 'history') return 'history'
   if (scope.scope === 'pinned') return 'pinned'
   if (scope.scope === 'read_later') return 'read_later'
   if ((scope.scope === 'feed' || scope.scope === 'folder' || scope.scope === 'tag') && scope.targetId > 0) {
@@ -377,6 +389,12 @@ export function parseStartPage(raw: string | undefined): ScopeState {
   const v = (raw || '').trim()
   if (v === 'last') {
     return { scope: 'all', targetId: 0, label: '全部订阅源' }
+  }
+  if (v === 'today') {
+    return { scope: 'today', targetId: 0, label: '今日' }
+  }
+  if (v === 'history') {
+    return { scope: 'history', targetId: 0, label: '最近阅读' }
   }
   if (v === 'pinned') {
     return { scope: 'pinned', targetId: 0, label: '特别关注' }
@@ -431,6 +449,7 @@ export function shouldApplyOnlyUnread(
     !useGlobalListSearch &&
     !(scopeType === 'feed' && feedArchivedOnly) &&
     scopeType !== 'read_later' &&
+    scopeType !== 'history' &&
     scopeType !== 'tag'
   )
 }
@@ -440,4 +459,73 @@ export function isIMEComposing(
 ): boolean {
   const native = 'nativeEvent' in e && e.nativeEvent ? e.nativeEvent : (e as KeyboardEvent)
   return Boolean(native.isComposing || (e as KeyboardEvent).isComposing || native.keyCode === 229 || e.keyCode === 229)
+}
+
+export type ReaderToolbarPinId = 'archive_media' | 'siyuan' | 'share' | 'tts' | 'fullscreen'
+
+export const READER_TOOLBAR_PIN_OPTIONS: ReadonlyArray<{ id: ReaderToolbarPinId; label: string; desc: string }> = [
+  { id: 'archive_media', label: '永久珍藏', desc: '免自动清理并本地固化配图' },
+  { id: 'siyuan', label: '推送思源', desc: '将当前文章与批注推送至思源笔记' },
+  { id: 'share', label: '分享接续', desc: '生成跨端定位短链或二维码' },
+  { id: 'tts', label: '语音朗读', desc: '使用浏览器 TTS 朗读正文 (T)' },
+  { id: 'fullscreen', label: '全屏阅读', desc: '切换沉浸全屏模式 (U)' },
+]
+
+export const DEFAULT_READER_TOOLBAR_PINS: readonly ReaderToolbarPinId[] = ['archive_media']
+
+const VALID_TOOLBAR_PIN_SET = new Set<string>(READER_TOOLBAR_PIN_OPTIONS.map((o) => o.id))
+
+export function parseReaderToolbarPins(raw: string | undefined): ReaderToolbarPinId[] {
+  if (!raw || !raw.trim()) {
+    return [...DEFAULT_READER_TOOLBAR_PINS]
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return [...DEFAULT_READER_TOOLBAR_PINS]
+    const out: ReaderToolbarPinId[] = []
+    const seen = new Set<string>()
+    for (const item of parsed) {
+      if (typeof item === 'string' && VALID_TOOLBAR_PIN_SET.has(item) && !seen.has(item)) {
+        seen.add(item)
+        out.push(item as ReaderToolbarPinId)
+        if (out.length >= 3) break
+      }
+    }
+    return out
+  } catch {
+    return [...DEFAULT_READER_TOOLBAR_PINS]
+  }
+}
+
+export function estimateReadingStats(htmlOrText: string): { chars: number; minutes: number; label: string } {
+  if (!htmlOrText) return { chars: 0, minutes: 0, label: '' }
+  const text = htmlOrText
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => {
+      const code = Number.parseInt(hex, 16)
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ' '
+    })
+    .replace(/&#(\d+);/g, (_, dec: string) => {
+      const code = Number.parseInt(dec, 10)
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ' '
+    })
+    .replace(/&[a-z]+;/gi, ' ')
+  const cjkMatches = text.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g)
+  const cjkCount = cjkMatches ? cjkMatches.length : 0
+  const latinMatches = text.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g)
+  const latinWords = latinMatches ? latinMatches.length : 0
+  const chars = cjkCount + latinWords
+  if (chars === 0) return { chars: 0, minutes: 0, label: '' }
+  // Estimate 350 CJK chars/min + 220 Latin words/min.
+  const minutes = Math.max(1, Math.round(cjkCount / 350 + latinWords / 220))
+  const label =
+    cjkCount === 0
+      ? `约 ${minutes} 分钟 · ${latinWords.toLocaleString('en-US')} 词`
+      : latinWords === 0
+        ? `约 ${minutes} 分钟 · ${cjkCount.toLocaleString('zh-CN')} 字`
+        : `约 ${minutes} 分钟 · ${cjkCount.toLocaleString('zh-CN')} 字 / ${latinWords.toLocaleString('en-US')} 词`
+  return { chars, minutes, label }
 }

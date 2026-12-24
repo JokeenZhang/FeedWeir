@@ -191,7 +191,7 @@ export interface ViewConfig {
 }
 
 export interface ScopeState {
-  scope: 'all' | 'pinned' | 'archived' | 'read_later' | 'annotations' | 'tag' | 'folder' | 'feed'
+  scope: 'all' | 'today' | 'history' | 'pinned' | 'archived' | 'read_later' | 'annotations' | 'tag' | 'folder' | 'feed'
   targetId: number
   label: string
 }

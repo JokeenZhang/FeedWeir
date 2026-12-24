@@ -190,11 +190,11 @@ export function FeedHealthModal({
     const nextArchived = !item.is_archived
     try {
       await api.updateFeed(item.feed_id, { is_archived: nextArchived })
-      setNotice(nextArchived ? `已归档「${item.title}」` : `已将「${item.title}」移出归档`)
+      setNotice(nextArchived ? `已将「${item.title}」移入低噪区` : `已将「${item.title}」移出低噪区`)
       onFeedsChanged()
       await loadReport({ silent: true })
     } catch (err) {
-      setError((err as Error)?.message || `更新「${item.title}」归档状态失败`)
+      setError((err as Error)?.message || `更新「${item.title}」低噪状态失败`)
     } finally {
       setBusyKey(null)
     }
@@ -274,7 +274,7 @@ export function FeedHealthModal({
                   disabled={Boolean(busyKey)}
                   onChange={(e) => setIncludeArchived(e.target.checked)}
                 />
-                <span>包含已归档源</span>
+                <span>包含低噪订阅源</span>
               </label>
             </div>
             <div className="flex items-center gap-2">
@@ -412,7 +412,7 @@ export function FeedHealthModal({
                           )}
                           {item.is_archived && (
                             <span className="rounded-full bg-stone-200/80 px-2 py-0.5 text-[10px] font-medium text-stone-700 dark:bg-zinc-700 dark:text-zinc-300">
-                              已归档
+                              低噪源
                             </span>
                           )}
                           {item.status_flags.includes('error') && (
@@ -490,7 +490,7 @@ export function FeedHealthModal({
                           ) : (
                             <Archive className="h-3 w-3" />
                           )}
-                          {item.is_archived ? '移出归档' : '归档'}
+                          {item.is_archived ? '移出低噪区' : '移入低噪区'}
                         </button>
                         <button
                           type="button"

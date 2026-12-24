@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsUpDown,
+  Clock,
   Download,
   Filter,
   Folder as FolderIcon,
@@ -31,10 +32,12 @@ import {
   Settings2,
   Share2,
   ShieldCheck,
+  Sun,
   Tag as TagIcon,
   Trash2,
   Upload,
   WifiOff,
+  Wrench,
   X,
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -87,6 +90,14 @@ interface Props {
   onUnsubscribeFeed: (feed: Feed) => void
   onTogglePinFeed: (feed: Feed) => void
   onToggleArchiveFeed?: (feed: Feed) => void
+  onMoveFeed?: (
+    feed: Feed,
+    target:
+      | { kind: 'folder'; folderId: number }
+      | { kind: 'unfoldered' }
+      | { kind: 'pin' }
+      | { kind: 'archive' },
+  ) => void
   onRefreshFeed?: (feed: Feed) => void
   onMarkScopeRead?: (scope: ScopeState) => void
   onQuickUpdateFeedDefaultView?: (feed: Feed, defaultView: FeedDefaultView) => void
@@ -255,6 +266,7 @@ export const Sidebar = memo(function Sidebar({
   onUnsubscribeFeed,
   onTogglePinFeed,
   onToggleArchiveFeed,
+  onMoveFeed,
   onRefreshFeed,
   onMarkScopeRead,
   onQuickUpdateFeedDefaultView,
@@ -275,9 +287,15 @@ export const Sidebar = memo(function Sidebar({
 }: Props) {
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false)
   const [feedMenuOpen, setFeedMenuOpen] = useState(false)
+  const [addMenuOpen, setAddMenuOpen] = useState(false)
+  const [manageMenuOpen, setManageMenuOpen] = useState(false)
+  const [draggingFeedId, setDraggingFeedId] = useState<number | null>(null)
+  const [dropTargetKey, setDropTargetKey] = useState<string | null>(null)
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null)
   const feedMenuRef = useRef<HTMLDivElement | null>(null)
   const feedMenuTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const addMenuWrapRef = useRef<HTMLDivElement | null>(null)
+  const manageMenuWrapRef = useRef<HTMLDivElement | null>(null)
   const settingsMenuWrapRef = useRef<HTMLDivElement | null>(null)
   const contextMenuRef = useRef<HTMLDivElement | null>(null)
   const [expandedFolders, setExpandedFolders] = useState<Record<number, boolean>>(() => loadExpandedFolders())
@@ -360,15 +378,23 @@ export const Sidebar = memo(function Sidebar({
   }, [archivedExpanded])
 
   useEffect(() => {
-    if (!feedMenuOpen && !settingsMenuOpen && !contextMenu) return
+    if (!feedMenuOpen && !settingsMenuOpen && !addMenuOpen && !manageMenuOpen && !contextMenu) return
     const closeAll = () => {
       setFeedMenuOpen(false)
       setSettingsMenuOpen(false)
+      setAddMenuOpen(false)
+      setManageMenuOpen(false)
       setContextMenu(null)
     }
     const isInsideActiveMenu = (target: Node | null) => {
       if (!target) return false
       if (feedMenuOpen && (feedMenuRef.current?.contains(target) || feedMenuTriggerRef.current?.contains(target))) {
+        return true
+      }
+      if (addMenuOpen && addMenuWrapRef.current?.contains(target)) {
+        return true
+      }
+      if (manageMenuOpen && manageMenuWrapRef.current?.contains(target)) {
         return true
       }
       if (settingsMenuOpen && settingsMenuWrapRef.current?.contains(target)) {
@@ -402,7 +428,7 @@ export const Sidebar = memo(function Sidebar({
       window.removeEventListener('blur', onWindowBlur)
       window.removeEventListener('keydown', onKey)
     }
-  }, [feedMenuOpen, settingsMenuOpen, contextMenu])
+  }, [feedMenuOpen, settingsMenuOpen, addMenuOpen, manageMenuOpen, contextMenu])
 
   useEffect(() => {
     return () => {
@@ -635,6 +661,49 @@ export const Sidebar = memo(function Sidebar({
     onCollapsedFoldersChange?.(collapsedIds)
   }, [allFoldersExpanded, folders, extractCollapsedIds, onCollapsedFoldersChange])
 
+  const draggingFeed = useMemo(
+    () => (draggingFeedId !== null ? feeds.find((f) => f.id === draggingFeedId) ?? null : null),
+    [draggingFeedId, feeds],
+  )
+
+  const handleFeedDragStart = useCallback((feed: Feed, e: React.DragEvent<HTMLElement>) => {
+    setDraggingFeedId(feed.id)
+    setDropTargetKey(null)
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/x-feedweir-feed-id', String(feed.id))
+  }, [])
+
+  const handleFeedDragEnd = useCallback(() => {
+    setDraggingFeedId(null)
+    setDropTargetKey(null)
+  }, [])
+
+  const handleDropToTarget = useCallback(
+    (
+      e: React.DragEvent<HTMLElement>,
+      target:
+        | { kind: 'folder'; folderId: number }
+        | { kind: 'unfoldered' }
+        | { kind: 'pin' }
+        | { kind: 'archive' },
+    ) => {
+      e.preventDefault()
+      const rawId = e.dataTransfer.getData('text/x-feedweir-feed-id')
+      const feedId = Number(rawId) || draggingFeedId || 0
+      setDraggingFeedId(null)
+      setDropTargetKey(null)
+      if (!feedId || !onMoveFeed) return
+      const targetFeed = feedsRef.current.find((f) => f.id === feedId)
+      if (!targetFeed) return
+      if (target.kind === 'folder' && !targetFeed.is_archived && targetFeed.folder_id === target.folderId) return
+      if (target.kind === 'unfoldered' && !targetFeed.is_archived && !targetFeed.folder_id) return
+      if (target.kind === 'pin' && targetFeed.is_pinned && !targetFeed.is_archived) return
+      if (target.kind === 'archive' && targetFeed.is_archived) return
+      onMoveFeed(targetFeed, target)
+    },
+    [draggingFeedId, onMoveFeed],
+  )
+
   if (collapsed) {
     return null
   }
@@ -676,6 +745,91 @@ export const Sidebar = memo(function Sidebar({
         </div>
         <div className="flex items-center gap-1">
           <RefreshStatusBadge refreshBar={refreshBar} surface="muted" />
+          <div ref={addMenuWrapRef} className="relative flex items-center">
+            <button
+              type="button"
+              onClick={() => {
+                setAddMenuOpen(false)
+                onOpenAddFeed('feed')
+              }}
+              title="添加订阅源 (A)"
+              aria-label="添加订阅源"
+              className="rounded-l-lg p-1.5 text-stone-500 hover:bg-stone-200/70 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+            >
+              <Plus className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFeedMenuOpen(false)
+                setManageMenuOpen(false)
+                setSettingsMenuOpen(false)
+                setContextMenu(null)
+                setAddMenuOpen((v) => !v)
+              }}
+              title="更多添加方式（剪藏 / OPML / 定位）"
+              aria-label="更多添加方式"
+              aria-expanded={addMenuOpen}
+              className={`rounded-r-lg px-0.5 py-1.5 text-stone-500 hover:bg-stone-200/70 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 ${
+                addMenuOpen ? 'bg-stone-200/80 text-stone-800 dark:bg-zinc-800 dark:text-zinc-100' : ''
+              }`}
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+            </button>
+            {addMenuOpen && (
+              <div
+                onContextMenu={(e) => e.preventDefault()}
+                className="absolute right-0 top-9 z-40 w-44 rounded-xl border border-stone-200 bg-white py-1.5 text-xs text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddMenuOpen(false)
+                    onOpenAddFeed('feed')
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                >
+                  <Plus className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                  添加订阅源 (A)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddMenuOpen(false)
+                    onOpenAddFeed('clip')
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                >
+                  <Globe className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                  剪藏单篇网页
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddMenuOpen(false)
+                    onOpenAddFeed('opml')
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  导入 OPML
+                </button>
+                {onOpenLocateLink && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAddMenuOpen(false)
+                      onOpenLocateLink()
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                  >
+                    <Search className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                    通过链接定位
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={onToggleCollapse}
@@ -715,6 +869,21 @@ export const Sidebar = memo(function Sidebar({
           )}
           <button
             type="button"
+            onClick={() => onSelectScope({ scope: 'today', targetId: 0, label: '今日' })}
+            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition ${
+              isSelected('today')
+                ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
+                : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <Sun className="h-4 w-4" />
+              今日
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => onSelectScope({ scope: 'all', targetId: 0, label: '全部订阅源' })}
             className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition ${
               isSelected('all')
@@ -731,18 +900,31 @@ export const Sidebar = memo(function Sidebar({
             )}
           </button>
 
-          {pinnedFeeds.length > 0 && (!normalizedFeedQuery || visiblePinnedFeeds.length > 0) && (
+          {(pinnedFeeds.length > 0 || (draggingFeed && !draggingFeed.is_pinned && Boolean(onMoveFeed))) &&
+            (!normalizedFeedQuery || visiblePinnedFeeds.length > 0) && (
             <div>
               <div
+                onDragOver={(e) => {
+                  if (!onMoveFeed || !draggingFeedId) return
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'move'
+                  if (dropTargetKey !== 'pinned') setDropTargetKey('pinned')
+                }}
+                onDragLeave={() => {
+                  if (dropTargetKey === 'pinned') setDropTargetKey(null)
+                }}
+                onDrop={(e) => handleDropToTarget(e, { kind: 'pin' })}
                 onContextMenu={(e) => {
                   e.preventDefault()
                   openVirtualContextMenu('pinned', '特别关注', e.clientX, e.clientY)
                 }}
                 {...bindLongPress((x, y) => openVirtualContextMenu('pinned', '特别关注', x, y))}
                 className={`group flex select-none items-center justify-between gap-1 rounded-lg py-1.5 pl-1.5 pr-2.5 transition ${
-                  isSelected('pinned')
-                    ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
-                    : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
+                  dropTargetKey === 'pinned'
+                    ? 'border border-dashed border-teal-500 bg-teal-50/80 dark:bg-teal-950/40'
+                    : isSelected('pinned')
+                      ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
+                      : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
                 }`}
               >
                 <button
@@ -824,6 +1006,21 @@ export const Sidebar = memo(function Sidebar({
             {annotationsCount > 0 && (
               <span className="shrink-0 text-xs tabular-nums text-stone-500 dark:text-zinc-400">{annotationsCount}</span>
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectScope({ scope: 'history', targetId: 0, label: '最近阅读' })}
+            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition ${
+              isSelected('history')
+                ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
+                : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <Clock className="h-4 w-4" />
+              最近阅读
+            </span>
           </button>
         </div>
 
@@ -976,61 +1173,6 @@ export const Sidebar = memo(function Sidebar({
                     type="button"
                     onClick={() => {
                       setFeedMenuOpen(false)
-                      onOpenAddFeed('clip')
-                    }}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
-                  >
-                    <Globe className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                    剪藏单篇网页
-                  </button>
-                  {onOpenLocateLink && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFeedMenuOpen(false)
-                        onOpenLocateLink()
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
-                    >
-                      <Search className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                      通过链接定位
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFeedMenuOpen(false)
-                      onOpenAddFeed('opml')
-                    }}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
-                  >
-                    <Upload className="h-3.5 w-3.5" />
-                    导入 OPML
-                  </button>
-                  <a
-                    href="/api/opml/export"
-                    download="feedweir-subscriptions.opml"
-                    onClick={(e) => {
-                      setFeedMenuOpen(false)
-                      if (isDesktopApp()) {
-                        e.preventDefault()
-                        onNotifyInfo?.('正在导出 OPML…')
-                        void downloadAuthenticatedFile('/api/opml/export', 'feedweir-subscriptions.opml')
-                          .then((saved) => {
-                            if (saved) onNotifyInfo?.('已保存 feedweir-subscriptions.opml')
-                          })
-                          .catch((err) => onNotifyError?.(err))
-                      }
-                    }}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    导出 OPML
-                  </a>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFeedMenuOpen(false)
                       onCreateFolder()
                     }}
                     className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
@@ -1066,50 +1208,27 @@ export const Sidebar = memo(function Sidebar({
                     <RefreshCw className="h-3.5 w-3.5" />
                     立即全部刷新
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
+                  <a
+                    href="/api/opml/export"
+                    download="feedweir-subscriptions.opml"
+                    onClick={(e) => {
                       setFeedMenuOpen(false)
-                      onOpenSettings('safety')
+                      if (isDesktopApp()) {
+                        e.preventDefault()
+                        onNotifyInfo?.('正在导出 OPML…')
+                        void downloadAuthenticatedFile('/api/opml/export', 'feedweir-subscriptions.opml')
+                          .then((saved) => {
+                            if (saved) onNotifyInfo?.('已保存 feedweir-subscriptions.opml')
+                          })
+                          .catch((err) => onNotifyError?.(err))
+                      }
                     }}
-                    className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
                   >
-                    <span className="flex items-center gap-2">
-                      <WifiOff className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                      网络恢复与补图
-                    </span>
-                    {failedFeedCount > 0 && (
-                      <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
-                        {failedFeedCount}
-                      </span>
-                    )}
-                  </button>
-                  {onOpenFeedHealth && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFeedMenuOpen(false)
-                        onOpenFeedHealth()
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
-                    >
-                      <Activity className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                      订阅源健康度体检
-                    </button>
-                  )}
-                  {onOpenIngestRules && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFeedMenuOpen(false)
-                        onOpenIngestRules()
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
-                    >
-                      <Filter className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                      入库规则引擎
-                    </button>
-                  )}
+                    <Download className="h-3.5 w-3.5" />
+                    导出 OPML
+                  </a>
+                  <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
                   <label className="flex cursor-pointer items-center justify-between px-3 py-1.5 text-xs hover:bg-stone-100 dark:hover:bg-zinc-800">
                     <span>仅显示未读源</span>
                     <input
@@ -1189,15 +1308,28 @@ export const Sidebar = memo(function Sidebar({
             return (
               <div key={folder.id} className="mb-0.5">
                 <div
+                  onDragOver={(e) => {
+                    if (!onMoveFeed || !draggingFeedId) return
+                    e.preventDefault()
+                    e.dataTransfer.dropEffect = 'move'
+                    const key = `folder:${folder.id}`
+                    if (dropTargetKey !== key) setDropTargetKey(key)
+                  }}
+                  onDragLeave={() => {
+                    if (dropTargetKey === `folder:${folder.id}`) setDropTargetKey(null)
+                  }}
+                  onDrop={(e) => handleDropToTarget(e, { kind: 'folder', folderId: folder.id })}
                   onContextMenu={(e) => {
                     e.preventDefault()
                     openFolderContextMenu(folder, e.clientX, e.clientY)
                   }}
                   {...bindLongPress((x, y) => openFolderContextMenu(folder, x, y))}
                   className={`group flex select-none items-center justify-between gap-1.5 rounded-lg py-1.5 pl-2 pr-2.5 transition ${
-                    isSelected('folder', folder.id)
-                      ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
-                      : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
+                    dropTargetKey === `folder:${folder.id}`
+                      ? 'border border-dashed border-teal-500 bg-teal-50/80 dark:bg-teal-950/40'
+                      : isSelected('folder', folder.id)
+                        ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
+                        : 'hover:bg-stone-200/60 dark:hover:bg-zinc-800/70'
                   }`}
                 >
                   <button
@@ -1247,6 +1379,9 @@ export const Sidebar = memo(function Sidebar({
                         selected={isSelected('feed', feed.id)}
                         pulsing={pulsingFeedId === feed.id}
                         showIcon={showFeedIcons}
+                        draggableEnabled={Boolean(onMoveFeed)}
+                        onDragStartFeed={handleFeedDragStart}
+                        onDragEndFeed={handleFeedDragEnd}
                         onSelect={handleSelectFeed}
                         onOpenMenu={openFeedContextMenu}
                         onInspectError={onEditFeed}
@@ -1262,22 +1397,34 @@ export const Sidebar = memo(function Sidebar({
           {(!normalizedFeedQuery || visibleArchivedFeeds.length > 0) && (
             <div className="mb-0.5">
               <div
+                onDragOver={(e) => {
+                  if (!onMoveFeed || !draggingFeedId) return
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'move'
+                  if (dropTargetKey !== 'archived') setDropTargetKey('archived')
+                }}
+                onDragLeave={() => {
+                  if (dropTargetKey === 'archived') setDropTargetKey(null)
+                }}
+                onDrop={(e) => handleDropToTarget(e, { kind: 'archive' })}
                 onContextMenu={(e) => {
                   e.preventDefault()
-                  openVirtualContextMenu('archived', '归档订阅', e.clientX, e.clientY)
+                  openVirtualContextMenu('archived', '低噪订阅', e.clientX, e.clientY)
                 }}
-                {...bindLongPress((x, y) => openVirtualContextMenu('archived', '归档订阅', x, y))}
+                {...bindLongPress((x, y) => openVirtualContextMenu('archived', '低噪订阅', x, y))}
                 className={`group flex select-none items-center justify-between gap-1.5 rounded-lg py-1.5 pl-2 pr-2.5 transition ${
-                  isSelected('archived')
-                    ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
-                    : 'text-stone-600 hover:bg-stone-200/60 dark:text-zinc-400 dark:hover:bg-zinc-800/70'
+                  dropTargetKey === 'archived'
+                    ? 'border border-dashed border-teal-500 bg-teal-50/80 dark:bg-teal-950/40'
+                    : isSelected('archived')
+                      ? 'bg-teal-600/12 font-medium text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
+                      : 'text-stone-600 hover:bg-stone-200/60 dark:text-zinc-400 dark:hover:bg-zinc-800/70'
                 }`}
               >
                 <button
                   type="button"
                   onClick={() => setArchivedExpanded((v) => !v)}
-                  title={archivedExpanded ? '收起归档订阅' : '展开归档订阅'}
-                  aria-label={archivedExpanded ? '收起归档订阅' : '展开归档订阅'}
+                  title={archivedExpanded ? '收起低噪订阅' : '展开低噪订阅'}
+                  aria-label={archivedExpanded ? '收起低噪订阅' : '展开低噪订阅'}
                   className="mr-1 rounded p-0.5 text-stone-400 hover:text-stone-700 dark:hover:text-zinc-200"
                 >
                   {(normalizedFeedQuery ? true : archivedExpanded) ? (
@@ -1288,11 +1435,11 @@ export const Sidebar = memo(function Sidebar({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onSelectScope({ scope: 'archived', targetId: 0, label: '归档订阅' })}
+                  onClick={() => onSelectScope({ scope: 'archived', targetId: 0, label: '低噪订阅' })}
                   className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                 >
                   <Archive className="h-3.5 w-3.5 shrink-0 text-stone-400 dark:text-zinc-400" />
-                  <span className="truncate font-medium">归档订阅</span>
+                  <span className="truncate font-medium">低噪订阅</span>
                 </button>
                 {archivedFeeds.length > 0 && (
                   <span className="shrink-0 rounded-full bg-stone-200/70 px-1.5 py-0.5 text-[10px] tabular-nums text-stone-500 dark:bg-zinc-800 dark:text-zinc-400">
@@ -1304,7 +1451,7 @@ export const Sidebar = memo(function Sidebar({
                 <div className="ml-4 mt-0.5 space-y-0.5 border-l border-stone-200/80 pl-1 dark:border-zinc-800">
                   {visibleArchivedFeeds.length === 0 ? (
                     <div className="px-2 py-1.5 text-[11px] text-stone-400 dark:text-zinc-500">
-                      暂无归档订阅源
+                      暂无低噪订阅源
                     </div>
                   ) : (
                     visibleArchivedFeeds.map((feed) => (
@@ -1314,6 +1461,9 @@ export const Sidebar = memo(function Sidebar({
                         selected={isSelected('feed', feed.id)}
                         pulsing={pulsingFeedId === feed.id}
                         showIcon={showFeedIcons}
+                        draggableEnabled={Boolean(onMoveFeed)}
+                        onDragStartFeed={handleFeedDragStart}
+                        onDragEndFeed={handleFeedDragEnd}
                         onSelect={handleSelectFeed}
                         onOpenMenu={openFeedContextMenu}
                         onInspectError={onEditFeed}
@@ -1325,8 +1475,27 @@ export const Sidebar = memo(function Sidebar({
             </div>
           )}
 
-          {/* Unfoldered feeds */}
-          <div className="space-y-0.5">
+          {/* Unfoldered feeds (+ drop target to move feed out of folder or muted zone) */}
+          <div
+            onDragOver={(e) => {
+              if (!onMoveFeed || !draggingFeedId) return
+              e.preventDefault()
+              e.dataTransfer.dropEffect = 'move'
+              if (dropTargetKey !== 'unfoldered') setDropTargetKey('unfoldered')
+            }}
+            onDragLeave={() => {
+              if (dropTargetKey === 'unfoldered') setDropTargetKey(null)
+            }}
+            onDrop={(e) => handleDropToTarget(e, { kind: 'unfoldered' })}
+            className={`space-y-0.5 rounded-lg transition ${
+              dropTargetKey === 'unfoldered' ? 'border border-dashed border-teal-500 bg-teal-50/70 p-1 dark:bg-teal-950/35' : ''
+            }`}
+          >
+            {draggingFeed && (draggingFeed.folder_id !== null || draggingFeed.is_archived) && onMoveFeed && (
+              <div className="px-2.5 py-1.5 text-center text-[11px] text-teal-700 dark:text-teal-300">
+                拖至此处移出文件夹 / 恢复未分类
+              </div>
+            )}
             {unfolderedFeeds.map((feed) => (
               <FeedRow
                 key={feed.id}
@@ -1334,6 +1503,9 @@ export const Sidebar = memo(function Sidebar({
                 selected={isSelected('feed', feed.id)}
                 pulsing={pulsingFeedId === feed.id}
                 showIcon={showFeedIcons}
+                draggableEnabled={Boolean(onMoveFeed)}
+                onDragStartFeed={handleFeedDragStart}
+                onDragEndFeed={handleFeedDragEnd}
                 onSelect={handleSelectFeed}
                 onOpenMenu={openFeedContextMenu}
                 onInspectError={onEditFeed}
@@ -1380,6 +1552,89 @@ export const Sidebar = memo(function Sidebar({
           )}
         </div>
       </div>
+
+      {/* Standalone Feed Management Entry */}
+      {(onOpenIngestRules || onOpenFeedHealth) && (
+        <div ref={manageMenuWrapRef} className="relative shrink-0 border-t border-stone-200/80 px-2 pt-2 dark:border-zinc-800/80">
+          {manageMenuOpen && (
+            <div
+              onContextMenu={(e) => e.preventDefault()}
+              className="absolute bottom-full left-2 right-2 z-40 mb-1.5 rounded-xl border border-stone-200 bg-white py-1.5 text-xs text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+            >
+              {onOpenIngestRules && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManageMenuOpen(false)
+                    onOpenIngestRules()
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                >
+                  <Filter className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                  入库规则引擎
+                </button>
+              )}
+              {onOpenFeedHealth && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManageMenuOpen(false)
+                    onOpenFeedHealth()
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                >
+                  <Activity className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                  订阅源健康度体检
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setManageMenuOpen(false)
+                  onOpenSettings('safety')
+                }}
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+              >
+                <span className="flex items-center gap-2">
+                  <WifiOff className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                  网络恢复与补图
+                </span>
+                {failedFeedCount > 0 && (
+                  <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
+                    {failedFeedCount}
+                  </span>
+                )}
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setFeedMenuOpen(false)
+              setAddMenuOpen(false)
+              setSettingsMenuOpen(false)
+              setContextMenu(null)
+              setManageMenuOpen((v) => !v)
+            }}
+            aria-expanded={manageMenuOpen}
+            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+              manageMenuOpen
+                ? 'bg-stone-200/80 font-medium text-stone-900 dark:bg-zinc-800 dark:text-zinc-100'
+                : 'text-stone-600 hover:bg-stone-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <Wrench className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+              <span>订阅管理</span>
+            </span>
+            {failedFeedCount > 0 && (
+              <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
+                {failedFeedCount}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
 
       {/* Bottom Unified Settings & Account Menu */}
       <div ref={settingsMenuWrapRef} className="relative shrink-0 border-t border-stone-200 p-2 dark:border-zinc-800">
@@ -1613,7 +1868,7 @@ export const Sidebar = memo(function Sidebar({
                   >
                     <span className="flex items-center gap-2">
                       <Filter className="h-3.5 w-3.5 text-teal-600" />
-                      指定文章归档规则
+                      低噪折叠规则
                     </span>
                     {(contextMenu.feed.archive_rules_count ?? 0) > 0 && (
                       <span className="rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
@@ -1677,12 +1932,12 @@ export const Sidebar = memo(function Sidebar({
                     {contextMenu.feed.is_archived ? (
                       <>
                         <ArchiveRestore className="h-3.5 w-3.5 text-teal-600" />
-                        移出归档（恢复订阅）
+                        移出低噪区（恢复订阅）
                       </>
                     ) : (
                       <>
                         <Archive className="h-3.5 w-3.5 text-stone-500" />
-                        归档此订阅源
+                        移入低噪区（静音）
                       </>
                     )}
                   </button>
@@ -1801,6 +2056,9 @@ const FeedRow = memo(function FeedRow({
   pulsing,
   isShortcut = false,
   showIcon,
+  draggableEnabled = false,
+  onDragStartFeed,
+  onDragEndFeed,
   onSelect,
   onOpenMenu,
   onInspectError,
@@ -1810,15 +2068,22 @@ const FeedRow = memo(function FeedRow({
   pulsing?: boolean
   isShortcut?: boolean
   showIcon: boolean
+  draggableEnabled?: boolean
+  onDragStartFeed?: (feed: Feed, e: React.DragEvent<HTMLElement>) => void
+  onDragEndFeed?: () => void
   onSelect: (feed: Feed) => void
   onOpenMenu: (feed: Feed, x: number, y: number, toggleIfSame?: boolean) => void
   onInspectError: (feed: Feed) => void
 }) {
   const bindLongPress = useLongPressContextMenu()
+  const canDrag = Boolean(draggableEnabled && !isShortcut)
   return (
     <div
       data-sidebar-feed-id={isShortcut ? undefined : feed.id}
       data-sidebar-pinned-feed-id={isShortcut ? feed.id : undefined}
+      draggable={canDrag}
+      onDragStart={canDrag && onDragStartFeed ? (e) => onDragStartFeed(feed, e) : undefined}
+      onDragEnd={canDrag ? onDragEndFeed : undefined}
       onContextMenu={(e) => {
         e.preventDefault()
         onOpenMenu(feed, e.clientX, e.clientY)
