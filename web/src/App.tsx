@@ -52,8 +52,10 @@ import {
   syncActiveConnection,
   syncNativeTheme,
   takePendingDesktopDeepLink,
+  saveTextFile,
   updateUnreadBadge,
 } from './platform/bridge'
+import { copyTextFromAsync, extractFilenameFromContentDisposition } from './utils/clipboard'
 import { applyThemeToDocument, resolveThemeState } from './themes/presets'
 import type {
   Entry,
@@ -441,6 +443,10 @@ export default function App() {
   const [loadingEntryDetail, setLoadingEntryDetail] = useState(false)
   const [archivingMedia, setArchivingMedia] = useState(false)
   const [syncingSiYuan, setSyncingSiYuan] = useState(false)
+  const [markdownExporting, setMarkdownExporting] = useState(false)
+  const markdownExportingRef = useRef(false)
+  const [exportingAnnotations, setExportingAnnotations] = useState(false)
+  const exportingAnnotationsRef = useRef(false)
   const [siyuanConfigured, setSiYuanConfigured] = useState(false)
   const [activePodcast, setActivePodcast] = useState<PodcastTrack | null>(null)
   const [activePodcastPlaying, setActivePodcastPlaying] = useState(false)
@@ -466,7 +472,8 @@ export default function App() {
   const [serverCapabilities, setServerCapabilities] = useState<{
     mark_read_published_before: boolean
     mark_unread: boolean
-  }>({ mark_read_published_before: false, mark_unread: false })
+    markdown_export: boolean
+  }>({ mark_read_published_before: false, mark_unread: false, markdown_export: false })
   const serverCapabilitiesRef = useRef(serverCapabilities)
   serverCapabilitiesRef.current = serverCapabilities
   const [markReadInFlight, setMarkReadInFlight] = useState(false)
@@ -792,7 +799,11 @@ export default function App() {
       dismissUndoToast()
       clearSyncRetryTimer()
       listLoadedAtRef.current = undefined
-      setServerCapabilities({ mark_read_published_before: false, mark_unread: false })
+      setServerCapabilities({ mark_read_published_before: false, mark_unread: false, markdown_export: false })
+      markdownExportingRef.current = false
+      setMarkdownExporting(false)
+      exportingAnnotationsRef.current = false
+      setExportingAnnotations(false)
       markReadInFlightRef.current = false
       setMarkReadInFlight(false)
       readMutationGenRef.current += 1
@@ -1343,6 +1354,7 @@ export default function App() {
       setServerCapabilities({
         mark_read_published_before: Boolean(bootRes.capabilities?.mark_read_published_before),
         mark_unread: Boolean(bootRes.capabilities?.mark_unread),
+        markdown_export: Boolean(bootRes.capabilities?.markdown_export),
       })
       setTags(bootRes.tags)
       if (
@@ -4439,6 +4451,125 @@ export default function App() {
     if (cur) void handleArchiveMedia(cur)
   }, [handleArchiveMedia])
 
+  const markdownExportState = useMemo<{ disabled: boolean; reason: string }>(() => {
+    if (!metadataReady) {
+      return { disabled: true, reason: '' }
+    }
+    if (!serverCapabilities.markdown_export) {
+      return { disabled: true, reason: '需升级服务端后可用' }
+    }
+    return { disabled: false, reason: '' }
+  }, [metadataReady, serverCapabilities.markdown_export])
+
+  const handleCopyEntryMarkdown = useCallback(
+    async (mode: 'full' | 'highlights', activeReadMode: ReadMode): Promise<boolean> => {
+      const cur = selectedEntryRef.current
+      if (!cur || markdownExportingRef.current) return false
+      if (markdownExportState.disabled) {
+        if (markdownExportState.reason) notifyInfo(markdownExportState.reason)
+        return false
+      }
+      const epoch = sessionEpochRef.current
+      markdownExportingRef.current = true
+      setMarkdownExporting(true)
+      try {
+        await copyTextFromAsync(async () => {
+          const res = await api.exportEntryMarkdown(cur.public_id || cur.id, { mode })
+          return res.text
+        })
+        if (sessionEpochRef.current !== epoch) return false
+        if (mode === 'highlights') {
+          notifyInfo('已复制本文全部视图的划线与笔记（Markdown）')
+        } else if (activeReadMode === 'embed') {
+          notifyInfo('已复制缓存正文 Markdown（不含内嵌网页实时内容）')
+        } else {
+          notifyInfo('已复制为 Markdown')
+        }
+        return true
+      } catch (err) {
+        if (sessionEpochRef.current === epoch) notifyError(err)
+        return false
+      } finally {
+        if (sessionEpochRef.current === epoch) {
+          markdownExportingRef.current = false
+          setMarkdownExporting(false)
+        }
+      }
+    },
+    [markdownExportState, notifyInfo, notifyError],
+  )
+
+  const handleDownloadEntryMarkdown = useCallback(
+    async (activeReadMode: ReadMode): Promise<void> => {
+      const cur = selectedEntryRef.current
+      if (!cur || markdownExportingRef.current) return
+      if (markdownExportState.disabled) {
+        if (markdownExportState.reason) notifyInfo(markdownExportState.reason)
+        return
+      }
+      const epoch = sessionEpochRef.current
+      markdownExportingRef.current = true
+      setMarkdownExporting(true)
+      try {
+        const res = await api.exportEntryMarkdown(cur.public_id || cur.id, { mode: 'full', download: true })
+        if (sessionEpochRef.current !== epoch) return
+        const filename = extractFilenameFromContentDisposition(
+          res.headers.get('Content-Disposition'),
+          `feedweir-entry-${cur.id}.md`,
+        )
+        const saved = await saveTextFile(filename, res.text, 'text/markdown;charset=utf-8')
+        if (!saved || sessionEpochRef.current !== epoch) return
+        if (activeReadMode === 'embed') {
+          notifyInfo('已下载缓存正文 Markdown（不含内嵌网页实时内容）')
+        } else {
+          notifyInfo(`已保存 ${filename}`)
+        }
+      } catch (err) {
+        if (sessionEpochRef.current === epoch) notifyError(err)
+      } finally {
+        if (sessionEpochRef.current === epoch) {
+          markdownExportingRef.current = false
+          setMarkdownExporting(false)
+        }
+      }
+    },
+    [markdownExportState, notifyInfo, notifyError],
+  )
+
+  const handleExportAllAnnotations = useCallback(async () => {
+    if (exportingAnnotationsRef.current) return
+    if (markdownExportState.disabled) {
+      if (markdownExportState.reason) notifyInfo(markdownExportState.reason)
+      return
+    }
+    const epoch = sessionEpochRef.current
+    exportingAnnotationsRef.current = true
+    setExportingAnnotations(true)
+    try {
+      const res = await api.exportAnnotationsMarkdown()
+      if (sessionEpochRef.current !== epoch) return
+      const truncated = res.headers.get('X-Export-Truncated') === 'true'
+      const filename = extractFilenameFromContentDisposition(
+        res.headers.get('Content-Disposition'),
+        'feedweir-highlights.md',
+      )
+      const saved = await saveTextFile(filename, res.text, 'text/markdown;charset=utf-8')
+      if (!saved || sessionEpochRef.current !== epoch) return
+      if (truncated) {
+        showToast('info', '已导出最近 2000 条划线与笔记（超出单次导出上限）', 8000)
+      } else {
+        notifyInfo(`已导出全部划线与笔记：${filename}`)
+      }
+    } catch (err) {
+      if (sessionEpochRef.current === epoch) notifyError(err)
+    } finally {
+      if (sessionEpochRef.current === epoch) {
+        exportingAnnotationsRef.current = false
+        setExportingAnnotations(false)
+      }
+    }
+  }, [markdownExportState, notifyInfo, notifyError, showToast])
+
   const handleSyncCurrentToSiYuan = useCallback(async () => {
     const cur = selectedEntryRef.current
     if (!cur || syncingSiYuan) return
@@ -5357,6 +5488,9 @@ export default function App() {
                 onJumpToFeed={handleJumpToFeed}
                 onDeleteAnnotation={handleDeleteUserAnnotation}
                 onLoadMore={handleLoadMoreAnnotations}
+                exporting={exportingAnnotations}
+                exportUnsupportedReason={metadataReady && !serverCapabilities.markdown_export ? '需升级服务端后可用' : ''}
+                onExportAllMarkdown={() => void handleExportAllAnnotations()}
               />
             </Suspense>
           ) : (
@@ -5503,6 +5637,10 @@ export default function App() {
             onArchiveMedia={handleReaderArchiveMedia}
             syncingSiYuan={syncingSiYuan}
             onSyncToSiYuan={siyuanConfigured ? () => void handleSyncCurrentToSiYuan() : undefined}
+            markdownExportState={markdownExportState}
+            markdownExporting={markdownExporting}
+            onCopyEntryMarkdown={handleCopyEntryMarkdown}
+            onDownloadEntryMarkdown={handleDownloadEntryMarkdown}
             onOpenShareHandoff={
               selectedEntry
                 ? ({ scrollRatio, selectedQuote }) =>

@@ -344,6 +344,7 @@ export interface SyncBootstrapResponse {
   capabilities?: {
     mark_read_published_before?: boolean
     mark_unread?: boolean
+    markdown_export?: boolean
   }
 }
 

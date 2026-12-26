@@ -141,6 +141,54 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>
 }
 
+async function requestText(url: string, init?: RequestInit): Promise<{ text: string; headers: Headers }> {
+  const desktop = isDesktopApp()
+  const headers: Record<string, string> = {
+    ...((init?.headers as Record<string, string>) ?? {}),
+  }
+
+  const method = (init?.method || 'GET').toUpperCase()
+  const pathOnly = url.split('?')[0]
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  let res: Response
+  try {
+    res = desktop
+      ? await desktopFetch(url, { ...init, headers })
+      : await fetch(url, {
+          credentials: 'same-origin',
+          ...init,
+          headers,
+        })
+  } catch (err) {
+    const durMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+    clientLog.warn('api', `${method} ${pathOnly} network error (${durMs}ms): ${err instanceof Error ? err.message : String(err)}`)
+    throw err
+  }
+
+  if (!res.ok) {
+    const reqId = res.headers.get('X-Request-Id') || undefined
+    const durMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+    if (res.status === 401) {
+      onUnauthorized?.()
+    }
+    let msg = `请求失败 (${res.status})`
+    try {
+      const data = await res.json()
+      if (data?.error) msg = data.error
+    } catch {
+      // ignore non-json error
+    }
+    if (res.status >= 500) {
+      clientLog.error('api', `${method} ${pathOnly} status=${res.status} (${durMs}ms): ${msg}`, reqId)
+    } else {
+      clientLog.warn('api', `${method} ${pathOnly} status=${res.status} (${durMs}ms): ${msg}`, reqId)
+    }
+    throw new Error(msg)
+  }
+  const text = await res.text()
+  return { text, headers: res.headers }
+}
+
 export const api = {
   authStatus: () =>
     request<{ has_user: boolean; authenticated: boolean; user: User | null; auth_method?: string }>('/api/auth/status'),
@@ -456,6 +504,22 @@ export const api = {
     if (params?.offset) sp.set('offset', String(params.offset))
     const qs = sp.toString()
     return request<{ annotations: EntryAnnotationItem[]; total: number }>(`/api/annotations${qs ? `?${qs}` : ''}`)
+  },
+  exportEntryMarkdown: (
+    id: number | string,
+    opts?: { mode?: 'full' | 'highlights'; download?: boolean },
+  ) => {
+    const sp = new URLSearchParams()
+    if (opts?.mode) sp.set('mode', opts.mode)
+    if (opts?.download) sp.set('download', '1')
+    const qs = sp.toString()
+    return requestText(`/api/entries/${encodeURIComponent(String(id))}/markdown${qs ? `?${qs}` : ''}`)
+  },
+  exportAnnotationsMarkdown: (q?: string) => {
+    const sp = new URLSearchParams()
+    sp.set('format', 'markdown')
+    if (q && q.trim()) sp.set('q', q.trim())
+    return requestText(`/api/annotations/export?${sp.toString()}`)
   },
   listAnnotations: (entryId: number) =>
     request<{ annotations: EntryAnnotation[] }>(`/api/entries/${entryId}/annotations`),

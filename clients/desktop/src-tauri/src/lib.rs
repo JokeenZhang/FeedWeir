@@ -792,6 +792,38 @@ fn load_desktop_config(app: AppHandle) -> Result<DesktopConfig, String> {
     serde_json::from_str(&data).map_err(|e| format!("解析配置失败: {e}"))
 }
 
+fn write_user_file_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    }
+    let pid = std::process::id();
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = PathBuf::from(format!("{}.{}.{}.tmp", path.display(), pid, seq));
+    let write_res: Result<(), std::io::Error> = (|| {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("写入文件失败: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("提交文件失败: {e}"));
+    }
+    Ok(())
+}
+
 fn write_config_atomic(path: &Path, json: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
@@ -997,6 +1029,8 @@ struct RawApiResponse {
     status: u16,
     content_type: String,
     request_id: String,
+    export_truncated: String,
+    content_disposition: String,
     body: Vec<u8>,
 }
 
@@ -1004,14 +1038,23 @@ fn encode_desktop_http_frame(
     status: u16,
     content_type: &str,
     request_id: &str,
+    export_truncated: &str,
+    content_disposition: &str,
     body: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let header_json = serde_json::to_vec(&serde_json::json!({
+    let mut header_obj = serde_json::json!({
         "status": status,
         "contentType": content_type,
         "requestId": request_id,
-    }))
-    .map_err(|e| format!("序列化响应头失败: {e}"))?;
+    });
+    if !export_truncated.is_empty() {
+        header_obj["exportTruncated"] = serde_json::Value::String(export_truncated.to_string());
+    }
+    if !content_disposition.is_empty() {
+        header_obj["contentDisposition"] = serde_json::Value::String(content_disposition.to_string());
+    }
+    let header_json = serde_json::to_vec(&header_obj)
+        .map_err(|e| format!("序列化响应头失败: {e}"))?;
     let header_len: u32 = header_json
         .len()
         .try_into()
@@ -1082,12 +1125,26 @@ async fn forward_api_request_bytes(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let export_truncated = resp
+        .headers()
+        .get("x-export-truncated")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let content_disposition = resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     let body = resp.bytes().await.map_err(|e| format!("读取响应失败: {e}"))?.to_vec();
 
     Ok(RawApiResponse {
         status,
         content_type,
         request_id,
+        export_truncated,
+        content_disposition,
         body,
     })
 }
@@ -1133,7 +1190,14 @@ async fn desktop_http_request(
             &format!("{method_for_log} {path_only} status={} req_id={}", raw.status, raw.request_id),
         );
     }
-    let frame = encode_desktop_http_frame(raw.status, &raw.content_type, &raw.request_id, &raw.body)?;
+    let frame = encode_desktop_http_frame(
+        raw.status,
+        &raw.content_type,
+        &raw.request_id,
+        &raw.export_truncated,
+        &raw.content_disposition,
+        &raw.body,
+    )?;
     Ok(tauri::ipc::Response::new(frame))
 }
 
@@ -1173,7 +1237,7 @@ async fn desktop_save_text_file(
     let dest = file_path
         .into_path()
         .map_err(|e| format!("无法解析保存路径: {e}"))?;
-    write_config_atomic(&dest, &content)?;
+    write_user_file_atomic(&dest, &content)?;
     Ok(true)
 }
 
@@ -1993,13 +2057,42 @@ mod tests {
     #[test]
     fn test_encode_desktop_http_frame_roundtrip() {
         let payload = r#"{"hello":"世界"}"#.as_bytes();
-        let frame = encode_desktop_http_frame(200, "application/json; charset=utf-8", "abcd1234", payload).unwrap();
+        let frame = encode_desktop_http_frame(
+            200,
+            "application/json; charset=utf-8",
+            "abcd1234",
+            "",
+            "",
+            payload,
+        )
+        .unwrap();
         let header_len = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
         let hdr: serde_json::Value = serde_json::from_slice(&frame[4..4 + header_len]).unwrap();
         assert_eq!(hdr["status"], 200);
         assert_eq!(hdr["contentType"], "application/json; charset=utf-8");
         assert_eq!(hdr["requestId"], "abcd1234");
+        assert!(hdr.get("exportTruncated").is_none());
+        assert!(hdr.get("contentDisposition").is_none());
         assert_eq!(&frame[4 + header_len..], payload);
+
+        let md_payload = "# 标题".as_bytes();
+        let md_frame = encode_desktop_http_frame(
+            200,
+            "text/markdown; charset=utf-8",
+            "req99",
+            "true",
+            r#"attachment; filename="feedweir-highlights.md""#,
+            md_payload,
+        )
+        .unwrap();
+        let md_hlen = u32::from_be_bytes(md_frame[0..4].try_into().unwrap()) as usize;
+        let md_hdr: serde_json::Value = serde_json::from_slice(&md_frame[4..4 + md_hlen]).unwrap();
+        assert_eq!(md_hdr["exportTruncated"], "true");
+        assert_eq!(
+            md_hdr["contentDisposition"],
+            r#"attachment; filename="feedweir-highlights.md""#
+        );
+        assert_eq!(&md_frame[4 + md_hlen..], md_payload);
     }
 
     #[test]

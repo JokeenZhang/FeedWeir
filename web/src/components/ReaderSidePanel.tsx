@@ -1,4 +1,4 @@
-import { ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, Highlighter, Link2, ListTree, Loader2, Pin, PinOff, Plus, RefreshCw, Search, Sparkles, Trash2, X } from 'lucide-react'
+import { ArrowDownLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, Highlighter, Link2, ListTree, Loader2, Pin, PinOff, Plus, RefreshCw, Search, Sparkles, Trash2, X } from 'lucide-react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { Entry, EntryAnnotation, EntryLinksResult, SimilarEntry } from '../types'
@@ -236,6 +236,8 @@ interface ReaderSidePanelProps {
   onCreateLink: (targetEntryId: number, note: string) => Promise<boolean>
   onDeleteLink: (linkId: number) => Promise<void>
   onOpenLinkedEntry?: (entryId: number) => void
+  markdownExportState?: { disabled: boolean; reason: string }
+  onCopyHighlightsMarkdown?: () => Promise<boolean>
 }
 
 export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
@@ -272,8 +274,34 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
   onCreateLink,
   onDeleteLink,
   onOpenLinkedEntry,
+  markdownExportState,
+  onCopyHighlightsMarkdown,
 }: ReaderSidePanelProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
+  const [copyingHighlights, setCopyingHighlights] = useState(false)
+  const [copiedHighlights, setCopiedHighlights] = useState(false)
+  const copiedHighlightsTimerRef = useRef<number | null>(null)
+  const copyHighlightsGenRef = useRef(0)
+  const panelMountedRef = useRef(true)
+  useEffect(() => {
+    copyHighlightsGenRef.current += 1
+    setCopyingHighlights(false)
+    setCopiedHighlights(false)
+    if (copiedHighlightsTimerRef.current !== null) {
+      window.clearTimeout(copiedHighlightsTimerRef.current)
+      copiedHighlightsTimerRef.current = null
+    }
+  }, [entry.id])
+  useEffect(() => {
+    panelMountedRef.current = true
+    return () => {
+      panelMountedRef.current = false
+      copyHighlightsGenRef.current += 1
+      if (copiedHighlightsTimerRef.current !== null) {
+        window.clearTimeout(copiedHighlightsTimerRef.current)
+      }
+    }
+  }, [])
   const [linksExpanded, setLinksExpanded] = useState(true)
   const [linkPickerOpen, setLinkPickerOpen] = useState(false)
   const [linkQuery, setLinkQuery] = useState('')
@@ -556,6 +584,64 @@ export const ReaderSidePanelBody = memo(function ReaderSidePanelBody({
               <span>另一视图（{otherModeKey === 'fulltext' ? '提取全文' : 'RSS原文'}）有 {otherModeAnnotationsCount} 条划线</span>
               <span className="shrink-0 underline">切换</span>
             </button>
+          )}
+          {effectiveTab === 'annotations' && annotations.length > 0 && onCopyHighlightsMarkdown && (
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-stone-500 dark:text-zinc-400">
+                  含本文全部视图的划线与笔记
+                </span>
+                <button
+                  type="button"
+                  disabled={copyingHighlights || Boolean(markdownExportState?.disabled)}
+                  title={
+                    markdownExportState?.disabled
+                      ? markdownExportState.reason
+                      : '复制本文全部视图的划线与笔记（Markdown）'
+                  }
+                  onClick={async () => {
+                    if (copyingHighlights || markdownExportState?.disabled) return
+                    const gen = ++copyHighlightsGenRef.current
+                    setCopyingHighlights(true)
+                    try {
+                      const ok = await onCopyHighlightsMarkdown()
+                      if (!panelMountedRef.current || copyHighlightsGenRef.current !== gen) return
+                      if (ok) {
+                        setCopiedHighlights(true)
+                        if (copiedHighlightsTimerRef.current !== null) {
+                          window.clearTimeout(copiedHighlightsTimerRef.current)
+                        }
+                        copiedHighlightsTimerRef.current = window.setTimeout(() => {
+                          copiedHighlightsTimerRef.current = null
+                          if (panelMountedRef.current && copyHighlightsGenRef.current === gen) {
+                            setCopiedHighlights(false)
+                          }
+                        }, 1500)
+                      }
+                    } finally {
+                      if (panelMountedRef.current && copyHighlightsGenRef.current === gen) {
+                        setCopyingHighlights(false)
+                      }
+                    }
+                  }}
+                  className="inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-lg border border-stone-200 bg-stone-50 px-2 py-1 text-[11px] font-medium text-stone-700 hover:border-teal-300 hover:bg-teal-50 hover:text-teal-700 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-200 dark:hover:border-teal-700 dark:hover:bg-teal-950/40 dark:hover:text-teal-300"
+                >
+                  {copyingHighlights ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : copiedHighlights ? (
+                    <Check className="h-3 w-3 text-teal-600 dark:text-teal-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  {copiedHighlights ? '已复制' : `复制批注 (${annotations.length})`}
+                </button>
+              </div>
+              {markdownExportState?.disabled && markdownExportState.reason && (
+                <p className="mt-1 text-[11px] leading-snug text-stone-500 dark:text-zinc-400">
+                  {markdownExportState.reason}
+                </p>
+              )}
+            </div>
           )}
           {annotations.length === 0 ? (
             <div className="py-10 text-center text-stone-400 dark:text-zinc-500">

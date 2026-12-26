@@ -5,8 +5,16 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
+	"github.com/feedweir/feedweir/internal/exporter"
+)
+
+const (
+	maxExportAnnotations = 2000
+	exportAnnotBatchSize = 200
 )
 
 func (s *Server) handleListUserAnnotations(w http.ResponseWriter, r *http.Request) {
@@ -27,6 +35,80 @@ func (s *Server) handleListUserAnnotations(w http.ResponseWriter, r *http.Reques
 		"annotations": items,
 		"total":       total,
 	})
+}
+
+func (s *Server) handleExportAnnotations(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	if format != "" && format != "markdown" {
+		writeErr(w, http.StatusBadRequest, "unsupported format")
+		return
+	}
+	rawQuery := strings.TrimSpace(q.Get("q"))
+	ctx := r.Context()
+
+	// Snapshot up to maxExportAnnotations+1 IDs in one short query to avoid OFFSET drift and long DB locks.
+	ids, err := s.store.ListUserAnnotationIDsForExport(ctx, user.ID, rawQuery, maxExportAnnotations+1)
+	if err != nil {
+		applog.L("api").Error("export annotations snapshot failed",
+			"req_id", applog.RequestID(ctx),
+			"user_id", user.ID,
+			"has_query", rawQuery != "",
+			"query_len", len([]rune(rawQuery)),
+			"err", err,
+		)
+		writeErr(w, http.StatusInternalServerError, "failed to export annotations")
+		return
+	}
+
+	truncated := len(ids) > maxExportAnnotations
+	if truncated {
+		ids = ids[:maxExportAnnotations]
+	}
+
+	collected := make([]db.EntryAnnotationItem, 0, len(ids))
+	for start := 0; start < len(ids); start += exportAnnotBatchSize {
+		end := start + exportAnnotBatchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		batch, bErr := s.store.GetUserAnnotationsByIDs(ctx, user.ID, ids[start:end])
+		if bErr != nil {
+			applog.L("api").Error("export annotations batch load failed",
+				"req_id", applog.RequestID(ctx),
+				"user_id", user.ID,
+				"has_query", rawQuery != "",
+				"query_len", len([]rune(rawQuery)),
+				"err", bErr,
+			)
+			writeErr(w, http.StatusInternalServerError, "failed to export annotations")
+			return
+		}
+		collected = append(collected, batch...)
+	}
+
+	md := exporter.RenderAnnotationsDigestMarkdown(collected, rawQuery, truncated, maxExportAnnotations)
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", exporter.FormatAttachmentDisposition("feedweir-highlights.md", "feedweir-highlights.md"))
+	if truncated {
+		w.Header().Set("X-Export-Truncated", "true")
+	}
+	applog.L("api").Info("annotations markdown exported",
+		"req_id", applog.RequestID(ctx),
+		"user_id", user.ID,
+		"has_query", rawQuery != "",
+		"query_len", len([]rune(rawQuery)),
+		"exported_count", len(collected),
+		"truncated", truncated,
+	)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(md))
 }
 
 func (s *Server) handleListEntryAnnotations(w http.ResponseWriter, r *http.Request) {

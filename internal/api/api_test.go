@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/auth"
 	"github.com/feedweir/feedweir/internal/config"
 	"github.com/feedweir/feedweir/internal/db"
@@ -2690,4 +2691,337 @@ func TestMarkReadUndoThresholdAndBatchPerf(t *testing.T) {
 		t.Fatalf("10k mark-read took %s (>= 2s health timeout)", dur10k)
 	}
 	t.Logf("perf: 2000 mark-unread=%s, 10000 mark-read=%s", undoDur, dur10k)
+}
+
+func TestMarkdownExportEndpoints(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := &config.Config{
+		DataDir:           dataDir,
+		AssetsDir:         store.AssetsDir,
+		BackupsDir:        store.BackupsDir,
+		ExportsDir:        store.ExportsDir,
+		AllowPrivateFeeds: true,
+		CORSOrigins:       []string{"https://app.example"},
+	}
+	authSvc := auth.NewService(store, false)
+	apiSrv := NewServer(cfg, store, authSvc, fetcher.NewService(store, "", true), media.NewService(store), webui.Handler())
+	defer apiSrv.Wait()
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	var logBuf bytes.Buffer
+	applog.Init("info", "json", &logBuf)
+	t.Cleanup(func() {
+		applog.Init("info", "text", os.Stderr)
+	})
+
+	newUserClient := func(urlPath, body string) *http.Client {
+		jar, _ := cookiejar.New(nil)
+		c := &http.Client{Jar: jar}
+		r, rErr := c.Post(appSrv.URL+urlPath, "application/json", strings.NewReader(body))
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusCreated && r.StatusCode != http.StatusOK {
+			t.Fatalf("%s returned %d", urlPath, r.StatusCode)
+		}
+		return c
+	}
+
+	clientA := newUserClient("/api/auth/setup", `{"username":"alice","password":"password123"}`)
+	rCreateB, err := clientA.Post(appSrv.URL+"/api/admin/users", "application/json", strings.NewReader(`{"username":"bob","password":"password123","role":"user"}`))
+	if err != nil || rCreateB.StatusCode != http.StatusCreated {
+		t.Fatalf("create bob failed: %v %v", err, rCreateB)
+	}
+	rCreateB.Body.Close()
+	clientB := newUserClient("/api/auth/login", `{"username":"bob","password":"password123"}`)
+
+	// 1. capabilities.markdown_export == true
+	rBoot, err := clientA.Get(appSrv.URL + "/api/sync/bootstrap")
+	if err != nil || rBoot.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap failed: %v %v", err, rBoot)
+	}
+	var boot struct {
+		Capabilities map[string]bool `json:"capabilities"`
+	}
+	_ = json.NewDecoder(rBoot.Body).Decode(&boot)
+	rBoot.Body.Close()
+	if !boot.Capabilities["markdown_export"] {
+		t.Fatalf("expected capabilities.markdown_export=true, got %+v", boot.Capabilities)
+	}
+
+	// Seed feeds & entries for user 1 (alice) and user 2 (bob).
+	fARes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'AliceFeed', 'https://alice.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedAID, _ := fARes.LastInsertId()
+	fBRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (2, 'BobFeed', 'https://bob.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedBID, _ := fBRes.LastInsertId()
+
+	eARes, err := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, url, content_html, published_at)
+		VALUES (1, ?, 'a-1', 'Alice 中文文章', 'https://example.com/a1', '<p>Body <img src="/api/media/asset/%E4%B8%AD%E6%96%87/x.png" alt="配图"></p>', ?)
+	`, feedAID, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryAID, _ := eARes.LastInsertId()
+	eBRes, err := store.DB.ExecContext(ctx, `
+		INSERT INTO entries(user_id, feed_id, guid, title, url, content_html, published_at)
+		VALUES (2, ?, 'b-1', 'Bob Secret Entry', 'https://example.com/b1', '<p>Bob private body</p>', ?)
+	`, feedBID, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryBID, _ := eBRes.LastInsertId()
+
+	entryAPubID := store.EncodeEntryPublicID(ctx, 1, entryAID)
+	feedAPubID := store.EncodeFeedPublicID(ctx, 1, feedAID)
+
+	// Confirm Bob cannot export Alice's entry by numeric ID or public_id.
+	for _, p := range []string{
+		fmt.Sprintf("/api/entries/%d/markdown", entryAID),
+		fmt.Sprintf("/api/entries/%s/markdown", entryAPubID),
+	} {
+		rB, bErr := clientB.Get(appSrv.URL + p)
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		rB.Body.Close()
+		if rB.StatusCode != http.StatusNotFound {
+			t.Fatalf("bob GET %s expected 404, got %d", p, rB.StatusCode)
+		}
+	}
+
+	// 2. Single-entry Markdown export: numeric id, public_id, download headers, 0-highlight highlights mode.
+	for _, path := range []string{
+		fmt.Sprintf("/api/entries/%d/markdown", entryAID),
+		fmt.Sprintf("/api/entries/%s/markdown?download=1", entryAPubID),
+	} {
+		rMD, mErr := clientA.Get(appSrv.URL + path)
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		body, _ := io.ReadAll(rMD.Body)
+		rMD.Body.Close()
+		if rMD.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d: %s", path, rMD.StatusCode, string(body))
+		}
+		if cc := rMD.Header.Get("Cache-Control"); cc != "private, no-store" {
+			t.Fatalf("expected Cache-Control private, no-store, got %q", cc)
+		}
+		if xcto := rMD.Header.Get("X-Content-Type-Options"); xcto != "nosniff" {
+			t.Fatalf("expected X-Content-Type-Options nosniff, got %q", xcto)
+		}
+		if strings.Contains(path, "download=1") {
+			cd := rMD.Header.Get("Content-Disposition")
+			if !strings.Contains(cd, "attachment;") || !strings.Contains(cd, "filename*=") {
+				t.Fatalf("expected dual Content-Disposition, got %q", cd)
+			}
+		}
+		if strings.Contains(string(body), "/api/media/asset/") || !strings.Contains(string(body), "[图片：配图]") {
+			t.Fatalf("expected local image stripped to placeholder, got:\n%s", string(body))
+		}
+	}
+
+	rHL, err := clientA.Get(appSrv.URL + fmt.Sprintf("/api/entries/%d/markdown?mode=highlights", entryAID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hlBody, _ := io.ReadAll(rHL.Body)
+	rHL.Body.Close()
+	if rHL.StatusCode != http.StatusOK || !strings.Contains(string(hlBody), "> 暂无划线或笔记") {
+		t.Fatalf("expected 0-highlight 200 empty state, got %d: %s", rHL.StatusCode, string(hlBody))
+	}
+
+	// Cross-user, tampered public_id, cross-type feed public_id -> 404; invalid numeric / mode -> 400.
+	lastChar := entryAPubID[len(entryAPubID)-1]
+	replacement := byte('A')
+	if lastChar == 'A' {
+		replacement = 'B'
+	}
+	tampered := entryAPubID[:len(entryAPubID)-1] + string(replacement)
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{fmt.Sprintf("/api/entries/%d/markdown", entryBID), http.StatusNotFound},
+		{fmt.Sprintf("/api/entries/%s/markdown", tampered), http.StatusNotFound},
+		{fmt.Sprintf("/api/entries/%s/markdown", feedAPubID), http.StatusNotFound},
+		{"/api/entries/0/markdown", http.StatusBadRequest},
+		{fmt.Sprintf("/api/entries/%d/markdown?mode=invalid", entryAID), http.StatusBadRequest},
+		{"/api/annotations/export?format=pdf", http.StatusBadRequest},
+	} {
+		r, gErr := clientA.Get(appSrv.URL + tc.path)
+		if gErr != nil {
+			t.Fatal(gErr)
+		}
+		r.Body.Close()
+		if r.StatusCode != tc.want {
+			t.Fatalf("GET %s expected %d, got %d", tc.path, tc.want, r.StatusCode)
+		}
+	}
+
+	// Restricted MCP / Clipper tokens -> 403 on both endpoints.
+	for _, clientType := range []string{auth.ClientTypeMCP, auth.ClientTypeClipper} {
+		_, tok, tErr := authSvc.CreateTokenForUser(ctx, 1, clientType, clientType+"-md-test")
+		if tErr != nil {
+			t.Fatal(tErr)
+		}
+		for _, p := range []string{
+			fmt.Sprintf("/api/entries/%d/markdown", entryAID),
+			"/api/annotations/export",
+		} {
+			req, _ := http.NewRequest(http.MethodGet, appSrv.URL+p, nil)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			r, dErr := http.DefaultClient.Do(req)
+			if dErr != nil {
+				t.Fatal(dErr)
+			}
+			r.Body.Close()
+			if r.StatusCode != http.StatusForbidden {
+				t.Fatalf("expected 403 for %s on %s, got %d", clientType, p, r.StatusCode)
+			}
+		}
+	}
+
+	// CORS preflight/response exposes X-Export-Truncated & Content-Disposition.
+	reqCORS, _ := http.NewRequest(http.MethodOptions, appSrv.URL+"/api/annotations/export", nil)
+	reqCORS.Header.Set("Origin", "https://app.example")
+	rCORS, err := http.DefaultClient.Do(reqCORS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rCORS.Body.Close()
+	expose := rCORS.Header.Get("Access-Control-Expose-Headers")
+	if !strings.Contains(expose, "X-Export-Truncated") || !strings.Contains(expose, "Content-Disposition") {
+		t.Fatalf("CORS Access-Control-Expose-Headers missing export headers: %q", expose)
+	}
+
+	// 3. Annotations export: user isolation, %/_ literal match, and 2000 / 2005 truncation boundary.
+	_, err = store.CreateEntryAnnotation(ctx, 2, entryBID, db.EntryAnnotation{
+		ViewMode:  "feed",
+		QuoteText: "BOB_PRIVATE_QUOTE_TOKEN",
+		Note:      "BOB_PRIVATE_NOTE",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	insertAnnotations := func(count int, quotePrefix string) {
+		tx, bErr := store.DB.BeginTx(ctx, nil)
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		stmt, pErr := tx.PrepareContext(ctx, `
+			INSERT INTO entry_annotations(user_id, entry_id, view_mode, quote_text, color, note, updated_at, created_at)
+			VALUES (1, ?, 'feed', ?, 'yellow', ?, ?, ?)
+		`)
+		if pErr != nil {
+			_ = tx.Rollback()
+			t.Fatal(pErr)
+		}
+		base := time.Now().UTC().Add(-time.Duration(count) * time.Second)
+		for i := 0; i < count; i++ {
+			ts := base.Add(time.Duration(i) * time.Second)
+			if _, eErr := stmt.ExecContext(ctx, entryAID, fmt.Sprintf("%s-%d", quotePrefix, i), "SECRET_NOTE_BODY", ts, ts); eErr != nil {
+				stmt.Close()
+				_ = tx.Rollback()
+				t.Fatal(eErr)
+			}
+		}
+		stmt.Close()
+		if cErr := tx.Commit(); cErr != nil {
+			t.Fatal(cErr)
+		}
+	}
+
+	// Insert literal % and _ annotation to test literal LIKE escaping.
+	insertAnnotations(1, "literal_100%_match")
+	secretQuery := "literal_100%"
+	rQ, err := clientA.Get(appSrv.URL + "/api/annotations/export?q=" + url.QueryEscape(secretQuery))
+	if err != nil {
+		t.Fatal(err)
+	}
+	qBody, _ := io.ReadAll(rQ.Body)
+	rQ.Body.Close()
+	if rQ.StatusCode != http.StatusOK || !strings.Contains(string(qBody), "literal_100%_match-0") || strings.Contains(string(qBody), "BOB_PRIVATE_QUOTE_TOKEN") {
+		t.Fatalf("literal q export mismatch: status=%d body=%s", rQ.StatusCode, string(qBody))
+	}
+
+	// Test non-matching wildcard % should not match literal_100%_match.
+	rNoWild, err := clientA.Get(appSrv.URL + "/api/annotations/export?q=" + url.QueryEscape("literalX100"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noWildBody, _ := io.ReadAll(rNoWild.Body)
+	rNoWild.Body.Close()
+	if strings.Contains(string(noWildBody), "literal_100%_match-0") {
+		t.Fatalf("underscore wildcard was not escaped in annotations export")
+	}
+
+	// Fill Alice to exactly 2000 annotations -> no X-Export-Truncated header.
+	insertAnnotations(1999, "bulk2k")
+	r2k, err := clientA.Get(appSrv.URL + "/api/annotations/export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2k, _ := io.ReadAll(r2k.Body)
+	r2k.Body.Close()
+	if r2k.StatusCode != http.StatusOK || r2k.Header.Get("X-Export-Truncated") != "" {
+		t.Fatalf("expected 200 without X-Export-Truncated at 2000 rows, got status=%d hdr=%q", r2k.StatusCode, r2k.Header.Get("X-Export-Truncated"))
+	}
+	if !strings.Contains(string(b2k), "count: 2000") || strings.Contains(string(b2k), "BOB_PRIVATE_QUOTE_TOKEN") {
+		t.Fatalf("expected count: 2000 and no bob leak at boundary")
+	}
+
+	// Add 5 more (total 2005) -> truncated to 2000 with X-Export-Truncated: true and no duplicate IDs.
+	insertAnnotations(5, "extra5")
+	rTrunc, err := clientA.Get(appSrv.URL + "/api/annotations/export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bTrunc, _ := io.ReadAll(rTrunc.Body)
+	rTrunc.Body.Close()
+	if rTrunc.StatusCode != http.StatusOK || rTrunc.Header.Get("X-Export-Truncated") != "true" {
+		t.Fatalf("expected X-Export-Truncated: true at 2005 rows, got status=%d hdr=%q", rTrunc.StatusCode, rTrunc.Header.Get("X-Export-Truncated"))
+	}
+	truncStr := string(bTrunc)
+	if !strings.Contains(truncStr, "count: 2000") || !strings.Contains(truncStr, "truncated: true") {
+		t.Fatalf("expected count: 2000 and truncated: true in digest frontmatter")
+	}
+	if strings.Count(truncStr, "> extra5-4") != 1 || strings.Contains(truncStr, "> bulk2k-0") {
+		t.Fatalf("expected latest entries kept without duplicates and oldest dropped")
+	}
+
+	// Confirm Bob's annotation export contains only Bob's annotation and none of Alice's.
+	rBobExp, err := clientB.Get(appSrv.URL + "/api/annotations/export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobBody, _ := io.ReadAll(rBobExp.Body)
+	rBobExp.Body.Close()
+	if rBobExp.StatusCode != http.StatusOK || !strings.Contains(string(bobBody), "BOB_PRIVATE_QUOTE_TOKEN") || strings.Contains(string(bobBody), "extra5-4") {
+		t.Fatalf("bob annotation export isolation failed: status=%d", rBobExp.StatusCode)
+	}
+
+	// Assert logs never leak search query plaintext or annotation bodies.
+	logs := logBuf.String()
+	for _, leak := range []string{secretQuery, "SECRET_NOTE_BODY", "BOB_PRIVATE_QUOTE_TOKEN", "literal_100%_match"} {
+		if strings.Contains(logs, leak) {
+			t.Fatalf("applog leaked sensitive export content %q:\n%s", leak, logs)
+		}
+	}
 }

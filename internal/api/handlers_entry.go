@@ -14,6 +14,7 @@ import (
 
 	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
+	"github.com/feedweir/feedweir/internal/exporter"
 	"github.com/feedweir/feedweir/internal/fetcher"
 	"github.com/feedweir/feedweir/internal/httputil"
 	"github.com/feedweir/feedweir/internal/readability"
@@ -75,27 +76,35 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) resolveEntryIDParam(r *http.Request, userID int64) (int64, int, string) {
+	rawID := strings.TrimSpace(r.PathValue("id"))
+	// Cross-type feed public_id must return 404 per client-api-compatibility contract §5.
+	if db.IsPublicIDFormat(db.PublicIDKindFeed, rawID) {
+		return 0, http.StatusNotFound, "entry not found"
+	}
+	if db.IsPublicIDFormat(db.PublicIDKindEntry, rawID) {
+		decoded, decOK := s.store.DecodeEntryPublicID(r.Context(), userID, rawID)
+		if !decOK {
+			return 0, http.StatusNotFound, "entry not found"
+		}
+		return decoded, 0, ""
+	}
+	parsed, err := parseIDParam(r, "id")
+	if err != nil || parsed <= 0 {
+		return 0, http.StatusBadRequest, "invalid entry id"
+	}
+	return parsed, 0, ""
+}
+
 func (s *Server) handleGetEntry(w http.ResponseWriter, r *http.Request) {
 	user, ok := mustUser(w, r)
 	if !ok {
 		return
 	}
-	rawID := strings.TrimSpace(r.PathValue("id"))
-	var id int64
-	if db.IsPublicIDFormat(db.PublicIDKindEntry, rawID) {
-		decoded, decOK := s.store.DecodeEntryPublicID(r.Context(), user.ID, rawID)
-		if !decOK {
-			writeErr(w, http.StatusNotFound, "entry not found")
-			return
-		}
-		id = decoded
-	} else {
-		parsed, err := parseIDParam(r, "id")
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid entry id")
-			return
-		}
-		id = parsed
+	id, errStatus, errMsg := s.resolveEntryIDParam(r, user.ID)
+	if errStatus != 0 {
+		writeErr(w, errStatus, errMsg)
+		return
 	}
 	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
 	if err != nil {
@@ -107,6 +116,77 @@ func (s *Server) handleGetEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) handleExportEntryMarkdown(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	id, errStatus, errMsg := s.resolveEntryIDParam(r, user.ID)
+	if errStatus != 0 {
+		writeErr(w, errStatus, errMsg)
+		return
+	}
+	q := r.URL.Query()
+	rawMode := strings.ToLower(strings.TrimSpace(q.Get("mode")))
+	var renderMode exporter.MarkdownRenderMode
+	switch rawMode {
+	case "", "full":
+		renderMode = exporter.MarkdownModeFull
+	case "highlights":
+		renderMode = exporter.MarkdownModeHighlights
+	default:
+		writeErr(w, http.StatusBadRequest, "invalid mode")
+		return
+	}
+	rawDownload := strings.ToLower(strings.TrimSpace(q.Get("download")))
+	isDownload := rawDownload == "1" || rawDownload == "true"
+
+	ctx := r.Context()
+	entry, err := s.store.GetEntryForUser(ctx, user.ID, id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if entry == nil {
+		writeErr(w, http.StatusNotFound, "entry not found")
+		return
+	}
+	anns, err := s.store.ListEntryAnnotations(ctx, user.ID, id)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		anns = nil
+	}
+
+	md := exporter.RenderEntryMarkdown(*entry, anns, exporter.MarkdownOptions{
+		AssetMode: exporter.AssetModePortableStrip,
+		Mode:      renderMode,
+		UseUTC:    true,
+	})
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if isDownload {
+		asciiFallback := fmt.Sprintf("feedweir-entry-%d.md", id)
+		if renderMode == exporter.MarkdownModeHighlights {
+			asciiFallback = fmt.Sprintf("feedweir-entry-%d-highlights.md", id)
+		}
+		w.Header().Set("Content-Disposition", exporter.FormatAttachmentDisposition(asciiFallback, entry.Title))
+	}
+	applog.L("api").Info("entry markdown exported",
+		"req_id", applog.RequestID(ctx),
+		"user_id", user.ID,
+		"entry_id", id,
+		"mode", string(renderMode),
+		"download", isDownload,
+		"bytes", len(md),
+	)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(md))
 }
 
 func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {

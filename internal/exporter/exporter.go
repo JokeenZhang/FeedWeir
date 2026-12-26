@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/opml"
 )
@@ -379,70 +378,11 @@ func copyFileToZip(zw *zip.Writer, zipPath, diskPath string) error {
 }
 
 func renderEntryMarkdown(e db.Entry, anns []db.EntryAnnotation) string {
-	htmlBody := e.ContentHTML
-	if e.HasFulltext && strings.TrimSpace(e.FulltextHTML) != "" {
-		htmlBody = e.FulltextHTML
-	}
-	htmlBody = strings.ReplaceAll(htmlBody, "/api/media/asset/", "../assets/")
-
-	mdBody, err := htmltomarkdown.ConvertString(htmlBody)
-	if err != nil || strings.TrimSpace(mdBody) == "" {
-		mdBody = e.Summary
-	}
-
-	var tagNames []string
-	for _, t := range e.Tags {
-		tagNames = append(tagNames, fmt.Sprintf("%q", t.Name))
-	}
-
-	var b strings.Builder
-	b.WriteString("---\n")
-	b.WriteString(fmt.Sprintf("title: %q\n", e.Title))
-	b.WriteString(fmt.Sprintf("source: %q\n", e.FeedTitle))
-	if e.Author != "" {
-		b.WriteString(fmt.Sprintf("author: %q\n", e.Author))
-	}
-	if e.URL != "" {
-		b.WriteString(fmt.Sprintf("url: %q\n", e.URL))
-	}
-	b.WriteString(fmt.Sprintf("published_at: %q\n", e.PublishedAt.UTC().Format(time.RFC3339)))
-	b.WriteString(fmt.Sprintf("read_later: %t\n", e.IsReadLater))
-	b.WriteString(fmt.Sprintf("has_fulltext: %t\n", e.HasFulltext))
-	b.WriteString(fmt.Sprintf("tags: [%s]\n", strings.Join(tagNames, ", ")))
-	b.WriteString("---\n\n")
-	b.WriteString("# " + e.Title + "\n\n")
-	if e.URL != "" {
-		b.WriteString(fmt.Sprintf("> 原文链接：[%s](%s)\n\n", e.URL, e.URL))
-	}
-	b.WriteString(strings.TrimSpace(mdBody))
-	b.WriteString("\n")
-	if len(anns) > 0 {
-		b.WriteString("\n## 划线与笔记\n\n")
-		for _, a := range anns {
-			lines := strings.Split(strings.TrimSpace(a.QuoteText), "\n")
-			for _, ln := range lines {
-				b.WriteString("> " + ln + "\n")
-			}
-			if len(a.Comments) > 0 {
-				if len(a.Comments) == 1 {
-					if c := strings.TrimSpace(a.Comments[0].Content); c != "" {
-						b.WriteString("\n- 笔记：" + c + "\n")
-					}
-				} else {
-					b.WriteString("\n- 笔记时间线：\n")
-					for _, c := range a.Comments {
-						if txt := strings.TrimSpace(c.Content); txt != "" {
-							b.WriteString(fmt.Sprintf("  - [%s] %s\n", c.CreatedAt.Local().Format("2006-01-02 15:04"), txt))
-						}
-					}
-				}
-			} else if note := strings.TrimSpace(a.Note); note != "" {
-				b.WriteString("\n- 笔记：" + note + "\n")
-			}
-			b.WriteString("\n")
-		}
-	}
-	return b.String()
+	return RenderEntryMarkdown(e, anns, MarkdownOptions{
+		AssetMode: AssetModeZipRelative,
+		Mode:      MarkdownModeFull,
+		UseUTC:    false,
+	})
 }
 
 func writeZipFile(zw *zip.Writer, name string, data []byte) error {

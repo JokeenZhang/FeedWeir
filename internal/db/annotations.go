@@ -320,6 +320,149 @@ func (s *Store) ListUserAnnotations(ctx context.Context, userID int64, query str
 	return out, total, nil
 }
 
+func loadCommentsForAnnotationsForUser(ctx context.Context, q rowQuerier, userID int64, annIDs []int64) (map[int64][]AnnotationComment, error) {
+	result := make(map[int64][]AnnotationComment, len(annIDs))
+	if userID <= 0 || len(annIDs) == 0 {
+		return result, nil
+	}
+	placeholders := make([]string, len(annIDs))
+	args := make([]any, 0, len(annIDs)+1)
+	args = append(args, userID)
+	for i, id := range annIDs {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	query := fmt.Sprintf(`
+		SELECT id, user_id, annotation_id, content, created_at, updated_at
+		FROM entry_annotation_comments
+		WHERE user_id = ? AND annotation_id IN (%s)
+		ORDER BY id ASC
+	`, strings.Join(placeholders, ","))
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c AnnotationComment
+		if err := rows.Scan(&c.ID, &c.UserID, &c.AnnotationID, &c.Content, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		result[c.AnnotationID] = append(result[c.AnnotationID], c)
+	}
+	return result, rows.Err()
+}
+
+// ListUserAnnotationIDsForExport snapshots up to limit matching annotation IDs in descending (updated_at, id) order
+// without running a redundant COUNT(*), preventing OFFSET drift across concurrent writes.
+func (s *Store) ListUserAnnotationIDsForExport(ctx context.Context, userID int64, query string, limit int) ([]int64, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("user_id is required")
+	}
+	if limit <= 0 {
+		return []int64{}, nil
+	}
+	where := []string{"a.user_id = ?"}
+	args := []any{userID}
+	q := strings.TrimSpace(query)
+	if q != "" {
+		like := "%" + escapeLike(q) + "%"
+		where = append(where, `(a.quote_text LIKE ? ESCAPE '\' OR a.note LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM entry_annotation_comments c WHERE c.annotation_id = a.id AND c.user_id = a.user_id AND c.content LIKE ? ESCAPE '\') OR e.title LIKE ? ESCAPE '\' OR COALESCE(f.title, NULLIF(e.feed_title_snapshot, ''), '') LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like, like, like)
+	}
+	sqlStr := fmt.Sprintf(`
+		SELECT a.id
+		FROM entry_annotations a
+		JOIN entries e ON e.id = a.entry_id AND e.user_id = a.user_id
+		LEFT JOIN feeds f ON f.id = e.feed_id
+		WHERE %s
+		ORDER BY a.updated_at DESC, a.id DESC
+		LIMIT ?
+	`, strings.Join(where, " AND "))
+	args = append(args, limit)
+	rows, err := s.DB.QueryContext(ctx, sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]int64, 0, min(limit, 64))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// GetUserAnnotationsByIDs loads annotation items owned by userID for the given snapshot IDs,
+// preserving the caller's ID order and silently skipping concurrently deleted rows.
+func (s *Store) GetUserAnnotationsByIDs(ctx context.Context, userID int64, ids []int64) ([]EntryAnnotationItem, error) {
+	if userID <= 0 || len(ids) == 0 {
+		return []EntryAnnotationItem{}, nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, userID)
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	listSQL := fmt.Sprintf(`
+		SELECT a.id, a.user_id, a.entry_id, a.view_mode, a.quote_text, a.prefix_context, a.suffix_context, a.color, a.note, a.sync_seq, a.created_at, a.updated_at,
+		       e.title, e.url, e.published_at, COALESCE(e.feed_id, 0),
+		       COALESCE(f.title, NULLIF(e.feed_title_snapshot, ''), '低噪订阅源')
+		FROM entry_annotations a
+		JOIN entries e ON e.id = a.entry_id AND e.user_id = a.user_id
+		LEFT JOIN feeds f ON f.id = e.feed_id
+		WHERE a.user_id = ? AND a.id IN (%s)
+	`, strings.Join(placeholders, ","))
+	rows, err := s.DB.QueryContext(ctx, listSQL, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	byID := make(map[int64]EntryAnnotationItem, len(ids))
+	for rows.Next() {
+		var item EntryAnnotationItem
+		if err := rows.Scan(
+			&item.ID, &item.UserID, &item.EntryID, &item.ViewMode, &item.QuoteText,
+			&item.PrefixContext, &item.SuffixContext, &item.Color, &item.Note, &item.SyncSeq, &item.CreatedAt, &item.UpdatedAt,
+			&item.EntryTitle, &item.EntryURL, &item.EntryPublishedAt, &item.FeedID, &item.FeedTitle,
+		); err != nil {
+			return nil, err
+		}
+		item.Comments = []AnnotationComment{}
+		byID[item.ID] = item
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]EntryAnnotationItem, 0, len(byID))
+	presentIDs := make([]int64, 0, len(byID))
+	for _, id := range ids {
+		if item, ok := byID[id]; ok {
+			out = append(out, item)
+			presentIDs = append(presentIDs, id)
+		}
+	}
+	if len(presentIDs) > 0 {
+		cMap, cErr := loadCommentsForAnnotationsForUser(ctx, s.DB, userID, presentIDs)
+		if cErr != nil {
+			return nil, cErr
+		}
+		for i := range out {
+			if list, ok := cMap[out[i].ID]; ok {
+				out[i].Comments = list
+			}
+		}
+	}
+	return out, nil
+}
+
 // CreateEntryAnnotation stores a new highlight/note for an entry owned by userID and advances sync_seq.
 func (s *Store) CreateEntryAnnotation(ctx context.Context, userID, entryID int64, input EntryAnnotation) (*EntryAnnotation, error) {
 	if userID <= 0 || entryID <= 0 {

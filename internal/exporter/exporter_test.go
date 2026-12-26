@@ -407,3 +407,261 @@ func TestArchiveAssetScopes(t *testing.T) {
 		t.Fatalf("all scope should bundle both assets, got %+v", allNames)
 	}
 }
+
+func TestRenderEntryMarkdownZipRelativeRegression(t *testing.T) {
+	pub := time.Date(2026, 12, 20, 8, 30, 0, 0, time.UTC)
+	commentTime := time.Date(2026, 12, 21, 9, 15, 0, 0, time.UTC)
+	e := db.Entry{
+		ID:           42,
+		Title:        "ZIP Regression Entry",
+		FeedTitle:    "Legacy Feed",
+		Author:       "Bob",
+		URL:          "https://example.com/legacy",
+		PublishedAt:  pub,
+		IsReadLater:  true,
+		HasFulltext:  false,
+		ContentHTML:  `<p>Hello <img src="/api/media/asset/aa/img.png" alt="pic"></p>`,
+		Summary:      "fallback",
+		Tags:         []db.Tag{{Name: "Go"}},
+	}
+	anns := []db.EntryAnnotation{
+		{
+			ViewMode:  "feed",
+			QuoteText: "Legacy quote",
+			Comments: []db.AnnotationComment{
+				{Content: "First note", CreatedAt: commentTime},
+				{Content: "Second note", CreatedAt: commentTime.Add(time.Minute)},
+			},
+		},
+	}
+
+	got := RenderEntryMarkdown(e, anns, MarkdownOptions{
+		AssetMode: AssetModeZipRelative,
+		Mode:      MarkdownModeFull,
+		UseUTC:    false,
+	})
+	wantLegacy := renderEntryMarkdownZipLegacy(e, anns)
+	if got != wantLegacy {
+		t.Fatalf("zip_relative output regressed:\nGOT:\n%s\nWANT:\n%s", got, wantLegacy)
+	}
+	if !strings.Contains(got, "../assets/aa/img.png") {
+		t.Fatalf("expected ../assets/aa/img.png rewrite in zip_relative mode, got:\n%s", got)
+	}
+	if !strings.Contains(got, commentTime.Local().Format("2006-01-02 15:04")) {
+		t.Fatalf("expected legacy .Local() timestamp format in zip_relative mode, got:\n%s", got)
+	}
+}
+
+func TestRenderEntryMarkdownPortableStripAndSafety(t *testing.T) {
+	pub := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	e := db.Entry{
+		ID:        9,
+		Title:     "Line1\nLine2 \"quoted\"\x00\u202E",
+		FeedTitle: "Feed: \"Alpha\"\nBeta",
+		Author:    "Alice\tSmith",
+		URL:       "https://example.com/post_(1)[2]",
+		PublishedAt: pub,
+		ContentHTML: strings.Join([]string{
+			`<p>Local img: <img src="/api/media/asset/%E4%B8%AD%E6%96%87/pic.png" alt="流程图" srcset="/api/media/proxy?url=https://evil.example/a.png 2x"></p>`,
+			`<p>Proxy img: <img src="/api/media/proxy?url=https://example.com/b.png"></p>`,
+			`<p>Signed img: <img src="https://cdn.example.com/a.png?uid=1&amp;exp=999&amp;sig=deadbeef" alt="签名图"></p>`,
+			`<p>Signed upper img: <img src="https://cdn.example.com/b.png?UID=1&amp;EXP=999" alt="大写签名"></p>`,
+			`<p>Signed SIG img: <img src="https://cdn.example.com/c.png?SIG=deadbeef" alt="大写SIG"></p>`,
+			`<p>Double encoded: <img src="%252fapi%252fmedia%252fasset%252faa%252fpic.png" alt="双重编码"></p>`,
+			`<p>Private img: <img src="http://192.168.1.10/x.png"></p>`,
+			`<p>Localhost img: <img src="http://nas.local:8080/y.png"></p>`,
+			`<p>Bad schemes: <img src="data:image/png;base64,AAA"><a href="javascript:alert(1)">js</a><a href="feedweir-media://abc">fm</a><a href="/relative/path">rel</a></p>`,
+			`<p>Public img: <img src="https://images.example.com/ok.png" alt="公网图"></p>`,
+			`<video poster="/api/media/asset/aa/poster.jpg" src="http://127.0.0.1/v.mp4"></video>`,
+			`<pre><code>const u = "/api/media/asset/keep-in-code.png";</code></pre>`,
+			`<p>Inline code: <code>http://127.0.0.1:8080/keep</code> and plain http://10.0.0.5/drop</p>`,
+		}, "\n"),
+		Tags: []db.Tag{{Name: "Tag\n\"One\""}},
+	}
+	anns := []db.EntryAnnotation{
+		{
+			ViewMode:  "fulltext",
+			QuoteText: "Ref [[entry:7|目标文章]] and http://127.0.0.1/secret",
+			Note:      "First line\nSecond line with [[entry:8|]]\n\nFourth line",
+		},
+	}
+
+	md := RenderEntryMarkdown(e, anns, MarkdownOptions{
+		AssetMode: AssetModePortableStrip,
+		Mode:      MarkdownModeFull,
+		UseUTC:    true,
+	})
+
+	// YAML 1.2 escaping & single-line folding checks.
+	if !strings.Contains(md, `title: "Line1 Line2 \"quoted\""`) {
+		t.Fatalf("expected escaped single-line title in frontmatter:\n%s", md)
+	}
+	if !strings.Contains(md, `# Line1 Line2 "quoted"`) {
+		t.Fatalf("expected single-line H1 title:\n%s", md)
+	}
+	if !strings.Contains(md, "https://example.com/post_%281%29%5B2%5D") {
+		t.Fatalf("expected Markdown-safe encoded external URL:\n%s", md)
+	}
+
+	// Stripped disallowed media and links.
+	for _, forbidden := range []string{
+		"/api/media/asset/%E4%B8%AD%E6%96%87/pic.png",
+		"/api/media/proxy",
+		"sig=deadbeef",
+		"UID=1",
+		"SIG=deadbeef",
+		"%252fapi%252fmedia%252fasset",
+		"192.168.1.10",
+		"nas.local",
+		"data:image/png",
+		"javascript:alert",
+		"feedweir-media://",
+		"(/relative/path)",
+		"poster.jpg",
+		"http://10.0.0.5/drop",
+		"http://127.0.0.1/secret",
+	} {
+		if strings.Contains(md, forbidden) {
+			t.Fatalf("portable export leaked forbidden string %q:\n%s", forbidden, md)
+		}
+	}
+
+	// Preserved placeholders, public images, and code blocks.
+	for _, want := range []string{
+		"[图片：流程图]",
+		"[图片：签名图]",
+		"[图片：大写签名]",
+		"[图片：大写SIG]",
+		"[图片：双重编码]",
+		"[图片：离线图片，见原文或便携归档 .zip]",
+		"https://images.example.com/ok.png",
+		`const u = "/api/media/asset/keep-in-code.png";`,
+		"`http://127.0.0.1:8080/keep`",
+		"[提取全文]",
+		"「目标文章」",
+		"「文章 #8」",
+		"- 笔记：First line\n  Second line with 「文章 #8」\n  \n  Fourth line",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("portable export missing expected substring %q:\n%s", want, md)
+		}
+	}
+
+	// Verify e.Summary fallback also strips disallowed URLs (including schemaless data:/javascript:) when HTML body is empty.
+	summaryOnly := RenderEntryMarkdown(db.Entry{
+		Title:       "Summary Fallback",
+		ContentHTML: "",
+		Summary:     "Read at http://192.168.0.2/admin and data:image/png;base64,AAA and javascript:alert(1) and https://example.com/ok",
+	}, nil, MarkdownOptions{
+		AssetMode: AssetModePortableStrip,
+		Mode:      MarkdownModeFull,
+		UseUTC:    true,
+	})
+	if strings.Contains(summaryOnly, "192.168.0.2") || strings.Contains(summaryOnly, "data:image/png") || strings.Contains(summaryOnly, "javascript:alert") || !strings.Contains(summaryOnly, "[已省略站内/私网链接]") {
+		t.Fatalf("expected summary fallback URL stripping, got:\n%s", summaryOnly)
+	}
+	if !strings.Contains(summaryOnly, "https://example.com/ok") {
+		t.Fatalf("expected public URL kept in summary fallback, got:\n%s", summaryOnly)
+	}
+
+	// Mention helper single-line + empty fallback + control char fold check.
+	if got := db.FormatEntryMentionsReadable("A [[entry:12|第一行\t第二行]] B [[entry:13|   ]]"); got != "A 「第一行 第二行」 B 「文章 #13」" {
+		t.Fatalf("unexpected FormatEntryMentionsReadable output: %q", got)
+	}
+	// Multi-line malformed mention must not be matched across lines.
+	if raw := "A [[entry:14|跨行\n文本]]"; db.FormatEntryMentionsReadable(raw) != raw {
+		t.Fatalf("expected multi-line mention left intact, got %q", db.FormatEntryMentionsReadable(raw))
+	}
+}
+
+func TestRenderEntryMarkdownHighlightsAndEmptyState(t *testing.T) {
+	e := db.Entry{
+		Title:       "Highlight Target",
+		FeedTitle:   "Deep Feed",
+		URL:         "https://example.com/deep",
+		ContentHTML: "<p>Should not appear in highlights mode.</p>",
+	}
+
+	emptyMD := RenderEntryMarkdown(e, nil, MarkdownOptions{
+		AssetMode: AssetModePortableStrip,
+		Mode:      MarkdownModeHighlights,
+		UseUTC:    true,
+	})
+	if !strings.Contains(emptyMD, "> 暂无划线或笔记") || strings.Contains(emptyMD, "Should not appear") {
+		t.Fatalf("unexpected empty highlights markdown:\n%s", emptyMD)
+	}
+
+	anns := []db.EntryAnnotation{
+		{ViewMode: "feed", QuoteText: "RSS quote", Note: "RSS note"},
+		{ViewMode: "fulltext", QuoteText: "Fulltext quote", Note: "Fulltext note"},
+	}
+	md := RenderEntryMarkdown(e, anns, MarkdownOptions{
+		AssetMode: AssetModePortableStrip,
+		Mode:      MarkdownModeHighlights,
+		UseUTC:    true,
+	})
+	if strings.Contains(md, "Should not appear") {
+		t.Fatalf("highlights mode leaked article body:\n%s", md)
+	}
+	if !strings.Contains(md, "[RSS原文]") || !strings.Contains(md, "[提取全文]") {
+		t.Fatalf("highlights mode missing view badges:\n%s", md)
+	}
+}
+
+func TestRenderAnnotationsDigestMarkdown(t *testing.T) {
+	t1 := time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 21, 2, 0, 0, 0, time.UTC)
+	items := []db.EntryAnnotationItem{
+		{
+			EntryTitle: "Older Entry",
+			FeedTitle:  "Feed A",
+			EntryURL:   "https://example.com/old",
+			EntryAnnotation: db.EntryAnnotation{
+				EntryID:   1,
+				ViewMode:  "feed",
+				QuoteText: "old quote",
+				UpdatedAt: t1,
+			},
+		},
+		{
+			EntryTitle: "Newer Entry",
+			FeedTitle:  "Feed B",
+			EntryURL:   "http://10.0.0.1/private",
+			EntryAnnotation: db.EntryAnnotation{
+				EntryID:   2,
+				ViewMode:  "fulltext",
+				QuoteText: "new quote",
+				UpdatedAt: t2,
+			},
+		},
+	}
+
+	md := RenderAnnotationsDigestMarkdown(items, "", true, 2000)
+	idxNew := strings.Index(md, "## Newer Entry")
+	idxOld := strings.Index(md, "## Older Entry")
+	if idxNew < 0 || idxOld < 0 || idxNew > idxOld {
+		t.Fatalf("expected Newer Entry ordered before Older Entry:\n%s", md)
+	}
+	if strings.Contains(md, "10.0.0.1") {
+		t.Fatalf("private URL leaked into annotations digest:\n%s", md)
+	}
+	if !strings.Contains(md, "truncated: true") || !strings.Contains(md, "最多 2000 条") {
+		t.Fatalf("missing truncation notice in annotations digest:\n%s", md)
+	}
+}
+
+func TestSanitizeDownloadFilenameAndDisposition(t *testing.T) {
+	if got := SanitizeDownloadFilename("CON", "fallback"); got != "_CON.md" {
+		t.Fatalf("expected Windows reserved name prefixed, got %q", got)
+	}
+	if got := SanitizeDownloadFilename("a/b\\c:d*e?\u202Etxt", "fallback"); got != "a_b_c_d_e_txt.md" {
+		t.Fatalf("unexpected sanitized filename: %q", got)
+	}
+	disp := FormatAttachmentDisposition("feedweir-entry-7.md", "中文 标题/测试")
+	if !strings.Contains(disp, `filename="feedweir-entry-7.md"`) || !strings.Contains(disp, `filename*=UTF-8''`) {
+		t.Fatalf("expected dual filename and filename* in Content-Disposition, got %q", disp)
+	}
+	if strings.Contains(disp, "\u202E") {
+		t.Fatalf("unexpected bidi char in Content-Disposition: %q", disp)
+	}
+}

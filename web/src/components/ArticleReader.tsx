@@ -9,7 +9,9 @@ import {
   ChevronUp,
   Circle,
   Copy,
+  Download,
   ExternalLink,
+  FileCode2,
   FileText,
   Globe,
   Highlighter,
@@ -121,6 +123,10 @@ interface Props {
   onArchiveMedia: () => void
   syncingSiYuan?: boolean
   onSyncToSiYuan?: () => void
+  markdownExportState?: { disabled: boolean; reason: string }
+  markdownExporting?: boolean
+  onCopyEntryMarkdown?: (mode: 'full' | 'highlights', readMode: ReadMode) => Promise<boolean> | void
+  onDownloadEntryMarkdown?: (readMode: ReadMode) => Promise<void> | void
   onOpenShareHandoff?: (info: { scrollRatio: number; selectedQuote: string }) => void
   onReadingProgressChange?: (entryId: number, ratio: number, mode: ReadMode) => void
   pendingHandoffTarget?: { entryId: number; ratio?: number; quote?: string; seq: number } | null
@@ -257,6 +263,10 @@ export const ArticleReader = memo(function ArticleReader({
   onArchiveMedia,
   syncingSiYuan = false,
   onSyncToSiYuan,
+  markdownExportState,
+  markdownExporting = false,
+  onCopyEntryMarkdown,
+  onDownloadEntryMarkdown,
   onOpenShareHandoff,
   onReadingProgressChange,
   pendingHandoffTarget = null,
@@ -3190,6 +3200,64 @@ export const ArticleReader = memo(function ArticleReader({
                   </button>
                 )}
 
+                {(onCopyEntryMarkdown || onDownloadEntryMarkdown) && (
+                  <div className="my-1 border-t border-stone-100 dark:border-zinc-800">
+                    {onCopyEntryMarkdown && (
+                      <button
+                        type="button"
+                        disabled={markdownExporting || Boolean(markdownExportState?.disabled)}
+                        title={
+                          markdownExportState?.disabled
+                            ? markdownExportState.reason
+                            : '复制正文与划线批注为 Markdown'
+                        }
+                        onClick={() => {
+                          if (markdownExporting || markdownExportState?.disabled) return
+                          setMoreMenuOpen(false)
+                          void onCopyEntryMarkdown('full', readMode)
+                        }}
+                        className="mt-1 flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-zinc-800"
+                      >
+                        {markdownExporting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <FileCode2 className="h-3.5 w-3.5 text-teal-600" />
+                        )}
+                        复制为 Markdown
+                      </button>
+                    )}
+                    {onDownloadEntryMarkdown && (
+                      <button
+                        type="button"
+                        disabled={markdownExporting || Boolean(markdownExportState?.disabled)}
+                        title={
+                          markdownExportState?.disabled
+                            ? markdownExportState.reason
+                            : '下载正文与划线批注为 .md 文件'
+                        }
+                        onClick={() => {
+                          if (markdownExporting || markdownExportState?.disabled) return
+                          setMoreMenuOpen(false)
+                          void onDownloadEntryMarkdown(readMode)
+                        }}
+                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-zinc-800"
+                      >
+                        {markdownExporting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5 text-teal-600" />
+                        )}
+                        下载 .md
+                      </button>
+                    )}
+                    {markdownExportState?.disabled && markdownExportState.reason && (
+                      <p className="px-3 pb-1 text-[11px] leading-snug text-stone-500 dark:text-zinc-400">
+                        {markdownExportState.reason}
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
@@ -3873,6 +3941,12 @@ export const ArticleReader = memo(function ArticleReader({
                 onCreateLink={handleCreateEntryLink}
                 onDeleteLink={handleDeleteEntryLink}
                 onOpenLinkedEntry={onOpenLinkedEntry}
+                markdownExportState={markdownExportState}
+                onCopyHighlightsMarkdown={
+                  onCopyEntryMarkdown
+                    ? async () => Boolean(await onCopyEntryMarkdown('highlights', readMode))
+                    : undefined
+                }
               />
             </aside>
           )}
@@ -3922,6 +3996,12 @@ export const ArticleReader = memo(function ArticleReader({
             onCreateLink={handleCreateEntryLink}
             onDeleteLink={handleDeleteEntryLink}
             onOpenLinkedEntry={onOpenLinkedEntry}
+            markdownExportState={markdownExportState}
+            onCopyHighlightsMarkdown={
+              onCopyEntryMarkdown
+                ? async () => Boolean(await onCopyEntryMarkdown('highlights', readMode))
+                : undefined
+            }
           />
         </aside>
       )}

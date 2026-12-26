@@ -70,6 +70,7 @@ func (s *Server) handleSyncBootstrap(w http.ResponseWriter, r *http.Request) {
 		"capabilities": map[string]bool{
 			"mark_read_published_before": true,
 			"mark_unread":                true,
+			"markdown_export":            true,
 		},
 	})
 }

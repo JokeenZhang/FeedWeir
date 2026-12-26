@@ -31,6 +31,8 @@ interface DesktopHttpResponse {
   body: string
   contentType: string
   requestId?: string
+  exportTruncated?: string
+  contentDisposition?: string
 }
 
 let activeBaseURL = ''
@@ -165,6 +167,8 @@ function decodeDesktopHttpFrame(raw: ArrayBuffer | Uint8Array | DesktopHttpRespo
   status: number
   contentType: string
   requestId: string
+  exportTruncated: string
+  contentDisposition: string
   bodyBytes: Uint8Array | string
 } {
   if (!(raw instanceof ArrayBuffer) && !(raw instanceof Uint8Array)) {
@@ -172,6 +176,8 @@ function decodeDesktopHttpFrame(raw: ArrayBuffer | Uint8Array | DesktopHttpRespo
       status: raw.status,
       contentType: raw.contentType,
       requestId: raw.requestId ?? '',
+      exportTruncated: raw.exportTruncated ?? '',
+      contentDisposition: raw.contentDisposition ?? '',
       bodyBytes: raw.body,
     }
   }
@@ -188,11 +194,15 @@ function decodeDesktopHttpFrame(raw: ArrayBuffer | Uint8Array | DesktopHttpRespo
     status: number
     contentType?: string
     requestId?: string
+    exportTruncated?: string
+    contentDisposition?: string
   }
   return {
     status: header.status,
     contentType: header.contentType ?? '',
     requestId: header.requestId ?? '',
+    exportTruncated: header.exportTruncated ?? '',
+    contentDisposition: header.contentDisposition ?? '',
     bodyBytes: bytes.subarray(4 + headerLen),
   }
 }
@@ -283,6 +293,8 @@ export async function desktopFetch(path: string, init?: RequestInit): Promise<Re
   const respHeaders: Record<string, string> = {}
   if (res.contentType) respHeaders['Content-Type'] = res.contentType
   if (res.requestId) respHeaders['X-Request-Id'] = res.requestId
+  if (res.exportTruncated) respHeaders['X-Export-Truncated'] = res.exportTruncated
+  if (res.contentDisposition) respHeaders['Content-Disposition'] = res.contentDisposition
   if (res.status === 204 || res.status === 304) {
     return new Response(null, { status: res.status, headers: respHeaders })
   }
@@ -397,14 +409,18 @@ export async function readDesktopLogs(maxLines = 500): Promise<string> {
   }
 }
 
-export async function saveTextFile(suggestedFilename: string, content: string): Promise<boolean> {
+export async function saveTextFile(
+  suggestedFilename: string,
+  content: string,
+  mimeType = 'text/plain;charset=utf-8',
+): Promise<boolean> {
   if (isDesktopApp()) {
     return invokeTauri<boolean>('desktop_save_text_file', {
       suggestedFilename,
       content,
     })
   }
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
+  const blob = new Blob([content], { type: mimeType })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url

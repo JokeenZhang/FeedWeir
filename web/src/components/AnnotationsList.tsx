@@ -1,5 +1,6 @@
 import {
   ChevronLeft,
+  Download,
   Highlighter,
   Loader2,
   PanelLeftOpen,
@@ -33,6 +34,9 @@ interface Props {
   onJumpToFeed?: (feedId: number, feedTitle: string) => void
   onDeleteAnnotation: (id: number) => Promise<void> | void
   onLoadMore: () => void
+  exporting?: boolean
+  exportUnsupportedReason?: string
+  onExportAllMarkdown?: () => void
 }
 
 export const AnnotationsList = memo(function AnnotationsList({
@@ -53,7 +57,16 @@ export const AnnotationsList = memo(function AnnotationsList({
   onJumpToFeed,
   onDeleteAnnotation,
   onLoadMore,
+  exporting = false,
+  exportUnsupportedReason = '',
+  onExportAllMarkdown,
 }: Props) {
+  const exportDisabled = Boolean(exporting || exportUnsupportedReason || total === 0)
+  const exportTitle = exportUnsupportedReason
+    ? exportUnsupportedReason
+    : total === 0
+      ? '暂无划线或笔记可导出'
+      : '导出全部划线与笔记（.md）'
   const [deletingIds, setDeletingIds] = useState<Record<number, boolean>>({})
   const deletingIdsRef = useRef<Set<number>>(new Set())
   const macDesktop = isMacDesktopApp()
@@ -115,18 +128,38 @@ export const AnnotationsList = memo(function AnnotationsList({
           <h1 className="pointer-events-none truncate text-sm font-semibold">划线与笔记</h1>
           <span className="pointer-events-none shrink-0 text-xs text-stone-400">{total}</span>
         </div>
-        {onOpenSearch && (
-          <button
-            type="button"
-            onClick={onOpenSearch}
-            title="在当前范围搜索 (/)"
-            aria-label="在当前范围搜索"
-            className="shrink-0 rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
-          >
-            <Search className="h-4 w-4" />
-          </button>
-        )}
+        <div className="flex shrink-0 items-center gap-0.5">
+          {onExportAllMarkdown && (
+            <button
+              type="button"
+              disabled={exportDisabled}
+              onClick={onExportAllMarkdown}
+              title={exportTitle}
+              aria-label="导出全部划线与笔记（.md）"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-stone-500 hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-zinc-400 dark:hover:bg-zinc-800"
+            >
+              {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+            </button>
+          )}
+          {onOpenSearch && (
+            <button
+              type="button"
+              onClick={onOpenSearch}
+              title="在当前范围搜索 (/)"
+              aria-label="在当前范围搜索"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-stone-500 hover:bg-stone-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+            >
+              <Search className="h-4 w-4" />
+            </button>
+          )}
+        </div>
       </div>
+
+      {exportUnsupportedReason && (
+        <div className="shrink-0 border-b border-stone-200/80 bg-stone-50 px-3 py-1.5 text-[11px] text-stone-600 dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-300">
+          {exportUnsupportedReason}
+        </div>
+      )}
 
       {/* List */}
       <div className="flex-1 overflow-y-auto">

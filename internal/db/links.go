@@ -14,7 +14,10 @@ import (
 // ErrInvalidEntryLink indicates invalid input when creating or updating an entry link.
 var ErrInvalidEntryLink = errors.New("invalid entry link")
 
-var entryMentionPattern = regexp.MustCompile(`\[\[entry:(\d+)\|[^\]]+\]\]`)
+var (
+	entryMentionPattern           = regexp.MustCompile(`\[\[entry:(\d+)\|[^\]]+\]\]`)
+	singleLineEntryMentionPattern = regexp.MustCompile(`\[\[entry:(\d+)\|([^\r\n\]]*)\]\]`)
+)
 
 // EntryLink represents a directional link between two articles owned by the same user.
 type EntryLink struct {
@@ -113,6 +116,34 @@ func RemapEntryMentions(text string, idMap map[int64]int64) string {
 			return tok
 		}
 		return fmt.Sprintf("[[entry:%d%s", newID, tok[pipeIdx:])
+	})
+}
+
+// FormatEntryMentionsReadable converts single-line [[entry:<id>|<title>]] tokens to readable "「<title>」" text for external Markdown exports.
+func FormatEntryMentionsReadable(text string) string {
+	if !strings.Contains(text, "[[entry:") {
+		return text
+	}
+	return singleLineEntryMentionPattern.ReplaceAllStringFunc(text, func(tok string) string {
+		m := singleLineEntryMentionPattern.FindStringSubmatch(tok)
+		if len(m) < 3 {
+			return tok
+		}
+		id := m[1]
+		var b strings.Builder
+		b.Grow(len(m[2]))
+		for _, r := range m[2] {
+			if r < 0x20 || r == 0x7f {
+				b.WriteByte(' ')
+				continue
+			}
+			b.WriteRune(r)
+		}
+		title := strings.Join(strings.Fields(b.String()), " ")
+		if title == "" {
+			return "「文章 #" + id + "」"
+		}
+		return "「" + title + "」"
 	})
 }
 

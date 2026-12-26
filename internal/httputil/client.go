@@ -240,6 +240,19 @@ func ValidateURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 	return parseAndValidateURL(rawURL, allowPrivate, false)
 }
 
+// IsPublicStaticURL reports whether rawURL is an http/https URL whose host passes static private/internal blocking without DNS lookup.
+func IsPublicStaticURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	return validateHostStatic(u.Hostname()) == nil
+}
+
 // ValidateURLForProxy checks scheme and blocks private/loopback/internal hosts when allowPrivate is false,
 // allowing public FQDNs whose local DNS resolution fails to be resolved remotely by a configured proxy.
 func ValidateURLForProxy(rawURL string, allowPrivate bool) (*url.URL, error) {
