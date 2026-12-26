@@ -9,9 +9,7 @@ import {
   Database,
   Download,
   FileArchive,
-  Filter,
   HardDrive,
-  HeartPulse,
   KeyRound,
   Loader2,
   LogOut,
@@ -93,8 +91,6 @@ interface Props {
   onOpenFeedback?: () => void
   desktopCloseToTray?: boolean
   onToggleCloseToTray?: (next: boolean) => Promise<void> | void
-  onOpenIngestRules?: () => void
-  onOpenFeedHealth?: () => void
   connectionLabel?: string
 }
 
@@ -103,7 +99,7 @@ interface SettingsSearchEntry {
   label: string
   sectionLabel: string
   keywords: string
-  target: SettingsSection | 'ingest_rules' | 'feed_health'
+  target: SettingsSection
   adminOnly?: boolean
 }
 
@@ -121,8 +117,6 @@ const SETTINGS_SEARCH_INDEX: ReadonlyArray<SettingsSearchEntry> = [
   { id: 'clipper', label: '浏览器剪藏与令牌', sectionLabel: 'AI、剪藏与集成', keywords: '剪藏 clipper 浏览器 扩展', target: 'ai' },
   { id: 'siyuan', label: '思源笔记同步', sectionLabel: 'AI、剪藏与集成', keywords: '思源 siyuan 笔记 同步', target: 'ai' },
   { id: 'mcp', label: 'MCP 接口与读写权限', sectionLabel: 'AI、剪藏与集成', keywords: 'mcp api 助手 读写', target: 'ai' },
-  { id: 'ingest-rules', label: '入库与低噪折叠规则', sectionLabel: '快捷入口', keywords: '规则 过滤 webhook 折叠 入库', target: 'ingest_rules' },
-  { id: 'feed-health', label: '订阅源健康度体检', sectionLabel: '快捷入口', keywords: '健康 体检 失败 异常 失效', target: 'feed_health' },
   { id: 'retention', label: '文章保留天数与自动清理', sectionLabel: '数据与备份', keywords: '保留 清理 过期 天数 永久珍藏 媒体', target: 'safety' },
   { id: 'backup-webdav', label: '备份、WebDAV 与便携导出', sectionLabel: '数据与备份', keywords: '备份 webdav 导出 zip opml 恢复', target: 'safety' },
   { id: 'network-recovery', label: '网络恢复与历史补图', sectionLabel: '数据与备份', keywords: '恢复 补图 诊断 日志 抓取失败', target: 'safety' },
@@ -169,8 +163,6 @@ export function SettingsPage({
   onOpenFeedback,
   desktopCloseToTray = true,
   onToggleCloseToTray,
-  onOpenIngestRules,
-  onOpenFeedHealth,
   connectionLabel,
 }: Props) {
   const isAdmin = user.role === 'admin'
@@ -1138,7 +1130,7 @@ export function SettingsPage({
   const navGroups: Array<{
     heading: string
     items: Array<{
-      id: SettingsSection | 'ingest_rules' | 'feed_health'
+      id: SettingsSection
       label: string
       Icon: typeof Palette
       onClick: () => void
@@ -1174,28 +1166,6 @@ export function SettingsPage({
           onClick: () => handleSelectSection('ai'),
           isActive: section === 'ai',
         },
-        ...(onOpenIngestRules
-          ? [
-              {
-                id: 'ingest_rules' as const,
-                label: '入库与过滤规则',
-                Icon: Filter,
-                onClick: () => runWithUnsavedGuard(() => onOpenIngestRules()),
-                isActive: false,
-              },
-            ]
-          : []),
-        ...(onOpenFeedHealth
-          ? [
-              {
-                id: 'feed_health' as const,
-                label: '订阅源健康度',
-                Icon: HeartPulse,
-                onClick: () => runWithUnsavedGuard(() => onOpenFeedHealth()),
-                isActive: false,
-              },
-            ]
-          : []),
       ],
     },
     {
@@ -1241,8 +1211,6 @@ export function SettingsPage({
   const searchResults = searchQueryTrimmed
     ? SETTINGS_SEARCH_INDEX.filter((item) => {
         if (item.adminOnly && !isAdmin) return false
-        if (item.target === 'ingest_rules' && !onOpenIngestRules) return false
-        if (item.target === 'feed_health' && !onOpenFeedHealth) return false
         const hay = `${item.label} ${item.sectionLabel} ${item.keywords}`.toLowerCase()
         return hay.includes(searchQueryTrimmed)
       })
@@ -1344,38 +1312,32 @@ export function SettingsPage({
                   <X className="h-3 w-3" />
                 </button>
               )}
-              {searchQueryTrimmed && (
-                <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-64 overflow-y-auto rounded-xl border border-stone-200 bg-white p-1 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-                  {searchResults.length === 0 ? (
-                    <div className="px-3 py-3 text-center text-xs text-stone-400 dark:text-zinc-500">
-                      未找到匹配的设置项
-                    </div>
-                  ) : (
-                    searchResults.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => {
-                          setSettingsSearch('')
-                          if (item.target === 'ingest_rules') {
-                            runWithUnsavedGuard(() => onOpenIngestRules?.())
-                          } else if (item.target === 'feed_health') {
-                            runWithUnsavedGuard(() => onOpenFeedHealth?.())
-                          } else {
-                            handleSelectSection(item.target)
-                          }
-                        }}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition hover:bg-stone-100 dark:hover:bg-zinc-800"
-                      >
-                        <span className="truncate font-medium text-stone-800 dark:text-zinc-100">{item.label}</span>
-                        <span className="shrink-0 text-[10px] text-stone-400 dark:text-zinc-500">{item.sectionLabel}</span>
-                      </button>
-                    ))
-                  )}
-                </div>
-              )}
             </div>
-            {navGroups.map((group, groupIdx) => (
+            {searchQueryTrimmed ? (
+              <div className="flex w-full flex-col gap-1">
+                {searchResults.length === 0 ? (
+                  <div className="px-3 py-4 text-center text-xs text-stone-400 dark:text-zinc-500">
+                    未找到匹配的设置项
+                  </div>
+                ) : (
+                  searchResults.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setSettingsSearch('')
+                        handleSelectSection(item.target)
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition hover:bg-stone-200/70 dark:hover:bg-zinc-800"
+                    >
+                      <span className="truncate font-medium text-stone-800 dark:text-zinc-100">{item.label}</span>
+                      <span className="shrink-0 text-[10px] text-stone-400 dark:text-zinc-500">{item.sectionLabel}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            ) : (
+            navGroups.map((group, groupIdx) => (
               <div
                 key={group.heading}
                 className={`contents md:flex md:flex-col md:gap-1 ${groupIdx > 0 ? 'md:mt-3 md:border-t md:border-stone-200/80 md:pt-3 dark:md:border-zinc-800/80' : ''}`}
@@ -1399,7 +1361,8 @@ export function SettingsPage({
                   </button>
                 ))}
               </div>
-            ))}
+            ))
+            )}
             <div className="contents md:mt-auto md:block md:border-t md:border-stone-200/80 md:pt-3 dark:md:border-zinc-800/80">
               {onOpenFeedback && (
                 <button

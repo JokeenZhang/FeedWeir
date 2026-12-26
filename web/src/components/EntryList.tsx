@@ -1,17 +1,16 @@
 import {
   Archive,
   ArchiveRestore,
-  ArrowRight,
   Bookmark,
   Check,
   CheckCheck,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Circle,
   ExternalLink,
-  EyeOff,
   Filter,
   Headphones,
   Home,
@@ -26,7 +25,6 @@ import {
   Share2,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Tag as TagIcon,
   Trash2,
   X,
@@ -51,13 +49,14 @@ interface Props {
   entries: Entry[]
   allTags: Tag[]
   total: number
+  scopeUnreadCount?: number
   loading: boolean
   selectedEntryId: number | null
   searchQuery: string
   searchScope?: 'current' | 'all'
   searchMode?: 'keyword' | 'semantic'
   vectorAvailable?: boolean
-  focusSearchSeq?: number
+  onOpenSearch?: () => void
   onSearchChange: (q: string) => void
   onSearchScopeChange?: (next: 'current' | 'all') => void
   onSearchModeChange?: (mode: 'keyword' | 'semantic') => void
@@ -74,8 +73,11 @@ interface Props {
   onToggleArchiveEntry?: (entry: Entry) => void
   onToggleEntryTag?: (entry: Entry, tagId: number, attached: boolean) => void | Promise<void>
   onJumpToFeed?: (feedId: number, feedTitle: string) => void
-  onMarkAboveRead: () => void
+  onMarkAboveRead: (entryId?: number) => void
   onMarkAllRead: () => void
+  onMarkOlderRead?: (days: 1 | 3 | 7 | 30) => void
+  markOlderState?: { hidden: boolean; disabled: boolean; reason: string }
+  hasActiveSearchQuery?: boolean
   onBatchMarkRead: (entryIds: number[]) => Promise<void>
   onBatchAttachTag: (entryIds: number[], tagId: number) => Promise<void>
   onRefresh: () => void
@@ -86,8 +88,6 @@ interface Props {
   onSetStartPage: () => void
   onLoadMore: () => void
   infiniteScrollEnabled?: boolean
-  nextUnreadFeed?: { id: number; title: string; unread_count: number } | null
-  onMarkReadAndJumpNext?: () => void
   onScrollMarkRead: (entryId: number) => Promise<boolean> | boolean | void
   activeFeed?: Feed | null
   feedArchivedOnly?: boolean
@@ -252,16 +252,16 @@ export const EntryList = memo(function EntryList({
   entries,
   allTags,
   total,
+  scopeUnreadCount,
   loading,
   selectedEntryId,
   searchQuery,
   searchScope = 'current',
   searchMode = 'keyword',
   vectorAvailable = false,
-  focusSearchSeq = 0,
+  onOpenSearch,
   onSearchChange,
   onSearchScopeChange,
-  onSearchModeChange,
   viewConfig,
   isCustomFeed,
   deviceKey,
@@ -277,6 +277,9 @@ export const EntryList = memo(function EntryList({
   onJumpToFeed,
   onMarkAboveRead,
   onMarkAllRead,
+  onMarkOlderRead,
+  markOlderState,
+  hasActiveSearchQuery = false,
   onBatchMarkRead,
   onBatchAttachTag,
   onRefresh,
@@ -287,8 +290,6 @@ export const EntryList = memo(function EntryList({
   onSetStartPage,
   onLoadMore,
   infiniteScrollEnabled = true,
-  nextUnreadFeed = null,
-  onMarkReadAndJumpNext,
   onScrollMarkRead,
   activeFeed,
   feedArchivedOnly = false,
@@ -305,7 +306,6 @@ export const EntryList = memo(function EntryList({
   const [menuOpen, setMenuOpen] = useState(false)
   const [viewOpen, setViewOpen] = useState(false)
   const handleCloseViewOptions = useCallback(() => setViewOpen(false), [])
-  const [searchOpen, setSearchOpen] = useState(false)
   const [batchMode, setBatchMode] = useState(false)
   const [batchSelected, setBatchSelected] = useState<number[]>([])
   const [batchTagId, setBatchTagId] = useState<string>('')
@@ -347,24 +347,24 @@ export const EntryList = memo(function EntryList({
   }, [])
   const [contextMenu, setContextMenu] = useState<{ entryId: number; x: number; y: number } | null>(null)
   const [tagSubmenuOpen, setTagSubmenuOpen] = useState(false)
+  const [olderMenuOpen, setOlderMenuOpen] = useState(false)
   const viewTriggerRef = useRef<HTMLButtonElement | null>(null)
   const moreMenuWrapRef = useRef<HTMLDivElement | null>(null)
   const contextMenuRef = useRef<HTMLDivElement | null>(null)
   const tagSubmenuRef = useRef<HTMLDivElement | null>(null)
-  const searchInputRef = useRef<HTMLInputElement | null>(null)
   const listContainerRef = useRef<HTMLDivElement | null>(null)
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null)
   const activeLayout = normalizeViewLayout(viewConfig.layout)
 
   useEffect(() => {
-    if (focusSearchSeq <= 0) return
-    setSearchOpen(true)
-    const raf = window.requestAnimationFrame(() => {
-      searchInputRef.current?.focus()
-      searchInputRef.current?.select()
-    })
-    return () => window.cancelAnimationFrame(raf)
-  }, [focusSearchSeq])
+    if (!menuOpen) {
+      setOlderMenuOpen(false)
+    }
+  }, [menuOpen])
+
+  useEffect(() => {
+    setOlderMenuOpen(false)
+  }, [scope.scope, scope.targetId, feedArchivedOnly])
 
   useEffect(() => {
     if (!menuOpen && !contextMenu) return
@@ -537,7 +537,18 @@ export const EntryList = memo(function EntryList({
   useEffect(() => {
     setBatchMode(false)
     setBatchSelected([])
+    setMenuOpen(false)
+    setViewOpen(false)
+    setContextMenu(null)
+    setTagSubmenuOpen(false)
   }, [scope.scope, scope.targetId])
+
+  useEffect(() => {
+    if (entries.length === 0 && batchMode) {
+      setBatchMode(false)
+      setBatchSelected([])
+    }
+  }, [entries.length, batchMode])
 
   useEffect(() => {
     setBatchSelected((prev) => {
@@ -786,6 +797,14 @@ export const EntryList = memo(function EntryList({
     : effectiveOnlyUnread
       ? Math.max(0, total - entries.filter((e) => !e.is_read).length)
       : Math.max(0, total - entries.length)
+  const hasLoadedUnread = entries.some((e) => !e.is_read)
+  const canMarkAllRead =
+    !isFeedArchivedView &&
+    (hasActiveSearchQuery
+      ? hasLoadedUnread || remainingToLoad > 0
+      : typeof scopeUnreadCount === 'number'
+        ? scopeUnreadCount > 0 || hasLoadedUnread
+        : hasLoadedUnread || remainingToLoad > 0)
 
   const onLoadMoreRef = useRef(onLoadMore)
   onLoadMoreRef.current = onLoadMore
@@ -808,18 +827,6 @@ export const EntryList = memo(function EntryList({
     return () => io.disconnect()
   }, [infiniteScrollEnabled, remainingToLoad, loading, entries.length])
 
-  const hasUnreadInLoaded = useMemo(() => entries.some((e) => !e.is_read), [entries])
-  const showCompletionCard = Boolean(
-    !loading &&
-      !batchMode &&
-      remainingToLoad === 0 &&
-      entries.length > 0 &&
-      !isSemanticActive &&
-      !isFeedArchivedView &&
-      scope.scope !== 'read_later' &&
-      scope.scope !== 'history' &&
-      (hasUnreadInLoaded || nextUnreadFeed),
-  )
   const hasSelectedInList = Boolean(selectedEntryId && entries.some((e) => e.id === selectedEntryId))
   const hasActiveViewFilter = Boolean(
     isCustomFeed ||
@@ -872,12 +879,13 @@ export const EntryList = memo(function EntryList({
         <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
+            disabled={entries.length === 0 && !batchMode}
             onClick={() => {
               setBatchMode((v) => !v)
               setBatchSelected([])
             }}
-            title="批量选择 / 打标签"
-            className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
+            title={entries.length === 0 && !batchMode ? '当前列表暂无文章' : '批量选择 / 打标签'}
+            className={`rounded-lg p-1.5 hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-zinc-800 ${
               batchMode ? 'bg-teal-50 text-teal-600 dark:bg-teal-950/50' : 'text-stone-500'
             }`}
           >
@@ -886,26 +894,29 @@ export const EntryList = memo(function EntryList({
           <button
             type="button"
             onClick={() => {
-              if (searchOpen || searchQuery) {
-                onSearchChange('')
-                setSearchOpen(false)
-              } else {
-                setSearchOpen(true)
+              if (onOpenSearch) {
+                onOpenSearch()
               }
             }}
-            title={searchOpen || searchQuery ? '清空并收起搜索' : '全文检索'}
-            className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-              searchOpen || searchQuery ? 'bg-teal-50 text-teal-600 dark:bg-teal-950/50 dark:text-teal-300' : 'text-stone-500'
-            }`}
+            title="在当前范围搜索 (/)"
+            aria-label="在当前范围搜索"
+            className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
           >
             <Search className="h-4 w-4" />
           </button>
           <button
             type="button"
-            disabled={!hasSelectedInList}
-            onClick={onMarkAboveRead}
-            title={hasSelectedInList ? '标记以上为已读 (M)' : '请先选中一篇文章，再标记以上为已读 (M)'}
-            className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-35 disabled:pointer-events-none dark:hover:bg-zinc-800"
+            disabled={!canMarkAllRead}
+            onClick={onMarkAllRead}
+            title={
+              isFeedArchivedView
+                ? '已折叠视图不支持全部标已读，请使用批量选择'
+                : canMarkAllRead
+                  ? '全部标记为已读 (Shift+M)'
+                  : '当前范围暂无未读文章'
+            }
+            aria-label="全部标记为已读"
+            className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-zinc-800"
           >
             <CheckCheck className="h-4 w-4" />
           </button>
@@ -928,6 +939,7 @@ export const EntryList = memo(function EntryList({
               open={viewOpen}
               triggerRef={viewTriggerRef}
               scope={scope}
+              feedArchivedOnly={feedArchivedOnly}
               config={viewConfig}
               isCustomFeed={isCustomFeed}
               deviceKey={deviceKey}
@@ -952,7 +964,7 @@ export const EntryList = memo(function EntryList({
             {menuOpen && (
               <div
                 onContextMenu={(e) => e.preventDefault()}
-                className="absolute right-0 top-9 z-40 w-48 rounded-xl border border-stone-200 bg-white py-1.5 text-sm shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+                className="absolute right-0 top-9 z-40 max-h-[calc(100vh-4rem)] w-56 overflow-y-auto rounded-xl border border-stone-200 bg-white py-1.5 text-sm shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
               >
                   {activeFeed && (
                     <>
@@ -1067,15 +1079,70 @@ export const EntryList = memo(function EntryList({
                   {!isFeedArchivedView && (
                     <button
                       type="button"
+                      disabled={!hasSelectedInList}
+                      title={
+                        !hasSelectedInList
+                          ? '请先选中一篇文章'
+                          : '将当前选中文章及其上方未读文章标为已读 (M)'
+                      }
                       onClick={() => {
                         setMenuOpen(false)
-                        onMarkAllRead()
+                        onMarkAboveRead()
                       }}
-                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-zinc-800"
                     >
                       <CheckCheck className="h-3.5 w-3.5" />
-                      全部标记为已读
+                      标记以上为已读 (M)
                     </button>
+                  )}
+                  {markOlderState && !markOlderState.hidden && onMarkOlderRead && (
+                    <div>
+                      <button
+                        type="button"
+                        aria-expanded={!markOlderState.disabled && olderMenuOpen}
+                        disabled={markOlderState.disabled}
+                        title={markOlderState.disabled ? markOlderState.reason : '按发布时间批量标已读'}
+                        onClick={() => {
+                          if (!markOlderState.disabled) {
+                            setOlderMenuOpen((v) => !v)
+                          }
+                        }}
+                        className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-zinc-800"
+                      >
+                        <span className="flex items-center gap-2">
+                          <CheckCheck className="h-3.5 w-3.5" />
+                          按时间标已读
+                        </span>
+                        {olderMenuOpen && !markOlderState.disabled ? (
+                          <ChevronDown className="h-3.5 w-3.5 text-stone-400" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5 text-stone-400" />
+                        )}
+                      </button>
+                      {markOlderState.disabled && markOlderState.reason && (
+                        <p className="px-3 pb-1 text-[11px] leading-snug text-stone-400 dark:text-zinc-500">
+                          {markOlderState.reason}
+                        </p>
+                      )}
+                      {!markOlderState.disabled && olderMenuOpen && (
+                        <div className="grid grid-cols-2 gap-1.5 px-3 py-1.5">
+                          {([1, 3, 7, 30] as const).map((days) => (
+                            <button
+                              key={days}
+                              type="button"
+                              onClick={() => {
+                                setOlderMenuOpen(false)
+                                setMenuOpen(false)
+                                onMarkOlderRead(days)
+                              }}
+                              className="min-h-[36px] rounded-lg border border-stone-200 bg-stone-50 px-2 py-1 text-xs font-medium text-stone-700 hover:border-teal-300 hover:bg-teal-50 hover:text-teal-700 dark:border-zinc-700 dark:bg-zinc-800/70 dark:text-zinc-200 dark:hover:border-teal-700 dark:hover:bg-teal-950/40 dark:hover:text-teal-300"
+                            >
+                              {days} 天前
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   )}
                   {scope.scope !== 'archived' && (
                     <button
@@ -1209,126 +1276,6 @@ export const EntryList = memo(function EntryList({
         </div>
       )}
 
-      {/* Search bar */}
-      {(searchOpen || searchQuery) && (
-        <div className="flex items-center gap-2 border-b border-stone-200 bg-stone-50 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900">
-          {vectorAvailable && searchMode === 'semantic' ? (
-            <Sparkles className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
-          ) : (
-            <Search className="h-3.5 w-3.5 shrink-0 text-stone-400 dark:text-zinc-400" />
-          )}
-          <input
-            ref={searchInputRef}
-            type="text"
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            onKeyDown={(e) => {
-              if (isIMEComposing(e)) return
-              if (e.key === 'Escape') {
-                e.preventDefault()
-                e.stopPropagation()
-                onSearchChange('')
-                setSearchOpen(false)
-              } else if (e.key === 'Enter' || e.key === 'ArrowDown') {
-                e.preventDefault()
-                e.currentTarget.blur()
-                if (entries.length > 0 && !selectedEntryId) {
-                  onSelectEntry(entries[0])
-                }
-              }
-            }}
-            placeholder={
-              vectorAvailable && searchMode === 'semantic'
-                ? '语义搜索：输入自然语言问题或主题…'
-                : searchScope === 'all'
-                  ? '全库搜索全部文章（含已折叠与低噪）…'
-                  : '全文搜索标题、摘要与已存正文…'
-            }
-            autoFocus
-            className="min-w-0 flex-1 bg-transparent text-sm outline-none"
-          />
-          {onSearchScopeChange && !(vectorAvailable && searchMode === 'semantic') && (
-            <div
-              role="group"
-              aria-label="搜索范围切换"
-              className="inline-flex shrink-0 items-center rounded-lg border border-stone-200 bg-stone-100/80 p-0.5 text-[11px] dark:border-zinc-700 dark:bg-zinc-800"
-            >
-              <button
-                type="button"
-                aria-pressed={searchScope === 'current'}
-                onClick={() => onSearchScopeChange('current')}
-                title={scope.scope === 'all' ? '仅搜索活跃订阅源文章' : `仅搜索「${scope.label}」范围内文章`}
-                className={`rounded-md px-1.5 py-0.5 font-medium transition ${
-                  searchScope === 'current'
-                    ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
-                    : 'text-stone-500 hover:text-stone-800 dark:text-zinc-400 dark:hover:text-zinc-200'
-                }`}
-              >
-                {scope.scope === 'all' ? '活跃' : '当前'}
-              </button>
-              <button
-                type="button"
-                aria-pressed={searchScope === 'all'}
-                onClick={() => onSearchScopeChange('all')}
-                title="检索全部订阅源文章（含已折叠与低噪）"
-                className={`rounded-md px-1.5 py-0.5 font-medium transition ${
-                  searchScope === 'all'
-                    ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
-                    : 'text-stone-500 hover:text-stone-800 dark:text-zinc-400 dark:hover:text-zinc-200'
-                }`}
-              >
-                全部
-              </button>
-            </div>
-          )}
-          {vectorAvailable && onSearchModeChange && (
-            <div
-              role="group"
-              aria-label="搜索模式切换"
-              className="inline-flex shrink-0 items-center rounded-lg border border-stone-200 bg-stone-100/80 p-0.5 text-[11px] dark:border-zinc-700 dark:bg-zinc-800"
-            >
-              <button
-                type="button"
-                aria-pressed={searchMode === 'keyword'}
-                onClick={() => onSearchModeChange('keyword')}
-                className={`rounded-md px-1.5 py-0.5 font-medium transition ${
-                  searchMode === 'keyword'
-                    ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
-                    : 'text-stone-500 hover:text-stone-800 dark:text-zinc-400 dark:hover:text-zinc-200'
-                }`}
-              >
-                关键词
-              </button>
-              <button
-                type="button"
-                aria-pressed={searchMode === 'semantic'}
-                onClick={() => onSearchModeChange('semantic')}
-                className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 font-medium transition ${
-                  searchMode === 'semantic'
-                    ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
-                    : 'text-stone-500 hover:text-stone-800 dark:text-zinc-400 dark:hover:text-zinc-200'
-                }`}
-              >
-                <Sparkles className="h-2.5 w-2.5" />
-                语义
-              </button>
-            </div>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              onSearchChange('')
-              setSearchOpen(false)
-            }}
-            title="清空并收起搜索"
-            aria-label="清空并收起搜索"
-            className="shrink-0 text-stone-400 hover:text-stone-600 dark:text-zinc-400 dark:hover:text-zinc-200"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
       {/* Batch action bar */}
       {batchMode && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-teal-200 bg-teal-50/80 px-3 py-2 text-xs dark:border-teal-900 dark:bg-teal-950/40">
@@ -1423,7 +1370,6 @@ export const EntryList = memo(function EntryList({
                     type="button"
                     onClick={() => {
                       onSearchChange('')
-                      setSearchOpen(false)
                     }}
                     className="rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
                   >
@@ -1486,7 +1432,6 @@ export const EntryList = memo(function EntryList({
                 onToggleBatch={toggleBatchId}
                 onToggleRead={onToggleRead}
                 onToggleReadLater={onToggleReadLater}
-                onToggleArchiveEntry={onToggleArchiveEntry}
                 onOpenMenu={handleOpenEntryContextMenu}
                 onJumpToFeed={onJumpToFeed}
               />
@@ -1516,7 +1461,6 @@ export const EntryList = memo(function EntryList({
                   onToggleBatch={toggleBatchId}
                   onToggleRead={onToggleRead}
                   onToggleReadLater={onToggleReadLater}
-                  onToggleArchiveEntry={onToggleArchiveEntry}
                   onOpenMenu={handleOpenEntryContextMenu}
                   onJumpToFeed={onJumpToFeed}
                 />
@@ -1537,39 +1481,6 @@ export const EntryList = memo(function EntryList({
             </button>
           </div>
         )}
-
-        {showCompletionCard && (
-          <div className="m-3 rounded-2xl border border-stone-200/80 bg-stone-50/80 p-3.5 text-center dark:border-zinc-800 dark:bg-zinc-900/60">
-            <p className="text-xs text-stone-500 dark:text-zinc-400">
-              {hasUnreadInLoaded ? '已加载当前范围全部文章' : '当前范围未读已清零'}
-            </p>
-            <div className="mt-2.5 flex flex-col gap-1.5">
-              {onMarkReadAndJumpNext && nextUnreadFeed ? (
-                <button
-                  type="button"
-                  onClick={onMarkReadAndJumpNext}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-teal-600 px-3 py-2 text-xs font-medium text-white hover:bg-teal-700"
-                >
-                  <span className="truncate">
-                    {hasUnreadInLoaded
-                      ? `全部标已读并进入「${nextUnreadFeed.title}」`
-                      : `进入下一个未读源「${nextUnreadFeed.title}」`}
-                  </span>
-                  <ArrowRight className="h-3.5 w-3.5 shrink-0" />
-                </button>
-              ) : hasUnreadInLoaded ? (
-                <button
-                  type="button"
-                  onClick={onMarkAllRead}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-teal-600 px-3 py-2 text-xs font-medium text-white hover:bg-teal-700"
-                >
-                  <CheckCheck className="h-3.5 w-3.5" />
-                  当前列表全部标为已读
-                </button>
-              ) : null}
-            </div>
-          </div>
-        )}
       </div>
 
       {contextMenu && contextMenuEntry && (
@@ -1583,12 +1494,13 @@ export const EntryList = memo(function EntryList({
             <button
               type="button"
               disabled={!contextEntryUrl}
+              title={!contextEntryUrl ? '该文章暂无可用的原始网页链接' : undefined}
               onMouseEnter={() => setTagSubmenuOpen(false)}
               onClick={() => {
                 if (contextEntryUrl) openExternalURL(contextEntryUrl)
                 setContextMenu(null)
               }}
-              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-stone-100 disabled:pointer-events-none disabled:opacity-40 dark:hover:bg-zinc-800"
+              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-zinc-800"
             >
               <span className="pl-5">在新页面打开源网页</span>
               <ExternalLink className="h-4 w-4 shrink-0 text-stone-500 dark:text-zinc-400" />
@@ -1612,6 +1524,21 @@ export const EntryList = memo(function EntryList({
                 <Circle className="h-4 w-4 shrink-0 text-stone-500 dark:text-zinc-400" />
               )}
             </button>
+
+            {!isFeedArchivedView && (
+              <button
+                type="button"
+                onMouseEnter={() => setTagSubmenuOpen(false)}
+                onClick={() => {
+                  onMarkAboveRead(contextMenuEntry.id)
+                  setContextMenu(null)
+                }}
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
+              >
+                <span className="pl-5">标记以上为已读</span>
+                <CheckCheck className="h-4 w-4 shrink-0 text-stone-500 dark:text-zinc-400" />
+              </button>
+            )}
 
             {onToggleReadLater && (
               <button
@@ -1726,75 +1653,6 @@ export const EntryList = memo(function EntryList({
   )
 })
 
-function HoverQuickActions({
-  entry,
-  onToggleRead,
-  onToggleReadLater,
-  onToggleArchiveEntry,
-}: {
-  entry: Entry
-  onToggleRead: (entry: Entry) => void
-  onToggleReadLater?: (entry: Entry) => void
-  onToggleArchiveEntry?: (entry: Entry) => void
-}) {
-  const safeUrl = safeExternalURL(entry.url)
-  return (
-    <div
-      onClick={(e) => e.stopPropagation()}
-      className="pointer-events-none absolute right-2 top-2 z-10 hidden items-center gap-0.5 rounded-lg border border-stone-200/90 bg-white/95 p-0.5 opacity-0 shadow-sm backdrop-blur-xs transition-opacity [@media(hover:hover)]:flex [@media(hover:hover)]:group-hover:pointer-events-auto [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:pointer-events-auto [@media(hover:hover)]:group-focus-within:opacity-100 dark:border-zinc-700 dark:bg-zinc-900/95"
-    >
-      <button
-        type="button"
-        title={entry.is_read ? '标记为未读 (,)' : '标记为已读 (,)'}
-        aria-label={entry.is_read ? '标记为未读' : '标记为已读'}
-        onClick={() => onToggleRead(entry)}
-        className={`rounded-md p-1 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-          entry.is_read ? 'text-stone-400' : 'text-teal-600 dark:text-teal-400'
-        }`}
-      >
-        {entry.is_read ? <Circle className="h-3.5 w-3.5" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-      </button>
-      {onToggleReadLater && (
-        <button
-          type="button"
-          title={entry.is_read_later ? '取消稍后阅读 (Y)' : '加入稍后阅读 (Y)'}
-          aria-label={entry.is_read_later ? '取消稍后阅读' : '加入稍后阅读'}
-          onClick={() => onToggleReadLater(entry)}
-          className={`rounded-md p-1 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-            entry.is_read_later ? 'text-amber-500' : 'text-stone-500 dark:text-zinc-400'
-          }`}
-        >
-          <Bookmark className={`h-3.5 w-3.5 ${entry.is_read_later ? 'fill-current' : ''}`} />
-        </button>
-      )}
-      {onToggleArchiveEntry && (
-        <button
-          type="button"
-          title={entry.is_archived ? '取消折叠（恢复活跃）' : '折叠此文章（低噪隐藏）'}
-          aria-label={entry.is_archived ? '取消折叠此文章' : '折叠此文章'}
-          onClick={() => onToggleArchiveEntry(entry)}
-          className={`rounded-md p-1 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-            entry.is_archived ? 'text-teal-600 dark:text-teal-400' : 'text-stone-500 dark:text-zinc-400'
-          }`}
-        >
-          {entry.is_archived ? <ArchiveRestore className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-        </button>
-      )}
-      {safeUrl && (
-        <button
-          type="button"
-          title="在新页面打开原文 (V)"
-          aria-label="在新页面打开原文"
-          onClick={() => openExternalURL(safeUrl)}
-          className="rounded-md p-1 text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-        >
-          <ExternalLink className="h-3.5 w-3.5" />
-        </button>
-      )}
-    </div>
-  )
-}
-
 const EntryRow = memo(function EntryRow({
   entry,
   layout,
@@ -1811,7 +1669,6 @@ const EntryRow = memo(function EntryRow({
   onToggleBatch,
   onToggleRead,
   onToggleReadLater,
-  onToggleArchiveEntry,
   onOpenMenu,
   onJumpToFeed,
 }: {
@@ -1830,7 +1687,6 @@ const EntryRow = memo(function EntryRow({
   onToggleBatch: (id: number) => void
   onToggleRead: (entry: Entry) => void
   onToggleReadLater?: (entry: Entry) => void
-  onToggleArchiveEntry?: (entry: Entry) => void
   onOpenMenu: (entry: Entry, x: number, y: number) => void
   onJumpToFeed?: (feedId: number, feedTitle: string) => void
 }) {
@@ -1905,14 +1761,6 @@ const EntryRow = memo(function EntryRow({
                 : 'bg-white hover:bg-stone-50 dark:bg-zinc-950 dark:hover:bg-zinc-900/60'
           }`}
         >
-        {!batchMode && (
-          <HoverQuickActions
-            entry={entry}
-            onToggleRead={onToggleRead}
-            onToggleReadLater={onToggleReadLater}
-            onToggleArchiveEntry={onToggleArchiveEntry}
-          />
-        )}
         {batchMode ? (
           <input
             type="checkbox"
@@ -1975,14 +1823,6 @@ const EntryRow = memo(function EntryRow({
               : 'border-stone-200/80 bg-white hover:border-stone-300 dark:border-zinc-800 dark:bg-zinc-900/70 dark:hover:border-zinc-700'
         }`}
       >
-        {!batchMode && (
-          <HoverQuickActions
-            entry={entry}
-            onToggleRead={onToggleRead}
-            onToggleReadLater={onToggleReadLater}
-            onToggleArchiveEntry={onToggleArchiveEntry}
-          />
-        )}
         {batchMode && (
           <input
             type="checkbox"
@@ -2058,14 +1898,6 @@ const EntryRow = memo(function EntryRow({
               : 'bg-white hover:bg-stone-50 dark:bg-zinc-950 dark:hover:bg-zinc-900/60'
         }`}
       >
-      {!batchMode && (
-        <HoverQuickActions
-          entry={entry}
-          onToggleRead={onToggleRead}
-          onToggleReadLater={onToggleReadLater}
-          onToggleArchiveEntry={onToggleArchiveEntry}
-        />
-      )}
       <div className="flex items-start justify-between gap-2.5">
         {batchMode && (
           <input

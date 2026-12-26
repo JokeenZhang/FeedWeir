@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ScopeState, ViewConfig } from '../types'
-import { type ActiveViewLayout, normalizeViewLayout } from '../utils/viewConfig'
+import { type ActiveViewLayout, normalizeViewLayout, shouldApplyOnlyUnread } from '../utils/viewConfig'
 
 interface Props {
   open: boolean
   triggerRef?: React.RefObject<HTMLElement | null>
   scope: ScopeState
+  feedArchivedOnly?: boolean
   config: ViewConfig
   isCustomFeed: boolean
   deviceKey: 'desktop' | 'mobile'
@@ -24,6 +25,7 @@ export function ViewOptionsPopover({
   open,
   triggerRef,
   scope,
+  feedArchivedOnly = false,
   config,
   isCustomFeed,
   deviceKey,
@@ -82,6 +84,7 @@ export function ViewOptionsPopover({
   if (!open) return null
   const canCustomFeed = scope.scope === 'feed' && scope.targetId > 0
   const activeLayout = normalizeViewLayout(config.layout)
+  const onlyUnreadApplicable = shouldApplyOnlyUnread(scope.scope, feedArchivedOnly, false)
 
   return (
     <div
@@ -152,14 +155,25 @@ export function ViewOptionsPopover({
       </div>
 
       <div className="space-y-2.5 text-sm">
-        <label className="flex cursor-pointer items-center justify-between">
-          <span>只显示未读 (B)</span>
-          <input
-            type="checkbox"
-            checked={config.only_unread}
-            onChange={(e) => onChange({ ...config, only_unread: e.target.checked }, isCustomFeed)}
-          />
-        </label>
+        <div>
+          <label
+            className={`flex items-center justify-between ${
+              onlyUnreadApplicable ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'
+            }`}
+            title={!onlyUnreadApplicable ? '当前视图默认展示全部文章' : undefined}
+          >
+            <span>只显示未读 (B)</span>
+            <input
+              type="checkbox"
+              disabled={!onlyUnreadApplicable}
+              checked={onlyUnreadApplicable && config.only_unread}
+              onChange={(e) => onChange({ ...config, only_unread: e.target.checked }, isCustomFeed)}
+            />
+          </label>
+          {!onlyUnreadApplicable && (
+            <p className="mt-0.5 text-[11px] text-stone-400 dark:text-zinc-500">当前视图默认展示全部文章</p>
+          )}
+        </div>
         <label className="flex cursor-pointer items-center justify-between">
           <span>从旧到新排序</span>
           <input

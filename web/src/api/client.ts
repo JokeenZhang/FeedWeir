@@ -425,9 +425,23 @@ export const api = {
     scope?: string
     target_id?: number
     before?: string
+    published_before?: string
     since?: string
     q?: string
-  }) => request<{ ok: boolean }>('/api/entries/mark-read', { method: 'POST', body: JSON.stringify(payload) }),
+  }) =>
+    request<{
+      ok: boolean
+      marked_count?: number
+      undoable?: boolean
+      marked_entry_ids?: number[]
+      server_time?: string
+    }>('/api/entries/mark-read', { method: 'POST', body: JSON.stringify(payload) }),
+  markUnread: (payload: { entry_ids: number[] }) =>
+    request<{
+      ok: boolean
+      restored_count: number
+      server_time?: string
+    }>('/api/entries/mark-unread', { method: 'POST', body: JSON.stringify(payload) }),
   fetchFulltext: (id: number, force = false) =>
     request<Entry>(`/api/entries/${id}/fulltext${force ? '?force=true' : ''}`, { method: 'POST' }),
   archiveMedia: (id: number) =>

@@ -1,13 +1,13 @@
 import { Archive, Bookmark, Circle, Command, CornerDownLeft, Folder as FolderIcon, Highlighter, Loader2, Rss, Search, ShieldCheck, Sparkles, Tag as TagIcon, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
-import type { Entry, EntryAnnotationItem, Feed, Folder, Tag } from '../types'
+import type { Entry, EntryAnnotationItem, Feed, Folder, ScopeState, Tag } from '../types'
 import { clientLog } from '../utils/logger'
 import { renderHighlightedText } from '../utils/searchHighlight'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 import { formatRelativeTime } from '../utils/viewConfig'
 
-type GlobalSearchTab = 'all' | 'active' | 'read_later' | 'annotations' | 'commands'
+export type GlobalSearchTab = 'current' | 'all' | 'feeds' | 'read_later' | 'annotations' | 'commands'
 
 export interface CommandPaletteItem {
   id: string
@@ -21,12 +21,15 @@ export interface CommandPaletteItem {
 
 type QuickJumpItem =
   | { kind: 'folder'; id: number; label: string; subtitle: string; key: string }
-  | { kind: 'feed'; id: number; label: string; subtitle: string; key: string }
+  | { kind: 'feed'; id: number; label: string; subtitle: string; unread?: number; key: string }
   | { kind: 'tag'; id: number; label: string; subtitle: string; key: string }
 
 interface Props {
   open: boolean
+  initialTab?: GlobalSearchTab
   initialQuery?: string
+  currentScope?: ScopeState
+  feedArchivedOnly?: boolean
   vectorAvailable?: boolean
   archivedFeedIds: ReadonlySet<number>
   feeds?: Feed[]
@@ -41,19 +44,33 @@ interface Props {
   onJumpToTag?: (tag: Tag) => void
 }
 
-const TAB_OPTIONS: ReadonlyArray<{ id: GlobalSearchTab; label: string }> = [
-  { id: 'all', label: '全部文章（含折叠与低噪）' },
-  { id: 'active', label: '仅活跃订阅' },
-  { id: 'read_later', label: '稍后阅读' },
-  { id: 'annotations', label: '划线与笔记' },
-  { id: 'commands', label: '快捷命令 (>)' },
-]
-
 const PAGE_SIZE = 30
+
+function hasDedicatedCurrentScope(scope?: ScopeState): boolean {
+  if (!scope) return false
+  return (
+    scope.scope === 'feed' ||
+    scope.scope === 'folder' ||
+    scope.scope === 'tag' ||
+    scope.scope === 'today' ||
+    scope.scope === 'pinned' ||
+    scope.scope === 'archived' ||
+    scope.scope === 'history'
+  )
+}
+
+function getLocalMidnightISO(): string {
+  const start = new Date()
+  start.setHours(0, 0, 0, 0)
+  return start.toISOString()
+}
 
 export function GlobalSearchModal({
   open,
+  initialTab = 'all',
   initialQuery = '',
+  currentScope,
+  feedArchivedOnly = false,
   vectorAvailable = false,
   archivedFeedIds,
   feeds = [],
@@ -72,9 +89,31 @@ export function GlobalSearchModal({
   const listRef = useRef<HTMLDivElement | null>(null)
   useModalFocusTrap(cardRef, open)
 
+  const canUseCurrent = hasDedicatedCurrentScope(currentScope)
+  const resolveTab = useCallback(
+    (raw: GlobalSearchTab): GlobalSearchTab => (raw === 'current' && !canUseCurrent ? 'all' : raw),
+    [canUseCurrent],
+  )
+
+  const tabOptions = useMemo<ReadonlyArray<{ id: GlobalSearchTab; label: string }>>(() => {
+    const list: Array<{ id: GlobalSearchTab; label: string }> = []
+    if (canUseCurrent && currentScope) {
+      const label = currentScope.label.length > 10 ? `${currentScope.label.slice(0, 10)}…` : currentScope.label
+      list.push({ id: 'current', label: `当前：${label}` })
+    }
+    list.push(
+      { id: 'all', label: '全部文章' },
+      { id: 'feeds', label: '订阅源' },
+      { id: 'read_later', label: '稍后阅读' },
+      { id: 'annotations', label: '划线与笔记' },
+      { id: 'commands', label: '快捷命令' },
+    )
+    return list
+  }, [canUseCurrent, currentScope])
+
   const [query, setQuery] = useState(initialQuery)
   const [debouncedQuery, setDebouncedQuery] = useState(initialQuery.trim())
-  const [tab, setTab] = useState<GlobalSearchTab>('all')
+  const [tab, setTab] = useState<GlobalSearchTab>(() => resolveTab(initialTab))
   const [mode, setMode] = useState<'keyword' | 'semantic'>('keyword')
   const [entries, setEntries] = useState<Entry[]>([])
   const [annotations, setAnnotations] = useState<EntryAnnotationItem[]>([])
@@ -87,6 +126,7 @@ export function GlobalSearchModal({
 
   useEffect(() => {
     if (!open) return
+    setTab(resolveTab(initialTab))
     setQuery(initialQuery)
     setDebouncedQuery(initialQuery.trim())
     setActiveIndex(0)
@@ -96,7 +136,7 @@ export function GlobalSearchModal({
       inputRef.current?.select()
     })
     return () => window.cancelAnimationFrame(raf)
-  }, [open, initialQuery])
+  }, [open, initialTab, initialQuery, resolveTab])
 
   useEffect(() => {
     if (!vectorAvailable && mode === 'semantic') {
@@ -113,6 +153,7 @@ export function GlobalSearchModal({
   }, [open, query])
 
   const isCommandMode = tab === 'commands' || query.trimStart().startsWith('>')
+  const isFeedsTab = !isCommandMode && tab === 'feeds'
   const commandFilter = useMemo(
     () => query.trimStart().replace(/^>+/, '').trim().toLowerCase(),
     [query],
@@ -125,29 +166,32 @@ export function GlobalSearchModal({
     })
   }, [commands, commandFilter])
 
-  const quickJumps = useMemo<QuickJumpItem[]>(() => {
-    if (isCommandMode || tab === 'annotations') return []
+  // Full list in `feeds` tab; compact top jump matches in `all` tab when query is non-empty.
+  const directoryItems = useMemo<QuickJumpItem[]>(() => {
+    if (isCommandMode || tab === 'annotations' || tab === 'read_later' || tab === 'current') return []
     const needle = query.trim().toLowerCase()
-    if (!needle) return []
+    if (!isFeedsTab && !needle) return []
+    const maxItems = isFeedsTab ? 500 : 5
     const out: QuickJumpItem[] = []
     if (onJumpToFolder) {
       for (const f of folders) {
-        if (out.length >= 5) break
-        if (f.name.toLowerCase().includes(needle)) {
+        if (out.length >= maxItems) break
+        if (!needle || f.name.toLowerCase().includes(needle)) {
           out.push({ kind: 'folder', id: f.id, label: f.name, subtitle: '文件夹', key: `folder-${f.id}` })
         }
       }
     }
     if (onJumpToFeed) {
       for (const feed of feeds) {
-        if (out.length >= 5) break
+        if (out.length >= maxItems) break
         const hay = `${feed.title} ${feed.site_url || ''}`.toLowerCase()
-        if (hay.includes(needle)) {
+        if (!needle || hay.includes(needle)) {
           out.push({
             kind: 'feed',
             id: feed.id,
             label: feed.title,
-            subtitle: archivedFeedIds.has(feed.id) ? '低噪订阅源' : '订阅源',
+            subtitle: archivedFeedIds.has(feed.id) ? '低噪源' : '订阅源',
+            unread: feed.unread_count,
             key: `feed-${feed.id}`,
           })
         }
@@ -155,21 +199,28 @@ export function GlobalSearchModal({
     }
     if (onJumpToTag) {
       for (const t of tags) {
-        if (out.length >= 5) break
-        if (t.name.toLowerCase().includes(needle)) {
+        if (out.length >= maxItems) break
+        if (!needle || t.name.toLowerCase().includes(needle)) {
           out.push({ kind: 'tag', id: t.id, label: t.name, subtitle: '标签', key: `tag-${t.id}` })
         }
       }
     }
     return out
-  }, [isCommandMode, tab, query, folders, feeds, tags, archivedFeedIds, onJumpToFolder, onJumpToFeed, onJumpToTag])
+  }, [isCommandMode, isFeedsTab, tab, query, folders, feeds, tags, archivedFeedIds, onJumpToFolder, onJumpToFeed, onJumpToTag])
 
-  const useSemantic = Boolean(!isCommandMode && vectorAvailable && mode === 'semantic' && tab !== 'annotations')
+  const semanticSupported = Boolean(
+    !isCommandMode &&
+      !isFeedsTab &&
+      vectorAvailable &&
+      tab !== 'annotations' &&
+      !(tab === 'current' && currentScope?.scope === 'history'),
+  )
+  const useSemantic = Boolean(semanticSupported && mode === 'semantic')
 
   const executeSearch = useCallback(
     async (offset: number, append: boolean) => {
       const q = debouncedQuery.trim()
-      if (isCommandMode || !q) {
+      if (isCommandMode || isFeedsTab || !q) {
         reqSeqRef.current += 1
         setEntries([])
         setAnnotations([])
@@ -208,10 +259,34 @@ export function GlobalSearchModal({
           const res = await api.semanticSearchEntries(q, PAGE_SIZE)
           if (seq !== reqSeqRef.current) return
           let rows: Entry[] = res.entries || []
-          if (tab === 'active') {
-            rows = rows.filter((item) => !archivedFeedIds.has(item.feed_id) && !item.is_archived)
-          } else if (tab === 'read_later') {
+          if (tab === 'read_later') {
             rows = rows.filter((item) => item.is_read_later)
+          } else if (tab === 'current' && currentScope) {
+            const feedMap = new Map(feeds.map((f) => [f.id, f]))
+            const midnightMs = new Date(getLocalMidnightISO()).getTime()
+            rows = rows.filter((item) => {
+              const f = feedMap.get(item.feed_id)
+              if (currentScope.scope === 'feed') {
+                return item.feed_id === currentScope.targetId && (feedArchivedOnly ? Boolean(item.is_archived) : !item.is_archived)
+              }
+              if (currentScope.scope === 'folder') {
+                return Boolean(f && f.folder_id === currentScope.targetId && !f.is_archived && !item.is_archived)
+              }
+              if (currentScope.scope === 'tag') {
+                return Boolean(item.tags?.some((t) => t.id === currentScope.targetId))
+              }
+              if (currentScope.scope === 'pinned') {
+                return Boolean(f?.is_pinned && !f.is_archived && !item.is_archived)
+              }
+              if (currentScope.scope === 'archived') {
+                return Boolean(f?.is_archived && !item.is_archived)
+              }
+              if (currentScope.scope === 'today') {
+                const ts = Date.parse(item.published_at || item.created_at || '')
+                return !item.is_archived && !f?.is_archived && Number.isFinite(ts) && ts >= midnightMs
+              }
+              return true
+            })
           }
           setAnnotations([])
           setEntries(rows)
@@ -219,9 +294,37 @@ export function GlobalSearchModal({
           return
         }
 
+        let scopeParam = 'all'
+        let targetId: number | undefined
+        let includeArchived = tab === 'all'
+        let archivedOnly: boolean | undefined
+        let since: string | undefined
+
+        if (tab === 'read_later') {
+          scopeParam = 'read_later'
+          includeArchived = false
+        } else if (tab === 'current' && currentScope) {
+          scopeParam = currentScope.scope
+          if (currentScope.scope === 'feed' || currentScope.scope === 'folder' || currentScope.scope === 'tag') {
+            targetId = currentScope.targetId
+          }
+          if (currentScope.scope === 'feed') {
+            includeArchived = Boolean(feedArchivedOnly)
+            archivedOnly = Boolean(feedArchivedOnly) || undefined
+          } else if (currentScope.scope === 'today') {
+            since = getLocalMidnightISO()
+            includeArchived = false
+          } else {
+            includeArchived = false
+          }
+        }
+
         const res = await api.listEntries({
-          scope: tab === 'read_later' ? 'read_later' : 'all',
-          include_archived: tab === 'all',
+          scope: scopeParam,
+          target_id: targetId,
+          include_archived: includeArchived,
+          archived_only: archivedOnly,
+          since,
           omit_content: true,
           q,
           limit: PAGE_SIZE,
@@ -238,8 +341,8 @@ export function GlobalSearchModal({
         setTotal(res.total)
       } catch (err) {
         if (seq !== reqSeqRef.current) return
-        const msg = (err as Error)?.message || '全局搜索失败，请重试'
-        clientLog.warn('search', `global search failed: ${msg}`)
+        const msg = (err as Error)?.message || '搜索失败，请重试'
+        clientLog.warn('search', `unified search failed: ${msg}`)
         setError(msg)
       } finally {
         if (seq === reqSeqRef.current) {
@@ -248,7 +351,7 @@ export function GlobalSearchModal({
         }
       }
     },
-    [isCommandMode, debouncedQuery, tab, useSemantic, archivedFeedIds],
+    [isCommandMode, isFeedsTab, debouncedQuery, tab, useSemantic, currentScope, feedArchivedOnly, feeds],
   )
 
   useEffect(() => {
@@ -257,17 +360,37 @@ export function GlobalSearchModal({
   }, [open, executeSearch])
 
   useEffect(() => {
-    if (isCommandMode) {
+    if (isCommandMode || isFeedsTab) {
       setActiveIndex(0)
     }
-  }, [isCommandMode, commandFilter])
+  }, [isCommandMode, isFeedsTab, commandFilter, query])
 
   const resultCount = isCommandMode
     ? filteredCommands.length
-    : tab === 'annotations'
-      ? annotations.length
-      : quickJumps.length + entries.length
-  const remainingCount = isCommandMode || useSemantic ? 0 : Math.max(0, total - (tab === 'annotations' ? annotations.length : entries.length))
+    : isFeedsTab
+      ? directoryItems.length
+      : tab === 'annotations'
+        ? annotations.length
+        : directoryItems.length + entries.length
+  const remainingCount =
+    isCommandMode || isFeedsTab || useSemantic
+      ? 0
+      : Math.max(0, total - (tab === 'annotations' ? annotations.length : entries.length))
+
+  const openDirectoryItem = useCallback(
+    (jump: QuickJumpItem) => {
+      onClose()
+      if (jump.kind === 'folder') {
+        onJumpToFolder?.(jump.id, jump.label)
+      } else if (jump.kind === 'feed') {
+        onJumpToFeed?.(jump.id, jump.label)
+      } else {
+        const found = tags.find((t) => t.id === jump.id)
+        if (found) onJumpToTag?.(found)
+      }
+    },
+    [onClose, onJumpToFolder, onJumpToFeed, onJumpToTag, tags],
+  )
 
   const openResultAt = useCallback(
     (idx: number) => {
@@ -278,6 +401,12 @@ export function GlobalSearchModal({
         cmd.run()
         return
       }
+      if (isFeedsTab) {
+        const jump = directoryItems[idx]
+        if (!jump) return
+        openDirectoryItem(jump)
+        return
+      }
       if (tab === 'annotations') {
         const item = annotations[idx]
         if (!item) return
@@ -285,40 +414,29 @@ export function GlobalSearchModal({
         onSelectAnnotation(item)
         return
       }
-      if (idx < quickJumps.length) {
-        const jump = quickJumps[idx]
-        onClose()
-        if (jump.kind === 'folder') {
-          onJumpToFolder?.(jump.id, jump.label)
-        } else if (jump.kind === 'feed') {
-          onJumpToFeed?.(jump.id, jump.label)
-        } else {
-          const found = tags.find((t) => t.id === jump.id)
-          if (found) onJumpToTag?.(found)
-        }
+      if (idx < directoryItems.length) {
+        openDirectoryItem(directoryItems[idx])
         return
       }
-      const item = entries[idx - quickJumps.length]
+      const item = entries[idx - directoryItems.length]
       if (!item) return
       onClose()
       onSelectEntry(item, useSemantic ? '' : debouncedQuery.trim())
     },
     [
       isCommandMode,
+      isFeedsTab,
       filteredCommands,
+      directoryItems,
       tab,
       annotations,
-      quickJumps,
       entries,
-      tags,
       useSemantic,
       debouncedQuery,
       onClose,
+      openDirectoryItem,
       onSelectAnnotation,
       onSelectEntry,
-      onJumpToFolder,
-      onJumpToFeed,
-      onJumpToTag,
     ],
   )
 
@@ -372,7 +490,7 @@ export function GlobalSearchModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="命令面板与全局搜索"
+      aria-label="统一搜索"
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-3 pt-[8vh] backdrop-blur-[1px] sm:p-4 sm:pt-[10vh]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()
@@ -399,15 +517,19 @@ export function GlobalSearchModal({
             placeholder={
               isCommandMode
                 ? '输入命令名称搜索动作（例如：主题、已读、刷新、规则）…'
-                : tab === 'annotations'
-                  ? '全局搜索所有划线原文与笔记内容…'
-                  : useSemantic
-                    ? '语义搜索全部文章：输入自然语言问题或主题…'
-                    : '搜索文章、订阅源或批注；输入 > 执行快捷命令…'
+                : isFeedsTab
+                  ? '输入关键词筛选订阅源、文件夹或标签…'
+                  : tab === 'annotations'
+                    ? '搜索所有划线原文与笔记内容…'
+                    : tab === 'current' && currentScope
+                      ? `在「${currentScope.label}」中搜索文章标题、摘要与正文…`
+                      : useSemantic
+                        ? '语义搜索全部文章：输入自然语言问题或主题…'
+                        : '搜索文章、订阅源或批注；输入 > 执行快捷命令…'
             }
             className="min-w-0 flex-1 bg-transparent text-sm text-stone-900 outline-none placeholder:text-stone-400 dark:text-zinc-100 dark:placeholder:text-zinc-500"
           />
-          {!isCommandMode && loading && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-teal-600 dark:text-teal-400" />}
+          {!isCommandMode && !isFeedsTab && loading && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-teal-600 dark:text-teal-400" />}
           {query && (
             <button
               type="button"
@@ -426,26 +548,33 @@ export function GlobalSearchModal({
           <button
             type="button"
             onClick={onClose}
-            title="关闭全局搜索 (Esc)"
-            aria-label="关闭全局搜索"
+            title="关闭搜索 (Esc)"
+            aria-label="关闭搜索"
             className="rounded-lg border border-stone-200 px-1.5 py-0.5 font-mono text-[11px] text-stone-500 hover:bg-stone-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800"
           >
             Esc
           </button>
         </div>
 
-        {/* Scope Pills & Semantic Mode Toggle */}
+        {/* JetBrains-style Scope Tabs & Semantic Mode Toggle */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 bg-stone-50/70 px-4 py-2 dark:border-zinc-800/80 dark:bg-zinc-900/80">
-          <div role="tablist" aria-label="全局搜索范围" className="flex flex-wrap items-center gap-1">
-            {TAB_OPTIONS.map((opt) => {
-              const active = tab === opt.id
+          <div role="tablist" aria-label="搜索范围" className="flex flex-wrap items-center gap-1">
+            {tabOptions.map((opt) => {
+              const active = !query.trimStart().startsWith('>') ? tab === opt.id : opt.id === 'commands'
               return (
                 <button
                   key={opt.id}
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  onClick={() => setTab(opt.id)}
+                  onClick={() => {
+                    if (opt.id !== 'commands' && query.trimStart().startsWith('>')) {
+                      setQuery(query.trimStart().replace(/^>+/, '').trimStart())
+                    }
+                    setTab(opt.id)
+                    setActiveIndex(0)
+                    inputRef.current?.focus()
+                  }}
                   className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
                     active
                       ? 'bg-teal-600/12 text-teal-800 dark:bg-teal-500/15 dark:text-teal-300'
@@ -458,7 +587,7 @@ export function GlobalSearchModal({
             })}
           </div>
 
-          {!isCommandMode && vectorAvailable && tab !== 'annotations' && (
+          {semanticSupported && (
             <div
               role="group"
               aria-label="搜索模式"
@@ -544,6 +673,52 @@ export function GlobalSearchModal({
                 })}
               </div>
             )
+          ) : isFeedsTab ? (
+            directoryItems.length === 0 ? (
+              <div className="flex flex-col items-center justify-center px-6 py-14 text-center text-sm text-stone-400 dark:text-zinc-500">
+                <Rss className="mb-2 h-7 w-7 opacity-40" />
+                <p>未找到匹配的订阅源、文件夹或标签</p>
+              </div>
+            ) : (
+              <div className="divide-y divide-stone-100 dark:divide-zinc-800/80">
+                {directoryItems.map((jump, jIdx) => {
+                  const isActive = jIdx === activeIndex
+                  return (
+                    <button
+                      key={jump.key}
+                      type="button"
+                      data-gs-idx={jIdx}
+                      onMouseEnter={() => setActiveIndex(jIdx)}
+                      onClick={() => openResultAt(jIdx)}
+                      className={`flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs transition-colors ${
+                        isActive ? 'fw-entry-selected' : 'hover:bg-stone-50 dark:hover:bg-zinc-800/60'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        {jump.kind === 'folder' ? (
+                          <FolderIcon className="h-4 w-4 shrink-0 text-amber-500" />
+                        ) : jump.kind === 'tag' ? (
+                          <TagIcon className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
+                        ) : (
+                          <Rss className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
+                        )}
+                        <span className="truncate text-sm font-medium text-stone-900 dark:text-zinc-100">
+                          {query.trim() ? renderHighlightedText(jump.label, query.trim()) : jump.label}
+                        </span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-2 text-[11px] text-stone-400 dark:text-zinc-500">
+                        {jump.kind === 'feed' && typeof jump.unread === 'number' && jump.unread > 0 && (
+                          <span className="rounded-full bg-stone-100 px-1.5 py-0.5 tabular-nums text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
+                            {jump.unread}
+                          </span>
+                        )}
+                        <span>{jump.subtitle}</span>
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            )
           ) : error ? (
             <div className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center text-xs text-red-600 dark:text-red-400">
               <p>{error}</p>
@@ -559,12 +734,15 @@ export function GlobalSearchModal({
             <div className="flex flex-col items-center justify-center px-6 py-12 text-center text-stone-400 dark:text-zinc-500">
               <Search className="mb-2.5 h-8 w-8 opacity-40" />
               <p className="text-sm font-medium text-stone-600 dark:text-zinc-300">
-                输入关键词搜索全库文章与批注，或输入 &gt; 执行快捷命令
+                {tab === 'current' && currentScope
+                  ? `在「${currentScope.label}」中搜索文章，或切换上方标签扩大范围`
+                  : tab === 'read_later'
+                    ? '在「稍后阅读」中搜索文章'
+                    : tab === 'annotations'
+                      ? '搜索所有划线原文与笔记内容'
+                      : '输入关键词搜索文章、订阅源与批注，或输入 > 执行快捷命令'}
               </p>
-              <p className="mt-1.5 text-xs">
-                自动匹配订阅源 / 文件夹 / 标签直达，随时可切换到「划线与笔记」
-              </p>
-              {commands.length > 0 && (
+              {tab === 'all' && commands.length > 0 && (
                 <div className="mt-5 flex max-w-lg flex-wrap items-center justify-center gap-1.5">
                   {commands.slice(0, 6).map((cmd) => (
                     <button
@@ -586,7 +764,7 @@ export function GlobalSearchModal({
           ) : loading && resultCount === 0 ? (
             <div className="flex items-center justify-center gap-2 py-14 text-xs text-stone-400 dark:text-zinc-500">
               <Loader2 className="h-4 w-4 animate-spin" />
-              正在全库检索…
+              正在检索…
             </div>
           ) : resultCount === 0 ? (
             <div className="flex flex-col items-center justify-center px-6 py-14 text-center text-sm text-stone-400 dark:text-zinc-500">
@@ -597,7 +775,7 @@ export function GlobalSearchModal({
                   onClick={() => setTab('all')}
                   className="mt-3 rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-teal-700 hover:bg-teal-50 dark:border-zinc-700 dark:text-teal-300 dark:hover:bg-teal-950/40"
                 >
-                  扩大到「全部文章（含折叠与低噪）」搜索
+                  切换到「全部文章」搜索
                 </button>
               )}
             </div>
@@ -641,12 +819,12 @@ export function GlobalSearchModal({
             </div>
           ) : (
             <div>
-              {quickJumps.length > 0 && (
+              {directoryItems.length > 0 && (
                 <div className="border-b border-stone-100 bg-stone-50/50 pb-1 dark:border-zinc-800/80 dark:bg-zinc-900/50">
                   <div className="px-4 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-stone-400 dark:text-zinc-500">
                     直达订阅源 / 文件夹 / 标签
                   </div>
-                  {quickJumps.map((jump, jIdx) => {
+                  {directoryItems.map((jump, jIdx) => {
                     const isActive = jIdx === activeIndex
                     return (
                       <button
@@ -682,7 +860,7 @@ export function GlobalSearchModal({
               {entries.length > 0 && (
                 <div className="divide-y divide-stone-100 dark:divide-zinc-800/80">
                   {entries.map((entry, entryIdx) => {
-                    const idx = quickJumps.length + entryIdx
+                    const idx = directoryItems.length + entryIdx
                     const isActive = idx === activeIndex
                     const fromArchivedFeed = archivedFeedIds.has(entry.feed_id)
                     return (
@@ -696,59 +874,59 @@ export function GlobalSearchModal({
                           isActive ? 'fw-entry-selected' : 'hover:bg-stone-50 dark:hover:bg-zinc-800/60'
                         }`}
                       >
-                    <div className="mb-1 flex items-center gap-1.5 text-[11px] text-stone-500 dark:text-zinc-400">
-                      {!entry.is_read && (
-                        <Circle className="h-2.5 w-2.5 shrink-0 fill-teal-600 text-teal-600 dark:fill-teal-400 dark:text-teal-400" />
-                      )}
-                      <span className="truncate font-medium">{entry.feed_title || '已退订订阅源'}</span>
-                      <span>·</span>
-                      <span className="shrink-0">{formatRelativeTime(entry.published_at)}</span>
-                      <span className="ml-auto inline-flex shrink-0 items-center gap-1">
-                        {fromArchivedFeed && (
-                          <span className="rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-zinc-800 dark:text-zinc-400">
-                            低噪源
+                        <div className="mb-1 flex items-center gap-1.5 text-[11px] text-stone-500 dark:text-zinc-400">
+                          {!entry.is_read && (
+                            <Circle className="h-2.5 w-2.5 shrink-0 fill-teal-600 text-teal-600 dark:fill-teal-400 dark:text-teal-400" />
+                          )}
+                          <span className="truncate font-medium">{entry.feed_title || '已退订订阅源'}</span>
+                          <span>·</span>
+                          <span className="shrink-0">{formatRelativeTime(entry.published_at)}</span>
+                          <span className="ml-auto inline-flex shrink-0 items-center gap-1">
+                            {fromArchivedFeed && (
+                              <span className="rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-zinc-800 dark:text-zinc-400">
+                                低噪源
+                              </span>
+                            )}
+                            {entry.is_archived && (
+                              <span
+                                title="已按规则或手动低噪折叠"
+                                className="inline-flex items-center gap-0.5 rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-zinc-800 dark:text-zinc-300"
+                              >
+                                <Archive className="h-2.5 w-2.5" />
+                                已折叠
+                              </span>
+                            )}
+                            {entry.is_read_later && (
+                              <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
+                                <Bookmark className="h-2.5 w-2.5 fill-amber-500 text-amber-500" />
+                                稍后读
+                              </span>
+                            )}
+                            {entry.is_media_pinned && (
+                              <span
+                                title="已设为永久珍藏（免自动清理 · 本地存图）"
+                                className="inline-flex items-center gap-0.5 rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
+                              >
+                                <ShieldCheck className="h-2.5 w-2.5" />
+                                永久珍藏
+                              </span>
+                            )}
+                            {typeof entry.score === 'number' && (
+                              <span className="rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-teal-700 dark:bg-teal-950/50 dark:text-teal-300">
+                                {Math.round(entry.score * 100)}%
+                              </span>
+                            )}
                           </span>
+                        </div>
+                        <div className="line-clamp-2 text-sm font-medium leading-snug text-stone-900 dark:text-zinc-100">
+                          {renderHighlightedText(entry.title || '（无标题）', highlightQuery)}
+                        </div>
+                        {(entry.match_snippet || entry.summary) && (
+                          <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-stone-500 dark:text-zinc-400">
+                            {renderHighlightedText(entry.match_snippet || entry.summary, highlightQuery)}
+                          </p>
                         )}
-                        {entry.is_archived && (
-                          <span
-                            title="已按规则或手动低噪折叠"
-                            className="inline-flex items-center gap-0.5 rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-zinc-800 dark:text-zinc-300"
-                          >
-                            <Archive className="h-2.5 w-2.5" />
-                            已折叠
-                          </span>
-                        )}
-                        {entry.is_read_later && (
-                          <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
-                            <Bookmark className="h-2.5 w-2.5 fill-amber-500 text-amber-500" />
-                            稍后读
-                          </span>
-                        )}
-                        {entry.is_media_pinned && (
-                          <span
-                            title="已设为永久珍藏（免自动清理 · 本地存图）"
-                            className="inline-flex items-center gap-0.5 rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
-                          >
-                            <ShieldCheck className="h-2.5 w-2.5" />
-                            永久珍藏
-                          </span>
-                        )}
-                        {typeof entry.score === 'number' && (
-                          <span className="rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-teal-700 dark:bg-teal-950/50 dark:text-teal-300">
-                            {Math.round(entry.score * 100)}%
-                          </span>
-                        )}
-                      </span>
-                    </div>
-                    <div className="line-clamp-2 text-sm font-medium leading-snug text-stone-900 dark:text-zinc-100">
-                      {renderHighlightedText(entry.title || '（无标题）', highlightQuery)}
-                    </div>
-                    {(entry.match_snippet || entry.summary) && (
-                      <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-stone-500 dark:text-zinc-400">
-                        {renderHighlightedText(entry.match_snippet || entry.summary, highlightQuery)}
-                      </p>
-                    )}
-                  </button>
+                      </button>
                     )
                   })}
                 </div>
@@ -790,6 +968,8 @@ export function GlobalSearchModal({
           </div>
           {isCommandMode ? (
             <span className="tabular-nums">{filteredCommands.length} 条命令</span>
+          ) : isFeedsTab ? (
+            <span className="tabular-nums">{directoryItems.length} 项</span>
           ) : (
             debouncedQuery && !loading && !error && (
               <span className="tabular-nums">共 {total} 条匹配</span>

@@ -18,9 +18,7 @@ import {
   Inbox,
   Keyboard,
   LogOut,
-  MessageSquarePlus,
   MoreHorizontal,
-  Palette,
   PanelLeftClose,
   Pencil,
   Pin,
@@ -36,8 +34,6 @@ import {
   Tag as TagIcon,
   Trash2,
   Upload,
-  WifiOff,
-  Wrench,
   X,
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -68,14 +64,12 @@ interface Props {
   showFeedIcons: boolean
   showFailedFeedBadge?: boolean
   onToggleFailedFeedBadge?: (show: boolean) => void
-  themeSummaryLabel: string
-  onOpenThemeSettings: () => void
   onOpenSettings: (section?: 'safety' | 'theme' | 'reader' | 'fetcher' | 'users' | 'account') => void
   onOpenFeedHealth?: () => void
   onOpenIngestRules?: () => void
   onOpenGlobalSearch?: () => void
+  onOpenFeedSearch?: () => void
   onOpenShortcuts: () => void
-  onOpenFeedback: () => void
   onOpenAddFeed: (tab?: 'feed' | 'clip' | 'opml') => void
   onOpenLocateLink?: () => void
   onShareFeed?: (feed: Feed) => void
@@ -244,14 +238,12 @@ export const Sidebar = memo(function Sidebar({
   showFeedIcons,
   showFailedFeedBadge = true,
   onToggleFailedFeedBadge,
-  themeSummaryLabel,
-  onOpenThemeSettings,
   onOpenSettings,
   onOpenFeedHealth,
   onOpenIngestRules,
   onOpenGlobalSearch,
+  onOpenFeedSearch,
   onOpenShortcuts,
-  onOpenFeedback,
   onOpenAddFeed,
   onOpenLocateLink,
   onShareFeed,
@@ -285,25 +277,22 @@ export const Sidebar = memo(function Sidebar({
   onNotifyError,
   onNotifyInfo,
 }: Props) {
-  const [settingsMenuOpen, setSettingsMenuOpen] = useState(false)
-  const [feedMenuOpen, setFeedMenuOpen] = useState(false)
-  const [addMenuOpen, setAddMenuOpen] = useState(false)
-  const [manageMenuOpen, setManageMenuOpen] = useState(false)
+  const [openMenu, setOpenMenu] = useState<'add' | 'feed' | 'settings' | null>(null)
+  const addMenuOpen = openMenu === 'add'
+  const feedMenuOpen = openMenu === 'feed'
+  const settingsMenuOpen = openMenu === 'settings'
   const [draggingFeedId, setDraggingFeedId] = useState<number | null>(null)
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null)
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null)
   const feedMenuRef = useRef<HTMLDivElement | null>(null)
   const feedMenuTriggerRef = useRef<HTMLButtonElement | null>(null)
   const addMenuWrapRef = useRef<HTMLDivElement | null>(null)
-  const manageMenuWrapRef = useRef<HTMLDivElement | null>(null)
   const settingsMenuWrapRef = useRef<HTMLDivElement | null>(null)
   const contextMenuRef = useRef<HTMLDivElement | null>(null)
   const [expandedFolders, setExpandedFolders] = useState<Record<number, boolean>>(() => loadExpandedFolders())
   const [pinnedExpanded, setPinnedExpanded] = useState(() => loadBoolPref(PINNED_SECTION_EXPANDED_KEY, true))
   const [archivedExpanded, setArchivedExpanded] = useState(() => loadBoolPref(ARCHIVED_FOLDER_EXPANDED_KEY, false))
   const [onlyUnreadFeeds, setOnlyUnreadFeeds] = useState(() => loadOnlyUnreadFeeds())
-  const [feedFilterOpen, setFeedFilterOpen] = useState(false)
-  const [feedFilterQuery, setFeedFilterQuery] = useState('')
   const feedsRef = useRef(feeds)
   feedsRef.current = feeds
   const expandedFoldersRef = useRef(expandedFolders)
@@ -378,12 +367,9 @@ export const Sidebar = memo(function Sidebar({
   }, [archivedExpanded])
 
   useEffect(() => {
-    if (!feedMenuOpen && !settingsMenuOpen && !addMenuOpen && !manageMenuOpen && !contextMenu) return
+    if (!openMenu && !contextMenu) return
     const closeAll = () => {
-      setFeedMenuOpen(false)
-      setSettingsMenuOpen(false)
-      setAddMenuOpen(false)
-      setManageMenuOpen(false)
+      setOpenMenu(null)
       setContextMenu(null)
     }
     const isInsideActiveMenu = (target: Node | null) => {
@@ -392,9 +378,6 @@ export const Sidebar = memo(function Sidebar({
         return true
       }
       if (addMenuOpen && addMenuWrapRef.current?.contains(target)) {
-        return true
-      }
-      if (manageMenuOpen && manageMenuWrapRef.current?.contains(target)) {
         return true
       }
       if (settingsMenuOpen && settingsMenuWrapRef.current?.contains(target)) {
@@ -428,7 +411,7 @@ export const Sidebar = memo(function Sidebar({
       window.removeEventListener('blur', onWindowBlur)
       window.removeEventListener('keydown', onKey)
     }
-  }, [feedMenuOpen, settingsMenuOpen, addMenuOpen, manageMenuOpen, contextMenu])
+  }, [openMenu, feedMenuOpen, addMenuOpen, settingsMenuOpen, contextMenu])
 
   useEffect(() => {
     return () => {
@@ -474,14 +457,6 @@ export const Sidebar = memo(function Sidebar({
       ? { feedId: scope.targetId, pulse: true }
       : { feedId: scope.targetId, pulse: false }
 
-    if (
-      matchedRequest &&
-      feedFilterQuery.trim() &&
-      !targetFeed.title.toLowerCase().includes(feedFilterQuery.trim().toLowerCase())
-    ) {
-      setFeedFilterQuery('')
-      setFeedFilterOpen(false)
-    }
     if (targetFeed.is_archived) {
       setArchivedExpanded(true)
     } else if (targetFeed.folder_id) {
@@ -489,7 +464,7 @@ export const Sidebar = memo(function Sidebar({
         prev[targetFeed.folder_id!] === false ? { ...prev, [targetFeed.folder_id!]: true } : prev,
       )
     }
-  }, [scope.scope, scope.targetId, focusFeedRequest, feeds.length, feedFilterQuery])
+  }, [scope.scope, scope.targetId, focusFeedRequest, feeds.length])
 
   useEffect(() => {
     if (collapsed || scope.scope !== 'feed' || scope.targetId <= 0) return
@@ -529,7 +504,7 @@ export const Sidebar = memo(function Sidebar({
       })
     })
     return () => window.cancelAnimationFrame(raf)
-  }, [scope.scope, scope.targetId, focusFeedRequest, expandedFolders, archivedExpanded, feeds.length, collapsed, feedFilterQuery])
+  }, [scope.scope, scope.targetId, focusFeedRequest, expandedFolders, archivedExpanded, feeds.length, collapsed])
 
   const handleSelectFeed = useCallback(
     (feed: Feed) => {
@@ -541,34 +516,30 @@ export const Sidebar = memo(function Sidebar({
   )
 
   const openFeedContextMenu = useCallback((feed: Feed, rawX: number, rawY: number, toggleIfSame = false) => {
-    setFeedMenuOpen(false)
-    setSettingsMenuOpen(false)
+    setOpenMenu(null)
     const { x, y } = clampMenuPos(rawX, rawY, 224, 448)
     setContextMenu((cur) => (toggleIfSame && cur?.kind === 'feed' && cur.feed.id === feed.id ? null : { kind: 'feed', feed, x, y }))
   }, [])
 
   const openFolderContextMenu = useCallback((folder: Folder, rawX: number, rawY: number, toggleIfSame = false) => {
-    setFeedMenuOpen(false)
-    setSettingsMenuOpen(false)
+    setOpenMenu(null)
     const { x, y } = clampMenuPos(rawX, rawY, 176, 96)
     setContextMenu((cur) => (toggleIfSame && cur?.kind === 'folder' && cur.folder.id === folder.id ? null : { kind: 'folder', folder, x, y }))
   }, [])
 
   const openTagContextMenu = useCallback((tag: Tag, rawX: number, rawY: number, toggleIfSame = false) => {
-    setFeedMenuOpen(false)
-    setSettingsMenuOpen(false)
+    setOpenMenu(null)
     const { x, y } = clampMenuPos(rawX, rawY, 176, 96)
     setContextMenu((cur) => (toggleIfSame && cur?.kind === 'tag' && cur.tag.id === tag.id ? null : { kind: 'tag', tag, x, y }))
   }, [])
 
   const openVirtualContextMenu = useCallback((vScope: 'pinned' | 'archived', label: string, rawX: number, rawY: number) => {
-    setFeedMenuOpen(false)
-    setSettingsMenuOpen(false)
+    setOpenMenu(null)
     const { x, y } = clampMenuPos(rawX, rawY, 176, 56)
     setContextMenu({ kind: 'virtual', scope: vScope, label, x, y })
   }, [])
 
-  const normalizedFeedQuery = feedFilterQuery.trim().toLowerCase()
+  const normalizedFeedQuery = ''
 
   const activeSelectedFeedId = scope.scope === 'feed' && scope.targetId > 0 ? scope.targetId : 0
 
@@ -745,36 +716,21 @@ export const Sidebar = memo(function Sidebar({
         </div>
         <div className="flex items-center gap-1">
           <RefreshStatusBadge refreshBar={refreshBar} surface="muted" />
-          <div ref={addMenuWrapRef} className="relative flex items-center">
+          <div ref={addMenuWrapRef} className="relative">
             <button
               type="button"
               onClick={() => {
-                setAddMenuOpen(false)
-                onOpenAddFeed('feed')
-              }}
-              title="添加订阅源 (A)"
-              aria-label="添加订阅源"
-              className="rounded-l-lg p-1.5 text-stone-500 hover:bg-stone-200/70 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-            >
-              <Plus className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setFeedMenuOpen(false)
-                setManageMenuOpen(false)
-                setSettingsMenuOpen(false)
                 setContextMenu(null)
-                setAddMenuOpen((v) => !v)
+                setOpenMenu((cur) => (cur === 'add' ? null : 'add'))
               }}
-              title="更多添加方式（剪藏 / OPML / 定位）"
-              aria-label="更多添加方式"
+              title="添加订阅 / 剪藏 / 导入 OPML (A)"
+              aria-label="添加订阅或导入"
               aria-expanded={addMenuOpen}
-              className={`rounded-r-lg px-0.5 py-1.5 text-stone-500 hover:bg-stone-200/70 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 ${
+              className={`rounded-lg p-1.5 text-stone-500 hover:bg-stone-200/70 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 ${
                 addMenuOpen ? 'bg-stone-200/80 text-stone-800 dark:bg-zinc-800 dark:text-zinc-100' : ''
               }`}
             >
-              <ChevronDown className="h-3.5 w-3.5" />
+              <Plus className="h-4 w-4" />
             </button>
             {addMenuOpen && (
               <div
@@ -784,7 +740,7 @@ export const Sidebar = memo(function Sidebar({
                 <button
                   type="button"
                   onClick={() => {
-                    setAddMenuOpen(false)
+                    setOpenMenu(null)
                     onOpenAddFeed('feed')
                   }}
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
@@ -795,7 +751,7 @@ export const Sidebar = memo(function Sidebar({
                 <button
                   type="button"
                   onClick={() => {
-                    setAddMenuOpen(false)
+                    setOpenMenu(null)
                     onOpenAddFeed('clip')
                   }}
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
@@ -806,7 +762,7 @@ export const Sidebar = memo(function Sidebar({
                 <button
                   type="button"
                   onClick={() => {
-                    setAddMenuOpen(false)
+                    setOpenMenu(null)
                     onOpenAddFeed('opml')
                   }}
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
@@ -818,7 +774,7 @@ export const Sidebar = memo(function Sidebar({
                   <button
                     type="button"
                     onClick={() => {
-                      setAddMenuOpen(false)
+                      setOpenMenu(null)
                       onOpenLocateLink()
                     }}
                     className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
@@ -1121,38 +1077,23 @@ export const Sidebar = memo(function Sidebar({
               )}
             </span>
             <div className="flex shrink-0 items-center gap-1">
-              <button
-                type="button"
-                onClick={() => {
-                  if (feedFilterOpen || feedFilterQuery) {
-                    setFeedFilterQuery('')
-                    setFeedFilterOpen(false)
-                  } else {
-                    setFeedFilterOpen(true)
-                  }
-                }}
-                title={feedFilterOpen || feedFilterQuery ? '收起订阅源筛选' : '按名称筛选订阅源'}
-                className={`rounded p-0.5 hover:bg-stone-200 dark:hover:bg-zinc-800 ${
-                  feedFilterOpen || feedFilterQuery ? 'bg-teal-600/12 text-teal-700 dark:bg-teal-500/15 dark:text-teal-300' : ''
-                }`}
-              >
-                <Search className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenAddFeed('feed')}
-                title="添加订阅 (A)"
-                className="rounded p-0.5 hover:bg-stone-200 dark:hover:bg-zinc-800"
-              >
-                <Plus className="h-3.5 w-3.5" />
-              </button>
+              {onOpenFeedSearch && (
+                <button
+                  type="button"
+                  onClick={onOpenFeedSearch}
+                  title="搜索订阅源、文件夹与标签"
+                  aria-label="搜索订阅源"
+                  className="rounded p-0.5 hover:bg-stone-200 dark:hover:bg-zinc-800"
+                >
+                  <Search className="h-3.5 w-3.5" />
+                </button>
+              )}
               <button
                 ref={feedMenuTriggerRef}
                 type="button"
                 onClick={() => {
-                  setSettingsMenuOpen(false)
                   setContextMenu(null)
-                  setFeedMenuOpen((v) => !v)
+                  setOpenMenu((cur) => (cur === 'feed' ? null : 'feed'))
                 }}
                 title="订阅源管理菜单"
                 className={`rounded p-0.5 hover:bg-stone-200 dark:hover:bg-zinc-800 ${
@@ -1167,12 +1108,12 @@ export const Sidebar = memo(function Sidebar({
               <div
                 ref={feedMenuRef}
                 onContextMenu={(e) => e.preventDefault()}
-                className="absolute right-0 top-6 z-40 w-44 rounded-xl border border-stone-200 bg-white py-1.5 font-normal text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+                className="absolute right-0 top-6 z-40 w-48 rounded-xl border border-stone-200 bg-white py-1.5 font-normal text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
               >
                   <button
                     type="button"
                     onClick={() => {
-                      setFeedMenuOpen(false)
+                      setOpenMenu(null)
                       onCreateFolder()
                     }}
                     className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
@@ -1184,7 +1125,7 @@ export const Sidebar = memo(function Sidebar({
                     <button
                       type="button"
                       onClick={() => {
-                        setFeedMenuOpen(false)
+                        setOpenMenu(null)
                         handleToggleAllFolders()
                       }}
                       className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
@@ -1200,7 +1141,7 @@ export const Sidebar = memo(function Sidebar({
                   <button
                     type="button"
                     onClick={() => {
-                      setFeedMenuOpen(false)
+                      setOpenMenu(null)
                       onRefreshAll()
                     }}
                     className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
@@ -1212,7 +1153,7 @@ export const Sidebar = memo(function Sidebar({
                     href="/api/opml/export"
                     download="feedweir-subscriptions.opml"
                     onClick={(e) => {
-                      setFeedMenuOpen(false)
+                      setOpenMenu(null)
                       if (isDesktopApp()) {
                         e.preventDefault()
                         onNotifyInfo?.('正在导出 OPML…')
@@ -1228,6 +1169,44 @@ export const Sidebar = memo(function Sidebar({
                     <Download className="h-3.5 w-3.5" />
                     导出 OPML
                   </a>
+                  {(onOpenIngestRules || onOpenFeedHealth) && (
+                    <>
+                      <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
+                      {onOpenIngestRules && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenu(null)
+                            onOpenIngestRules()
+                          }}
+                          className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
+                        >
+                          <Filter className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                          入库规则引擎
+                        </button>
+                      )}
+                      {onOpenFeedHealth && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenu(null)
+                            onOpenFeedHealth()
+                          }}
+                          className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
+                        >
+                          <span className="flex items-center gap-2">
+                            <Activity className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                            订阅源健康度体检
+                          </span>
+                          {failedFeedCount > 0 && (
+                            <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
+                              {failedFeedCount}
+                            </span>
+                          )}
+                        </button>
+                      )}
+                    </>
+                  )}
                   <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
                   <label className="flex cursor-pointer items-center justify-between px-3 py-1.5 text-xs hover:bg-stone-100 dark:hover:bg-zinc-800">
                     <span>仅显示未读源</span>
@@ -1250,39 +1229,6 @@ export const Sidebar = memo(function Sidebar({
               </div>
             )}
           </div>
-
-          {(feedFilterOpen || feedFilterQuery) && (
-            <div className="mx-1.5 mb-1.5 flex items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-800/80">
-              <Search className="h-3 w-3 shrink-0 text-stone-400" />
-              <input
-                type="text"
-                value={feedFilterQuery}
-                onChange={(e) => setFeedFilterQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (isIMEComposing(e)) return
-                  if (e.key === 'Escape') {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    setFeedFilterQuery('')
-                    setFeedFilterOpen(false)
-                  }
-                }}
-                placeholder="筛选订阅源…"
-                autoFocus
-                className="min-w-0 flex-1 bg-transparent text-xs outline-none"
-              />
-              {feedFilterQuery && (
-                <button
-                  type="button"
-                  onClick={() => setFeedFilterQuery('')}
-                  aria-label="清空订阅源筛选"
-                  className="text-stone-400 hover:text-stone-600 dark:hover:text-zinc-200"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              )}
-            </div>
-          )}
 
           {onlyUnreadFeeds && (
             <div className="mx-1.5 mb-1.5 flex items-center justify-between rounded-lg bg-teal-50/80 px-2.5 py-1 text-[11px] text-teal-800 dark:bg-teal-950/40 dark:text-teal-300">
@@ -1524,21 +1470,9 @@ export const Sidebar = memo(function Sidebar({
               folderFeedsMap.size === 0 &&
               unfolderedFeeds.length === 0)) && (
             <div className="mx-1.5 mt-2 rounded-xl border border-dashed border-stone-200 px-3 py-4 text-center text-xs text-stone-500 dark:border-zinc-800 dark:text-zinc-400">
-              <p>{normalizedFeedQuery ? `没有匹配「${feedFilterQuery.trim()}」的订阅源` : '暂无未读订阅源'}</p>
+              <p>暂无未读订阅源</p>
               <div className="mt-2 flex flex-wrap justify-center gap-2">
-                {normalizedFeedQuery && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFeedFilterQuery('')
-                      setFeedFilterOpen(false)
-                    }}
-                    className="font-medium text-teal-700 hover:underline dark:text-teal-400"
-                  >
-                    清空筛选
-                  </button>
-                )}
-                {!normalizedFeedQuery && onlyUnreadFeeds && (
+                {onlyUnreadFeeds && (
                   <button
                     type="button"
                     onClick={() => setOnlyUnreadFeeds(false)}
@@ -1553,89 +1487,6 @@ export const Sidebar = memo(function Sidebar({
         </div>
       </div>
 
-      {/* Standalone Feed Management Entry */}
-      {(onOpenIngestRules || onOpenFeedHealth) && (
-        <div ref={manageMenuWrapRef} className="relative shrink-0 border-t border-stone-200/80 px-2 pt-2 dark:border-zinc-800/80">
-          {manageMenuOpen && (
-            <div
-              onContextMenu={(e) => e.preventDefault()}
-              className="absolute bottom-full left-2 right-2 z-40 mb-1.5 rounded-xl border border-stone-200 bg-white py-1.5 text-xs text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
-            >
-              {onOpenIngestRules && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setManageMenuOpen(false)
-                    onOpenIngestRules()
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                >
-                  <Filter className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                  入库规则引擎
-                </button>
-              )}
-              {onOpenFeedHealth && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setManageMenuOpen(false)
-                    onOpenFeedHealth()
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                >
-                  <Activity className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                  订阅源健康度体检
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setManageMenuOpen(false)
-                  onOpenSettings('safety')
-                }}
-                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-              >
-                <span className="flex items-center gap-2">
-                  <WifiOff className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                  网络恢复与补图
-                </span>
-                {failedFeedCount > 0 && (
-                  <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
-                    {failedFeedCount}
-                  </span>
-                )}
-              </button>
-            </div>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              setFeedMenuOpen(false)
-              setAddMenuOpen(false)
-              setSettingsMenuOpen(false)
-              setContextMenu(null)
-              setManageMenuOpen((v) => !v)
-            }}
-            aria-expanded={manageMenuOpen}
-            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-              manageMenuOpen
-                ? 'bg-stone-200/80 font-medium text-stone-900 dark:bg-zinc-800 dark:text-zinc-100'
-                : 'text-stone-600 hover:bg-stone-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800'
-            }`}
-          >
-            <span className="inline-flex items-center gap-2">
-              <Wrench className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-              <span>订阅管理</span>
-            </span>
-            {failedFeedCount > 0 && (
-              <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
-                {failedFeedCount}
-              </span>
-            )}
-          </button>
-        </div>
-      )}
-
       {/* Bottom Unified Settings & Account Menu */}
       <div ref={settingsMenuWrapRef} className="relative shrink-0 border-t border-stone-200 p-2 dark:border-zinc-800">
         {settingsMenuOpen && (
@@ -1646,7 +1497,7 @@ export const Sidebar = memo(function Sidebar({
               <button
                 type="button"
                 onClick={() => {
-                  setSettingsMenuOpen(false)
+                  setOpenMenu(null)
                   onOpenSettings()
                 }}
                 className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
@@ -1657,21 +1508,7 @@ export const Sidebar = memo(function Sidebar({
               <button
                 type="button"
                 onClick={() => {
-                  setSettingsMenuOpen(false)
-                  onOpenThemeSettings()
-                }}
-                className="flex w-full items-center justify-between px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
-              >
-                <span className="inline-flex items-center gap-2.5">
-                  <Palette className="h-4 w-4 text-teal-600" />
-                  外观主题
-                </span>
-                <span className="max-w-[96px] truncate text-xs text-stone-500">{themeSummaryLabel}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSettingsMenuOpen(false)
+                  setOpenMenu(null)
                   onOpenShortcuts()
                 }}
                 className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
@@ -1679,22 +1516,11 @@ export const Sidebar = memo(function Sidebar({
                 <Keyboard className="h-4 w-4" />
                 键盘快捷键
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSettingsMenuOpen(false)
-                  onOpenFeedback()
-                }}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
-              >
-                <MessageSquarePlus className="h-4 w-4 text-teal-600" />
-                反馈与建议
-              </button>
               {desktopMode && onSwitchServer && (
                 <button
                   type="button"
                   onClick={() => {
-                    setSettingsMenuOpen(false)
+                    setOpenMenu(null)
                     onSwitchServer()
                   }}
                   className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-stone-100 dark:hover:bg-zinc-800"
@@ -1707,7 +1533,7 @@ export const Sidebar = memo(function Sidebar({
               <button
                 type="button"
                 onClick={() => {
-                  setSettingsMenuOpen(false)
+                  setOpenMenu(null)
                   onLogout()
                 }}
                 className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
@@ -1721,9 +1547,8 @@ export const Sidebar = memo(function Sidebar({
         <button
           type="button"
           onClick={() => {
-            setFeedMenuOpen(false)
             setContextMenu(null)
-            setSettingsMenuOpen((v) => !v)
+            setOpenMenu((cur) => (cur === 'settings' ? null : 'settings'))
           }}
           aria-expanded={settingsMenuOpen}
           title="设置、反馈与账号菜单"
@@ -1891,20 +1716,25 @@ export const Sidebar = memo(function Sidebar({
                     立即刷新此源
                   </button>
                 )}
-                {onMarkScopeRead && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const targetFeed = contextMenu.feed
-                      setContextMenu(null)
-                      onMarkScopeRead({ scope: 'feed', targetId: targetFeed.id, label: targetFeed.title })
-                    }}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                  >
-                    <CheckCheck className="h-3.5 w-3.5" />
-                    全部标记为已读
-                  </button>
-                )}
+                {onMarkScopeRead && (() => {
+                  const markDisabled = (contextMenu.feed.unread_count ?? 0) <= 0
+                  return (
+                    <button
+                      type="button"
+                      disabled={markDisabled}
+                      title={markDisabled ? '暂无未读文章' : undefined}
+                      onClick={() => {
+                        const targetFeed = contextMenu.feed
+                        setContextMenu(null)
+                        onMarkScopeRead({ scope: 'feed', targetId: targetFeed.id, label: targetFeed.title })
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-zinc-800"
+                    >
+                      <CheckCheck className="h-3.5 w-3.5" />
+                      全部标记为已读
+                    </button>
+                  )
+                })()}
                 {!contextMenu.feed.is_archived && (
                   <button
                     type="button"
@@ -1960,20 +1790,25 @@ export const Sidebar = memo(function Sidebar({
 
             {contextMenu.kind === 'folder' && (
               <>
-                {onMarkScopeRead && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const targetFolder = contextMenu.folder
-                      setContextMenu(null)
-                      onMarkScopeRead({ scope: 'folder', targetId: targetFolder.id, label: targetFolder.name })
-                    }}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                  >
-                    <CheckCheck className="h-3.5 w-3.5" />
-                    全部标记为已读
-                  </button>
-                )}
+                {onMarkScopeRead && (() => {
+                  const markDisabled = (folderUnreadMap.get(contextMenu.folder.id) ?? 0) <= 0
+                  return (
+                    <button
+                      type="button"
+                      disabled={markDisabled}
+                      title={markDisabled ? '暂无未读文章' : undefined}
+                      onClick={() => {
+                        const targetFolder = contextMenu.folder
+                        setContextMenu(null)
+                        onMarkScopeRead({ scope: 'folder', targetId: targetFolder.id, label: targetFolder.name })
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-zinc-800"
+                    >
+                      <CheckCheck className="h-3.5 w-3.5" />
+                      全部标记为已读
+                    </button>
+                  )
+                })()}
                 <button
                   type="button"
                   onClick={() => {
@@ -2029,21 +1864,26 @@ export const Sidebar = memo(function Sidebar({
                 </button>
               </>
             )}
-            {contextMenu.kind === 'virtual' && onMarkScopeRead && (
-              <button
-                type="button"
-                onClick={() => {
-                  const targetScope = contextMenu.scope
-                  const targetLabel = contextMenu.label
-                  setContextMenu(null)
-                  onMarkScopeRead({ scope: targetScope, targetId: 0, label: targetLabel })
-                }}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-              >
-                <CheckCheck className="h-3.5 w-3.5" />
-                全部标记为已读
-              </button>
-            )}
+            {contextMenu.kind === 'virtual' && onMarkScopeRead && (() => {
+              const markDisabled = contextMenu.scope === 'pinned' && pinnedUnread <= 0
+              return (
+                <button
+                  type="button"
+                  disabled={markDisabled}
+                  title={markDisabled ? '暂无未读文章' : undefined}
+                  onClick={() => {
+                    const targetScope = contextMenu.scope
+                    const targetLabel = contextMenu.label
+                    setContextMenu(null)
+                    onMarkScopeRead({ scope: targetScope, targetId: 0, label: targetLabel })
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-zinc-800"
+                >
+                  <CheckCheck className="h-3.5 w-3.5" />
+                  全部标记为已读
+                </button>
+              )
+            })()}
         </div>
       )}
     </aside>

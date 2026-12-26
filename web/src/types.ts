@@ -341,6 +341,10 @@ export interface SyncBootstrapResponse {
   feeds: Feed[]
   tags: Tag[]
   settings: SettingsMap
+  capabilities?: {
+    mark_read_published_before?: boolean
+    mark_unread?: boolean
+  }
 }
 
 export interface SyncChangesResponse {

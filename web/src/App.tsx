@@ -5,7 +5,7 @@ import { ActionDialog, type ActionDialogConfig } from './components/ActionDialog
 import { ArticleReader } from './components/ArticleReader'
 import { GlobalPodcastBar } from './components/AudioPlayer'
 import { EntryList } from './components/EntryList'
-import type { CommandPaletteItem } from './components/GlobalSearchModal'
+import type { CommandPaletteItem, GlobalSearchTab } from './components/GlobalSearchModal'
 import { OnboardingGuide } from './components/OnboardingGuide'
 import { Sidebar } from './components/Sidebar'
 import { AuthPage } from './pages/AuthPage'
@@ -361,7 +361,10 @@ export default function App() {
   const [searchScope, setSearchScope] = useState<'current' | 'all'>('current')
   const [searchMode, setSearchMode] = useState<'keyword' | 'semantic'>('keyword')
   const [debouncedQuery, setDebouncedQuery] = useState('')
-  const [globalSearchOpen, setGlobalSearchOpen] = useState(false)
+  const [globalSearch, setGlobalSearch] = useState<{ open: boolean; tab: GlobalSearchTab }>({
+    open: false,
+    tab: 'all',
+  })
   const [readerSearchHighlight, setReaderSearchHighlight] = useState<{ entryId: number; query: string } | null>(null)
   const [shareHandoffModal, setShareHandoffModal] = useState<ShareHandoffModalState>(null)
   const [locateFallback, setLocateFallback] = useState<LocateFallbackState | null>(null)
@@ -432,7 +435,6 @@ export default function App() {
   const [readerOverlayOpen, setReaderOverlayOpen] = useState(false)
   const [actionDialog, setActionDialog] = useState<ActionDialogConfig | null>(null)
   const [ttsToggleSeq, setTtsToggleSeq] = useState(0)
-  const [focusSearchSeq, setFocusSearchSeq] = useState(0)
   const [readerPageScrollReq, setReaderPageScrollReq] = useState<{ seq: number; dir: 1 | -1 } | null>(null)
   const [loadingFulltext, setLoadingFulltext] = useState(false)
   const [fulltextError, setFulltextError] = useState<{ entryId: number; message: string } | null>(null)
@@ -445,6 +447,34 @@ export default function App() {
   const [podcastPlayTrigger, setPodcastPlayTrigger] = useState(0)
   const [toast, setToast] = useState<{ kind: 'error' | 'info'; message: string } | null>(null)
   const toastTimerRef = useRef<number | null>(null)
+  const [undoToast, setUndoToast] = useState<{
+    token: number
+    message: string
+    entryIds: number[]
+    expectedCount: number
+    undoing: boolean
+    error?: string
+  } | null>(null)
+  const undoToastRef = useRef(undoToast)
+  undoToastRef.current = undoToast
+  const undoToastTimerRef = useRef<number | null>(null)
+  const undoToastStartedAtRef = useRef(0)
+  const undoToastRemainingRef = useRef(8000)
+  const undoToastPausedRef = useRef(false)
+  const undoToastTokenRef = useRef(0)
+  const syncRetryTimerRef = useRef<number | null>(null)
+  const [serverCapabilities, setServerCapabilities] = useState<{
+    mark_read_published_before: boolean
+    mark_unread: boolean
+  }>({ mark_read_published_before: false, mark_unread: false })
+  const serverCapabilitiesRef = useRef(serverCapabilities)
+  serverCapabilitiesRef.current = serverCapabilities
+  const [markReadInFlight, setMarkReadInFlight] = useState(false)
+  const markReadInFlightRef = useRef(false)
+  const readMutationGenRef = useRef(0)
+  const flushScrollMarkQueueRef = useRef<() => Promise<void>>(async () => {})
+  const podcastBarWrapRef = useRef<HTMLDivElement | null>(null)
+  const [podcastBarHeight, setPodcastBarHeight] = useState(0)
 
   const desktopMode = isDesktopApp()
   const [desktopConfig, setDesktopConfig] = useState<DesktopConfig>({ activeProfileId: '', profiles: [] })
@@ -608,6 +638,97 @@ export default function App() {
     }
   }, [])
 
+  const clearUndoToastTimer = useCallback(() => {
+    if (undoToastTimerRef.current !== null) {
+      window.clearTimeout(undoToastTimerRef.current)
+      undoToastTimerRef.current = null
+    }
+  }, [])
+
+  const dismissUndoToast = useCallback(() => {
+    clearUndoToastTimer()
+    undoToastPausedRef.current = false
+    undoToastRemainingRef.current = 8000
+    setUndoToast(null)
+  }, [clearUndoToastTimer])
+
+  const scheduleUndoToastTimer = useCallback(
+    (token: number, durationMs: number) => {
+      clearUndoToastTimer()
+      undoToastStartedAtRef.current = Date.now()
+      undoToastRemainingRef.current = durationMs
+      undoToastTimerRef.current = window.setTimeout(() => {
+        undoToastTimerRef.current = null
+        undoToastPausedRef.current = false
+        setUndoToast((cur) => (cur && cur.token === token && !cur.undoing ? null : cur))
+      }, durationMs)
+    },
+    [clearUndoToastTimer],
+  )
+
+  const openUndoToast = useCallback(
+    (entryIds: number[], message: string) => {
+      const token = ++undoToastTokenRef.current
+      undoToastPausedRef.current = false
+      setUndoToast({
+        token,
+        message,
+        entryIds,
+        expectedCount: entryIds.length,
+        undoing: false,
+      })
+      scheduleUndoToastTimer(token, 8000)
+    },
+    [scheduleUndoToastTimer],
+  )
+
+  const pauseUndoToast = useCallback(() => {
+    if (undoToastPausedRef.current || undoToastTimerRef.current === null) return
+    const elapsed = Date.now() - undoToastStartedAtRef.current
+    undoToastRemainingRef.current = Math.max(0, undoToastRemainingRef.current - elapsed)
+    undoToastPausedRef.current = true
+    clearUndoToastTimer()
+  }, [clearUndoToastTimer])
+
+  const clearSyncRetryTimer = useCallback(() => {
+    if (syncRetryTimerRef.current !== null) {
+      window.clearTimeout(syncRetryTimerRef.current)
+      syncRetryTimerRef.current = null
+    }
+  }, [])
+
+  const resumeUndoToast = useCallback(() => {
+    if (!undoToastPausedRef.current) return
+    undoToastPausedRef.current = false
+    const token = undoToastTokenRef.current
+    const rem = undoToastRemainingRef.current
+    if (rem <= 0) {
+      setUndoToast((cur) => (cur && cur.token === token && !cur.undoing ? null : cur))
+      return
+    }
+    const cur = undoToastRef.current
+    if (cur && cur.token === token && !cur.undoing) {
+      scheduleUndoToastTimer(token, rem)
+    }
+  }, [scheduleUndoToastTimer])
+
+  useEffect(() => {
+    if (!activePodcast || pageMode !== 'reader') {
+      setPodcastBarHeight(0)
+      return
+    }
+    const el = podcastBarWrapRef.current
+    if (!el) return
+    const measure = () => {
+      setPodcastBarHeight(Math.round(el.getBoundingClientRect().height))
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [activePodcast, pageMode])
+
   const showToast = useCallback(
     (kind: 'error' | 'info', message: string, durationMs: number) => {
       clearToastTimer()
@@ -668,6 +789,13 @@ export default function App() {
       lastSavedWorkspaceKeyRef.current = ''
       clearToastTimer()
       setToast(null)
+      dismissUndoToast()
+      clearSyncRetryTimer()
+      listLoadedAtRef.current = undefined
+      setServerCapabilities({ mark_read_published_before: false, mark_unread: false })
+      markReadInFlightRef.current = false
+      setMarkReadInFlight(false)
+      readMutationGenRef.current += 1
       setMetadataReady(false)
       setPageMode('reader')
       setSettingsInitialSection('safety')
@@ -686,7 +814,7 @@ export default function App() {
       setSearchQuery('')
       setSearchScope('current')
       setDebouncedQuery('')
-      setGlobalSearchOpen(false)
+      setGlobalSearch({ open: false, tab: 'all' })
       setReaderSearchHighlight(null)
       setShareHandoffModal(null)
       setLocateFallback(null)
@@ -740,7 +868,7 @@ export default function App() {
       }
       updateUnreadBadge(0)
     },
-    [clearEntryDetailCache, clearRefreshProgressTimers, clearScrollMarkQueue, clearToastTimer, clearWorkspaceSyncTimers],
+    [clearEntryDetailCache, clearRefreshProgressTimers, clearScrollMarkQueue, clearSyncRetryTimer, clearToastTimer, clearWorkspaceSyncTimers, dismissUndoToast],
   )
 
   useEffect(() => {
@@ -749,8 +877,10 @@ export default function App() {
       clearWorkspaceSyncTimers()
       clearRefreshProgressTimers()
       clearToastTimer()
+      clearUndoToastTimer()
+      clearSyncRetryTimer()
     }
-  }, [clearRefreshProgressTimers, clearScrollMarkQueue, clearToastTimer, clearWorkspaceSyncTimers])
+  }, [clearRefreshProgressTimers, clearScrollMarkQueue, clearSyncRetryTimer, clearToastTimer, clearUndoToastTimer, clearWorkspaceSyncTimers])
 
   useEffect(() => {
     if (user) {
@@ -892,7 +1022,18 @@ export default function App() {
   }, [])
 
   const handleOpenGlobalSearch = useCallback(() => {
-    setGlobalSearchOpen(true)
+    setGlobalSearch({ open: true, tab: 'all' })
+  }, [])
+
+  const handleOpenFeedSearch = useCallback(() => {
+    setGlobalSearch({ open: true, tab: 'feeds' })
+  }, [])
+
+  const handleOpenCurrentSearch = useCallback(() => {
+    const s = scopeRef.current.scope
+    const tab: GlobalSearchTab =
+      s === 'annotations' ? 'annotations' : s === 'read_later' ? 'read_later' : s === 'all' ? 'all' : 'current'
+    setGlobalSearch({ open: true, tab })
   }, [])
 
   // Debounce search query
@@ -1199,6 +1340,10 @@ export default function App() {
       if (typeof bootRes.annotations_count === 'number') {
         setAnnotationsCount(bootRes.annotations_count)
       }
+      setServerCapabilities({
+        mark_read_published_before: Boolean(bootRes.capabilities?.mark_read_published_before),
+        mark_unread: Boolean(bootRes.capabilities?.mark_unread),
+      })
       setTags(bootRes.tags)
       if (
         inFlightAtStart === 0 &&
@@ -1392,12 +1537,24 @@ export default function App() {
     syncInFlightRef.current = true
     let shouldStartRefreshPoll = false
     try {
+      const readGenAtStart = readMutationGenRef.current
       for (let page = 0; page < 5; page += 1) {
         const startSeq = syncSeqRef.current
         const mutSeqAtStart = settingsMutationSeqRef.current
         const inFlightAtStart = settingsInFlightRef.current
         const res = await api.syncChanges(startSeq, 100, false)
         if (!userRef.current || sessionEpochRef.current !== epoch) return
+        if (readMutationGenRef.current !== readGenAtStart) {
+          // Do not advance syncSeqRef so other devices' deltas in [startSeq+1, res.next_seq] are replayed on retry.
+          clearSyncRetryTimer()
+          syncRetryTimerRef.current = window.setTimeout(() => {
+            syncRetryTimerRef.current = null
+            if (userRef.current && sessionEpochRef.current === epoch) {
+              void pollSyncChanges(true)
+            }
+          }, 250)
+          return
+        }
 
         if (res.reset_required) {
           syncSeqRef.current = res.latest_seq
@@ -1492,11 +1649,15 @@ export default function App() {
               }),
           )
 
+          let anyReadStateChanged = false
           let nextList = entriesRef.current
             .filter((e) => !deletedSet.has(e.id))
             .map((e) => {
               const delta = deltaMap.get(e.id)
               if (!delta) return e
+              if (delta.is_read !== e.is_read) {
+                anyReadStateChanged = true
+              }
               return {
                 ...stripEntryContent({
                   ...e,
@@ -1556,6 +1717,9 @@ export default function App() {
             }
             // Account for all matching new entries in totalEntries so remaining count stays accurate.
             setTotalEntries((c) => c + relevantNewEntries.length)
+          }
+          if (anyReadStateChanged) {
+            listLoadedAtRef.current = maxISOTimestamp([listLoadedAtRef.current, new Date().toISOString()])
           }
           entriesRef.current = nextList
           setEntries(nextList)
@@ -2510,9 +2674,11 @@ export default function App() {
       if (!nextRead) {
         scrollMarkQueueRef.current.delete(entry.id)
       }
+      readMutationGenRef.current += 1
       try {
         const updated = await api.updateEntry(entry.id, { is_read: nextRead })
         if (sessionEpochRef.current !== epoch) return
+        listLoadedAtRef.current = maxISOTimestamp([listLoadedAtRef.current, new Date().toISOString()])
         if (entryDetailCacheRef.current.has(updated.id) || selectedEntryIdRef.current === updated.id) {
           putEntryDetailCache(updated)
         }
@@ -2721,51 +2887,186 @@ export default function App() {
     }
   }, [scope.scope, scope.targetId, deviceKey, settings.view_feed_overrides, handleCommitSettings, notifyError])
 
-  const handleMarkAboveRead = useCallback(async () => {
-    const curEntries = entriesRef.current
-    if (curEntries.length === 0) return
-    const curSelectedId = selectedEntryIdRef.current
-    const idx = curSelectedId ? curEntries.findIndex((e) => e.id === curSelectedId) : -1
-    if (idx < 0) {
-      notifyInfo('请先选中一篇文章')
+  const advanceListLoadedAt = useCallback((serverTime?: string) => {
+    listLoadedAtRef.current = maxISOTimestamp([
+      listLoadedAtRef.current,
+      new Date().toISOString(),
+      serverTime,
+    ])
+  }, [])
+
+  const consumeMarkReadResult = useCallback(
+    (
+      res: {
+        ok: boolean
+        marked_count?: number
+        undoable?: boolean
+        marked_entry_ids?: number[]
+        server_time?: string
+      },
+      kind: 'older' | 'above' | 'all' | 'batch',
+    ) => {
+      advanceListLoadedAt(res.server_time)
+      if (typeof res.marked_count !== 'number') {
+        notifyInfo('已标记为已读')
+        return
+      }
+      if (res.marked_count === 0) {
+        if (kind === 'older') {
+          notifyInfo('该时间段内没有符合条件的未读文章')
+        } else if (kind === 'above') {
+          notifyInfo('上方没有未读文章')
+        } else {
+          notifyInfo('当前范围没有符合条件的未读文章')
+        }
+        return
+      }
+      if (
+        res.undoable &&
+        Array.isArray(res.marked_entry_ids) &&
+        res.marked_entry_ids.length > 0 &&
+        serverCapabilitiesRef.current.mark_unread
+      ) {
+        openUndoToast(res.marked_entry_ids, `已将 ${res.marked_count} 篇标为已读`)
+        return
+      }
+      if (res.marked_count > 2000) {
+        notifyInfo(`已将 ${res.marked_count} 篇标为已读（超过 2000 篇不支持撤销）`)
+        return
+      }
+      notifyInfo(`已将 ${res.marked_count} 篇标为已读`)
+    },
+    [advanceListLoadedAt, notifyInfo, openUndoToast],
+  )
+
+  const handleUndoMarkRead = useCallback(async () => {
+    const snap = undoToast
+    if (!snap || snap.undoing || snap.entryIds.length === 0) return
+    const epoch = sessionEpochRef.current
+    clearUndoToastTimer()
+    undoToastPausedRef.current = false
+    setUndoToast((cur) => (cur && cur.token === snap.token ? { ...cur, undoing: true, error: undefined } : cur))
+    for (const id of snap.entryIds) {
+      scrollMarkQueueRef.current.delete(id)
+    }
+    readMutationGenRef.current += 1
+    try {
+      const res = await api.markUnread({ entry_ids: snap.entryIds })
+      if (sessionEpochRef.current !== epoch) return
+      advanceListLoadedAt(res.server_time)
+      clearEntryDetailCache()
+      const restoredIdSet = new Set(snap.entryIds)
+      const curSelected = selectedEntryRef.current
+      if (curSelected && restoredIdSet.has(curSelected.id)) {
+        setSelectedEntry((prev) => (prev && restoredIdSet.has(prev.id) ? { ...prev, is_read: false } : prev))
+        void fetchEntryDetailDeduped(curSelected.id)
+          .then((fresh) => {
+            if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === fresh.id) {
+              setSelectedEntry(fresh)
+            }
+          })
+          .catch(() => {})
+      }
+      await Promise.all([loadEntries(0, false), loadMetadata()])
+      if (sessionEpochRef.current !== epoch) return
+      dismissUndoToast()
+      if (res.restored_count === 0) {
+        notifyInfo('文章状态已变更，无可恢复条目')
+      } else if (res.restored_count < snap.expectedCount) {
+        notifyInfo(`已恢复 ${res.restored_count} 篇（其余 ${snap.expectedCount - res.restored_count} 篇状态已变更或已清理）`)
+      } else {
+        notifyInfo(`已恢复 ${res.restored_count} 篇为未读`)
+      }
+    } catch (err) {
+      if (sessionEpochRef.current !== epoch) return
+      const msg = err instanceof Error ? err.message : String(err)
+      setUndoToast((cur) => (cur && cur.token === snap.token ? { ...cur, undoing: false, error: msg } : cur))
+    }
+  }, [
+    undoToast,
+    clearUndoToastTimer,
+    advanceListLoadedAt,
+    clearEntryDetailCache,
+    fetchEntryDetailDeduped,
+    loadEntries,
+    loadMetadata,
+    dismissUndoToast,
+    notifyInfo,
+  ])
+
+  const handleMarkAboveRead = useCallback(async (anchorEntryId?: number) => {
+    const useGlobalSearch = Boolean(debouncedQueryRef.current.trim() !== '' && searchScopeRef.current === 'all')
+    if (scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current && !useGlobalSearch) {
+      notifyInfo('已折叠列表不支持「标记以上为已读」，可使用批量选择处理')
       return
     }
-    const ids = curEntries.slice(0, idx + 1).filter((e) => !e.is_read).map((e) => e.id)
-    if (ids.length === 0) return
-    const idSet = new Set(ids)
+    if (markReadInFlightRef.current) return
+    const epoch = sessionEpochRef.current
+    markReadInFlightRef.current = true
+    setMarkReadInFlight(true)
     try {
-      await api.markRead({ entry_ids: ids })
+      await flushScrollMarkQueueRef.current()
+      if (sessionEpochRef.current !== epoch) return
+      const curEntries = entriesRef.current
+      if (curEntries.length === 0) return
+      const curSelectedId = anchorEntryId ?? selectedEntryIdRef.current
+      const idx = curSelectedId ? curEntries.findIndex((e) => e.id === curSelectedId) : -1
+      if (idx < 0) {
+        notifyInfo('请先选中一篇文章')
+        return
+      }
+      const ids = curEntries.slice(0, idx + 1).filter((e) => !e.is_read).map((e) => e.id)
+      if (ids.length === 0) {
+        notifyInfo('上方没有未读文章')
+        return
+      }
+      readMutationGenRef.current += 1
+      const idSet = new Set(ids)
+      const res = await api.markRead({ entry_ids: ids })
+      if (sessionEpochRef.current !== epoch) return
       for (const id of ids) {
         const cached = entryDetailCacheRef.current.get(id)
         if (cached) entryDetailCacheRef.current.set(id, { ...cached, is_read: true })
       }
       setSelectedEntry((prev) => (prev && idSet.has(prev.id) ? { ...prev, is_read: true } : prev))
       await Promise.all([loadEntries(0, false), loadMetadata()])
+      if (sessionEpochRef.current !== epoch) return
+      consumeMarkReadResult(res, 'above')
     } catch (err) {
-      notifyError(err)
+      if (sessionEpochRef.current === epoch) notifyError(err)
+    } finally {
+      markReadInFlightRef.current = false
+      setMarkReadInFlight(false)
     }
-  }, [loadEntries, loadMetadata, notifyInfo, notifyError])
+  }, [loadEntries, loadMetadata, notifyInfo, notifyError, consumeMarkReadResult])
 
   const executeMarkAllRead = useCallback(
     async (targetScope: ScopeState, opts?: { query?: string; before?: string; since?: string }) => {
+      if (markReadInFlightRef.current) return
+      const epoch = sessionEpochRef.current
+      markReadInFlightRef.current = true
+      setMarkReadInFlight(true)
       try {
+        await flushScrollMarkQueueRef.current()
+        if (sessionEpochRef.current !== epoch) return
         let sinceISO = opts?.since
         if (!sinceISO && targetScope.scope === 'today') {
           const startOfDay = new Date()
           startOfDay.setHours(0, 0, 0, 0)
           sinceISO = startOfDay.toISOString()
         }
-        await api.markRead({
+        readMutationGenRef.current += 1
+        const res = await api.markRead({
           scope: targetScope.scope,
           target_id: targetScope.targetId,
           q: opts?.query || undefined,
           before: opts?.before || undefined,
           since: sinceISO,
         })
+        if (sessionEpochRef.current !== epoch) return
         clearEntryDetailCache()
         const curSelected = selectedEntryRef.current
         if (curSelected && !curSelected.is_read) {
-          const epoch = sessionEpochRef.current
           void fetchEntryDetailDeduped(curSelected.id)
             .then((fresh) => {
               if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === fresh.id) {
@@ -2775,33 +3076,47 @@ export default function App() {
             .catch(() => {})
         }
         await Promise.all([loadEntries(0, false), loadMetadata()])
+        if (sessionEpochRef.current !== epoch) return
+        consumeMarkReadResult(res, 'all')
       } catch (err) {
-        notifyError(err)
+        if (sessionEpochRef.current === epoch) notifyError(err)
         throw err
+      } finally {
+        markReadInFlightRef.current = false
+        setMarkReadInFlight(false)
       }
     },
-    [loadEntries, loadMetadata, notifyError, fetchEntryDetailDeduped, clearEntryDetailCache],
+    [loadEntries, loadMetadata, notifyError, fetchEntryDetailDeduped, clearEntryDetailCache, consumeMarkReadResult],
   )
 
   const handleMarkScopeRead = useCallback(
     (targetScope: ScopeState, opts?: { query?: string; before?: string }) => {
+      // Reuse listLoadedAtRef only when the target matches the currently open scope and targetId.
+      const matchesCurrentOpen =
+        targetScope.scope === scopeRef.current.scope && targetScope.targetId === scopeRef.current.targetId
+      const effectiveOpts =
+        opts?.before !== undefined || !matchesCurrentOpen
+          ? opts
+          : { ...opts, before: listLoadedAtRef.current }
       const desc = opts?.query
-        ? `确定将「${targetScope.label}」中匹配「${opts.query}」的所有未读文章标记为已读吗？此操作不可撤销。`
-        : `确定将「${targetScope.label}」中的所有未读文章标记为已读吗？此操作不可撤销。`
+        ? `确定将「${targetScope.label}」中匹配「${opts.query}」的未读文章标为已读吗？单次不超过 2000 篇可在完成后 8 秒内撤销。`
+        : `确定将「${targetScope.label}」中的未读文章标为已读吗？单次不超过 2000 篇可在完成后 8 秒内撤销。`
       setActionDialog({
         kind: 'confirm',
         title: '全部标记为已读',
         description: desc,
         confirmLabel: '全部标已读',
         danger: true,
-        onConfirm: () => executeMarkAllRead(targetScope, opts),
+        onConfirm: () => executeMarkAllRead(targetScope, effectiveOpts),
       })
     },
     [executeMarkAllRead],
   )
 
   const handleMarkAllRead = useCallback(() => {
-    if (scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current) {
+    const activeQuery = debouncedQueryRef.current.trim()
+    const useGlobalSearch = Boolean(activeQuery !== '' && searchScopeRef.current === 'all')
+    if (scopeRef.current.scope === 'feed' && feedArchivedOnlyRef.current && !useGlobalSearch) {
       notifyInfo('已折叠列表不支持「全部标记为已读」，可使用批量选择处理')
       return
     }
@@ -2809,11 +3124,8 @@ export default function App() {
       notifyInfo('语义搜索结果暂不支持「全部标记为已读」，请使用批量选择处理')
       return
     }
-    const activeQuery = debouncedQueryRef.current.trim()
-    // Use the list snapshot timestamp as the watermark so brand-new unseen articles fetched after load aren't swallowed,
-    // without skipping older backfilled entries from newly added feeds that happen to have larger IDs.
     const before = listLoadedAtRef.current
-    if (activeQuery && searchScopeRef.current === 'all') {
+    if (useGlobalSearch) {
       handleMarkScopeRead(
         { scope: 'all', targetId: 0, label: '全部订阅源' },
         { query: activeQuery, before },
@@ -2909,7 +3221,7 @@ export default function App() {
       !user ||
       pageMode !== 'reader' ||
       feedbackOpen ||
-      globalSearchOpen ||
+      globalSearch.open ||
       Boolean(shareHandoffModal) ||
       Boolean(locateFallback) ||
       Boolean(unsubscribingFeed) ||
@@ -2944,7 +3256,7 @@ export default function App() {
         }
         if (lowerMeta === 'k') {
           e.preventDefault()
-          setGlobalSearchOpen(true)
+          handleOpenGlobalSearch()
           return
         }
         if (desktopMode && lowerMeta === 'r') {
@@ -2966,11 +3278,7 @@ export default function App() {
       }
       if (e.key === '/') {
         e.preventDefault()
-        if (fullscreen) {
-          setGlobalSearchOpen(true)
-        } else {
-          setFocusSearchSeq((n) => n + 1)
-        }
+        handleOpenCurrentSearch()
         return
       }
       if (e.key === 'Escape') {
@@ -3033,6 +3341,10 @@ export default function App() {
       } else if (key === 'b' && !e.shiftKey) {
         if (inAnnotations) return
         e.preventDefault()
+        if (!shouldApplyOnlyUnread(scopeRef.current.scope, feedArchivedOnlyRef.current, false)) {
+          notifyInfo('当前视图默认显示全部文章，「只显示未读」不生效')
+          return
+        }
         void handleUpdateViewConfig({ ...viewConfig, only_unread: !viewConfig.only_unread }, isCustomFeed)
       } else if (key === 'm') {
         if (inAnnotations) return
@@ -3128,7 +3440,7 @@ export default function App() {
     user,
     pageMode,
     feedbackOpen,
-    globalSearchOpen,
+    globalSearch.open,
     shareHandoffModal,
     locateFallback,
     unsubscribingFeed,
@@ -3436,20 +3748,6 @@ export default function App() {
     [folders, loadMetadata, loadEntries, notifyInfo, notifyError],
   )
 
-  const nextUnreadFeed = useMemo(() => {
-    if (scope.scope === 'all' || scope.scope === 'today' || scope.scope === 'history' || scope.scope === 'read_later' || scope.scope === 'archived' || scope.scope === 'annotations') {
-      return null
-    }
-    const candidate = feeds.find((f) => {
-      if (f.is_archived || f.unread_count <= 0) return false
-      if (scope.scope === 'feed' && f.id === scope.targetId) return false
-      if (scope.scope === 'folder' && f.folder_id === scope.targetId) return false
-      if (scope.scope === 'pinned' && f.is_pinned) return false
-      return true
-    })
-    return candidate ? { id: candidate.id, title: candidate.title, unread_count: candidate.unread_count } : null
-  }, [feeds, scope.scope, scope.targetId])
-
   const handleToggleArchiveFeed = useCallback(
     async (feed: Feed) => {
       try {
@@ -3643,8 +3941,16 @@ export default function App() {
 
   const handleBatchMarkRead = useCallback(
     async (entryIds: number[]) => {
+      if (markReadInFlightRef.current) return
+      const epoch = sessionEpochRef.current
+      markReadInFlightRef.current = true
+      setMarkReadInFlight(true)
       try {
-        await api.markRead({ entry_ids: entryIds })
+        await flushScrollMarkQueueRef.current()
+        if (sessionEpochRef.current !== epoch) return
+        readMutationGenRef.current += 1
+        const res = await api.markRead({ entry_ids: entryIds })
+        if (sessionEpochRef.current !== epoch) return
         const idSet = new Set(entryIds)
         for (const id of entryIds) {
           const cached = entryDetailCacheRef.current.get(id)
@@ -3652,13 +3958,17 @@ export default function App() {
         }
         setSelectedEntry((prev) => (prev && idSet.has(prev.id) ? { ...prev, is_read: true } : prev))
         await Promise.all([loadEntries(0, false), loadMetadata()])
-        notifyInfo(`已标记 ${entryIds.length} 篇文章为已读`)
+        if (sessionEpochRef.current !== epoch) return
+        consumeMarkReadResult(res, 'batch')
       } catch (err) {
-        notifyError(err)
+        if (sessionEpochRef.current === epoch) notifyError(err)
         throw err
+      } finally {
+        markReadInFlightRef.current = false
+        setMarkReadInFlight(false)
       }
     },
-    [loadEntries, loadMetadata, notifyInfo, notifyError],
+    [loadEntries, loadMetadata, notifyError, consumeMarkReadResult],
   )
 
   const handleBatchAttachTag = useCallback(
@@ -4039,6 +4349,7 @@ export default function App() {
   const handleSelectScope = useCallback((s: ScopeState) => {
     pendingAutoOpenFeedIdRef.current = null
     entryDetailReqSeqRef.current += 1
+    listLoadedAtRef.current = undefined
     setLoadingEntryDetail(false)
     setFocusAnnotation(null)
     setSelectedAnnotationId(null)
@@ -4059,28 +4370,6 @@ export default function App() {
     },
     [handleSelectScope],
   )
-
-  const handleMarkReadAndJumpNext = useCallback(async () => {
-    const hasUnread = entriesRef.current.some((e) => !e.is_read)
-    try {
-      if (hasUnread) {
-        const activeQuery = debouncedQueryRef.current.trim()
-        const markScope =
-          activeQuery && searchScopeRef.current === 'all'
-            ? { scope: 'all' as const, targetId: 0, label: '全部订阅源' }
-            : scopeRef.current
-        await executeMarkAllRead(markScope, {
-          query: activeQuery || undefined,
-          before: listLoadedAtRef.current,
-        })
-      }
-      if (nextUnreadFeed) {
-        handleSelectScope({ scope: 'feed', targetId: nextUnreadFeed.id, label: nextUnreadFeed.title })
-      }
-    } catch {
-      // executeMarkAllRead already surfaced error toast
-    }
-  }, [executeMarkAllRead, nextUnreadFeed, handleSelectScope])
 
   const handleToggleSidebarCollapse = useCallback(() => setSidebarCollapsed((v) => !v), [])
   const handleExpandSidebar = useCallback(() => setSidebarCollapsed(false), [])
@@ -4269,6 +4558,7 @@ export default function App() {
       void loadMetadata()
     }
   }, [loadMetadata, notifyError])
+  flushScrollMarkQueueRef.current = flushScrollMarkQueue
 
   const handleScrollMarkRead = useCallback(
     (entryId: number): Promise<boolean> => {
@@ -4351,6 +4641,143 @@ export default function App() {
   const activeFeed = useMemo(
     () => (scope.scope === 'feed' && scope.targetId > 0 ? feeds.find((f) => f.id === scope.targetId) ?? null : null),
     [scope.scope, scope.targetId, feeds],
+  )
+  const scopeUnreadCount = useMemo<number | undefined>(() => {
+    if (scope.scope === 'all') return totalUnread
+    if (scope.scope === 'pinned') return pinnedUnread
+    if (scope.scope === 'feed') return activeFeed?.unread_count
+    if (scope.scope === 'folder') {
+      let sum = 0
+      for (const f of feeds) {
+        if (!f.is_archived && f.folder_id === scope.targetId) {
+          sum += f.unread_count ?? 0
+        }
+      }
+      return sum
+    }
+    return undefined
+  }, [scope.scope, scope.targetId, totalUnread, pinnedUnread, activeFeed, feeds])
+
+  const hasActiveSearchQuery = debouncedQuery.trim() !== ''
+  const useGlobalListSearchActive = Boolean(hasActiveSearchQuery && searchScope === 'all')
+  const isFeedArchivedViewActive = Boolean(scope.scope === 'feed' && feedArchivedOnly && !useGlobalListSearchActive)
+  const isSemanticSearchModeActive = Boolean(vectorAvailable && searchMode === 'semantic' && hasActiveSearchQuery)
+
+  const markOlderState = useMemo<{ hidden: boolean; disabled: boolean; reason: string }>(() => {
+    if (isFeedArchivedViewActive) {
+      return { hidden: true, disabled: true, reason: '' }
+    }
+    if (!serverCapabilities.mark_read_published_before) {
+      return { hidden: false, disabled: true, reason: '需升级服务端后可用' }
+    }
+    if (scope.scope === 'today') {
+      return { hidden: false, disabled: true, reason: '今日视图仅包含今天发布的文章，请直接全部标已读' }
+    }
+    if (scope.scope === 'history') {
+      return { hidden: false, disabled: true, reason: '最近阅读按阅读时间排序，不支持按发布时间标已读' }
+    }
+    if (scope.scope === 'read_later') {
+      return { hidden: false, disabled: true, reason: '稍后阅读为长期收藏队列，请手动或使用批量选择处理' }
+    }
+    if (isSemanticSearchModeActive) {
+      return { hidden: false, disabled: true, reason: '语义搜索结果暂不支持按时间标已读，请使用批量选择处理' }
+    }
+    if (useGlobalListSearchActive) {
+      return { hidden: false, disabled: true, reason: '全库搜索包含低噪与已折叠结果，请进入具体订阅或使用批量选择处理' }
+    }
+    if (loadingEntries) {
+      return { hidden: false, disabled: true, reason: '正在加载' }
+    }
+    if (markReadInFlight) {
+      return { hidden: false, disabled: true, reason: '正在处理' }
+    }
+    const hasLoadedUnread = entries.some((e) => !e.is_read)
+    const effectiveOnlyUnreadNow = Boolean(
+      viewConfig.only_unread && shouldApplyOnlyUnread(scope.scope, feedArchivedOnly, useGlobalListSearchActive),
+    )
+    const remaining = effectiveOnlyUnreadNow
+      ? Math.max(0, totalEntries - entries.filter((e) => !e.is_read).length)
+      : Math.max(0, totalEntries - entries.length)
+    const hasUnreadCandidate = hasActiveSearchQuery
+      ? hasLoadedUnread || remaining > 0
+      : typeof scopeUnreadCount === 'number'
+        ? scopeUnreadCount > 0 || hasLoadedUnread
+        : hasLoadedUnread || remaining > 0
+    if (!hasUnreadCandidate) {
+      return { hidden: false, disabled: true, reason: '当前范围暂无未读文章' }
+    }
+    return { hidden: false, disabled: false, reason: '' }
+  }, [
+    isFeedArchivedViewActive,
+    serverCapabilities.mark_read_published_before,
+    scope.scope,
+    isSemanticSearchModeActive,
+    useGlobalListSearchActive,
+    loadingEntries,
+    markReadInFlight,
+    entries,
+    viewConfig.only_unread,
+    feedArchivedOnly,
+    totalEntries,
+    hasActiveSearchQuery,
+    scopeUnreadCount,
+  ])
+
+  const handleMarkOlderRead = useCallback(
+    async (days: 1 | 3 | 7 | 30) => {
+      if (markOlderState.hidden || markOlderState.disabled) {
+        if (markOlderState.reason) notifyInfo(markOlderState.reason)
+        return
+      }
+      if (markReadInFlightRef.current) return
+      const epoch = sessionEpochRef.current
+      markReadInFlightRef.current = true
+      setMarkReadInFlight(true)
+      try {
+        await flushScrollMarkQueueRef.current()
+        if (sessionEpochRef.current !== epoch) return
+        const publishedBefore = new Date(Date.now() - days * 86400_000).toISOString()
+        const activeQuery = debouncedQueryRef.current.trim()
+        readMutationGenRef.current += 1
+        const res = await api.markRead({
+          scope: scopeRef.current.scope,
+          target_id: scopeRef.current.targetId,
+          published_before: publishedBefore,
+          before: listLoadedAtRef.current,
+          q: activeQuery || undefined,
+        })
+        if (sessionEpochRef.current !== epoch) return
+        clearEntryDetailCache()
+        const curSelected = selectedEntryRef.current
+        if (curSelected && !curSelected.is_read) {
+          void fetchEntryDetailDeduped(curSelected.id)
+            .then((fresh) => {
+              if (sessionEpochRef.current === epoch && selectedEntryIdRef.current === fresh.id) {
+                setSelectedEntry(fresh)
+              }
+            })
+            .catch(() => {})
+        }
+        await Promise.all([loadEntries(0, false), loadMetadata()])
+        if (sessionEpochRef.current !== epoch) return
+        consumeMarkReadResult(res, 'older')
+      } catch (err) {
+        if (sessionEpochRef.current === epoch) notifyError(err)
+      } finally {
+        markReadInFlightRef.current = false
+        setMarkReadInFlight(false)
+      }
+    },
+    [
+      markOlderState,
+      notifyInfo,
+      clearEntryDetailCache,
+      fetchEntryDetailDeduped,
+      loadEntries,
+      loadMetadata,
+      consumeMarkReadResult,
+      notifyError,
+    ],
   )
   const sidebarVisible = !fullscreen && !(sidebarCollapsed && !isMobile) && (!isMobile || activePane === 'sidebar')
   const sidebarRefreshBar = useMemo<RefreshBarState | null>(() => {
@@ -4485,6 +4912,15 @@ export default function App() {
           void handleMarkAllRead()
         },
       },
+      ...(([1, 3, 7, 30] as const).map((days) => ({
+        id: `act-mark-older-${days}d`,
+        group: '操作',
+        label: `将早于 ${days} 天的未读标为已读`,
+        keywords: `mark older read ${days} 天前 清债 已读`,
+        run: () => {
+          void handleMarkOlderRead(days)
+        },
+      }))),
       {
         id: 'theme-toggle-polarity',
         group: '外观',
@@ -4554,6 +4990,7 @@ export default function App() {
     handleOpenAddFeed,
     handleRefresh,
     handleMarkAllRead,
+    handleMarkOlderRead,
     handleCommitSettings,
     notifyError,
     handleOpenSettings,
@@ -4693,26 +5130,117 @@ export default function App() {
     ? `${connectionMeta.profileName} · ${connectionMeta.source === 'local' ? '内网' : '外网'} ${connectionMeta.latencyMs}ms`
     : ''
 
+  const showMobileThumbBar = Boolean(
+    pageMode === 'reader' && isMobile && activePane === 'article' && !fullscreen && selectedEntry,
+  )
+  const effectivePodcastOffset = pageMode === 'reader' && activePodcast ? podcastBarHeight : 0
+  const floatingStackBottom =
+    effectivePodcastOffset > 0
+      ? `${effectivePodcastOffset + (showMobileThumbBar ? 56 : 0) + 12}px`
+      : showMobileThumbBar
+        ? 'calc(env(safe-area-inset-bottom) + 68px)'
+        : 'calc(env(safe-area-inset-bottom) + 16px)'
+
   return (
-    <div className="relative flex h-screen w-screen flex-col overflow-hidden">
-      {toast && (
-        <button
-          type="button"
-          role="status"
-          aria-live="polite"
-          onClick={() => {
-            clearToastTimer()
-            setToast(null)
-          }}
-          title="点击关闭提示"
-          className={`fixed ${
-            activePodcast ? 'bottom-20' : 'bottom-4'
-          } right-4 z-50 max-w-md rounded-xl px-4 py-2 text-left text-xs font-medium text-white shadow-lg transition-all ${
-            toast.kind === 'error' ? 'bg-red-600' : 'bg-teal-700 dark:bg-teal-600'
-          }`}
+    <div
+      style={{ ['--fw-podcast-bar-h' as string]: `${effectivePodcastOffset}px` }}
+      className="relative flex h-screen w-screen flex-col overflow-hidden"
+    >
+      {(toast || undoToast || (handoffBanner && pageMode === 'reader')) && (
+        <div
+          style={{ bottom: floatingStackBottom }}
+          className="pointer-events-none fixed left-4 right-4 z-50 flex flex-col items-end gap-2 sm:left-auto sm:right-4"
         >
-          {toast.message}
-        </button>
+          {undoToast && (
+            <div
+              role="status"
+              aria-live="polite"
+              onMouseEnter={pauseUndoToast}
+              onMouseLeave={resumeUndoToast}
+              onFocus={pauseUndoToast}
+              onBlur={resumeUndoToast}
+              className="pointer-events-auto flex w-full max-w-md items-center gap-3 rounded-2xl border border-stone-200 bg-white px-3.5 py-2.5 text-xs text-stone-900 shadow-xl dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 sm:w-auto"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="font-medium">{undoToast.message}</div>
+                {undoToast.error && (
+                  <div className="mt-0.5 text-[11px] text-red-600 dark:text-red-400">
+                    撤销失败：{undoToast.error}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={undoToast.undoing}
+                onClick={() => void handleUndoMarkRead()}
+                className="shrink-0 rounded-lg bg-teal-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {undoToast.undoing ? '撤销中…' : '撤销'}
+              </button>
+              <button
+                type="button"
+                disabled={undoToast.undoing}
+                onClick={dismissUndoToast}
+                aria-label="关闭撤销提示"
+                className="shrink-0 rounded-lg p-1 text-stone-500 hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-40 dark:text-zinc-400 dark:hover:bg-zinc-800"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {toast && (
+            <button
+              type="button"
+              role="status"
+              aria-live="polite"
+              onClick={() => {
+                clearToastTimer()
+                setToast(null)
+              }}
+              title="点击关闭提示"
+              className={`pointer-events-auto max-w-md rounded-xl px-4 py-2 text-left text-xs font-medium text-white shadow-lg transition-all ${
+                toast.kind === 'error' ? 'bg-red-600' : 'bg-teal-700 dark:bg-teal-600'
+              }`}
+            >
+              {toast.message}
+            </button>
+          )}
+
+          {handoffBanner && pageMode === 'reader' && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="pointer-events-auto flex w-full max-w-md items-center gap-3 rounded-2xl border border-stone-200 bg-white px-3.5 py-2.5 text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900 sm:w-auto"
+            >
+              <Smartphone className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
+              <div className="min-w-0 flex-1">
+                <div className="truncate font-medium text-stone-900 dark:text-zinc-100">
+                  来自「{handoffBanner.deviceLabel}」的阅读接续
+                </div>
+                <div className="truncate text-[11px] text-stone-500 dark:text-zinc-400">
+                  《{handoffBanner.entryTitle}》
+                  {handoffBanner.scrollRatio > 0 ? ` · 已读 ${Math.round(handoffBanner.scrollRatio * 100)}%` : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleAcceptHandoffBanner()}
+                className="shrink-0 rounded-lg bg-teal-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-teal-700"
+              >
+                继续阅读
+              </button>
+              <button
+                type="button"
+                onClick={handleDismissHandoffBanner}
+                aria-label="忽略阅读接续提示"
+                className="shrink-0 rounded-lg p-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
       )}
 
       <div
@@ -4740,14 +5268,12 @@ export default function App() {
             showFeedIcons={settings.show_feed_icons !== 'false'}
             showFailedFeedBadge={settings.show_failed_feed_badge !== 'false'}
             onToggleFailedFeedBadge={handleToggleFailedFeedBadge}
-            themeSummaryLabel={themeState.summaryLabel}
-            onOpenThemeSettings={handleOpenThemeSettings}
             onOpenSettings={handleOpenSettings}
             onOpenFeedHealth={() => setFeedHealthOpen(true)}
             onOpenIngestRules={() => setIngestRulesOpen(true)}
             onOpenGlobalSearch={handleOpenGlobalSearch}
+            onOpenFeedSearch={handleOpenFeedSearch}
             onOpenShortcuts={handleOpenShortcuts}
-            onOpenFeedback={handleOpenFeedback}
             onOpenAddFeed={handleOpenAddFeed}
             onOpenLocateLink={() => setShareHandoffModal({ mode: 'locate-input' })}
             onShareFeed={(feed) => setShareHandoffModal({ mode: 'share-feed', feed })}
@@ -4814,7 +5340,7 @@ export default function App() {
                 total={userAnnotationsTotal}
                 loading={loadingUserAnnotations}
                 searchQuery={annotationsQuery}
-                focusSearchSeq={focusSearchSeq}
+                onOpenSearch={handleOpenCurrentSearch}
                 sidebarCollapsed={sidebarCollapsed}
                 macInset={macInsetActive && (isMobile || sidebarCollapsed)}
                 selectedEntryId={selectedEntry?.id ?? null}
@@ -4839,13 +5365,14 @@ export default function App() {
               entries={entries}
               allTags={tags}
               total={totalEntries}
+              scopeUnreadCount={scopeUnreadCount}
               loading={loadingEntries}
               selectedEntryId={selectedEntry?.id ?? null}
               searchQuery={searchQuery}
               searchScope={searchScope}
               searchMode={searchMode}
               vectorAvailable={vectorAvailable}
-              focusSearchSeq={focusSearchSeq}
+              onOpenSearch={handleOpenCurrentSearch}
               onSearchChange={setSearchQuery}
               onSearchScopeChange={setSearchScope}
               onSearchModeChange={setSearchMode}
@@ -4864,6 +5391,9 @@ export default function App() {
               onJumpToFeed={handleJumpToFeed}
               onMarkAboveRead={handleMarkAboveRead}
               onMarkAllRead={handleMarkAllRead}
+              onMarkOlderRead={handleMarkOlderRead}
+              markOlderState={markOlderState}
+              hasActiveSearchQuery={hasActiveSearchQuery}
               onBatchMarkRead={handleBatchMarkRead}
               onBatchAttachTag={handleBatchAttachTag}
               onRefresh={handleRefresh}
@@ -4874,8 +5404,6 @@ export default function App() {
               onSetStartPage={handleSetStartPage}
               onLoadMore={handleLoadMore}
               infiniteScrollEnabled={settings.list_infinite_scroll !== 'false'}
-              nextUnreadFeed={nextUnreadFeed}
-              onMarkReadAndJumpNext={() => void handleMarkReadAndJumpNext()}
               onScrollMarkRead={handleScrollMarkRead}
               activeFeed={activeFeed}
               feedArchivedOnly={feedArchivedOnly}
@@ -4940,11 +5468,6 @@ export default function App() {
             onChangeReadMode={handleChangeReadMode}
             hasPrev={scope.scope !== 'annotations' && selectedIndex > 0}
             hasNext={scope.scope !== 'annotations' && selectedIndex >= 0 && selectedIndex < entries.length - 1}
-            nextEntry={
-              scope.scope !== 'annotations' && selectedIndex >= 0 && selectedIndex < entries.length - 1
-                ? entries[selectedIndex + 1]
-                : null
-            }
             loadingFulltext={loadingFulltext}
             fulltextError={fulltextError}
             onDismissFulltextError={() => setFulltextError(null)}
@@ -4968,7 +5491,6 @@ export default function App() {
             onQuickUpdateFeedDefaultView={handleQuickUpdateFeedDefaultView}
             onQuickUpdateFeedMarginNotes={handleQuickUpdateFeedMarginNotes}
             onEditFeed={setEditingFeed}
-            onTogglePinFeed={handleTogglePinFeed}
             onRefetchFulltext={handleRefetchFulltext}
             onAnnotationsChanged={handleAnnotationsChanged}
             onOpenLinkedEntry={handleOpenEntryById}
@@ -5065,53 +5587,50 @@ export default function App() {
             onOpenFeedback={handleOpenFeedback}
             desktopCloseToTray={desktopConfig.closeToTray ?? true}
             onToggleCloseToTray={desktopMode ? handleToggleCloseToTray : undefined}
-            onOpenIngestRules={() => {
-              setPageMode('reader')
-              setIngestRulesOpen(true)
-            }}
-            onOpenFeedHealth={() => {
-              setPageMode('reader')
-              setFeedHealthOpen(true)
-            }}
             connectionLabel={connectionLabel}
           />
         </Suspense>
       )}
 
       {activePodcast && (
-        <GlobalPodcastBar
-          track={activePodcast}
-          playTrigger={podcastPlayTrigger}
-          onPlayingChange={setActivePodcastPlaying}
-          onOpenEntry={(entryId) => {
-            const existing = entries.find((e) => e.id === entryId)
-            if (existing) {
-              setPageMode('reader')
-              openEntryWithDefaultMode(existing)
-            } else {
-              void fetchEntryDetailDeduped(entryId)
-                .then((fetched) => {
-                  setPageMode('reader')
-                  openEntryWithDefaultMode(fetched)
-                })
-                .catch(notifyError)
-            }
-          }}
-          onClose={() => setActivePodcast(null)}
-        />
+        <div ref={podcastBarWrapRef} className="shrink-0">
+          <GlobalPodcastBar
+            track={activePodcast}
+            playTrigger={podcastPlayTrigger}
+            onPlayingChange={setActivePodcastPlaying}
+            onOpenEntry={(entryId) => {
+              const existing = entries.find((e) => e.id === entryId)
+              if (existing) {
+                setPageMode('reader')
+                openEntryWithDefaultMode(existing)
+              } else {
+                void fetchEntryDetailDeduped(entryId)
+                  .then((fetched) => {
+                    setPageMode('reader')
+                    openEntryWithDefaultMode(fetched)
+                  })
+                  .catch(notifyError)
+              }
+            }}
+            onClose={() => setActivePodcast(null)}
+          />
+        </div>
       )}
 
-      {globalSearchOpen && (
+      {globalSearch.open && (
         <Suspense fallback={null}>
           <GlobalSearchModal
-            open={globalSearchOpen}
+            open={globalSearch.open}
+            initialTab={globalSearch.tab}
+            currentScope={scope}
+            feedArchivedOnly={feedArchivedOnly}
             vectorAvailable={vectorAvailable}
             archivedFeedIds={archivedFeedIds}
             feeds={feeds}
             folders={folders}
             tags={tags}
             commands={paletteCommands}
-            onClose={() => setGlobalSearchOpen(false)}
+            onClose={() => setGlobalSearch((cur) => ({ ...cur, open: false }))}
             onSelectEntry={(entry, highlightQuery) => {
               setReaderSearchHighlight(highlightQuery ? { entryId: entry.id, query: highlightQuery } : null)
               void selectAndOpenEntry(entry)
@@ -5415,42 +5934,6 @@ export default function App() {
           />
         </Suspense>
       )}
-      {handoffBanner && pageMode === 'reader' && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={`fixed left-4 right-4 sm:left-auto sm:right-4 ${
-            activePodcast ? 'bottom-20' : 'bottom-4'
-          } z-40 flex max-w-md items-center gap-3 rounded-2xl border border-stone-200 bg-white px-3.5 py-2.5 text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900`}
-        >
-          <Smartphone className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
-          <div className="min-w-0 flex-1">
-            <div className="truncate font-medium text-stone-900 dark:text-zinc-100">
-              来自「{handoffBanner.deviceLabel}」的阅读接续
-            </div>
-            <div className="truncate text-[11px] text-stone-500 dark:text-zinc-400">
-              《{handoffBanner.entryTitle}》
-              {handoffBanner.scrollRatio > 0 ? ` · 已读 ${Math.round(handoffBanner.scrollRatio * 100)}%` : ''}
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => void handleAcceptHandoffBanner()}
-            className="shrink-0 rounded-lg bg-teal-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-teal-700"
-          >
-            继续阅读
-          </button>
-          <button
-            type="button"
-            onClick={handleDismissHandoffBanner}
-            aria-label="忽略阅读接续提示"
-            className="shrink-0 rounded-lg p-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
       {shareHandoffModal && (
         <Suspense fallback={null}>
           <ShareHandoffModal

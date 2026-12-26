@@ -5,13 +5,12 @@ import {
   PanelLeftOpen,
   Search,
   Trash2,
-  X,
 } from 'lucide-react'
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useRef, useState } from 'react'
 import { isMacDesktopApp } from '../platform/bridge'
 import type { EntryAnnotationItem } from '../types'
 import { ANNOTATION_COLORS } from '../utils/annotations'
-import { formatRelativeTime, isIMEComposing } from '../utils/viewConfig'
+import { formatRelativeTime } from '../utils/viewConfig'
 import { MentionText } from './MentionText'
 
 interface Props {
@@ -25,6 +24,7 @@ interface Props {
   width?: number
   selectedEntryId: number | null
   selectedAnnotationId?: number | null
+  onOpenSearch?: () => void
   onSearchChange: (q: string) => void
   onExpandSidebar: () => void
   onMobileBack: () => void
@@ -40,13 +40,12 @@ export const AnnotationsList = memo(function AnnotationsList({
   total,
   loading,
   searchQuery,
-  focusSearchSeq = 0,
   sidebarCollapsed,
   macInset,
   width,
   selectedEntryId,
   selectedAnnotationId = null,
-  onSearchChange,
+  onOpenSearch,
   onExpandSidebar,
   onMobileBack,
   onSelectAnnotation,
@@ -57,19 +56,9 @@ export const AnnotationsList = memo(function AnnotationsList({
 }: Props) {
   const [deletingIds, setDeletingIds] = useState<Record<number, boolean>>({})
   const deletingIdsRef = useRef<Set<number>>(new Set())
-  const searchInputRef = useRef<HTMLInputElement | null>(null)
   const macDesktop = isMacDesktopApp()
   const showMacInset = macInset ?? (macDesktop && sidebarCollapsed)
   const remaining = Math.max(0, total - annotations.length)
-
-  useEffect(() => {
-    if (focusSearchSeq <= 0) return
-    const raf = window.requestAnimationFrame(() => {
-      searchInputRef.current?.focus()
-      searchInputRef.current?.select()
-    })
-    return () => window.cancelAnimationFrame(raf)
-  }, [focusSearchSeq])
 
   const handleDelete = async (e: React.MouseEvent, id: number) => {
     e.stopPropagation()
@@ -126,36 +115,15 @@ export const AnnotationsList = memo(function AnnotationsList({
           <h1 className="pointer-events-none truncate text-sm font-semibold">划线与笔记</h1>
           <span className="pointer-events-none shrink-0 text-xs text-stone-400">{total}</span>
         </div>
-      </div>
-
-      {/* Search bar */}
-      <div className="flex items-center gap-2 border-b border-stone-200 bg-stone-50 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900">
-        <Search className="h-3.5 w-3.5 text-stone-400" />
-        <input
-          ref={searchInputRef}
-          type="text"
-          value={searchQuery}
-          onChange={(e) => onSearchChange(e.target.value)}
-          onKeyDown={(e) => {
-            if (isIMEComposing(e)) return
-            if (e.key === 'Escape') {
-              e.preventDefault()
-              e.stopPropagation()
-              onSearchChange('')
-              e.currentTarget.blur()
-            }
-          }}
-          placeholder="搜索划线原文、笔记内容或文章标题…"
-          className="flex-1 bg-transparent text-xs outline-none"
-        />
-        {searchQuery && (
+        {onOpenSearch && (
           <button
             type="button"
-            aria-label="清空搜索"
-            onClick={() => onSearchChange('')}
-            className="text-stone-400 hover:text-stone-600"
+            onClick={onOpenSearch}
+            title="在当前范围搜索 (/)"
+            aria-label="在当前范围搜索"
+            className="shrink-0 rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
           >
-            <X className="h-3.5 w-3.5" />
+            <Search className="h-4 w-4" />
           </button>
         )}
       </div>
