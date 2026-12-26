@@ -792,6 +792,9 @@ html.eink .text-stone-500:not([data-theme-swatch]),
 html.eink .text-stone-400:not([data-theme-swatch]) {
   color: #262626 !important;
 }
+html.eink .accent-teal-600:not([data-theme-swatch]) {
+  accent-color: #000000 !important;
+}
 html.eink .feedweir-prose a {
   color: #000000 !important;
   text-decoration: underline;

@@ -3025,3 +3025,76 @@ func TestMarkdownExportEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestCrossFeedDedupCapabilityAndSetting(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := &config.Config{
+		DataDir:           dataDir,
+		AssetsDir:         store.AssetsDir,
+		BackupsDir:        store.BackupsDir,
+		ExportsDir:        store.ExportsDir,
+		AllowPrivateFeeds: true,
+	}
+	authSvc := auth.NewService(store, false)
+	apiSrv := NewServer(cfg, store, authSvc, fetcher.NewService(store, "", true), media.NewService(store), webui.Handler())
+	defer apiSrv.Wait()
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	rSetup, err := client.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"admin","password":"password123"}`))
+	if err != nil || rSetup.StatusCode != http.StatusCreated {
+		t.Fatalf("setup failed: %v %v", err, rSetup)
+	}
+	rSetup.Body.Close()
+
+	rBoot, err := client.Get(appSrv.URL + "/api/sync/bootstrap")
+	if err != nil || rBoot.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap failed: %v %v", err, rBoot)
+	}
+	var boot struct {
+		Capabilities map[string]bool   `json:"capabilities"`
+		Settings     map[string]string `json:"settings"`
+	}
+	_ = json.NewDecoder(rBoot.Body).Decode(&boot)
+	rBoot.Body.Close()
+	if !boot.Capabilities["cross_feed_dedup"] {
+		t.Fatalf("expected capabilities.cross_feed_dedup=true, got %+v", boot.Capabilities)
+	}
+	if boot.Settings["cross_feed_dedup_enabled"] != "false" {
+		t.Fatalf("expected default cross_feed_dedup_enabled=false, got %q", boot.Settings["cross_feed_dedup_enabled"])
+	}
+
+	reqBad, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(`{"settings":{"cross_feed_dedup_enabled":"yes"}}`))
+	reqBad.Header.Set("Content-Type", "application/json")
+	rBad, err := client.Do(reqBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rBad.Body.Close()
+	if rBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid cross_feed_dedup_enabled, got %d", rBad.StatusCode)
+	}
+
+	reqOK, _ := http.NewRequest(http.MethodPut, appSrv.URL+"/api/settings", strings.NewReader(`{"settings":{"cross_feed_dedup_enabled":"true"}}`))
+	reqOK.Header.Set("Content-Type", "application/json")
+	rOK, err := client.Do(reqOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var okResp struct {
+		Settings map[string]string `json:"settings"`
+	}
+	_ = json.NewDecoder(rOK.Body).Decode(&okResp)
+	rOK.Body.Close()
+	if rOK.StatusCode != http.StatusOK || okResp.Settings["cross_feed_dedup_enabled"] != "true" {
+		t.Fatalf("expected 200 and true persisted, got %d %+v", rOK.StatusCode, okResp.Settings)
+	}
+}

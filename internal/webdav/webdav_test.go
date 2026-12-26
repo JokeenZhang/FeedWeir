@@ -1011,6 +1011,7 @@ func TestWebDAVFullRestoreRecoversMissingAssetsAndOneToManyRehome(t *testing.T) 
 			FeedTitle:       "FeedTwo",
 			GUID:            "g-new-two",
 			Title:           "NewEntryTwo",
+			URL:             "https://two.example/posts/restored?utm_source=zip",
 			ContentHTML:     `<p><img src="/api/media/asset/` + zipAssetRel + `"></p>`,
 			ThumbnailURL:    "/api/media/asset/" + zipAssetRel,
 			IsMediaArchived: true,
@@ -1037,5 +1038,13 @@ func TestWebDAVFullRestoreRecoversMissingAssetsAndOneToManyRehome(t *testing.T) 
 		if rErr != nil || !bytes.Equal(got, imgBytes) {
 			t.Fatalf("expected restored asset at %s with payload, got bytes=%q err=%v", p, string(got), rErr)
 		}
+	}
+	var restoredHash string
+	if err := store.DB.QueryRowContext(ctx, `SELECT canonical_url_hash FROM entries WHERE user_id = 1 AND guid = 'g-new-two'`).Scan(&restoredHash); err != nil {
+		t.Fatalf("query restored canonical_url_hash: %v", err)
+	}
+	wantHash := db.CanonicalEntryDedupHash("https://two.example/posts/restored?utm_source=zip")
+	if wantHash == "" || restoredHash != wantHash {
+		t.Fatalf("expected restored canonical_url_hash %q, got %q", wantHash, restoredHash)
 	}
 }

@@ -3,7 +3,9 @@ package db
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"math/big"
 	"net/url"
@@ -16,6 +18,7 @@ const (
 	shareCodeAlphabet   = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 	shareCodeLen        = 8
 	maxShareLinksPerUsr = 2000
+	maxDedupURLBytes    = 8192
 )
 
 // ShareLink stores a non-enumerable short locator code without duplicating article content.
@@ -110,6 +113,46 @@ func CanonicalEntryMatchKey(rawURL string) (hostPath string, matchKey string, ok
 		b.WriteString(u.RawQuery)
 	}
 	return hostPath, b.String(), true
+}
+
+// CanonicalEntryDedupHash returns a lowercase SHA-256 hex digest of a strictly normalized article URL
+// for cross-feed deduplication. Bare homepages, SPA hash-only routes, invalid URLs, and URLs over
+// maxDedupURLBytes return "" to avoid false-positive collisions or oversized allocations.
+// Leading "www." is intentionally preserved (D1=A) to match FindEntryByURLForUser semantics.
+func CanonicalEntryDedupHash(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || len(trimmed) > maxDedupURLBytes {
+		return ""
+	}
+	cleaned, err := NormalizeClipURL(trimmed)
+	if err != nil {
+		return ""
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := stripDefaultPort(scheme, u.Host)
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	encodedQuery := ""
+	if u.RawQuery != "" {
+		// Always re-encode non-empty queries so single-param "%20" and "+" normalize identically.
+		encodedQuery = u.Query().Encode()
+	}
+	if path == "" && encodedQuery == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(host) + len(path) + len(encodedQuery) + 1)
+	b.WriteString(host)
+	b.WriteString(path)
+	if encodedQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(encodedQuery)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
 }
 
 func toggleTrailingSlash(raw string) string {

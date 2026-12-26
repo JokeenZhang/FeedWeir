@@ -1226,14 +1226,14 @@ func restoreEntriesFromArchive(
 						content_html, fulltext_html, has_fulltext, thumbnail_url,
 						enclosure_url, enclosure_type, enclosure_length,
 						published_at, is_read, is_read_later, is_media_archived, is_media_pinned,
-						sync_seq, updated_at, created_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+						canonical_url_hash, sync_seq, updated_at, created_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				`, userID, feedIDArg, strings.TrimSpace(me.FeedTitle), guid, me.Title, entryURL, me.Author, me.Summary,
 					contentHTML, fulltextHTML, boolToInt(hasFulltext), thumbURL,
 					enclosureURL, me.EnclosureType, me.EnclosureLength,
 					publishedAt.UTC(), boolToInt(me.IsRead), boolToInt(me.IsReadLater),
 					boolToInt(isMediaArch), boolToInt(me.IsMediaPinned),
-					seq, updatedAt.UTC(), createdAt.UTC(),
+					db.CanonicalEntryDedupHash(entryURL), seq, updatedAt.UTC(), createdAt.UTC(),
 				)
 				if insErr != nil {
 					_ = tx.Rollback()

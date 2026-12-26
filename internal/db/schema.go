@@ -248,6 +248,7 @@ CREATE TABLE IF NOT EXISTS entries (
 	archived_at DATETIME,
 	opened_at DATETIME,
 	last_opened_at DATETIME,
+	canonical_url_hash TEXT NOT NULL DEFAULT '',
 	sync_seq INTEGER NOT NULL DEFAULT 0,
 	read_updated_at DATETIME,
 	read_later_updated_at DATETIME,
@@ -829,6 +830,7 @@ func (s *Store) ensurePerformanceIndexes(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_feeds_user_archived ON feeds(user_id, archived_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_entries_user_unread_feed ON entries(user_id, feed_id) WHERE is_read = 0`,
 		`CREATE INDEX IF NOT EXISTS idx_entries_user_feed_archived ON entries(user_id, feed_id, archived_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_user_canon_url_hash ON entries(user_id, canonical_url_hash, feed_id, archived_at, created_at) WHERE canonical_url_hash != ''`,
 		`CREATE INDEX IF NOT EXISTS idx_entry_tags_tag_entry ON entry_tags(tag_id, entry_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)`,
@@ -1064,6 +1066,7 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 	hasArchivedAt := false
 	hasOpenedAt := false
 	hasLastOpenedAt := false
+	hasCanonicalURLHash := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
@@ -1089,6 +1092,8 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 				hasOpenedAt = true
 			case "last_opened_at":
 				hasLastOpenedAt = true
+			case "canonical_url_hash":
+				hasCanonicalURLHash = true
 			}
 		}
 	}
@@ -1149,6 +1154,11 @@ func (s *Store) ensureEntryColumns(ctx context.Context) error {
 	}
 	if !hasLastOpenedAt {
 		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN last_opened_at DATETIME`); err != nil {
+			return err
+		}
+	}
+	if !hasCanonicalURLHash {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN canonical_url_hash TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
@@ -1635,6 +1645,7 @@ func userSettingDefaults() map[string]string {
 		"reader_toolbar_pins":      "",
 		"list_infinite_scroll":     "true",
 		"onboarding_dismissed":     "false",
+		"cross_feed_dedup_enabled": "false",
 	}
 }
 
@@ -1817,6 +1828,19 @@ func (s *Store) GetSetting(ctx context.Context, key string) string {
 	return defaultSettingsMap()[key]
 }
 
+// GetUserSetting returns a single user-scoped setting value from user_settings or its default.
+func (s *Store) GetUserSetting(ctx context.Context, userID int64, key string) string {
+	var v string
+	err := s.DB.QueryRowContext(ctx, `SELECT value FROM user_settings WHERE user_id = ? AND key = ?`, userID, key).Scan(&v)
+	if err == nil {
+		return v
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		applog.L("db").Warn("failed to load user setting, falling back to default", "user_id", userID, "key", key, "error", applog.RedactError(err))
+	}
+	return userSettingDefaults()[key]
+}
+
 // SetInternalSetting persists an internal/admin-only global key without exposing it via public settings APIs.
 func (s *Store) SetInternalSetting(ctx context.Context, key, value string) error {
 	_, err := s.DB.ExecContext(ctx,
@@ -1928,7 +1952,7 @@ func (s *Store) UpdateSettingsForUser(ctx context.Context, userID int64, isAdmin
 				}
 			}
 		}
-		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge" || k == "reader_toc_enabled" || k == "hide_toolbar_on_scroll" || k == "mcp_write_enabled" || k == "embedding_enabled" || k == "list_infinite_scroll" || k == "onboarding_dismissed") && v != "true" && v != "false" {
+		if (k == "archive_all_media" || k == "archive_media_on_save" || k == "show_reading_progress" || k == "eink_mode" || k == "webdav_enabled" || k == "annotation_margin_notes" || k == "annotations_panel_pinned" || k == "show_failed_feed_badge" || k == "reader_toc_enabled" || k == "hide_toolbar_on_scroll" || k == "mcp_write_enabled" || k == "embedding_enabled" || k == "list_infinite_scroll" || k == "onboarding_dismissed" || k == "cross_feed_dedup_enabled") && v != "true" && v != "false" {
 			return fmt.Errorf("%w: invalid boolean setting %s=%q", ErrInvalidSetting, k, v)
 		}
 		if k == "reader_side_panel_tab" && v != "" && v != "toc" && v != "annotations" {

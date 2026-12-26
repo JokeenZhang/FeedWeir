@@ -31,6 +31,7 @@ const (
 	maxFeedBytes         = 10 * 1024 * 1024
 	mediaArchiveWorkers  = 2
 	mediaArchiveQueueCap = 256
+	crossFeedDedupWindow = 7 * 24 * time.Hour
 )
 
 type mediaArchiveJob struct {
@@ -696,6 +697,8 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 	insertedCount := 0
 	autoArchivedCount := 0
 	droppedByRuleCount := 0
+	dedupMarkedCount := 0
+	crossFeedDedupEnabled := s.store.GetUserSetting(ctx, feed.UserID, "cross_feed_dedup_enabled") == "true"
 	var insertedIDs []int64
 	var pinnedMediaIDs []int64
 	ruleHitCounts := make(map[int64]int64)
@@ -880,6 +883,7 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 			isMediaPinnedInt = 1
 		}
 
+		canonHash := db.CanonicalEntryDedupHash(entryURL)
 		tx, txErr := s.store.DB.BeginTx(ctx, nil)
 		if txErr != nil {
 			continue
@@ -888,18 +892,62 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 			INSERT OR IGNORE INTO entries(
 				user_id, feed_id, guid, title, url, author, summary, content_html,
 				thumbnail_url, enclosure_url, enclosure_type, enclosure_length, published_at,
-				is_read, read_updated_at, is_read_later, read_later_updated_at, is_media_pinned, archived_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				is_read, read_updated_at, is_read_later, read_later_updated_at, is_media_pinned, archived_at,
+				canonical_url_hash
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, feed.UserID, feed.ID, guid, title, entryURL, author, summary, cleanContent, thumb, encURL, encType, encLen, pub,
-			isReadInt, readUpdatedAtArg, isReadLaterInt, readLaterUpdatedAtArg, isMediaPinnedInt, archivedAtArg)
+			isReadInt, readUpdatedAtArg, isReadLaterInt, readLaterUpdatedAtArg, isMediaPinnedInt, archivedAtArg, canonHash)
 		if err != nil {
 			_ = tx.Rollback()
 			continue
 		}
 		affected, _ := res.RowsAffected()
 		var entryID int64
+		var dedupMatchedEntryID int64
 		if affected > 0 {
 			entryID, _ = res.LastInsertId()
+			// Check cross-feed strict URL duplicate strictly inside the same single-connection tx
+			// and only after confirming a new row was inserted (zero wasted queries on existing GUIDs).
+			if crossFeedDedupEnabled && isReadInt == 0 && canonHash != "" && !ruleRes.ReadLater && !ruleRes.PinMedia && len(ruleRes.Tags) == 0 {
+				cutoffStr := nowUTC.Add(-crossFeedDedupWindow).Format("2006-01-02 15:04:05")
+				var matchedID int64
+				dupErr := tx.QueryRowContext(ctx, `
+					SELECT e.id
+					FROM entries e
+					INNER JOIN feeds f ON f.id = e.feed_id
+					INNER JOIN feeds cur ON cur.id = ?
+					WHERE cur.user_id = ?
+					  AND cur.unsubscribed_at IS NULL
+					  AND cur.archived_at IS NULL
+					  AND cur.feed_url NOT LIKE 'feedweir://%'
+					  AND e.user_id = ?
+					  AND f.user_id = ?
+					  AND e.canonical_url_hash = ?
+					  AND e.feed_id != ?
+					  AND e.archived_at IS NULL
+					  AND f.unsubscribed_at IS NULL
+					  AND f.archived_at IS NULL
+					  AND `+db.ExcludeVirtualFeedAliasSQL+`
+					  AND replace(substr(e.created_at, 1, 19), 'T', ' ') >= ?
+					LIMIT 1
+				`, feed.ID, feed.UserID, feed.UserID, feed.UserID, canonHash, feed.ID, cutoffStr).Scan(&matchedID)
+				if dupErr != nil && !errors.Is(dupErr, sql.ErrNoRows) {
+					applog.L("fetcher").Warn("cross-feed dedup query failed", "feed_id", feed.ID, "user_id", feed.UserID, "error", applog.RedactError(dupErr))
+					_ = tx.Rollback()
+					continue
+				}
+				if matchedID > 0 {
+					if _, uErr := tx.ExecContext(ctx, `
+						UPDATE entries SET is_read = 1, read_updated_at = ?
+						WHERE id = ? AND user_id = ?
+					`, nowUTC, entryID, feed.UserID); uErr != nil {
+						applog.L("fetcher").Warn("cross-feed dedup update failed", "feed_id", feed.ID, "user_id", feed.UserID, "entry_id", entryID, "error", applog.RedactError(uErr))
+						_ = tx.Rollback()
+						continue
+					}
+					dedupMatchedEntryID = matchedID
+				}
+			}
 			if len(ruleRes.Tags) > 0 {
 				if _, tErr := db.AttachTagsTx(ctx, tx, feed.UserID, entryID, ruleRes.Tags); tErr != nil {
 					applog.L("fetcher").Warn("failed to attach ingest rule tags", "feed_id", feed.ID, "user_id", feed.UserID, "error", applog.RedactError(tErr))
@@ -922,6 +970,15 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 		}
 		if affected > 0 {
 			insertedCount++
+			if dedupMatchedEntryID > 0 {
+				dedupMarkedCount++
+				applog.L("fetcher").Info("cross-feed duplicate marked read",
+					"user_id", feed.UserID,
+					"feed_id", feed.ID,
+					"entry_id", entryID,
+					"matched_entry_id", dedupMatchedEntryID,
+				)
+			}
 			for _, rid := range ruleRes.MatchedRuleIDs {
 				ruleHitCounts[rid]++
 			}
@@ -971,6 +1028,14 @@ func (s *Service) FetchFeedWithOptions(ctx context.Context, feedID int64, opts F
 			"inserted_count", insertedCount,
 			"archived_count", autoArchivedCount,
 			"dropped_count", droppedByRuleCount,
+		)
+	}
+	if dedupMarkedCount > 0 {
+		applog.L("fetcher").Info("applied cross-feed deduplication during fetch",
+			"feed_id", feed.ID,
+			"user_id", feed.UserID,
+			"inserted_count", insertedCount,
+			"dedup_marked_count", dedupMarkedCount,
 		)
 	}
 	if len(pendingWebhooks) > 0 {

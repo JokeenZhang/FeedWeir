@@ -473,7 +473,13 @@ export default function App() {
     mark_read_published_before: boolean
     mark_unread: boolean
     markdown_export: boolean
-  }>({ mark_read_published_before: false, mark_unread: false, markdown_export: false })
+    cross_feed_dedup: boolean
+  }>({
+    mark_read_published_before: false,
+    mark_unread: false,
+    markdown_export: false,
+    cross_feed_dedup: false,
+  })
   const serverCapabilitiesRef = useRef(serverCapabilities)
   serverCapabilitiesRef.current = serverCapabilities
   const [markReadInFlight, setMarkReadInFlight] = useState(false)
@@ -799,7 +805,12 @@ export default function App() {
       dismissUndoToast()
       clearSyncRetryTimer()
       listLoadedAtRef.current = undefined
-      setServerCapabilities({ mark_read_published_before: false, mark_unread: false, markdown_export: false })
+      setServerCapabilities({
+        mark_read_published_before: false,
+        mark_unread: false,
+        markdown_export: false,
+        cross_feed_dedup: false,
+      })
       markdownExportingRef.current = false
       setMarkdownExporting(false)
       exportingAnnotationsRef.current = false
@@ -1355,6 +1366,7 @@ export default function App() {
         mark_read_published_before: Boolean(bootRes.capabilities?.mark_read_published_before),
         mark_unread: Boolean(bootRes.capabilities?.mark_unread),
         markdown_export: Boolean(bootRes.capabilities?.markdown_export),
+        cross_feed_dedup: Boolean(bootRes.capabilities?.cross_feed_dedup),
       })
       setTags(bootRes.tags)
       if (
@@ -6012,6 +6024,10 @@ export default function App() {
             open={ingestRulesOpen}
             folders={folders}
             feeds={feeds}
+            settings={settings}
+            metadataReady={metadataReady}
+            crossFeedDedupSupported={serverCapabilities.cross_feed_dedup}
+            onCommitSettings={handleCommitSettings}
             onClose={() => setIngestRulesOpen(false)}
             onChanged={() => {
               void loadMetadata()

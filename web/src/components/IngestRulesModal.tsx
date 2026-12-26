@@ -21,6 +21,7 @@ import type {
   IngestRulePreviewResult,
   IngestRuleScopeType,
   IngestWebhookFormat,
+  SettingsMap,
 } from '../types'
 import { clientLog } from '../utils/logger'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
@@ -30,6 +31,10 @@ interface Props {
   open: boolean
   folders: Folder[]
   feeds: Feed[]
+  settings?: SettingsMap
+  metadataReady?: boolean
+  crossFeedDedupSupported?: boolean
+  onCommitSettings?: (patch: SettingsMap) => Promise<SettingsMap>
   onClose: () => void
   onChanged?: () => void
 }
@@ -104,7 +109,17 @@ function splitTags(raw: string): string[] {
     .filter(Boolean)
 }
 
-export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: Props) {
+export function IngestRulesModal({
+  open,
+  folders,
+  feeds,
+  settings,
+  metadataReady = false,
+  crossFeedDedupSupported = false,
+  onCommitSettings,
+  onClose,
+  onChanged,
+}: Props) {
   const cardRef = useRef<HTMLDivElement | null>(null)
   useModalFocusTrap(cardRef, open)
 
@@ -117,6 +132,7 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
   const [editingRule, setEditingRule] = useState<IngestRule | null>(null)
   const [draft, setDraft] = useState<DraftState>(EMPTY_DRAFT)
   const [saving, setSaving] = useState(false)
+  const [savingDedup, setSavingDedup] = useState(false)
   const [busyId, setBusyId] = useState<number | null>(null)
   const [testingId, setTestingId] = useState<number | null>(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
@@ -125,6 +141,24 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
   const [previewResult, setPreviewResult] = useState<IngestRulePreviewResult | null>(null)
 
   const loadSeqRef = useRef(0)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const dedupEnabled = settings?.cross_feed_dedup_enabled === 'true'
+  const dedupReason = !metadataReady
+    ? '正在同步服务端能力…'
+    : !crossFeedDedupSupported || !onCommitSettings
+      ? '需升级服务端后可用'
+      : savingDedup
+        ? '保存中…'
+        : ''
+  const dedupDisabled = Boolean(savingDedup || !metadataReady || !crossFeedDedupSupported || !onCommitSettings)
+  const modalBusy = Boolean(saving || savingDedup || busyId || testingId)
 
   const folderMap = useMemo(() => new Map(folders.map((f) => [f.id, f.name])), [folders])
   const feedMap = useMemo(() => new Map(feeds.map((f) => [f.id, f.title])), [feeds])
@@ -165,7 +199,7 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isIMEComposing(e) && !saving && !busyId && !testingId) {
+      if (e.key === 'Escape' && !isIMEComposing(e) && !modalBusy) {
         e.preventDefault()
         if (editorOpen) {
           setEditorOpen(false)
@@ -177,7 +211,25 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, editorOpen, saving, busyId, testingId, onClose])
+  }, [open, editorOpen, modalBusy, onClose])
+
+  const handleToggleDedup = async (next: boolean) => {
+    if (dedupDisabled || !onCommitSettings) return
+    setSavingDedup(true)
+    setError('')
+    setNotice('')
+    try {
+      await onCommitSettings({ cross_feed_dedup_enabled: next ? 'true' : 'false' })
+      if (!mountedRef.current) return
+      setNotice(next ? '已开启跨源重复文章自动去重' : '已关闭跨源重复文章自动去重')
+    } catch (err) {
+      const msg = (err as Error)?.message || '保存跨源去重设置失败'
+      clientLog.warn('ingest-rules', `update cross_feed_dedup_enabled failed: ${msg}`)
+      if (mountedRef.current) setError(msg)
+    } finally {
+      if (mountedRef.current) setSavingDedup(false)
+    }
+  }
 
   const openCreate = () => {
     setEditingRule(null)
@@ -397,7 +449,7 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
       aria-label="入库规则引擎"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !saving && !busyId && !testingId) onClose()
+        if (e.target === e.currentTarget && !modalBusy) onClose()
       }}
     >
       <div
@@ -417,7 +469,7 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
           </div>
           <button
             type="button"
-            disabled={saving || Boolean(busyId) || Boolean(testingId)}
+            disabled={modalBusy}
             onClick={onClose}
             aria-label="关闭"
             className="rounded-lg p-1 text-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:hover:bg-zinc-800"
@@ -780,12 +832,66 @@ export function IngestRulesModal({ open, folders, feeds, onClose, onChanged }: P
             </form>
           ) : (
             <div className="space-y-3">
+              {/* Built-in cross-feed strict URL deduplication toggle */}
+              <div className="rounded-xl border border-stone-200 bg-stone-50/70 p-3.5 dark:border-zinc-800 dark:bg-zinc-950/60">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-stone-900 dark:text-zinc-100">
+                        跨源重复文章自动去重
+                      </span>
+                      {savingDedup && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-stone-500 dark:text-zinc-400">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          保存中…
+                        </span>
+                      )}
+                    </div>
+                    <p
+                      id="cross-feed-dedup-desc"
+                      className="mt-1 text-[11px] leading-relaxed text-stone-500 dark:text-zinc-400"
+                    >
+                      仅比对 7 天内常规订阅源（不含低噪订阅与已折叠文章）的新入库条目，按去除追踪参数后的规范链接严格匹配。命中后仅自动标为已读并保留在列表（开启「只显示未读」时会隐藏，关闭筛选仍可查看）；不折叠、不删除、不回填存量历史。命中「稍后阅读 / 永久珍藏 / 标签」规则的文章会被跳过；若自定义了短于未读的已读保留天数，无保护重复文章将按已读周期清理。
+                    </p>
+                    {dedupReason && !savingDedup && (
+                      <p
+                        id="cross-feed-dedup-reason"
+                        className="mt-1 text-[11px] leading-snug text-stone-500 dark:text-zinc-400"
+                      >
+                        {dedupReason}
+                      </p>
+                    )}
+                  </div>
+                  <label
+                    className={`inline-flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-lg ${
+                      dedupDisabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:bg-stone-100 dark:hover:bg-zinc-800'
+                    }`}
+                    title={dedupReason || (dedupEnabled ? '关闭跨源重复文章自动去重' : '开启跨源重复文章自动去重')}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={dedupEnabled}
+                      disabled={dedupDisabled}
+                      aria-label="跨源重复文章自动去重"
+                      aria-describedby={
+                        dedupReason && !savingDedup
+                          ? 'cross-feed-dedup-desc cross-feed-dedup-reason'
+                          : 'cross-feed-dedup-desc'
+                      }
+                      onChange={(e) => void handleToggleDedup(e.target.checked)}
+                      className="h-4 w-4 accent-teal-600 disabled:cursor-not-allowed"
+                    />
+                  </label>
+                </div>
+              </div>
+
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs text-stone-500 dark:text-zinc-400">共 {rules.length} 条入库规则</span>
                 <button
                   type="button"
+                  disabled={savingDedup}
                   onClick={openCreate}
-                  className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700"
+                  className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   新建规则
