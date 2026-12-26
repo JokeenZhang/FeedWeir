@@ -150,6 +150,7 @@ func (s *Server) Handler() http.Handler {
 	priv.HandleFunc("GET /api/entries", s.handleListEntries)
 	priv.HandleFunc("GET /api/entries/semantic-search", s.handleSemanticSearchEntries)
 	priv.HandleFunc("POST /api/entries/mark-read", s.handleMarkRead)
+	priv.HandleFunc("POST /api/entries/mark-unread", s.handleMarkUnread)
 	priv.HandleFunc("POST /api/entries/batch-tags", s.handleBatchAttachTag)
 	priv.HandleFunc("GET /api/entries/{id}", s.handleGetEntry)
 	priv.HandleFunc("GET /api/entries/{id}/similar", s.handleSimilarEntries)

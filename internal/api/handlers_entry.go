@@ -207,40 +207,137 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, entry)
 }
 
+const (
+	maxMarkReadUndoIDs = 2000
+	markReadChunkSize  = 500
+)
+
 type markReadOptions struct {
-	Before *time.Time
-	Since  *time.Time
-	Query  string
+	Before          *time.Time
+	PublishedBefore *time.Time
+	Since           *time.Time
+	Query           string
+	// Non-nil only for offline sync/mutations mark_scope_read; nil writes max(nowUTC, existing+1s).
+	WriteReadUpdatedAt *time.Time
+	CollectUndoIDs     bool
 }
 
-func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entryIDs []int64, scope string, targetID int64, opts markReadOptions) (int64, error) {
-	var targetIDs []int64
-	if len(entryIDs) > 0 {
-		placeholders := make([]string, len(entryIDs))
-		args := make([]any, 0, len(entryIDs)+1)
-		args = append(args, userID)
-		for i, id := range entryIDs {
+type markReadResult struct {
+	LastSeq        int64
+	MarkedCount    int
+	MarkedEntryIDs []int64
+	MaxWrittenTS   time.Time
+}
+
+type readTargetRow struct {
+	id            int64
+	readUpdatedAt sql.NullTime
+}
+
+func nextMonotonicReadUpdatedAt(nowUTC time.Time, existing sql.NullTime) time.Time {
+	if existing.Valid && !existing.Time.UTC().Before(nowUTC) {
+		return existing.Time.UTC().Add(time.Second)
+	}
+	return nowUTC
+}
+
+func isValidMarkReadScope(scope string) bool {
+	switch scope {
+	case "", "all", "today", "pinned", "archived", "read_later", "feed", "folder", "tag", "history":
+		return true
+	default:
+		return false
+	}
+}
+
+func scopeRequiresTargetID(scope string) bool {
+	return scope == "feed" || scope == "folder" || scope == "tag"
+}
+
+func parseStrictRFC3339UTC(raw string) (time.Time, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, errors.New("empty timestamp")
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return parsed.UTC(), nil
+	}
+	parsed, err := time.Parse(time.RFC3339, trimmed)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return parsed.UTC(), nil
+}
+
+func dedupePositiveIDs(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func queryEntriesForReadToggleTx(ctx context.Context, tx *sql.Tx, userID int64, currentIsRead int, ids []int64) ([]readTargetRow, error) {
+	var targets []readTargetRow
+	for start := 0; start < len(ids); start += markReadChunkSize {
+		end := start + markReadChunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, userID, currentIsRead)
+		for i, id := range chunk {
 			placeholders[i] = "?"
 			args = append(args, id)
 		}
 		rows, err := tx.QueryContext(ctx,
-			`SELECT id FROM entries WHERE user_id = ? AND is_read = 0 AND id IN (`+strings.Join(placeholders, ",")+`)`,
+			`SELECT id, read_updated_at FROM entries WHERE user_id = ? AND is_read = ? AND id IN (`+strings.Join(placeholders, ",")+`)`,
 			args...,
 		)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err != nil {
+			var t readTargetRow
+			if err := rows.Scan(&t.id, &t.readUpdatedAt); err != nil {
 				rows.Close()
-				return 0, err
+				return nil, err
 			}
-			targetIDs = append(targetIDs, id)
+			targets = append(targets, t)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return 0, err
+			return nil, err
+		}
+	}
+	return targets, nil
+}
+
+func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entryIDs []int64, scope string, targetID int64, opts markReadOptions) (markReadResult, error) {
+	var targets []readTargetRow
+	nowUTC := time.Now().UTC()
+	if len(entryIDs) > 0 {
+		deduped := dedupePositiveIDs(entryIDs)
+		if len(deduped) == 0 {
+			return markReadResult{MaxWrittenTS: nowUTC}, nil
+		}
+		var err error
+		targets, err = queryEntriesForReadToggleTx(ctx, tx, userID, 0, deduped)
+		if err != nil {
+			return markReadResult{}, err
 		}
 	} else {
 		var fromSQL string
@@ -253,7 +350,7 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 			args = []any{userID}
 		case "today":
 			fromSQL = `FROM entries e LEFT JOIN feeds f ON f.id = e.feed_id`
-			cutoff := time.Now().UTC().Add(-24 * time.Hour)
+			cutoff := nowUTC.Add(-24 * time.Hour)
 			if opts.Since != nil {
 				cutoff = opts.Since.UTC()
 			}
@@ -294,7 +391,12 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 			where = []string{"e.user_id = ?", "e.is_read = 0", "(e.last_opened_at IS NOT NULL OR e.opened_at IS NOT NULL)"}
 			args = []any{userID}
 		default:
-			return 0, nil
+			return markReadResult{MaxWrittenTS: nowUTC}, nil
+		}
+		if opts.PublishedBefore != nil {
+			pubCutoff := opts.PublishedBefore.UTC().Format("2006-01-02 15:04:05")
+			where = append(where, "replace(substr(e.published_at, 1, 19), 'T', ' ') <= ?")
+			args = append(args, pubCutoff)
 		}
 		if opts.Before != nil {
 			cutoffStr := opts.Before.UTC().Format("2006-01-02 15:04:05")
@@ -310,59 +412,74 @@ func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entry
 			searchClause, searchArgs := db.BuildEntrySearchWhereClause(q)
 			if searchClause == "" {
 				// Non-empty query yielded no searchable tokens (e.g. quotes only): match nothing instead of marking entire scope read.
-				return 0, nil
+				return markReadResult{MaxWrittenTS: nowUTC}, nil
 			}
 			where = append(where, searchClause)
 			args = append(args, searchArgs...)
 		}
 		rows, err := tx.QueryContext(ctx,
-			`SELECT e.id `+fromSQL+` WHERE `+strings.Join(where, " AND "),
+			`SELECT e.id, e.read_updated_at `+fromSQL+` WHERE `+strings.Join(where, " AND "),
 			args...,
 		)
 		if err != nil {
-			return 0, err
+			return markReadResult{}, err
 		}
 		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err != nil {
+			var t readTargetRow
+			if err := rows.Scan(&t.id, &t.readUpdatedAt); err != nil {
 				rows.Close()
-				return 0, err
+				return markReadResult{}, err
 			}
-			targetIDs = append(targetIDs, id)
+			targets = append(targets, t)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return 0, err
+			return markReadResult{}, err
 		}
 	}
 
-	if len(targetIDs) == 0 {
-		return 0, nil
+	res := markReadResult{
+		MarkedCount:  len(targets),
+		MaxWrittenTS: nowUTC,
+	}
+	if len(targets) == 0 {
+		return res, nil
 	}
 
-	firstSeq, err := db.NextSyncSeqTx(ctx, tx, int64(len(targetIDs)))
+	firstSeq, err := db.NextSyncSeqTx(ctx, tx, int64(len(targets)))
 	if err != nil {
-		return 0, err
+		return markReadResult{}, err
 	}
 	stmt, err := tx.PrepareContext(ctx, `UPDATE entries SET is_read = 1, read_updated_at = ?, sync_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`)
 	if err != nil {
-		return 0, err
+		return markReadResult{}, err
 	}
 	defer stmt.Close()
 
-	updatedTS := time.Now().UTC()
-	if opts.Before != nil {
-		updatedTS = opts.Before.UTC()
+	collectIDs := opts.CollectUndoIDs && len(targets) <= maxMarkReadUndoIDs
+	if collectIDs {
+		res.MarkedEntryIDs = make([]int64, 0, len(targets))
 	}
 	var lastSeq int64
-	for i, id := range targetIDs {
+	for i, target := range targets {
 		seq := firstSeq + int64(i)
-		if _, err := stmt.ExecContext(ctx, updatedTS, seq, id, userID); err != nil {
-			return 0, err
+		updatedTS := nextMonotonicReadUpdatedAt(nowUTC, target.readUpdatedAt)
+		if opts.WriteReadUpdatedAt != nil {
+			updatedTS = opts.WriteReadUpdatedAt.UTC()
+		}
+		if _, err := stmt.ExecContext(ctx, updatedTS, seq, target.id, userID); err != nil {
+			return markReadResult{}, err
+		}
+		if updatedTS.After(res.MaxWrittenTS) {
+			res.MaxWrittenTS = updatedTS
+		}
+		if collectIDs {
+			res.MarkedEntryIDs = append(res.MarkedEntryIDs, target.id)
 		}
 		lastSeq = seq
 	}
-	return lastSeq, nil
+	res.LastSeq = lastSeq
+	return res, nil
 }
 
 func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
@@ -371,35 +488,71 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		EntryIDs []int64 `json:"entry_ids"`
-		Scope    string  `json:"scope"`
-		TargetID int64   `json:"target_id"`
-		Before   string  `json:"before"`
-		Since    string  `json:"since"`
-		Query    string  `json:"q"`
+		EntryIDs        []int64 `json:"entry_ids"`
+		Scope           string  `json:"scope"`
+		TargetID        int64   `json:"target_id"`
+		Before          string  `json:"before"`
+		PublishedBefore string  `json:"published_before"`
+		Since           string  `json:"since"`
+		Query           string  `json:"q"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
+	nowUTC := time.Now().UTC()
 	var opts markReadOptions
 	opts.Query = body.Query
+	opts.CollectUndoIDs = true
+
 	if rawBefore := strings.TrimSpace(body.Before); rawBefore != "" {
-		clamped, err := parseClampedRFC3339(rawBefore, time.Now().UTC())
+		clamped, err := parseClampedRFC3339(rawBefore, nowUTC)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid before timestamp")
 			return
 		}
 		opts.Before = &clamped
 	}
-	if rawSince := strings.TrimSpace(body.Since); rawSince != "" {
-		parsedSince, err := time.Parse(time.RFC3339, rawSince)
+	rawPubBefore := strings.TrimSpace(body.PublishedBefore)
+	rawSince := strings.TrimSpace(body.Since)
+	if rawPubBefore != "" {
+		if len(body.EntryIDs) > 0 {
+			writeErr(w, http.StatusBadRequest, "published_before cannot be combined with entry_ids")
+			return
+		}
+		if body.Scope == "today" || rawSince != "" {
+			writeErr(w, http.StatusBadRequest, "published_before cannot be combined with today scope or since")
+			return
+		}
+		parsedPubBefore, err := parseStrictRFC3339UTC(rawPubBefore)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid published_before timestamp")
+			return
+		}
+		if parsedPubBefore.After(nowUTC.Add(5 * time.Minute)) {
+			writeErr(w, http.StatusBadRequest, "published_before cannot be in the far future")
+			return
+		}
+		opts.PublishedBefore = &parsedPubBefore
+	}
+	if rawSince != "" {
+		parsedSince, err := parseStrictRFC3339UTC(rawSince)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid since timestamp")
 			return
 		}
-		sinceUTC := parsedSince.UTC()
-		opts.Since = &sinceUTC
+		opts.Since = &parsedSince
+	}
+	// Validate scope and target_id only for scope-based requests to preserve legacy entry_ids calls.
+	if len(body.EntryIDs) == 0 {
+		if !isValidMarkReadScope(body.Scope) {
+			writeErr(w, http.StatusBadRequest, "invalid scope")
+			return
+		}
+		if scopeRequiresTargetID(body.Scope) && body.TargetID <= 0 {
+			writeErr(w, http.StatusBadRequest, "target_id is required for scope")
+			return
+		}
 	}
 
 	tx, err := s.store.DB.BeginTx(r.Context(), nil)
@@ -409,7 +562,17 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := s.markReadTx(r.Context(), tx, user.ID, body.EntryIDs, body.Scope, body.TargetID, opts); err != nil {
+	res, err := s.markReadTx(r.Context(), tx, user.ID, body.EntryIDs, body.Scope, body.TargetID, opts)
+	if err != nil {
+		applog.L("api").Error("mark read transaction failed",
+			"req_id", applog.RequestID(r.Context()),
+			"user_id", user.ID,
+			"scope", body.Scope,
+			"target_id", body.TargetID,
+			"has_published_before", opts.PublishedBefore != nil,
+			"has_query", strings.TrimSpace(opts.Query) != "",
+			"err", err,
+		)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -417,7 +580,129 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	undoable := res.MarkedCount > 0 && res.MarkedCount <= maxMarkReadUndoIDs
+	serverTime := res.MaxWrittenTS
+	if serverTime.IsZero() {
+		serverTime = nowUTC
+	}
+	applog.L("api").Info("entries marked read",
+		"req_id", applog.RequestID(r.Context()),
+		"user_id", user.ID,
+		"scope", body.Scope,
+		"target_id", body.TargetID,
+		"has_published_before", opts.PublishedBefore != nil,
+		"has_query", strings.TrimSpace(opts.Query) != "",
+		"marked_count", res.MarkedCount,
+		"undoable", undoable,
+	)
+
+	resp := map[string]any{
+		"ok":           true,
+		"marked_count": res.MarkedCount,
+		"undoable":     undoable,
+		"server_time":  serverTime.UTC().Format(time.RFC3339Nano),
+	}
+	if undoable {
+		resp["marked_entry_ids"] = res.MarkedEntryIDs
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleMarkUnread(w http.ResponseWriter, r *http.Request) {
+	user, ok := mustUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		EntryIDs []int64 `json:"entry_ids"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if len(body.EntryIDs) == 0 || len(body.EntryIDs) > maxMarkReadUndoIDs {
+		writeErr(w, http.StatusBadRequest, "entry_ids length must be between 1 and 2000")
+		return
+	}
+	seen := make(map[int64]struct{}, len(body.EntryIDs))
+	deduped := make([]int64, 0, len(body.EntryIDs))
+	for _, id := range body.EntryIDs {
+		if id <= 0 {
+			writeErr(w, http.StatusBadRequest, "entry_ids must contain only positive integers")
+			return
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		deduped = append(deduped, id)
+	}
+
+	nowUTC := time.Now().UTC()
+	ctx := r.Context()
+	tx, err := s.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	targets, err := queryEntriesForReadToggleTx(ctx, tx, user.ID, 1, deduped)
+	if err != nil {
+		applog.L("api").Error("mark unread query failed",
+			"req_id", applog.RequestID(ctx),
+			"user_id", user.ID,
+			"requested_count", len(deduped),
+			"err", err,
+		)
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	maxWrittenTS := nowUTC
+	if len(targets) > 0 {
+		firstSeq, err := db.NextSyncSeqTx(ctx, tx, int64(len(targets)))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		stmt, err := tx.PrepareContext(ctx, `UPDATE entries SET is_read = 0, read_updated_at = ?, sync_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		defer stmt.Close()
+
+		for i, target := range targets {
+			seq := firstSeq + int64(i)
+			updatedTS := nextMonotonicReadUpdatedAt(nowUTC, target.readUpdatedAt)
+			if _, err := stmt.ExecContext(ctx, updatedTS, seq, target.id, user.ID); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if updatedTS.After(maxWrittenTS) {
+				maxWrittenTS = updatedTS
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	applog.L("api").Info("entries marked unread",
+		"req_id", applog.RequestID(ctx),
+		"user_id", user.ID,
+		"requested_count", len(deduped),
+		"restored_count", len(targets),
+	)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"restored_count": len(targets),
+		"server_time":    maxWrittenTS.UTC().Format(time.RFC3339Nano),
+	})
 }
 
 func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {

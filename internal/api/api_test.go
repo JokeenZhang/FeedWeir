@@ -2190,3 +2190,504 @@ func TestTodayAndHistoryScopesAndSettings(t *testing.T) {
 		t.Fatalf("expected ErrInvalidSetting for list_infinite_scroll=maybe, got %v", err)
 	}
 }
+
+func TestMarkReadPublishedBeforeAndMarkUnread(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := &config.Config{
+		DataDir:           dataDir,
+		AssetsDir:         store.AssetsDir,
+		BackupsDir:        store.BackupsDir,
+		ExportsDir:        store.ExportsDir,
+		AllowPrivateFeeds: true,
+	}
+	authSvc := auth.NewService(store, false)
+	apiSrv := NewServer(cfg, store, authSvc, fetcher.NewService(store, "", true), media.NewService(store), webui.Handler())
+	defer apiSrv.Wait()
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	jarA, _ := cookiejar.New(nil)
+	clientA := &http.Client{Jar: jarA}
+	resp, err := clientA.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"alice","password":"password123"}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup alice failed: %v %v", err, resp)
+	}
+	resp.Body.Close()
+
+	// Create second user bob for cross-user isolation tests.
+	rBob, err := clientA.Post(appSrv.URL+"/api/admin/users", "application/json", strings.NewReader(`{"username":"bob","password":"password123","role":"user"}`))
+	if err != nil || rBob.StatusCode != http.StatusCreated {
+		t.Fatalf("create bob failed: %v %v", err, rBob)
+	}
+	rBob.Body.Close()
+	jarB, _ := cookiejar.New(nil)
+	clientB := &http.Client{Jar: jarB}
+	rLoginB, err := clientB.Post(appSrv.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"bob","password":"password123"}`))
+	if err != nil || rLoginB.StatusCode != http.StatusOK {
+		t.Fatalf("login bob failed: %v %v", err, rLoginB)
+	}
+	rLoginB.Body.Close()
+
+	// 1. Bootstrap capabilities advertised additively.
+	rBoot, err := clientA.Get(appSrv.URL + "/api/sync/bootstrap")
+	if err != nil || rBoot.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap failed: %v %v", err, rBoot)
+	}
+	var boot struct {
+		Capabilities map[string]bool `json:"capabilities"`
+	}
+	if err := json.NewDecoder(rBoot.Body).Decode(&boot); err != nil {
+		rBoot.Body.Close()
+		t.Fatal(err)
+	}
+	rBoot.Body.Close()
+	if !boot.Capabilities["mark_read_published_before"] || !boot.Capabilities["mark_unread"] {
+		t.Fatalf("expected bootstrap capabilities true, got %+v", boot.Capabilities)
+	}
+
+	// Setup feed and test entries for alice.
+	fRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'F1', 'https://f1.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	before := now.Add(-10 * time.Minute)
+	ins := func(guid string, publishedAt, createdAt time.Time, isRead int, readUpdatedAt any) int64 {
+		res, iErr := store.DB.ExecContext(ctx, `
+			INSERT INTO entries(user_id, feed_id, guid, title, summary, content_html, is_read, published_at, created_at, read_updated_at)
+			VALUES (1, ?, ?, ?, '', '<p>body</p>', ?, ?, ?, ?)
+		`, feedID, guid, guid, isRead, publishedAt, createdAt, readUpdatedAt)
+		if iErr != nil {
+			t.Fatal(iErr)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+	assertRead := func(id int64, want int) {
+		t.Helper()
+		var got int
+		if err := store.DB.QueryRowContext(ctx, `SELECT is_read FROM entries WHERE id = ?`, id).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("entry %d is_read = %d, want %d", id, got, want)
+		}
+	}
+
+	eOldMatch := ins("old-match", now.Add(-10*24*time.Hour), now.Add(-2*time.Hour), 0, nil)
+	eNewerPub := ins("newer-pub", now.Add(-7*24*time.Hour+time.Second), now.Add(-2*time.Hour), 0, nil)
+	eNewerCreated := ins("newer-created", now.Add(-10*24*time.Hour), now.Add(-2*time.Minute), 0, nil)
+	eAlreadyRead := ins("already-read", now.Add(-10*24*time.Hour), now.Add(-2*time.Hour), 1, nil)
+	eReunread := ins("reunread", now.Add(-10*24*time.Hour), now.Add(-2*time.Hour), 0, now.Add(-2*time.Minute))
+
+	// 2. Non-UTC RFC3339 published_before (+08:00) filters accurately and writes monotonic nowUTC (not published_before or stale before).
+	plus8 := time.FixedZone("UTC+8", 8*3600)
+	cutoffPlus8 := now.Add(-7 * 24 * time.Hour).In(plus8).Format(time.RFC3339)
+	rMR, err := clientA.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"scope":"feed","target_id":%d,"published_before":%q,"before":%q}`, feedID, cutoffPlus8, before.Format(time.RFC3339)),
+	))
+	if err != nil || rMR.StatusCode != http.StatusOK {
+		t.Fatalf("published_before mark-read failed: %v %v", err, rMR)
+	}
+	var mrResp struct {
+		OK             bool    `json:"ok"`
+		MarkedCount    int     `json:"marked_count"`
+		Undoable       bool    `json:"undoable"`
+		MarkedEntryIDs []int64 `json:"marked_entry_ids"`
+		ServerTime     string  `json:"server_time"`
+	}
+	if err := json.NewDecoder(rMR.Body).Decode(&mrResp); err != nil {
+		rMR.Body.Close()
+		t.Fatal(err)
+	}
+	rMR.Body.Close()
+	if !mrResp.OK || mrResp.MarkedCount != 1 || !mrResp.Undoable || len(mrResp.MarkedEntryIDs) != 1 || mrResp.MarkedEntryIDs[0] != eOldMatch {
+		t.Fatalf("unexpected mark-read response: %+v", mrResp)
+	}
+	if mrResp.ServerTime == "" {
+		t.Fatalf("expected server_time in mark-read response")
+	}
+	assertRead(eOldMatch, 1)
+	assertRead(eNewerPub, 0)
+	assertRead(eNewerCreated, 0)
+	assertRead(eAlreadyRead, 1)
+	assertRead(eReunread, 0)
+
+	var writtenTS time.Time
+	if err := store.DB.QueryRowContext(ctx, `SELECT read_updated_at FROM entries WHERE id = ?`, eOldMatch).Scan(&writtenTS); err != nil {
+		t.Fatal(err)
+	}
+	if writtenTS.Before(now.Add(-2 * time.Second)) {
+		t.Fatalf("expected online mark-read read_updated_at >= now, got %s (now=%s)", writtenTS, now)
+	}
+
+	// 3. Stale page offline LWW protection: older offline set_read(false) must be skipped as conflict.
+	staleClientTS := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	rMut, err := clientA.Post(appSrv.URL+"/api/sync/mutations", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"mutations":[{"client_mutation_id":"old-unread","op":"set_read","entry_id":%d,"value":false,"client_ts":%q}]}`, eOldMatch, staleClientTS),
+	))
+	if err != nil || rMut.StatusCode != http.StatusOK {
+		t.Fatalf("sync mutation failed: %v %v", err, rMut)
+	}
+	var mutResp struct {
+		Results []struct {
+			OK              bool `json:"ok"`
+			ConflictSkipped bool `json:"conflict_skipped"`
+		} `json:"results"`
+	}
+	_ = json.NewDecoder(rMut.Body).Decode(&mutResp)
+	rMut.Body.Close()
+	if len(mutResp.Results) != 1 || !mutResp.Results[0].ConflictSkipped {
+		t.Fatalf("expected stale offline set_read(false) skipped, got %+v", mutResp)
+	}
+	assertRead(eOldMatch, 1)
+
+	// 4. Mark-unread restores eOldMatch with monotonic read_updated_at even when prior timestamp is in slight future (+2m).
+	futureTS := time.Now().UTC().Add(2 * time.Minute)
+	if _, err := store.DB.ExecContext(ctx, `UPDATE entries SET read_updated_at = ? WHERE id = ?`, futureTS, eOldMatch); err != nil {
+		t.Fatal(err)
+	}
+	rMU, err := clientA.Post(appSrv.URL+"/api/entries/mark-unread", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"entry_ids":[%d]}`, eOldMatch),
+	))
+	if err != nil || rMU.StatusCode != http.StatusOK {
+		t.Fatalf("mark-unread failed: %v %v", err, rMU)
+	}
+	var muResp struct {
+		OK            bool   `json:"ok"`
+		RestoredCount int    `json:"restored_count"`
+		ServerTime    string `json:"server_time"`
+	}
+	_ = json.NewDecoder(rMU.Body).Decode(&muResp)
+	rMU.Body.Close()
+	if !muResp.OK || muResp.RestoredCount != 1 {
+		t.Fatalf("unexpected mark-unread response: %+v", muResp)
+	}
+	assertRead(eOldMatch, 0)
+	var afterUndoTS time.Time
+	if err := store.DB.QueryRowContext(ctx, `SELECT read_updated_at FROM entries WHERE id = ?`, eOldMatch).Scan(&afterUndoTS); err != nil {
+		t.Fatal(err)
+	}
+	if !afterUndoTS.After(futureTS) {
+		t.Fatalf("expected monotonic read_updated_at > %s after undo, got %s", futureTS, afterUndoTS)
+	}
+
+	// Using server_time from mark-unread allows immediate re-mark-read without same-second skipping.
+	rMR2, err := clientA.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"scope":"feed","target_id":%d,"published_before":%q,"before":%q}`, feedID, cutoffPlus8, muResp.ServerTime),
+	))
+	if err != nil || rMR2.StatusCode != http.StatusOK {
+		t.Fatalf("re-mark-read failed: %v %v", err, rMR2)
+	}
+	var mr2Resp struct {
+		MarkedCount int `json:"marked_count"`
+	}
+	_ = json.NewDecoder(rMR2.Body).Decode(&mr2Resp)
+	rMR2.Body.Close()
+	// Advancing `before` to muResp.ServerTime (>= now) includes eOldMatch, eNewerCreated (created_at = now - 2m),
+	// and eReunread (read_updated_at = now - 2m), while keeping eNewerPub (published_at = now - 7d + 1s) unread.
+	if mr2Resp.MarkedCount != 3 {
+		t.Fatalf("expected immediate re-mark-read to hit 3 entries using server_time, got %d", mr2Resp.MarkedCount)
+	}
+	assertRead(eOldMatch, 1)
+	assertRead(eNewerCreated, 1)
+	assertRead(eReunread, 1)
+	assertRead(eNewerPub, 0)
+
+	// 5. Partial restore after expired entry cleanup (protected entry preserved).
+	eGone := ins("gone-id", now.Add(-20*24*time.Hour), now.Add(-2*time.Hour), 1, nil)
+	_, _ = store.DB.ExecContext(ctx, `UPDATE entries SET is_read_later = 1 WHERE id = ?`, eOldMatch)
+	_, _ = store.DB.ExecContext(ctx, `DELETE FROM entries WHERE id = ?`, eGone)
+	rPart, err := clientA.Post(appSrv.URL+"/api/entries/mark-unread", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"entry_ids":[%d,%d]}`, eOldMatch, eGone),
+	))
+	if err != nil || rPart.StatusCode != http.StatusOK {
+		t.Fatalf("partial mark-unread failed: %v %v", err, rPart)
+	}
+	var partResp struct {
+		RestoredCount int `json:"restored_count"`
+	}
+	_ = json.NewDecoder(rPart.Body).Decode(&partResp)
+	rPart.Body.Close()
+	if partResp.RestoredCount != 1 {
+		t.Fatalf("expected partial restored_count=1, got %d", partResp.RestoredCount)
+	}
+
+	// 6. Validation matrix on POST /api/entries/mark-read (all 400; empty scope without entry_ids remains 200).
+	badBodies := []string{
+		`{"scope":"all","published_before":"not-a-date"}`,
+		fmt.Sprintf(`{"entry_ids":[%d],"published_before":%q}`, eOldMatch, cutoffPlus8),
+		fmt.Sprintf(`{"scope":"today","published_before":%q}`, cutoffPlus8),
+		fmt.Sprintf(`{"scope":"all","since":%q,"published_before":%q}`, now.Add(-24*time.Hour).Format(time.RFC3339), cutoffPlus8),
+		fmt.Sprintf(`{"scope":"all","published_before":%q}`, now.Add(1*time.Hour).Format(time.RFC3339)),
+		`{"scope":"unknown_scope"}`,
+		`{"scope":"feed"}`,
+		`{"scope":"folder","target_id":0}`,
+		`{"scope":"tag","target_id":-1}`,
+	}
+	for _, b := range badBodies {
+		rBad, bErr := clientA.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(b))
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		rBad.Body.Close()
+		if rBad.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for body %s, got %d", b, rBad.StatusCode)
+		}
+	}
+	rEmptyScope, err := clientA.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(`{"scope":""}`))
+	if err != nil || rEmptyScope.StatusCode != http.StatusOK {
+		t.Fatalf("expected empty scope allowed (200), got %v %v", err, rEmptyScope)
+	}
+	rEmptyScope.Body.Close()
+
+	// 7. mark-unread cross-user isolation, mcp/clipper 403, cross-origin CSRF 403, and 400 validation.
+	seqBefore, err := store.GetLatestSyncSeq(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rCross, err := clientB.Post(appSrv.URL+"/api/entries/mark-unread", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"entry_ids":[%d]}`, eAlreadyRead),
+	))
+	if err != nil || rCross.StatusCode != http.StatusOK {
+		t.Fatalf("cross-user mark-unread failed: %v %v", err, rCross)
+	}
+	var crossResp struct {
+		RestoredCount int `json:"restored_count"`
+	}
+	_ = json.NewDecoder(rCross.Body).Decode(&crossResp)
+	rCross.Body.Close()
+	if crossResp.RestoredCount != 0 {
+		t.Fatalf("expected cross-user restored_count=0, got %d", crossResp.RestoredCount)
+	}
+	assertRead(eAlreadyRead, 1)
+	seqAfter, err := store.GetLatestSyncSeq(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seqAfter != seqBefore {
+		t.Fatalf("expected sync_seq unchanged on cross-user no-op, before=%d after=%d", seqBefore, seqAfter)
+	}
+
+	// Restricted MCP / Clipper tokens must be rejected with 403.
+	for _, clientType := range []string{auth.ClientTypeMCP, auth.ClientTypeClipper} {
+		_, tok, tErr := authSvc.CreateTokenForUser(ctx, 1, clientType, clientType+"-test")
+		if tErr != nil {
+			t.Fatal(tErr)
+		}
+		req, _ := http.NewRequest(http.MethodPost, appSrv.URL+"/api/entries/mark-unread", strings.NewReader(fmt.Sprintf(`{"entry_ids":[%d]}`, eAlreadyRead)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rTok, tErr := http.DefaultClient.Do(req)
+		if tErr != nil {
+			t.Fatal(tErr)
+		}
+		rTok.Body.Close()
+		if rTok.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for %s token, got %d", clientType, rTok.StatusCode)
+		}
+	}
+
+	// Pure Cookie cross-origin POST must be blocked by CSRF check.
+	reqCSRF, _ := http.NewRequest(http.MethodPost, appSrv.URL+"/api/entries/mark-unread", strings.NewReader(fmt.Sprintf(`{"entry_ids":[%d]}`, eAlreadyRead)))
+	reqCSRF.Header.Set("Content-Type", "application/json")
+	reqCSRF.Header.Set("Origin", "https://evil.example")
+	rCSRF, err := clientA.Do(reqCSRF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rCSRF.Body.Close()
+	if rCSRF.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin cookie request, got %d", rCSRF.StatusCode)
+	}
+
+	// Invalid entry_ids on mark-unread return 400.
+	dupTooLong := make([]string, maxMarkReadUndoIDs+1)
+	for i := range dupTooLong {
+		dupTooLong[i] = "1"
+	}
+	for _, bad := range []string{
+		`{"entry_ids":[]}`,
+		`{"entry_ids":[0]}`,
+		`{"entry_ids":[-5]}`,
+		`{"entry_ids":[` + strings.Join(dupTooLong, ",") + `]}`,
+	} {
+		rBad, bErr := clientA.Post(appSrv.URL+"/api/entries/mark-unread", "application/json", strings.NewReader(bad))
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		rBad.Body.Close()
+		if rBad.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for mark-unread body %d bytes, got %d", len(bad), rBad.StatusCode)
+		}
+	}
+}
+
+func TestMarkReadUndoThresholdAndBatchPerf(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := &config.Config{
+		DataDir:           dataDir,
+		AssetsDir:         store.AssetsDir,
+		BackupsDir:        store.BackupsDir,
+		ExportsDir:        store.ExportsDir,
+		AllowPrivateFeeds: true,
+	}
+	authSvc := auth.NewService(store, false)
+	apiSrv := NewServer(cfg, store, authSvc, fetcher.NewService(store, "", true), media.NewService(store), webui.Handler())
+	defer apiSrv.Wait()
+	appSrv := httptest.NewServer(apiSrv.Handler())
+	defer appSrv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	resp, err := client.Post(appSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"admin","password":"password123"}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup failed: %v %v", err, resp)
+	}
+	resp.Body.Close()
+
+	fRes, err := store.DB.ExecContext(ctx, `INSERT INTO feeds(user_id, title, feed_url) VALUES (1, 'Bulk', 'https://bulk.example/rss')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := fRes.LastInsertId()
+
+	insertBulk := func(prefix string, count int, pub time.Time) {
+		tx, bErr := store.DB.BeginTx(ctx, nil)
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		stmt, pErr := tx.PrepareContext(ctx, `INSERT INTO entries(user_id, feed_id, guid, title, summary, content_html, is_read, published_at, created_at) VALUES (1, ?, ?, 't', '', '', 0, ?, ?)`)
+		if pErr != nil {
+			_ = tx.Rollback()
+			t.Fatal(pErr)
+		}
+		for i := 0; i < count; i++ {
+			if _, eErr := stmt.ExecContext(ctx, feedID, fmt.Sprintf("%s-%d", prefix, i), pub, pub); eErr != nil {
+				stmt.Close()
+				_ = tx.Rollback()
+				t.Fatal(eErr)
+			}
+		}
+		stmt.Close()
+		if cErr := tx.Commit(); cErr != nil {
+			t.Fatal(cErr)
+		}
+	}
+
+	// 0 matching
+	r0, err := client.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"scope":"feed","target_id":%d,"published_before":%q}`, feedID, time.Now().UTC().Add(-24*time.Hour).Format(time.RFC3339)),
+	))
+	if err != nil || r0.StatusCode != http.StatusOK {
+		t.Fatalf("0 mark-read failed: %v %v", err, r0)
+	}
+	var resp0 struct {
+		MarkedCount    int     `json:"marked_count"`
+		Undoable       bool    `json:"undoable"`
+		MarkedEntryIDs []int64 `json:"marked_entry_ids"`
+	}
+	_ = json.NewDecoder(r0.Body).Decode(&resp0)
+	r0.Body.Close()
+	if resp0.MarkedCount != 0 || resp0.Undoable || len(resp0.MarkedEntryIDs) != 0 {
+		t.Fatalf("expected 0/false/empty, got %+v", resp0)
+	}
+
+	// Exactly 2000 matching -> undoable with 2000 IDs, then undo all 2000.
+	pubOld := time.Now().UTC().Add(-10 * 24 * time.Hour)
+	insertBulk("k2000", 2000, pubOld)
+	r2k, err := client.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"scope":"feed","target_id":%d,"published_before":%q}`, feedID, time.Now().UTC().Add(-24*time.Hour).Format(time.RFC3339)),
+	))
+	if err != nil || r2k.StatusCode != http.StatusOK {
+		t.Fatalf("2000 mark-read failed: %v %v", err, r2k)
+	}
+	var resp2k struct {
+		MarkedCount    int     `json:"marked_count"`
+		Undoable       bool    `json:"undoable"`
+		MarkedEntryIDs []int64 `json:"marked_entry_ids"`
+	}
+	_ = json.NewDecoder(r2k.Body).Decode(&resp2k)
+	r2k.Body.Close()
+	if resp2k.MarkedCount != 2000 || !resp2k.Undoable || len(resp2k.MarkedEntryIDs) != 2000 {
+		t.Fatalf("expected 2000/true/len=2000, got count=%d undoable=%v ids=%d", resp2k.MarkedCount, resp2k.Undoable, len(resp2k.MarkedEntryIDs))
+	}
+
+	payloadIDs, _ := json.Marshal(map[string]any{"entry_ids": resp2k.MarkedEntryIDs})
+	startUndo := time.Now()
+	rUndo, err := client.Post(appSrv.URL+"/api/entries/mark-unread", "application/json", strings.NewReader(string(payloadIDs)))
+	undoDur := time.Since(startUndo)
+	if err != nil || rUndo.StatusCode != http.StatusOK {
+		t.Fatalf("2000 mark-unread failed: %v %v", err, rUndo)
+	}
+	var undoResp struct {
+		RestoredCount int `json:"restored_count"`
+	}
+	_ = json.NewDecoder(rUndo.Body).Decode(&undoResp)
+	rUndo.Body.Close()
+	if undoResp.RestoredCount != 2000 {
+		t.Fatalf("expected restored_count=2000, got %d", undoResp.RestoredCount)
+	}
+	if undoDur >= 2*time.Second {
+		t.Fatalf("2000 mark-unread took %s (>= 2s health timeout)", undoDur)
+	}
+
+	// 2001 matching -> all marked read, undoable=false, no truncated IDs.
+	insertBulk("extra1", 1, pubOld)
+	r2001, err := client.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"scope":"feed","target_id":%d,"published_before":%q}`, feedID, time.Now().UTC().Add(-24*time.Hour).Format(time.RFC3339)),
+	))
+	if err != nil || r2001.StatusCode != http.StatusOK {
+		t.Fatalf("2001 mark-read failed: %v %v", err, r2001)
+	}
+	var resp2001 struct {
+		MarkedCount    int     `json:"marked_count"`
+		Undoable       bool    `json:"undoable"`
+		MarkedEntryIDs []int64 `json:"marked_entry_ids"`
+	}
+	_ = json.NewDecoder(r2001.Body).Decode(&resp2001)
+	r2001.Body.Close()
+	if resp2001.MarkedCount != 2001 || resp2001.Undoable || len(resp2001.MarkedEntryIDs) != 0 {
+		t.Fatalf("expected 2001/false/no ids, got count=%d undoable=%v ids=%d", resp2001.MarkedCount, resp2001.Undoable, len(resp2001.MarkedEntryIDs))
+	}
+
+	// 10,000 unread mark-read timing check (well under 2s health ping timeout).
+	insertBulk("k10k", 10000, pubOld)
+	start10k := time.Now()
+	r10k, err := client.Post(appSrv.URL+"/api/entries/mark-read", "application/json", strings.NewReader(
+		fmt.Sprintf(`{"scope":"feed","target_id":%d,"published_before":%q}`, feedID, time.Now().UTC().Add(-24*time.Hour).Format(time.RFC3339)),
+	))
+	dur10k := time.Since(start10k)
+	if err != nil || r10k.StatusCode != http.StatusOK {
+		t.Fatalf("10k mark-read failed: %v %v", err, r10k)
+	}
+	var resp10k struct {
+		MarkedCount int  `json:"marked_count"`
+		Undoable    bool `json:"undoable"`
+	}
+	_ = json.NewDecoder(r10k.Body).Decode(&resp10k)
+	r10k.Body.Close()
+	if resp10k.MarkedCount != 10000 || resp10k.Undoable {
+		t.Fatalf("expected 10000/false, got %+v", resp10k)
+	}
+	if dur10k >= 2*time.Second {
+		t.Fatalf("10k mark-read took %s (>= 2s health timeout)", dur10k)
+	}
+	t.Logf("perf: 2000 mark-unread=%s, 10000 mark-read=%s", undoDur, dur10k)
+}

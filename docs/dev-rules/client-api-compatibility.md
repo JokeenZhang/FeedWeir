@@ -29,7 +29,9 @@
 - 列表与标已读增量范围：`GET /api/entries` 新增 `scope=today`（支持可选 `since` RFC3339 时间下界，默认最近 24 小时，仅包含活跃未折叠文章）与 `scope=history`（按 `COALESCE(last_opened_at, opened_at) DESC` 排序，严格按 `user_id` 隔离）；`POST /api/entries/mark-read` 同步支持 `scope="today"` 及可选 `since`（RFC3339）。
 - `sync_meta` 与 `deleted_entries` 墓碑表严格按 `user_id` 隔离。
 - 同步接口入口：`/api/sync/bootstrap`、`/api/sync/changes`、`/api/sync/mutations` 与轻量列表 `GET /api/entries?omit_content=true`。
-- 标记已读水位与过滤（向后兼容增量字段）：`POST /api/entries/mark-read` 可选接收 `before`（RFC3339 时间水位，服务端钳制不超过 `now + 5m` 并统一规范化对比）与 `q`（搜索过滤条件）；`POST /api/sync/mutations` 的 `mark_scope_read` 自动以 `client_ts` 作为 `before` 水位执行 LWW 边界保护。旧版客户端不传这些字段仍保持原行为。
+- 标记已读水位与过滤（向后兼容增量字段）：`POST /api/entries/mark-read` 可选接收 `before`（RFC3339 时间水位，服务端钳制不超过 `now + 5m` 并统一规范化对比）、`published_before`（RFC3339 / RFC3339Nano 发布时间上界，拒绝超过 `now + 5m`，且禁止与非空 `entry_ids`、`scope="today"` 或 `since` 同传；仅在无 `entry_ids` 时校验 `scope` 白名单并保留 `""` 等同 `"all"`，以及 `feed`/`folder`/`tag` 的 `target_id > 0`）与 `q`（搜索过滤条件）。在线 `mark-read` 解耦过滤水位与 LWW 写入时间，逐条单调递增写 `read_updated_at = max(nowUTC, existing+1s)`，并只增不破返回 `marked_count`、`undoable`、`marked_entry_ids`（仅 `1..2000` 全量返回，`0` 或 `> 2000` 为 `undoable: false` 且省略截断数组）与 `server_time`；`POST /api/sync/mutations` 的 `mark_scope_read` 仍保留以 `client_ts` 作为 `before` 水位与 `read_updated_at` 写入时间。旧版客户端不传这些字段或仅读取 `ok` 仍保持原行为。
+- 批量恢复未读接口：`POST /api/entries/mark-unread`（挂于 `priv` 路由，受 Cookie + Bearer 双轨鉴权及同源 CSRF 保护，拦截 `mcp` / `clipper` 令牌返 `403`）接收 `entry_ids`（先验原始长度 `1..2000` 与全正整数再查重），按 `user_id` 严格隔离、每块最多 500 条单事务恢复已读条目，逐条单调递增写入 `read_updated_at = max(nowUTC, existing+1s)` 并原子推进 `sync_seq`，返回 `{ ok: true, restored_count, server_time }`；无命中（含跨用户或已删除 ID）返回 `200` 与 `restored_count: 0` 且不推进 `sync_seq`。
+- 能力位声明：`GET /api/sync/bootstrap` 只增不破附带可选字段 `capabilities: { mark_read_published_before: true, mark_unread: true }`；新版客户端连接缺失该字段的旧服务端时须禁用按发布时间标已读并平滑降级旧版响应。
 
 ## 5. 跨端接续与规范链接定位契约（`GET /api/locate`、`POST /api/share-links` 与 `last_workspace_state`）
 

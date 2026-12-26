@@ -67,6 +67,10 @@ func (s *Server) handleSyncBootstrap(w http.ResponseWriter, r *http.Request) {
 		"feeds":             feeds,
 		"tags":              tags,
 		"settings":          settings,
+		"capabilities": map[string]bool{
+			"mark_read_published_before": true,
+			"mark_unread":                true,
+		},
 	})
 }
 
@@ -468,14 +472,16 @@ func (s *Server) handleSyncMutations(w http.ResponseWriter, r *http.Request) {
 				if strings.TrimSpace(m.ClientTS) != "" {
 					effTS := parseEffectiveClientTS(m.ClientTS, now)
 					mrOpts.Before = &effTS
+					// Preserve offline client_ts LWW write semantics for sync/mutations.
+					mrOpts.WriteReadUpdatedAt = &effTS
 				}
-				seq, err := s.markReadTx(ctx, tx, user.ID, nil, m.Scope, m.TargetID, mrOpts)
+				res, err := s.markReadTx(ctx, tx, user.ID, nil, m.Scope, m.TargetID, mrOpts)
 				if err != nil {
 					writeErr(w, http.StatusInternalServerError, err.Error())
 					return
 				}
 				resItem.OK = true
-				resItem.SyncSeq = seq
+				resItem.SyncSeq = res.LastSeq
 			default:
 				resItem.Error = "unsupported scope"
 			}
