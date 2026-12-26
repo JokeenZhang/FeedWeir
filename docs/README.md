@@ -20,5 +20,5 @@
 
 | 路径 | 类型 | 状态 | 管辖范围 |
 | --- | --- | --- | --- |
-| [../openspec/specs/](../openspec/specs/) | 行为规格正本 | authoritative | 已归档规格：`auth-and-deployment`、`data-safety`、`feed-ingestion`、`reader-ui` |
-| [../openspec/changes/](../openspec/changes/) | 在飞变更 | 参考 | 进行中提案：`client-foundation-api`、`desktop-tauri-client`、`harmonyos-native-client`、`network-recovery-and-diagnostics-logging`、`ui-ux-redesign-and-customization`、`mark-read-older-and-undo` |
+| [../openspec/specs/](../openspec/specs/) | 行为规格正本 | authoritative | 已归档规格：`auth-and-deployment`、`client-sync`、`data-safety`、`feed-ingestion`、`reader-ui` |
+| [../openspec/changes/](../openspec/changes/) | 在飞变更 | 参考 | 进行中提案：`client-foundation-api`、`desktop-tauri-client`、`harmonyos-native-client`、`network-recovery-and-diagnostics-logging`、`ui-ux-redesign-and-customization` |
