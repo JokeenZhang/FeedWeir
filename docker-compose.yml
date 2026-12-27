@@ -21,8 +21,10 @@ services:
       - TZ=Asia/Shanghai
       - FEEDWEIR_ADDR=:8080
       - FEEDWEIR_DATA_DIR=/data
-      # SQLite 内存页缓存（MB，默认 8；已启用 pcache 消除 2x 槽位放大，大内存可按需调至 32~128）
+      # SQLite 内存页缓存（MB，默认 8；WAL 双池按对半预算拆分，modernc.org/memory 存在约 2x 页槽圆整开销，512m 限额建议保持 8~32）
       - FEEDWEIR_SQLITE_CACHE_MB=${FEEDWEIR_SQLITE_CACHE_MB:-8}
+      # SQLite WAL 只读连接池并发数（默认 4，范围 0~16；设为 0 可秒级回退单连接模式）
+      - FEEDWEIR_SQLITE_READ_CONNS=${FEEDWEIR_SQLITE_READ_CONNS:-4}
       # 仅当 /data 位于本地直连盘（非 NFS/SMB 网络挂载）时可设为 256 开启内存映射
       - FEEDWEIR_SQLITE_MMAP_MB=${FEEDWEIR_SQLITE_MMAP_MB:-0}
       # 缩略图内存 LRU 上限（MB，默认 4；设为 0 可关闭缓存，上限 64）

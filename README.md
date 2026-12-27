@@ -12,7 +12,7 @@
 ### 四层数据安全保障（支持 SSD + 机械硬盘冷热分离）
 1. **精准保护边界 + 180 天可控自动清理**：只有显式加入「稍后阅读」、打上标签 / 批注或设为「永久珍藏」（免自动清理 · 本地存图）的文章才会**永久保留**（即使退订源也保留）；其余普通文章（含「低噪订阅」与「低噪折叠」文章）默认按 **180 天**自动清理（管理员可在设置中改为 `0` 不清理，或自定义 `3~3650` 天，防止长期积压占满硬盘）。
 2. **全文章图片自动转本地内链 + 清理同步回收**：默认开启全站图片自动本地化（`archive_all_media = true`），新入库与抓全文后的文章会自动将 `<img>`、`srcset`、`<picture>`、`video[poster]` 与缩略图下载保存为 `/api/media/asset/...` 站内内链，防止源站删图导致裂图；当过期文章被自动清理或退订时，**不再被任何保留文章引用的图片文件也会同步回收删除**。
-3. **SQLite NAS 调优与每日热备份轮转**：开启 WAL + 8MB 默认内存页缓存（`cache_size`，已启用 pcache 消除 2x 槽位放大，大内存主机可按需调至 32~128MB）+ 内存临时表（`temp_store=MEMORY`）+ 增量空间回收（`auto_vacuum=INCREMENTAL`），按日集中调度清理与 `VACUUM INTO` 热备份，减少对机械硬盘的唤醒。
+3. **SQLite NAS 调优与每日热备份轮转**：开启 WAL 读写双池（默认 `FEEDWEIR_SQLITE_READ_CONNS=4`）+ 8MB 默认页缓存预算拆分（`cache_size`，使用内建 `pcache1` 保障并发安全；`modernc.org/memory` 存在约 ~2× 页槽圆整开销，`512m` 容器建议保持保守配置）+ `temp_store=DEFAULT` + 增量空间回收（`auto_vacuum=INCREMENTAL`），按日集中调度清理与 `VACUUM INTO` 热备份，减少对机械硬盘的唤醒。
 4. **开放标准零锁定全量导出**：
    - 标准 **OPML 2.0** 导入 / 导出（保留文件夹结构，导入支持 4 态预览：新增 / 已存在 / 低噪恢复 / 冲突提醒，可与其他主流 RSS 阅读器双向迁移）。
    - **一键下载全量便携归档 `.zip`**：内含 `subscriptions.opml`、`metadata.json` 及全部受保护文章的**独立 Markdown 文件（含 YAML Frontmatter）** 与对应本地图片，可直接放入 Obsidian / 思源笔记长期保存。
@@ -96,7 +96,8 @@
 
 | 变量 | 默认值 | 可选范围 | 说明 |
 |---|---|---|---|
-| `FEEDWEIR_SQLITE_CACHE_MB` | `8` | `2`–`2048`（MB） | SQLite 页缓存上限（已启用 pcache 消除 2x 槽位放大）；大内存主机可按需调至 `32`–`128` |
+| `FEEDWEIR_SQLITE_CACHE_MB` | `8` | `2`–`2048`（MB） | SQLite 总页缓存预算（WAL 双池对半切分）；内建 `pcache1` 配合 `modernc.org/memory` 约有 ~2× 页槽圆整开销，`512m` 限额建议保持 `8`–`32` |
+| `FEEDWEIR_SQLITE_READ_CONNS` | `4` | `0`–`16` | SQLite WAL 只读连接池并发数；设为 `0` 可关闭读池并秒级回退单连接模式 |
 | `FEEDWEIR_SQLITE_MMAP_MB` | `0` | `0`–`4096`（MB） | SQLite `mmap_size`；仅当 `/data` 位于本地直连盘时建议设为 `256`，NFS/SMB 挂载请保持 `0` |
 | `FEEDWEIR_THUMB_CACHE_MB` | `4` | `0`–`64`（MB） | 服务端缩略图内存 LRU 缓存上限；设为 `0` 可完全关闭缓存（客户端仍有长期缓存） |
 | `FEEDWEIR_GOMEMLIMIT` / `GOMEMLIMIT` | `128MiB` | Go 内存格式 | 主进程软内存上限（配合内置 Mihomo 默认 `48MiB` 软上限，适配 NAS 低内存部署） |

@@ -46,14 +46,18 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Frontend type check
+      - name: Frontend checks
         working-directory: web
         run: |
           npm ci
           npx tsc --noEmit
+          npm run lint
+          npm test
 
-      - name: Go test
-        run: go test ./...
+      - name: Go vet & test
+        run: |
+          go vet ./cmd/... ./internal/...
+          go test -race -count=1 ./cmd/... ./internal/...
 
   docker:
     name: Build & Push (amd64 + arm64)

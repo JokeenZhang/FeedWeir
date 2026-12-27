@@ -8,4 +8,9 @@ data/
 feedweir
 feedweir-linux-amd64
 web/node_modules/
+web/.vite/
+web/coverage/
 tests/
+docs/
+openspec/
+.agents/
