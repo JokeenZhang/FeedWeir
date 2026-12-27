@@ -15,26 +15,11 @@ import (
 	"time"
 
 	"github.com/feedweir/feedweir/internal/applog"
-	"modernc.org/sqlite"
-	"modernc.org/sqlite/pcache"
+	// Use SQLite's built-in pcache1 so _pcache1_g.Fmutex is initialized for safe concurrent WAL pools.
+	// Note: modernc.org/memory rounds 4 KiB pages up to 8 KiB slots (~2x configured cache_size RAM), so keep
+	// FEEDWEIR_SQLITE_CACHE_MB conservative (default 8 MB nominal / ~16 MB est. fits well under 512 MB).
+	_ "modernc.org/sqlite"
 )
-
-var registerPageCacheOnce sync.Once
-
-func init() {
-	registerDefaultPageCache()
-}
-
-func registerDefaultPageCache() {
-	registerPageCacheOnce.Do(func() {
-		// Split 4 KiB page buffers and ~200 B headers into separate off-heap allocations
-		// so modernc.org/memory does not round each page up to an 8 KiB slot (2x RAM).
-		err := sqlite.RegisterPageCache(pcache.New())
-		if err != nil && !errors.Is(err, sqlite.ErrPageCacheTooLate) && !errors.Is(err, sqlite.ErrPageCacheConflict) {
-			applog.L("db").Warn("register sqlite pcache failed", "error", applog.RedactError(err))
-		}
-	})
-}
 
 // PendingRestoreFilename is the staged SQLite file in DataDir applied on next OpenWithOptions.
 const PendingRestoreFilename = "feedweir.db.pending-restore"
@@ -43,36 +28,64 @@ const sqliteFileHeader = "SQLite format 3\x00"
 
 // Options configures database and separated NAS media/backup paths plus SQLite tuning.
 type Options struct {
-	DataDir     string
-	AssetsDir   string
-	BackupsDir  string
-	ExportsDir  string
-	CacheSizeMB int
-	MmapSizeMB  int
+	DataDir          string
+	AssetsDir        string
+	BackupsDir       string
+	ExportsDir       string
+	CacheSizeMB      int
+	MmapSizeMB       int
+	ReadMaxOpenConns int
+	DisableReadPool  bool
 }
 
-// Store wraps the SQLite database connection and data paths.
+// Store wraps the SQLite database connection pools and data paths.
 type Store struct {
-	DB         *sql.DB
-	DataDir    string
-	DBPath     string
-	AssetsDir  string
-	BackupsDir string
-	ExportsDir string
-	backupMu         sync.Mutex
-	backupActive     atomic.Bool
+	DB                 *sql.DB
+	WriteDB            *sql.DB
+	ReadDB             *sql.DB
+	DataDir            string
+	DBPath             string
+	AssetsDir          string
+	BackupsDir         string
+	ExportsDir         string
+	backupMu           sync.Mutex
+	backupActive       atomic.Bool
 	inFlightAssetsMu   sync.Mutex
 	inFlightAssets     map[string]int
 	inFlightUnpinEpoch atomic.Uint64
 	publicIDMu         sync.Mutex
-	publicIDKey      []byte
-	closeOnce        sync.Once
-	closeErr         error
+	publicIDKey        []byte
+	closeOnce          sync.Once
+	closeErr           error
+}
+
+func (s *Store) readDB() *sql.DB {
+	if s != nil && s.ReadDB != nil {
+		return s.ReadDB
+	}
+	if s == nil {
+		return nil
+	}
+	return s.DB
 }
 
 // IsBackupInProgress reports whether SQLite VACUUM INTO backup/export is currently running.
 func (s *Store) IsBackupInProgress() bool {
 	return s != nil && s.backupActive.Load()
+}
+
+// PingContext checks whether the underlying SQLite connection pools are reachable.
+func (s *Store) PingContext(ctx context.Context) error {
+	if s == nil || s.DB == nil {
+		return errors.New("database unavailable")
+	}
+	if err := s.DB.PingContext(ctx); err != nil {
+		return err
+	}
+	if s.ReadDB != nil && s.ReadDB != s.DB {
+		return s.ReadDB.PingContext(ctx)
+	}
+	return nil
 }
 
 // Open initializes the SQLite database in WAL mode using dataDir for all subdirectories.
@@ -112,12 +125,35 @@ func OpenWithOptions(opts Options) (*Store, error) {
 	if cacheMB <= 0 {
 		cacheMB = 8
 	}
-	cacheKB := cacheMB * 1024
+	totalCacheKB := cacheMB * 1024
+
+	readConns := opts.ReadMaxOpenConns
+	if readConns <= 0 {
+		readConns = 4
+	}
+	if readConns > 16 {
+		readConns = 16
+	}
+
+	writeCacheKB := totalCacheKB
+	readCacheKB := 0
+	if !opts.DisableReadPool {
+		// Split cache budget between writer and readers; note minimum floor clamps (2 MB write + 0.5 MB/reader)
+		// can exceed a very small nominal CacheSizeMB when ReadMaxOpenConns is raised.
+		writeCacheKB = totalCacheKB / 2
+		if writeCacheKB < 2048 {
+			writeCacheKB = 2048
+		}
+		readCacheKB = (totalCacheKB / 2) / readConns
+		if readCacheKB < 512 {
+			readCacheKB = 512
+		}
+	}
 
 	dbPath := filepath.Join(dataDir, "feedweir.db")
 	rawQuery := fmt.Sprintf(
 		"_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(DEFAULT)&_pragma=cache_size(-%d)&_pragma=wal_autocheckpoint(2000)&_pragma=auto_vacuum(INCREMENTAL)",
-		cacheKB,
+		writeCacheKB,
 	)
 	if opts.MmapSizeMB > 0 {
 		mmapBytes := int64(opts.MmapSizeMB) * 1024 * 1024
@@ -129,16 +165,17 @@ func OpenWithOptions(opts Options) (*Store, error) {
 		Path:     filepath.ToSlash(dbPath),
 		RawQuery: rawQuery,
 	}
-	sqlDB, err := sql.Open("sqlite", u.String())
+	writeDB, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	// modernc.org/sqlite serializes writes safely with a single connection.
-	sqlDB.SetMaxOpenConns(1)
-	sqlDB.SetMaxIdleConns(1)
+	writeDB.SetMaxOpenConns(1)
+	writeDB.SetMaxIdleConns(1)
 
 	store := &Store{
-		DB:         sqlDB,
+		DB:         writeDB,
+		WriteDB:    writeDB,
 		DataDir:    dataDir,
 		DBPath:     dbPath,
 		AssetsDir:  assetsDir,
@@ -147,7 +184,7 @@ func OpenWithOptions(opts Options) (*Store, error) {
 	}
 
 	if err := store.migrate(context.Background()); err != nil {
-		_ = sqlDB.Close()
+		_ = writeDB.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
 	if qc, qcErr := store.QuickCheck(context.Background()); qcErr != nil || !strings.EqualFold(strings.TrimSpace(qc), "ok") {
@@ -158,6 +195,47 @@ func OpenWithOptions(opts Options) (*Store, error) {
 	} else if migrated > 0 {
 		applog.L("db").Info("migrated legacy assets into per-feed directories", "migrated", migrated)
 	}
+
+	// Open read-only WAL pool only after migrations complete so file & WAL header exist.
+	if !opts.DisableReadPool {
+		roQuery := fmt.Sprintf(
+			"mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-%d)&_pragma=temp_store(DEFAULT)",
+			readCacheKB,
+		)
+		if opts.MmapSizeMB > 0 {
+			mmapBytes := int64(opts.MmapSizeMB) * 1024 * 1024
+			roQuery += fmt.Sprintf("&_pragma=mmap_size(%d)", mmapBytes)
+		}
+		roURL := url.URL{
+			Scheme:   "file",
+			Path:     filepath.ToSlash(dbPath),
+			RawQuery: roQuery,
+		}
+		readDB, roErr := sql.Open("sqlite", roURL.String())
+		if roErr != nil {
+			_ = writeDB.Close()
+			return nil, fmt.Errorf("open sqlite read pool: %w", roErr)
+		}
+		readIdle := 2
+		if readConns < readIdle {
+			readIdle = readConns
+		}
+		readDB.SetMaxOpenConns(readConns)
+		readDB.SetMaxIdleConns(readIdle)
+		readDB.SetConnMaxIdleTime(5 * time.Minute)
+		if pingErr := readDB.PingContext(context.Background()); pingErr != nil {
+			_ = readDB.Close()
+			_ = writeDB.Close()
+			return nil, fmt.Errorf("ping sqlite read pool: %w", pingErr)
+		}
+		store.ReadDB = readDB
+		applog.L("db").Info("sqlite WAL read/write pools initialized",
+			"write_cache_kb", writeCacheKB,
+			"read_cache_kb", readCacheKB,
+			"read_max_conns", readConns,
+		)
+	}
+
 	// Release unpinned pages read during startup quick_check and migrations immediately.
 	if err := store.ShrinkMemory(context.Background()); err != nil {
 		applog.L("db").Warn("startup sqlite shrink_memory failed", "error", applog.RedactError(err))
@@ -170,7 +248,16 @@ func (s *Store) ShrinkMemory(ctx context.Context) error {
 	if s == nil || s.DB == nil {
 		return nil
 	}
-	_, err := s.DB.ExecContext(ctx, `PRAGMA shrink_memory`)
+	err := error(nil)
+	if _, e := s.DB.ExecContext(ctx, `PRAGMA shrink_memory`); e != nil {
+		err = errors.Join(err, e)
+	}
+	if s.ReadDB != nil && s.ReadDB != s.DB {
+		// Runs on one checked-out read connection; other idle read conns reclaim via ConnMaxIdleTime.
+		if _, e := s.ReadDB.ExecContext(ctx, `PRAGMA shrink_memory`); e != nil {
+			err = errors.Join(err, e)
+		}
+	}
 	return err
 }
 
@@ -223,12 +310,16 @@ func (s *Store) Optimize(ctx context.Context) error {
 	return err
 }
 
-// Close optimizes planner stats, checkpoints WAL, and closes the database connection once safely across concurrent callers.
+// Close closes the read pool first so no WAL read marks block truncation, then optimizes, checkpoints, and closes WriteDB.
 func (s *Store) Close() error {
 	if s == nil || s.DB == nil {
 		return nil
 	}
 	s.closeOnce.Do(func() {
+		var closeErr error
+		if s.ReadDB != nil && s.ReadDB != s.DB {
+			closeErr = errors.Join(closeErr, s.ReadDB.Close())
+		}
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := s.Optimize(closeCtx); err != nil {
 			applog.L("db").Warn("sqlite optimize on close failed", "error", applog.RedactError(err))
@@ -237,7 +328,7 @@ func (s *Store) Close() error {
 			applog.L("db").Warn("wal checkpoint on close failed", "error", applog.RedactError(err))
 		}
 		cancel()
-		s.closeErr = s.DB.Close()
+		s.closeErr = errors.Join(closeErr, s.DB.Close())
 	})
 	return s.closeErr
 }

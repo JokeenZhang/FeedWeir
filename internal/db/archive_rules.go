@@ -363,7 +363,7 @@ func (s *Store) ListFeedArchiveRules(ctx context.Context, userID, feedID int64) 
 	if err := s.ensureFeedOwnedByUser(ctx, userID, feedID); err != nil {
 		return nil, err
 	}
-	rows, err := s.DB.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 		SELECT id, user_id, feed_id, name, match_field, match_type, pattern, max_content_chars, mark_read, enabled, created_at, updated_at
 		FROM feed_archive_rules
 		WHERE user_id = ? AND feed_id = ?
@@ -389,7 +389,7 @@ func (s *Store) ListEnabledFeedArchiveRules(ctx context.Context, userID, feedID 
 	if userID <= 0 || feedID <= 0 {
 		return []FeedArchiveRule{}, nil
 	}
-	rows, err := s.DB.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 		SELECT id, user_id, feed_id, name, match_field, match_type, pattern, max_content_chars, mark_read, enabled, created_at, updated_at
 		FROM feed_archive_rules
 		WHERE user_id = ? AND feed_id = ? AND enabled = 1
@@ -593,7 +593,7 @@ func (s *Store) PreviewFeedArchiveRules(ctx context.Context, userID, feedID int6
 	if needBody {
 		needBodyInt = 1
 	}
-	rows, err := s.DB.QueryContext(ctx, query, needBodyInt, needBodyInt, userID, feedID)
+	rows, err := s.readDB().QueryContext(ctx, query, needBodyInt, needBodyInt, userID, feedID)
 	if err != nil {
 		return nil, err
 	}

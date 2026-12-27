@@ -171,7 +171,7 @@ func (s *Store) GetFeedHealthReport(ctx context.Context, userID int64, q FeedHea
 	staleDuration := time.Duration(staleDays) * 24 * time.Hour
 
 	var trackingRaw string
-	err := s.DB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, openTrackingStartedAtSettingKey).Scan(&trackingRaw)
+	err := s.readDB().QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, openTrackingStartedAtSettingKey).Scan(&trackingRaw)
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
@@ -195,7 +195,7 @@ func (s *Store) GetFeedHealthReport(ctx context.Context, userID int64, q FeedHea
 	if !q.IncludeArchived {
 		feedQuery += ` AND f.archived_at IS NULL`
 	}
-	feedRows, err := s.DB.QueryContext(ctx, feedQuery, userID)
+	feedRows, err := s.readDB().QueryContext(ctx, feedQuery, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +270,7 @@ func (s *Store) GetFeedHealthReport(ctx context.Context, userID int64, q FeedHea
 		WHERE e.user_id = ? AND e.feed_id IS NOT NULL
 		GROUP BY e.feed_id
 	`
-	statsRows, err := s.DB.QueryContext(
+	statsRows, err := s.readDB().QueryContext(
 		ctx,
 		statsQuery,
 		windowCutoff,

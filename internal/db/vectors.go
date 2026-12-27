@@ -163,7 +163,7 @@ func (s *Store) GetEntryEmbedding(ctx context.Context, userID, entryID int64, mo
 	var blob []byte
 	var hash string
 	var storedDims int
-	err := s.DB.QueryRowContext(ctx, `
+	err := s.readDB().QueryRowContext(ctx, `
 		SELECT vector, content_hash, dims
 		FROM entry_embeddings
 		WHERE entry_id = ? AND user_id = ? AND model = ?
@@ -193,9 +193,9 @@ func (s *Store) CountEntriesNeedingEmbedding(ctx context.Context, userID int64, 
 	var total int
 	var err error
 	if force {
-		err = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND archived_at IS NULL`, userID).Scan(&total)
+		err = s.readDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND archived_at IS NULL`, userID).Scan(&total)
 	} else {
-		err = s.DB.QueryRowContext(ctx, `
+		err = s.readDB().QueryRowContext(ctx, `
 			SELECT COUNT(*)
 			FROM entries e
 			LEFT JOIN entry_embeddings em ON em.entry_id = e.id AND em.model = ?
@@ -226,7 +226,7 @@ func (s *Store) ListEntriesNeedingEmbeddingPage(ctx context.Context, userID int6
 		err  error
 	)
 	if force {
-		rows, err = s.DB.QueryContext(ctx, `
+		rows, err = s.readDB().QueryContext(ctx, `
 			SELECT e.id, e.user_id, e.title, COALESCE(f.title, e.feed_title_snapshot, ''),
 			       e.summary, e.content_html, e.fulltext_html, e.has_fulltext,
 			       COALESCE(em.content_hash, ''), COALESCE(em.dims, 0)
@@ -238,7 +238,7 @@ func (s *Store) ListEntriesNeedingEmbeddingPage(ctx context.Context, userID int6
 			LIMIT ?
 		`, model, userID, afterID, afterID, pageSize)
 	} else {
-		rows, err = s.DB.QueryContext(ctx, `
+		rows, err = s.readDB().QueryContext(ctx, `
 			SELECT e.id, e.user_id, e.title, COALESCE(f.title, e.feed_title_snapshot, ''),
 			       e.summary, e.content_html, e.fulltext_html, e.has_fulltext,
 			       COALESCE(em.content_hash, ''), COALESCE(em.dims, 0)
@@ -294,11 +294,11 @@ func (s *Store) GetVectorStatsForUser(ctx context.Context, userID int64, model s
 	if userID <= 0 {
 		return stats, nil
 	}
-	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND archived_at IS NULL`, userID).Scan(&stats.TotalEntries); err != nil {
+	if err := s.readDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE user_id = ? AND archived_at IS NULL`, userID).Scan(&stats.TotalEntries); err != nil {
 		return nil, err
 	}
 	if stats.Model != "" {
-		if err := s.DB.QueryRowContext(ctx, `
+		if err := s.readDB().QueryRowContext(ctx, `
 			SELECT COUNT(*)
 			FROM entry_embeddings em
 			JOIN entries e ON e.id = em.entry_id AND e.user_id = em.user_id
@@ -306,7 +306,7 @@ func (s *Store) GetVectorStatsForUser(ctx context.Context, userID int64, model s
 		`, userID, stats.Model, dims, dims).Scan(&stats.IndexedEntries); err != nil {
 			return nil, err
 		}
-		if err := s.DB.QueryRowContext(ctx, `
+		if err := s.readDB().QueryRowContext(ctx, `
 			SELECT COUNT(*)
 			FROM entry_embeddings em
 			JOIN entries e ON e.id = em.entry_id AND e.user_id = em.user_id
@@ -344,7 +344,7 @@ func (s *Store) SearchSimilarEmbeddings(
 	model = strings.TrimSpace(model)
 	dims := len(unitQuery)
 
-	rows, err := s.DB.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 		SELECT entry_id, vector
 		FROM entry_embeddings
 		WHERE user_id = ? AND model = ? AND dims = ?

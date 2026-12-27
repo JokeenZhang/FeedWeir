@@ -93,7 +93,7 @@ func (s *Store) GetSiYuanConfig(ctx context.Context, userID int64) (*SiYuanConfi
 	var cfg SiYuanConfig
 	var enabled, onReadLater, onArchMedia, onAnn, uploadAssets int
 	var lastSyncAt sql.NullTime
-	err := s.DB.QueryRowContext(ctx, `
+	err := s.readDB().QueryRowContext(ctx, `
 		SELECT user_id, enabled, base_url, notebook_id, path_prefix,
 		       auto_on_read_later, auto_on_archive_media, auto_on_annotation, auto_on_tag,
 		       upload_assets, last_sync_at, last_error, updated_at
@@ -169,7 +169,7 @@ func (s *Store) SaveSiYuanConfig(ctx context.Context, userID int64, cfg SiYuanCo
 // GetSiYuanStats returns synced and failed entry counts strictly scoped to userID.
 func (s *Store) GetSiYuanStats(ctx context.Context, userID int64) (int, int, error) {
 	var synced, failed int
-	err := s.DB.QueryRowContext(ctx, `
+	err := s.readDB().QueryRowContext(ctx, `
 		SELECT
 			COALESCE(SUM(CASE WHEN siyuan_doc_id != '' AND last_error = '' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN last_error != '' THEN 1 ELSE 0 END), 0)
@@ -201,7 +201,7 @@ func (s *Store) RecordSiYuanLastStatus(ctx context.Context, userID int64, lastEr
 func (s *Store) GetSiYuanSyncEntry(ctx context.Context, userID, entryID int64) (*SiYuanSyncEntry, error) {
 	var rec SiYuanSyncEntry
 	var syncedAt sql.NullTime
-	err := s.DB.QueryRowContext(ctx, `
+	err := s.readDB().QueryRowContext(ctx, `
 		SELECT user_id, entry_id, siyuan_doc_id, siyuan_path, content_hash, synced_at, last_error
 		FROM siyuan_sync_entries
 		WHERE user_id = ? AND entry_id = ?
@@ -249,7 +249,7 @@ func (s *Store) ListUnsyncedProtectedEntryIDs(ctx context.Context, userID int64,
 	if limit > 200 {
 		limit = 200
 	}
-	rows, err := s.DB.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 		SELECT e.id
 		FROM entries e
 		LEFT JOIN siyuan_sync_entries se ON se.user_id = e.user_id AND se.entry_id = e.id

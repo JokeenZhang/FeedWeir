@@ -17,7 +17,9 @@ import (
 	"github.com/feedweir/feedweir/internal/exporter"
 	"github.com/feedweir/feedweir/internal/fetcher"
 	"github.com/feedweir/feedweir/internal/httputil"
+	"github.com/feedweir/feedweir/internal/integrations"
 	"github.com/feedweir/feedweir/internal/readability"
+	"github.com/feedweir/feedweir/internal/service"
 )
 
 func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request) {
@@ -162,7 +164,11 @@ func (s *Server) handleExportEntryMarkdown(w http.ResponseWriter, r *http.Reques
 		anns = nil
 	}
 
-	md := exporter.RenderEntryMarkdown(*entry, anns, exporter.MarkdownOptions{
+	archiveExp := s.archiveExporter
+	if archiveExp == nil {
+		archiveExp = integrations.NewDefaultArchiveExporter()
+	}
+	md := archiveExp.RenderEntryMarkdown(*entry, anns, exporter.MarkdownOptions{
 		AssetMode: exporter.AssetModePortableStrip,
 		Mode:      renderMode,
 		UseUTC:    true,
@@ -209,68 +215,14 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	existing, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
+	entry, err := s.entries.UpdateState(r.Context(), user.ID, id, db.EntryStateUpdate{
+		IsRead:      body.IsRead,
+		IsReadLater: body.IsReadLater,
+		IsArchived:  body.IsArchived,
+		Opened:      body.Opened,
+	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if existing == nil {
-		writeErr(w, http.StatusNotFound, "entry not found")
-		return
-	}
-
-	tx, err := s.store.DB.BeginTx(r.Context(), nil)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	changed := false
-	now := time.Now().UTC()
-	if body.IsRead != nil {
-		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_read = ?, read_updated_at = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsRead), now, id, user.ID); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		changed = true
-	}
-	if body.IsReadLater != nil {
-		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_read_later = ?, read_later_updated_at = ? WHERE id = ? AND user_id = ?`, boolToInt(*body.IsReadLater), now, id, user.ID); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		changed = true
-	}
-	if body.IsArchived != nil {
-		if *body.IsArchived {
-			if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET archived_at = COALESCE(archived_at, CURRENT_TIMESTAMP) WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-		} else {
-			if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET archived_at = NULL WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-		}
-		changed = true
-	}
-	// Record opened_at/last_opened_at without bumping sync_seq so HarmonyOS incremental sync stays quiet.
-	if body.Opened != nil && *body.Opened {
-		if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET opened_at = COALESCE(opened_at, ?), last_opened_at = ? WHERE id = ? AND user_id = ?`, now, now, id, user.ID); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	if changed {
-		if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{id}); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeServiceErr(w, err)
 		return
 	}
 	if body.IsReadLater != nil && *body.IsReadLater && s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" {
@@ -279,47 +231,10 @@ func (s *Server) handleUpdateEntry(w http.ResponseWriter, r *http.Request) {
 	if body.IsReadLater != nil && *body.IsReadLater {
 		s.triggerSiYuanSyncAsync(user.ID, id, "read_later", "")
 	}
-	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
-	if err != nil || entry == nil {
-		writeErr(w, http.StatusNotFound, "entry not found")
-		return
-	}
 	writeJSON(w, http.StatusOK, entry)
 }
 
-const (
-	maxMarkReadUndoIDs = 2000
-	markReadChunkSize  = 500
-)
-
-type markReadOptions struct {
-	Before          *time.Time
-	PublishedBefore *time.Time
-	Since           *time.Time
-	Query           string
-	// Non-nil only for offline sync/mutations mark_scope_read; nil writes max(nowUTC, existing+1s).
-	WriteReadUpdatedAt *time.Time
-	CollectUndoIDs     bool
-}
-
-type markReadResult struct {
-	LastSeq        int64
-	MarkedCount    int
-	MarkedEntryIDs []int64
-	MaxWrittenTS   time.Time
-}
-
-type readTargetRow struct {
-	id            int64
-	readUpdatedAt sql.NullTime
-}
-
-func nextMonotonicReadUpdatedAt(nowUTC time.Time, existing sql.NullTime) time.Time {
-	if existing.Valid && !existing.Time.UTC().Before(nowUTC) {
-		return existing.Time.UTC().Add(time.Second)
-	}
-	return nowUTC
-}
+const maxMarkReadUndoIDs = db.MaxMarkReadUndoIDs
 
 func isValidMarkReadScope(scope string) bool {
 	switch scope {
@@ -349,219 +264,6 @@ func parseStrictRFC3339UTC(raw string) (time.Time, error) {
 	return parsed.UTC(), nil
 }
 
-func dedupePositiveIDs(ids []int64) []int64 {
-	if len(ids) == 0 {
-		return nil
-	}
-	seen := make(map[int64]struct{}, len(ids))
-	out := make([]int64, 0, len(ids))
-	for _, id := range ids {
-		if id <= 0 {
-			continue
-		}
-		if _, exists := seen[id]; exists {
-			continue
-		}
-		seen[id] = struct{}{}
-		out = append(out, id)
-	}
-	return out
-}
-
-func queryEntriesForReadToggleTx(ctx context.Context, tx *sql.Tx, userID int64, currentIsRead int, ids []int64) ([]readTargetRow, error) {
-	var targets []readTargetRow
-	for start := 0; start < len(ids); start += markReadChunkSize {
-		end := start + markReadChunkSize
-		if end > len(ids) {
-			end = len(ids)
-		}
-		chunk := ids[start:end]
-		placeholders := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)+2)
-		args = append(args, userID, currentIsRead)
-		for i, id := range chunk {
-			placeholders[i] = "?"
-			args = append(args, id)
-		}
-		rows, err := tx.QueryContext(ctx,
-			`SELECT id, read_updated_at FROM entries WHERE user_id = ? AND is_read = ? AND id IN (`+strings.Join(placeholders, ",")+`)`,
-			args...,
-		)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var t readTargetRow
-			if err := rows.Scan(&t.id, &t.readUpdatedAt); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			targets = append(targets, t)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-	}
-	return targets, nil
-}
-
-func (s *Server) markReadTx(ctx context.Context, tx *sql.Tx, userID int64, entryIDs []int64, scope string, targetID int64, opts markReadOptions) (markReadResult, error) {
-	var targets []readTargetRow
-	nowUTC := time.Now().UTC()
-	if len(entryIDs) > 0 {
-		deduped := dedupePositiveIDs(entryIDs)
-		if len(deduped) == 0 {
-			return markReadResult{MaxWrittenTS: nowUTC}, nil
-		}
-		var err error
-		targets, err = queryEntriesForReadToggleTx(ctx, tx, userID, 0, deduped)
-		if err != nil {
-			return markReadResult{}, err
-		}
-	} else {
-		var fromSQL string
-		var where []string
-		var args []any
-		switch scope {
-		case "all", "":
-			fromSQL = `FROM entries e LEFT JOIN feeds f ON f.id = e.feed_id`
-			where = []string{"e.user_id = ?", "e.is_read = 0", "e.archived_at IS NULL", "(f.id IS NULL OR f.archived_at IS NULL)"}
-			args = []any{userID}
-		case "today":
-			fromSQL = `FROM entries e LEFT JOIN feeds f ON f.id = e.feed_id`
-			cutoff := nowUTC.Add(-24 * time.Hour)
-			if opts.Since != nil {
-				cutoff = opts.Since.UTC()
-			}
-			where = []string{
-				"e.user_id = ?",
-				"e.is_read = 0",
-				"e.archived_at IS NULL",
-				"(f.id IS NULL OR f.archived_at IS NULL)",
-				"replace(substr(e.published_at, 1, 19), 'T', ' ') >= ?",
-			}
-			args = []any{userID, cutoff.Format("2006-01-02 15:04:05")}
-		case "pinned":
-			fromSQL = `FROM entries e JOIN feeds f ON f.id = e.feed_id`
-			where = []string{"e.user_id = ?", "e.is_read = 0", "e.archived_at IS NULL", "f.is_pinned = 1", "f.unsubscribed_at IS NULL", "f.archived_at IS NULL"}
-			args = []any{userID}
-		case "archived":
-			fromSQL = `FROM entries e JOIN feeds f ON f.id = e.feed_id`
-			where = []string{"e.user_id = ?", "e.is_read = 0", "e.archived_at IS NULL", "f.archived_at IS NOT NULL", "f.unsubscribed_at IS NULL"}
-			args = []any{userID}
-		case "read_later":
-			fromSQL = `FROM entries e`
-			where = []string{"e.user_id = ?", "e.is_read_later = 1", "e.is_read = 0"}
-			args = []any{userID}
-		case "feed":
-			fromSQL = `FROM entries e`
-			where = []string{"e.user_id = ?", "e.feed_id = ?", "e.is_read = 0", "e.archived_at IS NULL"}
-			args = []any{userID, targetID}
-		case "folder":
-			fromSQL = `FROM entries e`
-			where = []string{"e.user_id = ?", "e.is_read = 0", "e.archived_at IS NULL", "e.feed_id IN (SELECT id FROM feeds WHERE user_id = ? AND folder_id = ? AND unsubscribed_at IS NULL AND archived_at IS NULL)"}
-			args = []any{userID, userID, targetID}
-		case "tag":
-			fromSQL = `FROM entries e`
-			where = []string{"e.user_id = ?", "e.is_read = 0", "e.id IN (SELECT et.entry_id FROM entry_tags et JOIN tags t ON t.id = et.tag_id WHERE et.tag_id = ? AND t.user_id = ?)"}
-			args = []any{userID, targetID, userID}
-		case "history":
-			fromSQL = `FROM entries e`
-			where = []string{"e.user_id = ?", "e.is_read = 0", "(e.last_opened_at IS NOT NULL OR e.opened_at IS NOT NULL)"}
-			args = []any{userID}
-		default:
-			return markReadResult{MaxWrittenTS: nowUTC}, nil
-		}
-		if opts.PublishedBefore != nil {
-			pubCutoff := opts.PublishedBefore.UTC().Format("2006-01-02 15:04:05")
-			where = append(where, "replace(substr(e.published_at, 1, 19), 'T', ' ') <= ?")
-			args = append(args, pubCutoff)
-		}
-		if opts.Before != nil {
-			cutoffStr := opts.Before.UTC().Format("2006-01-02 15:04:05")
-			// Normalize both SQLite DEFAULT CURRENT_TIMESTAMP ("YYYY-MM-DD HH:MM:SS") and RFC3339 ('T' separator) timestamps.
-			where = append(
-				where,
-				"replace(substr(COALESCE(e.created_at, e.published_at), 1, 19), 'T', ' ') <= ?",
-				"(e.read_updated_at IS NULL OR replace(substr(e.read_updated_at, 1, 19), 'T', ' ') <= ?)",
-			)
-			args = append(args, cutoffStr, cutoffStr)
-		}
-		if q := strings.TrimSpace(opts.Query); q != "" {
-			searchClause, searchArgs := db.BuildEntrySearchWhereClause(q)
-			if searchClause == "" {
-				// Non-empty query yielded no searchable tokens (e.g. quotes only): match nothing instead of marking entire scope read.
-				return markReadResult{MaxWrittenTS: nowUTC}, nil
-			}
-			where = append(where, searchClause)
-			args = append(args, searchArgs...)
-		}
-		rows, err := tx.QueryContext(ctx,
-			`SELECT e.id, e.read_updated_at `+fromSQL+` WHERE `+strings.Join(where, " AND "),
-			args...,
-		)
-		if err != nil {
-			return markReadResult{}, err
-		}
-		for rows.Next() {
-			var t readTargetRow
-			if err := rows.Scan(&t.id, &t.readUpdatedAt); err != nil {
-				rows.Close()
-				return markReadResult{}, err
-			}
-			targets = append(targets, t)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return markReadResult{}, err
-		}
-	}
-
-	res := markReadResult{
-		MarkedCount:  len(targets),
-		MaxWrittenTS: nowUTC,
-	}
-	if len(targets) == 0 {
-		return res, nil
-	}
-
-	firstSeq, err := db.NextSyncSeqTx(ctx, tx, int64(len(targets)))
-	if err != nil {
-		return markReadResult{}, err
-	}
-	stmt, err := tx.PrepareContext(ctx, `UPDATE entries SET is_read = 1, read_updated_at = ?, sync_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`)
-	if err != nil {
-		return markReadResult{}, err
-	}
-	defer stmt.Close()
-
-	collectIDs := opts.CollectUndoIDs && len(targets) <= maxMarkReadUndoIDs
-	if collectIDs {
-		res.MarkedEntryIDs = make([]int64, 0, len(targets))
-	}
-	var lastSeq int64
-	for i, target := range targets {
-		seq := firstSeq + int64(i)
-		updatedTS := nextMonotonicReadUpdatedAt(nowUTC, target.readUpdatedAt)
-		if opts.WriteReadUpdatedAt != nil {
-			updatedTS = opts.WriteReadUpdatedAt.UTC()
-		}
-		if _, err := stmt.ExecContext(ctx, updatedTS, seq, target.id, userID); err != nil {
-			return markReadResult{}, err
-		}
-		if updatedTS.After(res.MaxWrittenTS) {
-			res.MaxWrittenTS = updatedTS
-		}
-		if collectIDs {
-			res.MarkedEntryIDs = append(res.MarkedEntryIDs, target.id)
-		}
-		lastSeq = seq
-	}
-	res.LastSeq = lastSeq
-	return res, nil
-}
-
 func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 	user, ok := mustUser(w, r)
 	if !ok {
@@ -581,7 +283,7 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nowUTC := time.Now().UTC()
-	var opts markReadOptions
+	var opts db.MarkReadOptions
 	opts.Query = body.Query
 	opts.CollectUndoIDs = true
 
@@ -635,14 +337,7 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	tx, err := s.store.DB.BeginTx(r.Context(), nil)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	res, err := s.markReadTx(r.Context(), tx, user.ID, body.EntryIDs, body.Scope, body.TargetID, opts)
+	res, err := s.entries.MarkRead(r.Context(), user.ID, body.EntryIDs, body.Scope, body.TargetID, opts)
 	if err != nil {
 		applog.L("api").Error("mark read transaction failed",
 			"req_id", applog.RequestID(r.Context()),
@@ -656,12 +351,8 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
 
-	undoable := res.MarkedCount > 0 && res.MarkedCount <= maxMarkReadUndoIDs
+	undoable := res.MarkedCount > 0 && res.MarkedCount <= db.MaxMarkReadUndoIDs
 	serverTime := res.MaxWrittenTS
 	if serverTime.IsZero() {
 		serverTime = nowUTC
@@ -701,86 +392,31 @@ func (s *Server) handleMarkUnread(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if len(body.EntryIDs) == 0 || len(body.EntryIDs) > maxMarkReadUndoIDs {
-		writeErr(w, http.StatusBadRequest, "entry_ids length must be between 1 and 2000")
-		return
-	}
-	seen := make(map[int64]struct{}, len(body.EntryIDs))
-	deduped := make([]int64, 0, len(body.EntryIDs))
-	for _, id := range body.EntryIDs {
-		if id <= 0 {
-			writeErr(w, http.StatusBadRequest, "entry_ids must contain only positive integers")
-			return
-		}
-		if _, exists := seen[id]; exists {
-			continue
-		}
-		seen[id] = struct{}{}
-		deduped = append(deduped, id)
-	}
-
 	nowUTC := time.Now().UTC()
 	ctx := r.Context()
-	tx, err := s.store.DB.BeginTx(ctx, nil)
+	restoredCount, maxWrittenTS, err := s.entries.MarkUnread(ctx, user.ID, body.EntryIDs, nowUTC)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	targets, err := queryEntriesForReadToggleTx(ctx, tx, user.ID, 1, deduped)
-	if err != nil {
-		applog.L("api").Error("mark unread query failed",
-			"req_id", applog.RequestID(ctx),
-			"user_id", user.ID,
-			"requested_count", len(deduped),
-			"err", err,
-		)
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	maxWrittenTS := nowUTC
-	if len(targets) > 0 {
-		firstSeq, err := db.NextSyncSeqTx(ctx, tx, int64(len(targets)))
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
+		if !errors.Is(err, service.ErrInvalidInput) {
+			applog.L("api").Error("mark unread failed",
+				"req_id", applog.RequestID(ctx),
+				"user_id", user.ID,
+				"requested_count", len(body.EntryIDs),
+				"err", err,
+			)
 		}
-		stmt, err := tx.PrepareContext(ctx, `UPDATE entries SET is_read = 0, read_updated_at = ?, sync_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		defer stmt.Close()
-
-		for i, target := range targets {
-			seq := firstSeq + int64(i)
-			updatedTS := nextMonotonicReadUpdatedAt(nowUTC, target.readUpdatedAt)
-			if _, err := stmt.ExecContext(ctx, updatedTS, seq, target.id, user.ID); err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			if updatedTS.After(maxWrittenTS) {
-				maxWrittenTS = updatedTS
-			}
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeServiceErr(w, err)
 		return
 	}
 
 	applog.L("api").Info("entries marked unread",
 		"req_id", applog.RequestID(ctx),
 		"user_id", user.ID,
-		"requested_count", len(deduped),
-		"restored_count", len(targets),
+		"requested_count", len(body.EntryIDs),
+		"restored_count", restoredCount,
 	)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
-		"restored_count": len(targets),
+		"restored_count": restoredCount,
 		"server_time":    maxWrittenTS.UTC().Format(time.RFC3339Nano),
 	})
 }
@@ -818,22 +454,15 @@ func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var useProxy int
-	var scraperSelector, customUA, customCookie, feedURL, siteURL string
-	if entry.FeedID > 0 {
-		_ = s.store.DB.QueryRowContext(r.Context(), `
-			SELECT use_proxy, scraper_selector, user_agent, request_cookie, feed_url, site_url
-			FROM feeds WHERE id = ? AND user_id = ?
-		`, entry.FeedID, user.ID).Scan(&useProxy, &scraperSelector, &customUA, &customCookie, &feedURL, &siteURL)
-	}
-	proxyURL, fallbackProxy := s.resolveRequestProxy(r.Context(), useProxy != 0)
+	fp := s.feeds.GetFetchParams(r.Context(), user.ID, entry.FeedID)
+	proxyURL, fallbackProxy := s.resolveRequestProxy(r.Context(), fp.UseProxy)
 	opts := readability.FetchOptions{
 		ProxyURL:           proxyURL,
 		AllowPrivate:       s.cfg.AllowPrivateFeeds,
-		UserAgent:          customUA,
-		Cookie:             customCookie,
-		AllowedCookieHosts: fetcher.BuildAllowedCookieHosts(feedURL, siteURL),
-		ScraperSelector:    scraperSelector,
+		UserAgent:          fp.UserAgent,
+		Cookie:             fp.RequestCookie,
+		AllowedCookieHosts: fetcher.BuildAllowedCookieHosts(fp.FeedURL, fp.SiteURL),
+		ScraperSelector:    fp.ScraperSelector,
 	}
 
 	res, err := readability.FetchAndExtractWithOptions(r.Context(), entry.URL, opts)
@@ -885,46 +514,9 @@ func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	updated, err := s.entries.SaveFulltext(r.Context(), user.ID, id, res.ContentHTML, res.PlainText)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	resUpdate, err := tx.ExecContext(r.Context(), `
-		UPDATE entries SET fulltext_html = ?, has_fulltext = 1 WHERE id = ? AND user_id = ?
-	`, res.ContentHTML, id, user.ID)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if affected, _ := resUpdate.RowsAffected(); affected == 0 {
-		writeErr(w, http.StatusNotFound, "entry not found")
-		return
-	}
-	var curTitle, curSummary, curContentHTML string
-	if err := tx.QueryRowContext(r.Context(),
-		`SELECT title, summary, content_html FROM entries WHERE id = ? AND user_id = ?`,
-		id, user.ID,
-	).Scan(&curTitle, &curSummary, &curContentHTML); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeErr(w, http.StatusNotFound, "entry not found")
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{id}); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if err := db.SyncEntryFTSTx(r.Context(), tx, id, curTitle, curSummary, readability.ExtractPlainText(curContentHTML), res.PlainText); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeServiceErr(w, err)
 		return
 	}
 
@@ -933,7 +525,6 @@ func (s *Server) handleFetchFulltext(w http.ResponseWriter, r *http.Request) {
 		s.triggerArchiveMediaAsync(id, true)
 	}
 
-	updated, _ := s.store.GetEntryForUser(r.Context(), user.ID, id)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -994,36 +585,18 @@ func (s *Server) handleArchiveEntryMedia(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, "entry not found")
 		return
 	}
-	var useProxy int
-	if entry.FeedID > 0 {
-		_ = s.store.DB.QueryRowContext(r.Context(), `SELECT use_proxy FROM feeds WHERE id = ? AND user_id = ?`, entry.FeedID, user.ID).Scan(&useProxy)
-	}
-	proxyURL, fallbackProxy := s.resolveRequestProxy(r.Context(), useProxy != 0)
+	useProxy := s.feeds.GetUseProxy(r.Context(), user.ID, entry.FeedID)
+	proxyURL, fallbackProxy := s.resolveRequestProxy(r.Context(), useProxy)
 	count, err := s.media.ArchiveEntryMediaWithFallback(r.Context(), id, proxyURL, fallbackProxy, s.cfg.AllowPrivateFeeds)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	updated, err := s.entries.SetMediaPinned(r.Context(), user.ID, id, true)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeServiceErr(w, err)
 		return
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_media_pinned = 1 WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{id}); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	updated, _ := s.store.GetEntryForUser(r.Context(), user.ID, id)
 	s.triggerSiYuanSyncAsync(user.ID, id, "archive_media", "")
 	writeJSON(w, http.StatusOK, map[string]any{"archived_count": count, "entry": updated})
 }
@@ -1038,72 +611,21 @@ func (s *Server) handleUnarchiveEntryMedia(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "invalid entry id")
 		return
 	}
-	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
+	entry, err := s.entries.Get(r.Context(), user.ID, id)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeServiceErr(w, err)
 		return
 	}
 	if entry == nil {
 		writeErr(w, http.StatusNotFound, "entry not found")
 		return
 	}
-
-	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	updated, err := s.entries.SetMediaPinned(r.Context(), user.ID, id, false)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(r.Context(), `UPDATE entries SET is_media_pinned = 0 WHERE id = ? AND user_id = ?`, id, user.ID); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{id}); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	updated, err := s.store.GetEntryForUser(r.Context(), user.ID, id)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if updated == nil {
-		writeErr(w, http.StatusNotFound, "entry not found")
+		writeServiceErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entry": updated})
-}
-
-func (s *Server) listTagsForUser(ctx context.Context, userID int64) ([]db.Tag, error) {
-	rows, err := s.store.DB.QueryContext(ctx, `
-		SELECT t.id, t.user_id, t.name, t.color, COUNT(et.entry_id) AS cnt, t.created_at
-		FROM tags t
-		LEFT JOIN entry_tags et ON et.tag_id = t.id
-		WHERE t.user_id = ?
-		GROUP BY t.id
-		ORDER BY t.name COLLATE NOCASE ASC
-	`, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	tags := []db.Tag{}
-	for rows.Next() {
-		var t db.Tag
-		if err := rows.Scan(&t.ID, &t.UserID, &t.Name, &t.Color, &t.Count, &t.CreatedAt); err != nil {
-			return nil, err
-		}
-		tags = append(tags, t)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return tags, nil
 }
 
 func (s *Server) handleListTags(w http.ResponseWriter, r *http.Request) {
@@ -1111,9 +633,9 @@ func (s *Server) handleListTags(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	tags, err := s.listTagsForUser(r.Context(), user.ID)
+	tags, err := s.tags.List(r.Context(), user.ID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeServiceErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tags": tags})
@@ -1132,24 +654,11 @@ func (s *Server) handleCreateTag(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	name := strings.TrimSpace(body.Name)
-	if name == "" {
-		writeErr(w, http.StatusBadRequest, "标签名称不能为空")
-		return
-	}
-	color := strings.TrimSpace(body.Color)
-	if color == "" {
-		color = "#0ea5e9"
-	}
-	res, err := s.store.DB.ExecContext(r.Context(), `INSERT INTO tags(user_id, name, color) VALUES (?, ?, ?)`, user.ID, name, color)
+	t, err := s.tags.Create(r.Context(), user.ID, body.Name, body.Color)
 	if err != nil {
-		writeErr(w, http.StatusConflict, "标签名称已存在")
+		writeServiceErr(w, err)
 		return
 	}
-	id, _ := res.LastInsertId()
-	var t db.Tag
-	_ = s.store.DB.QueryRowContext(r.Context(), `SELECT id, user_id, name, color, created_at FROM tags WHERE id = ? AND user_id = ?`, id, user.ID).
-		Scan(&t.ID, &t.UserID, &t.Name, &t.Color, &t.CreatedAt)
 	writeJSON(w, http.StatusCreated, t)
 }
 
@@ -1171,22 +680,9 @@ func (s *Server) handleUpdateTag(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if body.Name != nil && strings.TrimSpace(*body.Name) != "" {
-		if _, err := s.store.DB.ExecContext(r.Context(), `UPDATE tags SET name = ? WHERE id = ? AND user_id = ?`, strings.TrimSpace(*body.Name), id, user.ID); err != nil {
-			writeErr(w, http.StatusConflict, "标签名称已存在或更新失败")
-			return
-		}
-	}
-	if body.Color != nil && strings.TrimSpace(*body.Color) != "" {
-		if _, err := s.store.DB.ExecContext(r.Context(), `UPDATE tags SET color = ? WHERE id = ? AND user_id = ?`, strings.TrimSpace(*body.Color), id, user.ID); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	var t db.Tag
-	if err := s.store.DB.QueryRowContext(r.Context(), `SELECT id, user_id, name, color, created_at FROM tags WHERE id = ? AND user_id = ?`, id, user.ID).
-		Scan(&t.ID, &t.UserID, &t.Name, &t.Color, &t.CreatedAt); err != nil {
-		writeErr(w, http.StatusNotFound, "tag not found")
+	t, err := s.tags.Update(r.Context(), user.ID, id, body.Name, body.Color)
+	if err != nil {
+		writeServiceErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, t)
@@ -1202,56 +698,8 @@ func (s *Server) handleDeleteTag(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid tag id")
 		return
 	}
-	tx, err := s.store.DB.BeginTx(r.Context(), nil)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(r.Context(), `
-		SELECT et.entry_id
-		FROM entry_tags et
-		JOIN entries e ON e.id = et.entry_id
-		WHERE et.tag_id = ? AND e.user_id = ?
-	`, id, user.ID)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	var affectedEntryIDs []int64
-	for rows.Next() {
-		var eid int64
-		if err := rows.Scan(&eid); err != nil {
-			rows.Close()
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		affectedEntryIDs = append(affectedEntryIDs, eid)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	res, err := tx.ExecContext(r.Context(), `DELETE FROM tags WHERE id = ? AND user_id = ?`, id, user.ID)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		writeErr(w, http.StatusNotFound, "tag not found")
-		return
-	}
-	if len(affectedEntryIDs) > 0 {
-		if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, affectedEntryIDs); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	if err := s.tags.Delete(r.Context(), user.ID, id); err != nil {
+		writeServiceErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -1274,45 +722,15 @@ func (s *Server) handleAttachEntryTag(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, entryID)
-	if err != nil || entry == nil {
-		writeErr(w, http.StatusNotFound, "entry not found")
-		return
-	}
-	var ownedTag int
-	var attachedTagName string
-	if err := s.store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*), COALESCE(MAX(name), '') FROM tags WHERE id = ? AND user_id = ?`, body.TagID, user.ID).Scan(&ownedTag, &attachedTagName); err != nil || ownedTag == 0 {
-		writeErr(w, http.StatusNotFound, "tag not found")
-		return
-	}
-
-	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	updated, attachedTagName, err := s.tags.AttachToEntry(r.Context(), user.ID, entryID, body.TagID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	res, err := tx.ExecContext(r.Context(), `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, entryID, body.TagID)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{entryID}); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeServiceErr(w, err)
 		return
 	}
 	if s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" {
 		s.triggerArchiveMediaAsync(entryID, false)
 	}
 	s.triggerSiYuanSyncAsync(user.ID, entryID, "tag", attachedTagName)
-	updated, _ := s.store.GetEntryForUser(r.Context(), user.ID, entryID)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -1329,49 +747,9 @@ func (s *Server) handleBatchAttachTag(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if len(body.EntryIDs) == 0 || body.TagID <= 0 {
-		writeErr(w, http.StatusBadRequest, "请选择文章和标签")
-		return
-	}
-	var ownedTag int
-	var batchTagName string
-	if err := s.store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*), COALESCE(MAX(name), '') FROM tags WHERE id = ? AND user_id = ?`, body.TagID, user.ID).Scan(&ownedTag, &batchTagName); err != nil || ownedTag == 0 {
-		writeErr(w, http.StatusNotFound, "tag not found")
-		return
-	}
-
-	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	appliedIDs, batchTagName, err := s.tags.BatchAttachToEntries(r.Context(), user.ID, body.EntryIDs, body.TagID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var appliedIDs []int64
-	var touchedIDs []int64
-	for _, eid := range body.EntryIDs {
-		var ownedEntry int
-		if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM entries WHERE id = ? AND user_id = ?`, eid, user.ID).Scan(&ownedEntry); err != nil || ownedEntry == 0 {
-			continue
-		}
-		res, err := tx.ExecContext(r.Context(), `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, eid, body.TagID)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		appliedIDs = append(appliedIDs, eid)
-		if n, _ := res.RowsAffected(); n > 0 {
-			touchedIDs = append(touchedIDs, eid)
-		}
-	}
-	if len(touchedIDs) > 0 {
-		if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, touchedIDs); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeServiceErr(w, err)
 		return
 	}
 	if s.store.GetSetting(r.Context(), "archive_media_on_save") == "true" {
@@ -1400,89 +778,45 @@ func (s *Server) handleDetachEntryTag(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid tag id")
 		return
 	}
-	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, entryID)
-	if err != nil || entry == nil {
-		writeErr(w, http.StatusNotFound, "entry not found")
-		return
-	}
-	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	updated, err := s.tags.DetachFromEntry(r.Context(), user.ID, entryID, tagID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeServiceErr(w, err)
 		return
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	res, err := tx.ExecContext(r.Context(), `DELETE FROM entry_tags WHERE entry_id = ? AND tag_id = ?`, entryID, tagID)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		if _, err := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{entryID}); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	updated, _ := s.store.GetEntryForUser(r.Context(), user.ID, entryID)
 	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) triggerArchiveMediaAsync(entryID int64, force bool) {
-	s.archiveMu.Lock()
-	if _, running := s.archiveActive[entryID]; running {
-		if force {
-			s.archiveActive[entryID] = true
-		}
-		s.archiveMu.Unlock()
+	if !s.jobs.MarkArchiveRequested(entryID, force) {
 		return
 	}
-	s.archiveActive[entryID] = false
-	s.archiveMu.Unlock()
 
-	s.bgWG.Add(1)
-	go func() {
-		defer s.bgWG.Done()
-		select {
-		case s.archiveSem <- struct{}{}:
-			defer func() { <-s.archiveSem }()
-		case <-s.baseCtx.Done():
-			s.archiveMu.Lock()
-			delete(s.archiveActive, entryID)
-			s.archiveMu.Unlock()
+	s.jobs.Go(func() {
+		releaseSlot, ok := s.jobs.AcquireArchiveSlot(s.baseCtx)
+		if !ok {
+			s.jobs.ClearArchiveActive(entryID)
 			return
 		}
+		defer releaseSlot()
 
 		runForce := force
 		for {
 			ctx, cancel := context.WithTimeout(s.baseCtx, 45*time.Second)
 			entry, err := s.store.GetEntry(ctx, entryID)
 			if err == nil && entry != nil && (!entry.IsMediaArchived || runForce) {
-				var useProxy int
-				if entry.FeedID > 0 {
-					_ = s.store.DB.QueryRowContext(ctx, `SELECT use_proxy FROM feeds WHERE id = ?`, entry.FeedID).Scan(&useProxy)
-				}
-				proxyURL, fallbackProxy := s.resolveRequestProxy(ctx, useProxy != 0)
+				useProxy := s.feeds.GetUseProxy(ctx, 0, entry.FeedID)
+				proxyURL, fallbackProxy := s.resolveRequestProxy(ctx, useProxy)
 				if _, archErr := s.media.ArchiveEntryMediaDetailed(ctx, entryID, proxyURL, fallbackProxy, s.cfg.AllowPrivateFeeds); archErr != nil && s.baseCtx.Err() == nil {
 					applog.L("media").Warn("async media archive failed", "entry_id", entryID, "error", applog.RedactError(archErr))
 				}
 			}
 			cancel()
 
-			s.archiveMu.Lock()
-			needRerun := s.archiveActive[entryID]
-			if needRerun && s.baseCtx.Err() == nil {
-				s.archiveActive[entryID] = false
+			if s.jobs.CompleteArchiveAttempt(entryID, s.baseCtx.Err() == nil) {
 				runForce = true
-				s.archiveMu.Unlock()
 				continue
 			}
-			delete(s.archiveActive, entryID)
-			s.archiveMu.Unlock()
 			return
 		}
-	}()
+	})
 }

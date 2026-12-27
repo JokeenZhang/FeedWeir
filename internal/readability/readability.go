@@ -32,7 +32,7 @@ var (
 	ErrNonHTMLResponse = errors.New("upstream response is not HTML")
 	ErrEmptyContent    = errors.New("extracted empty article content")
 
-	htmlTagRegexp   = regexp.MustCompile(`<[^>]+>`)
+	htmlTagRegexp        = regexp.MustCompile(`<[^>]+>`)
 	safeCodeClassTokenRe = regexp.MustCompile(`(?i)^(?:(?:language|lang|hljs)-[A-Za-z0-9_+-]+|hljs)$`)
 	ugcPolicy            = buildUGCPolicy()
 
@@ -407,17 +407,43 @@ func FetchAndExtractWithOptions(ctx context.Context, rawURL string, opts FetchOp
 	})
 }
 
-// FetchViaRenderer fetches a page via an optional admin-configured external renderer (Firecrawl-compatible or raw HTML).
-func FetchViaRenderer(ctx context.Context, rendererURL, rendererToken, targetURL string, opts FetchOptions) (*Result, error) {
-	rURL := strings.TrimSpace(rendererURL)
-	if rURL == "" {
+// ContentRenderer abstracts an external HTML rendering backend (structurally matches integrations.ContentRenderer).
+type ContentRenderer interface {
+	Name() string
+	RenderHTML(ctx context.Context, targetURL string, allowPrivate bool) ([]byte, error)
+}
+
+// HTTPRenderer implements ContentRenderer for Firecrawl-compatible or raw HTML endpoints.
+type HTTPRenderer struct {
+	URL   string
+	Token string
+}
+
+var _ ContentRenderer = (*HTTPRenderer)(nil)
+
+// NewHTTPRenderer constructs an HTTPRenderer targeting rendererURL with an optional bearer token.
+func NewHTTPRenderer(rendererURL, rendererToken string) *HTTPRenderer {
+	return &HTTPRenderer{
+		URL:   strings.TrimSpace(rendererURL),
+		Token: strings.TrimSpace(rendererToken),
+	}
+}
+
+// Name returns the stable identifier for this renderer backend.
+func (r *HTTPRenderer) Name() string {
+	return "http-renderer"
+}
+
+// RenderHTML fetches rendered HTML for targetURL through the configured HTTP rendering service.
+func (r *HTTPRenderer) RenderHTML(ctx context.Context, targetURL string, allowPrivate bool) ([]byte, error) {
+	if r == nil || r.URL == "" {
 		return nil, errors.New("renderer url is empty")
 	}
-	parsedRenderer, err := url.Parse(rURL)
+	parsedRenderer, err := url.Parse(r.URL)
 	if err != nil || (strings.ToLower(parsedRenderer.Scheme) != "http" && strings.ToLower(parsedRenderer.Scheme) != "https") || parsedRenderer.Host == "" {
 		return nil, errors.New("invalid renderer url")
 	}
-	parsedTarget, err := httputil.ValidateURL(targetURL, opts.AllowPrivate)
+	parsedTarget, err := httputil.ValidateURL(targetURL, allowPrivate)
 	if err != nil {
 		return nil, err
 	}
@@ -440,8 +466,8 @@ func FetchViaRenderer(ctx context.Context, rendererURL, rendererToken, targetURL
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tok := strings.TrimSpace(rendererToken); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+	if r.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+r.Token)
 	}
 
 	resp, err := client.Do(req)
@@ -485,10 +511,33 @@ func FetchViaRenderer(ctx context.Context, rendererURL, rendererToken, targetURL
 			}
 		}
 	}
+	return htmlBytes, nil
+}
 
+// FetchViaContentRenderer fetches rendered HTML through any pluggable ContentRenderer and extracts article content.
+func FetchViaContentRenderer(ctx context.Context, renderer ContentRenderer, targetURL string, opts FetchOptions) (*Result, error) {
+	if renderer == nil {
+		return nil, errors.New("content renderer is nil")
+	}
+	parsedTarget, err := httputil.ValidateURL(targetURL, opts.AllowPrivate)
+	if err != nil {
+		return nil, err
+	}
+	htmlBytes, err := renderer.RenderHTML(ctx, parsedTarget.String(), opts.AllowPrivate)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(htmlBytes)) == 0 {
+		return nil, ErrEmptyContent
+	}
 	return ExtractFromBytesWithOptions(htmlBytes, parsedTarget, ExtractOptions{
 		ScraperSelector: opts.ScraperSelector,
 	})
+}
+
+// FetchViaRenderer fetches a page via an optional admin-configured external renderer (Firecrawl-compatible or raw HTML).
+func FetchViaRenderer(ctx context.Context, rendererURL, rendererToken, targetURL string, opts FetchOptions) (*Result, error) {
+	return FetchViaContentRenderer(ctx, NewHTTPRenderer(rendererURL, rendererToken), targetURL, opts)
 }
 
 // NormalizeImages promotes lazy-loading image attributes (data-src, data-original, etc.)

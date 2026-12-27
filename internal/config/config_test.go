@@ -23,6 +23,7 @@ func clearEnvForConfigTest(t *testing.T) {
 		"FEEDWEIR_LOG_MAX_FILES",
 		"FEEDWEIR_SQLITE_CACHE_MB",
 		"FEEDWEIR_SQLITE_MMAP_MB",
+		"FEEDWEIR_SQLITE_READ_CONNS",
 		"FEEDWEIR_THUMB_CACHE_MB",
 		"FEEDWEIR_PROXY_URL",
 		"HTTPS_PROXY",
@@ -158,8 +159,36 @@ func TestLoadCacheDefaults(t *testing.T) {
 	if cfg.SQLiteCacheMB != 8 {
 		t.Fatalf("SQLiteCacheMB = %d, want 8", cfg.SQLiteCacheMB)
 	}
+	if cfg.SQLiteReadConns != 4 {
+		t.Fatalf("SQLiteReadConns = %d, want 4", cfg.SQLiteReadConns)
+	}
 	if cfg.ThumbCacheMB != 4 {
 		t.Fatalf("ThumbCacheMB = %d, want 4", cfg.ThumbCacheMB)
+	}
+}
+
+func TestLoadSQLiteReadConnsClamping(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want int
+	}{
+		{"", 4},
+		{"0", 0},
+		{"-1", 0},
+		{"2", 2},
+		{"99", 16},
+		{"invalid", 4},
+	}
+	for _, tc := range cases {
+		clearEnvForConfigTest(t)
+		t.Setenv("FEEDWEIR_SQLITE_READ_CONNS", tc.raw)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("raw=%q Load() error = %v", tc.raw, err)
+		}
+		if cfg.SQLiteReadConns != tc.want {
+			t.Fatalf("raw=%q SQLiteReadConns = %d, want %d", tc.raw, cfg.SQLiteReadConns, tc.want)
+		}
 	}
 }
 

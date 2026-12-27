@@ -25,35 +25,32 @@ import (
 	"github.com/feedweir/feedweir/internal/config"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/fetcher"
+	"github.com/feedweir/feedweir/internal/integrations"
+	"github.com/feedweir/feedweir/internal/jobs"
 	"github.com/feedweir/feedweir/internal/media"
+	"github.com/feedweir/feedweir/internal/service"
 	"github.com/feedweir/feedweir/internal/vector"
 	"github.com/feedweir/feedweir/internal/version"
 )
 
 // Server wires all REST API handlers, services, and static web UI fallback.
 type Server struct {
-	cfg            *config.Config
-	store          *db.Store
-	auth           *auth.Service
-	fetcher        *fetcher.Service
-	media          *media.Service
-	clash          *clash.Service
-	vector         *vector.Service
-	ui             http.Handler
-	baseCtx        context.Context
-	bgWG           sync.WaitGroup
-	refreshMu           sync.Mutex
-	refreshJobs         map[int64]*userRefreshStatus
-	recoveryMu          sync.Mutex
-	recoveryJobs        map[int64]*userRecoveryStatus
-	backfillMu          sync.Mutex
-	backfillActive      map[int64]bool
-	archiveSem          chan struct{}
-	archiveMu           sync.Mutex
-	archiveActive       map[int64]bool
-	siyuanSem           chan struct{}
-	siyuanMu            sync.Mutex
-	siyuanBatchActive   map[int64]bool
+	cfg                 *config.Config
+	store               *db.Store
+	auth                *auth.Service
+	fetcher             *fetcher.Service
+	media               *media.Service
+	clash               *clash.Service
+	vector              *vector.Service
+	folders             *service.FolderService
+	feeds               *service.FeedService
+	entries             *service.EntryService
+	tags                *service.TagService
+	clips               *service.ClipService
+	jobs                *jobs.Coordinator
+	archiveExporter     integrations.ArchiveExporter
+	ui                  http.Handler
+	baseCtx             context.Context
 	rateMu              sync.Mutex
 	rateAttempts        map[string][]time.Time
 	startedAt           time.Time
@@ -69,23 +66,23 @@ func NewServer(cfg *config.Config, store *db.Store, authSvc *auth.Service, fetch
 		ctx = baseCtx[0]
 	}
 	srv := &Server{
-		cfg:            cfg,
-		store:          store,
-		auth:           authSvc,
-		fetcher:        fetcherSvc,
-		media:          mediaSvc,
-		vector:         vector.NewService(store, ctx),
-		ui:             uiHandler,
-		baseCtx:        ctx,
-		refreshJobs:    make(map[int64]*userRefreshStatus),
-		recoveryJobs:   make(map[int64]*userRecoveryStatus),
-		backfillActive: make(map[int64]bool),
-		archiveSem:     make(chan struct{}, 3),
-		archiveActive:  make(map[int64]bool),
-		siyuanSem:         make(chan struct{}, 2),
-		siyuanBatchActive: make(map[int64]bool),
-		rateAttempts:   make(map[string][]time.Time),
-		startedAt:      time.Now().UTC(),
+		cfg:          cfg,
+		store:        store,
+		auth:         authSvc,
+		fetcher:      fetcherSvc,
+		media:        mediaSvc,
+		vector:       vector.NewService(store, ctx),
+		folders:      service.NewFolderService(store),
+		feeds:        service.NewFeedService(store),
+		entries:      service.NewEntryService(store),
+		tags:         service.NewTagService(store),
+		clips:        service.NewClipService(store),
+		jobs:            jobs.NewCoordinator(),
+		archiveExporter: integrations.NewDefaultArchiveExporter(),
+		ui:              uiHandler,
+		baseCtx:      ctx,
+		rateAttempts: make(map[string][]time.Time),
+		startedAt:    time.Now().UTC(),
 	}
 	if fetcherSvc != nil {
 		fetcherSvc.SetScheduledRefreshHooks(fetcher.ScheduledRefreshHooks{
@@ -424,7 +421,7 @@ func (s *Server) Wait() {
 	if s.vector != nil {
 		s.vector.Wait()
 	}
-	s.bgWG.Wait()
+	s.jobs.Wait()
 }
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
@@ -782,7 +779,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	ver := version.NormalizedVersion()
-	if s.store == nil || s.store.DB == nil {
+	if s.store == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"status":  "degraded",
 			"app":     "feedweir",
@@ -801,7 +798,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if err := s.store.DB.PingContext(pingCtx); err != nil {
+	if err := s.store.PingContext(pingCtx); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"status":  "degraded",
 			"app":     "feedweir",
@@ -1179,6 +1176,21 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 		setRecordedError(w, msg)
 	}
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeServiceErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, service.ErrInvalidInput):
+		writeErr(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, service.ErrNotFound):
+		writeErr(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, service.ErrConflict):
+		writeErr(w, http.StatusConflict, err.Error())
+	case errors.Is(err, service.ErrUnprocessable):
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
+	default:
+		writeErr(w, http.StatusInternalServerError, err.Error())
+	}
 }
 
 func parseIDParam(r *http.Request, name string) (int64, error) {

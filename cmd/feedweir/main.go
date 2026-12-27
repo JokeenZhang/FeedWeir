@@ -42,12 +42,14 @@ func main() {
 	}
 
 	store, err := db.OpenWithOptions(db.Options{
-		DataDir:     cfg.DataDir,
-		AssetsDir:   cfg.AssetsDir,
-		BackupsDir:  cfg.BackupsDir,
-		ExportsDir:  cfg.ExportsDir,
-		CacheSizeMB: cfg.SQLiteCacheMB,
-		MmapSizeMB:  cfg.SQLiteMmapMB,
+		DataDir:          cfg.DataDir,
+		AssetsDir:        cfg.AssetsDir,
+		BackupsDir:       cfg.BackupsDir,
+		ExportsDir:       cfg.ExportsDir,
+		CacheSizeMB:      cfg.SQLiteCacheMB,
+		MmapSizeMB:       cfg.SQLiteMmapMB,
+		ReadMaxOpenConns: cfg.SQLiteReadConns,
+		DisableReadPool:  cfg.SQLiteReadConns == 0,
 	})
 	if err != nil {
 		appLog.Error("open database failed", "error", applog.RedactError(err))
@@ -101,6 +103,7 @@ func main() {
 		"exports_dir", cfg.ExportsDir,
 		"sqlite_cache_mb", cfg.SQLiteCacheMB,
 		"sqlite_mmap_mb", cfg.SQLiteMmapMB,
+		"sqlite_read_conns", cfg.SQLiteReadConns,
 		"thumb_cache_mb", cfg.ThumbCacheMB,
 		"secure_cookie", cfg.SecureCookie,
 		"allow_private_feeds", cfg.AllowPrivateFeeds,

@@ -444,7 +444,7 @@ func scanIngestRule(scanner interface{ Scan(dest ...any) error }) (IngestRule, e
 
 // ListIngestRules returns all ingest rules owned by userID ordered by priority ascending, then id ascending.
 func (s *Store) ListIngestRules(ctx context.Context, userID int64) ([]IngestRule, error) {
-	rows, err := s.DB.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 		SELECT `+ingestRuleSelectColumns+`
 		FROM ingest_rules
 		WHERE user_id = ?

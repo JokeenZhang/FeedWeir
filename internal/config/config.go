@@ -22,6 +22,7 @@ type Config struct {
 	ExportsDir        string
 	SQLiteCacheMB     int
 	SQLiteMmapMB      int
+	SQLiteReadConns   int
 	ThumbCacheMB      int
 	ProxyURL          string
 	RendererURL       string
@@ -279,6 +280,7 @@ func Load() (*Config, error) {
 		ExportsDir:        exportsDir,
 		SQLiteCacheMB:     parseIntEnvClamped("FEEDWEIR_SQLITE_CACHE_MB", 8, 2, 2048),
 		SQLiteMmapMB:      parseIntEnvClamped("FEEDWEIR_SQLITE_MMAP_MB", 0, 0, 4096),
+		SQLiteReadConns:   parseIntEnvClamped("FEEDWEIR_SQLITE_READ_CONNS", 4, 0, 16),
 		ThumbCacheMB:      parseIntEnvClamped("FEEDWEIR_THUMB_CACHE_MB", 4, 0, 64),
 		ProxyURL:          resolveProxyURLFromEnv(),
 		RendererURL:       strings.TrimSpace(os.Getenv("FEEDWEIR_RENDERER_URL")),

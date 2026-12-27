@@ -187,7 +187,7 @@ func (s *Store) FindEntryByURLForUser(ctx context.Context, userID int64, rawURL 
 	altSlash := toggleTrailingSlash(normURL)
 
 	var matchedID int64
-	err = s.DB.QueryRowContext(ctx, `
+	err = s.readDB().QueryRowContext(ctx, `
 		SELECT id FROM entries
 		WHERE user_id = ?
 		  AND (url IN (?, ?, ?) OR guid = ?)
@@ -202,7 +202,7 @@ func (s *Store) FindEntryByURLForUser(ctx context.Context, userID int64, rawURL 
 	}
 
 	likePattern := "%" + escapeSQLLike(hostPath) + "%"
-	rows, err := s.DB.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 		SELECT id, url FROM entries
 		WHERE user_id = ?
 		  AND url LIKE ? ESCAPE '\'
@@ -241,7 +241,7 @@ func (s *Store) FindFeedByURLForUser(ctx context.Context, userID int64, rawFeedU
 	}
 	_, targetAgnostic, hasAgnostic := CanonicalEntryMatchKey(rawFeedURL)
 
-	rows, err := s.DB.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 		SELECT id, feed_url, site_url FROM feeds
 		WHERE user_id = ? AND unsubscribed_at IS NULL AND `+ExcludeVirtualFeedSQL+`
 		ORDER BY id ASC
@@ -371,7 +371,7 @@ func (s *Store) GetShareLinkByCode(ctx context.Context, rawCode string) (*ShareL
 		return nil, nil
 	}
 	var link ShareLink
-	err := s.DB.QueryRowContext(ctx, `
+	err := s.readDB().QueryRowContext(ctx, `
 		SELECT code, creator_user_id, loc_type, source_entry_id, source_feed_id,
 		       article_url, feed_url, title, pos, quote
 		FROM share_links

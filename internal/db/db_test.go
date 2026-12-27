@@ -678,10 +678,12 @@ func TestSplitPathsPruneOrphanAssetsAndSweep(t *testing.T) {
 	}
 	defer store.Close()
 
-	var cacheSize int
-	_ = store.DB.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&cacheSize)
-	if cacheSize != -32*1024 {
-		t.Fatalf("expected cache_size=-32768, got %d", cacheSize)
+	var writeCacheSize, readCacheSize int
+	_ = store.WriteDB.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&writeCacheSize)
+	_ = store.ReadDB.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&readCacheSize)
+	// Dual pool splits 32 MB budget: 16 MB write + 4 * 4 MB read.
+	if writeCacheSize != -16*1024 || readCacheSize != -4*1024 {
+		t.Fatalf("expected split cache_size (write=-16384, read=-4096), got (write=%d, read=%d)", writeCacheSize, readCacheSize)
 	}
 
 	seedTestUser(t, store)
@@ -1565,12 +1567,16 @@ func TestDefaultCacheWatermarkAndShrinkMemory(t *testing.T) {
 	}
 	defer store.Close()
 
-	var cacheSize int
-	if err := store.DB.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&cacheSize); err != nil {
-		t.Fatalf("query PRAGMA cache_size: %v", err)
+	var writeCacheSize, readCacheSize int
+	if err := store.WriteDB.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&writeCacheSize); err != nil {
+		t.Fatalf("query write PRAGMA cache_size: %v", err)
 	}
-	if cacheSize != -8*1024 {
-		t.Fatalf("expected default cache_size=-8192 (8 MB), got %d", cacheSize)
+	if err := store.ReadDB.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&readCacheSize); err != nil {
+		t.Fatalf("query read PRAGMA cache_size: %v", err)
+	}
+	// Dual pool splits 8 MB default budget: 4 MB write + 4 * 1 MB read.
+	if writeCacheSize != -4*1024 || readCacheSize != -1*1024 {
+		t.Fatalf("expected split default cache_size (write=-4096, read=-1024), got (write=%d, read=%d)", writeCacheSize, readCacheSize)
 	}
 	if err := store.ShrinkMemory(ctx); err != nil {
 		t.Fatalf("ShrinkMemory failed: %v", err)
@@ -1942,6 +1948,7 @@ func TestContentlessFTSMigrationAndOperations(t *testing.T) {
 		t.Fatalf("open raw db: %v", err)
 	}
 	legacySQL := `
+		DELETE FROM schema_migrations WHERE version = 1;
 		DROP TABLE entries_fts;
 		CREATE VIRTUAL TABLE entries_fts USING fts5(title, summary, content_text, fulltext_text);
 		INSERT INTO entries_fts(rowid, title, summary, content_text, fulltext_text) VALUES (1, 'Legacy Entry', 'Legacy Summary', 'LegacyBodyToken', 'LegacyFulltextToken');

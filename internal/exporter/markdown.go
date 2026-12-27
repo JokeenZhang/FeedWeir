@@ -770,3 +770,15 @@ func FormatAttachmentDisposition(asciiFallback, utf8Name string) string {
 	encodedUTF8 := strings.ReplaceAll(url.QueryEscape(safeUTF8), "+", "%20")
 	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiFile, encodedUTF8)
 }
+
+// ConvertHTMLToMarkdown converts raw HTML to trimmed Markdown using the shared html-to-markdown pipeline.
+func ConvertHTMLToMarkdown(htmlBody string) (string, error) {
+	if strings.TrimSpace(htmlBody) == "" {
+		return "", nil
+	}
+	md, err := htmltomarkdown.ConvertString(htmlBody)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(md), nil
+}

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/feedweir/feedweir/internal/applog"
-	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/version"
 )
 
@@ -144,38 +143,29 @@ func (s *Server) handleAdminDiagnosticsBundle(w http.ResponseWriter, r *http.Req
 		NextFetchAt   *string `json:"next_fetch_at,omitempty"`
 	}
 	feedErrors := []feedErrorRecord{}
-	rows, err := s.store.DB.QueryContext(ctx, `
-		SELECT id, title, feed_url, error_count, last_error, last_fetched_at, next_fetch_at
-		FROM feeds
-		WHERE unsubscribed_at IS NULL AND `+db.ExcludeVirtualFeedSQL+` AND (error_count > 0 OR last_error != '')
-		ORDER BY error_count DESC, id ASC
-		LIMIT 200
-	`)
+	diagFeeds, err := s.store.ListErroredFeedsForDiagnostics(ctx, 200)
 	if err == nil {
-		for rows.Next() {
-			var rec feedErrorRecord
-			var rawURL, rawErr string
-			var lastFetched, nextFetch *time.Time
-			if scanErr := rows.Scan(&rec.ID, &rec.Title, &rawURL, &rec.ErrorCount, &rawErr, &lastFetched, &nextFetch); scanErr != nil {
-				continue
+		for _, df := range diagFeeds {
+			rec := feedErrorRecord{
+				ID:         df.ID,
+				Title:      df.Title,
+				Host:       applog.RedactURL(df.FeedURL),
+				ErrorCount: df.ErrorCount,
+				LastError:  applog.RedactString(df.LastError),
 			}
-			rec.Host = applog.RedactURL(rawURL)
-			rec.LastError = applog.RedactString(rawErr)
-			if lastFetched != nil {
-				sVal := lastFetched.UTC().Format(time.RFC3339)
+			if df.LastFetchedAt != nil {
+				sVal := df.LastFetchedAt.UTC().Format(time.RFC3339)
 				rec.LastFetchedAt = &sVal
 			}
-			if nextFetch != nil {
-				sVal := nextFetch.UTC().Format(time.RFC3339)
+			if df.NextFetchAt != nil {
+				sVal := df.NextFetchAt.UTC().Format(time.RFC3339)
 				rec.NextFetchAt = &sVal
 			}
 			feedErrors = append(feedErrors, rec)
 		}
-		rows.Close()
 	}
 
-	var totalFeeds int
-	_ = s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM feeds WHERE unsubscribed_at IS NULL AND `+db.ExcludeVirtualFeedSQL).Scan(&totalFeeds)
+	totalFeeds := s.store.CountActiveFeeds(ctx)
 
 	stats, _ := s.store.GetStorageStats(ctx)
 	var clashSummary map[string]any
@@ -222,13 +212,14 @@ func (s *Server) handleAdminDiagnosticsBundle(w http.ResponseWriter, r *http.Req
 			"renderer_configured": s.cfg.RendererURL != "" || strings.TrimSpace(s.store.GetSetting(ctx, "renderer_url")) != "",
 			"sqlite_cache_mb":     s.cfg.SQLiteCacheMB,
 			"sqlite_mmap_mb":      s.cfg.SQLiteMmapMB,
+			"sqlite_read_conns":   s.cfg.SQLiteReadConns,
 			"thumb_cache_mb":      s.cfg.ThumbCacheMB,
 			"log_max_size_mb":     s.cfg.LogMaxSizeMB,
 			"log_max_files":       s.cfg.LogMaxFiles,
 		},
-		"feeds_total":        totalFeeds,
-		"feeds_with_errors":  len(feedErrors),
-		"clash_status":       clashSummary,
+		"feeds_total":       totalFeeds,
+		"feeds_with_errors": len(feedErrors),
+		"clash_status":      clashSummary,
 	}
 
 	logLines, logErr := applog.ReadTail(5000, 4*1024*1024)

@@ -146,10 +146,10 @@ func (s *Store) ListEntryAnnotations(ctx context.Context, userID, entryID int64)
 		return nil, sql.ErrNoRows
 	}
 	var owned int
-	if err := s.DB.QueryRowContext(ctx, `SELECT 1 FROM entries WHERE id = ? AND user_id = ?`, entryID, userID).Scan(&owned); err != nil {
+	if err := s.readDB().QueryRowContext(ctx, `SELECT 1 FROM entries WHERE id = ? AND user_id = ?`, entryID, userID).Scan(&owned); err != nil {
 		return nil, err
 	}
-	rows, err := s.DB.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq, created_at, updated_at
 		FROM entry_annotations
 		WHERE user_id = ? AND entry_id = ?
@@ -173,7 +173,7 @@ func (s *Store) ListEntryAnnotations(ctx context.Context, userID, entryID int64)
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if err := attachComments(ctx, s.DB, out); err != nil {
+	if err := attachComments(ctx, s.readDB(), out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -184,7 +184,7 @@ func (s *Store) ListAllAnnotationsForUser(ctx context.Context, userID int64) ([]
 	if userID <= 0 {
 		return nil, fmt.Errorf("user_id is required")
 	}
-	rows, err := s.DB.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 		SELECT id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, sync_seq, created_at, updated_at
 		FROM entry_annotations
 		WHERE user_id = ?
@@ -208,7 +208,7 @@ func (s *Store) ListAllAnnotationsForUser(ctx context.Context, userID int64) ([]
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if err := attachComments(ctx, s.DB, out); err != nil {
+	if err := attachComments(ctx, s.readDB(), out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -230,7 +230,7 @@ func (s *Store) CountUserAnnotations(ctx context.Context, userID int64) (int, er
 		return 0, nil
 	}
 	var count int
-	err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM entry_annotations WHERE user_id = ?`, userID).Scan(&count)
+	err := s.readDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM entry_annotations WHERE user_id = ?`, userID).Scan(&count)
 	return count, err
 }
 
@@ -264,7 +264,7 @@ func (s *Store) ListUserAnnotations(ctx context.Context, userID int64, query str
 		LEFT JOIN feeds f ON f.id = e.feed_id
 		%s
 	`, whereClause)
-	if err := s.DB.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
+	if err := s.readDB().QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
@@ -280,7 +280,7 @@ func (s *Store) ListUserAnnotations(ctx context.Context, userID int64, query str
 		LIMIT ? OFFSET ?
 	`, whereClause)
 	listArgs := append(append([]any{}, args...), limit, offset)
-	rows, err := s.DB.QueryContext(ctx, listSQL, listArgs...)
+	rows, err := s.readDB().QueryContext(ctx, listSQL, listArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -307,7 +307,7 @@ func (s *Store) ListUserAnnotations(ctx context.Context, userID int64, query str
 		for i := range out {
 			ids[i] = out[i].ID
 		}
-		cMap, cErr := loadCommentsForAnnotationsQuery(ctx, s.DB, ids)
+		cMap, cErr := loadCommentsForAnnotationsQuery(ctx, s.readDB(), ids)
 		if cErr != nil {
 			return nil, 0, cErr
 		}
@@ -380,7 +380,7 @@ func (s *Store) ListUserAnnotationIDsForExport(ctx context.Context, userID int64
 		LIMIT ?
 	`, strings.Join(where, " AND "))
 	args = append(args, limit)
-	rows, err := s.DB.QueryContext(ctx, sqlStr, args...)
+	rows, err := s.readDB().QueryContext(ctx, sqlStr, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -418,7 +418,7 @@ func (s *Store) GetUserAnnotationsByIDs(ctx context.Context, userID int64, ids [
 		LEFT JOIN feeds f ON f.id = e.feed_id
 		WHERE a.user_id = ? AND a.id IN (%s)
 	`, strings.Join(placeholders, ","))
-	rows, err := s.DB.QueryContext(ctx, listSQL, args...)
+	rows, err := s.readDB().QueryContext(ctx, listSQL, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -450,7 +450,7 @@ func (s *Store) GetUserAnnotationsByIDs(ctx context.Context, userID int64, ids [
 		}
 	}
 	if len(presentIDs) > 0 {
-		cMap, cErr := loadCommentsForAnnotationsForUser(ctx, s.DB, userID, presentIDs)
+		cMap, cErr := loadCommentsForAnnotationsForUser(ctx, s.readDB(), userID, presentIDs)
 		if cErr != nil {
 			return nil, cErr
 		}

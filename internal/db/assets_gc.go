@@ -55,10 +55,10 @@ type assetQuerier interface {
 
 // UserCanAccessAsset reports whether userID owns the feed or an entry referencing relPath.
 func (s *Store) UserCanAccessAsset(ctx context.Context, userID int64, relPath string) bool {
-	if s == nil || s.DB == nil {
+	if s == nil || s.readDB() == nil {
 		return false
 	}
-	return userCanAccessAssetWith(ctx, s.DB, userID, relPath)
+	return userCanAccessAssetWith(ctx, s.readDB(), userID, relPath)
 }
 
 // UserCanAccessAssetTx is the transaction-safe variant of UserCanAccessAsset (avoids single-connection SQLite deadlocks).
@@ -758,11 +758,11 @@ type AssetURLCacheEntry struct {
 
 // GetAssetURLCache returns the cached mapping for sourceURL, or nil if absent.
 func (s *Store) GetAssetURLCache(ctx context.Context, sourceURL string) (*AssetURLCacheEntry, error) {
-	if s == nil || s.DB == nil {
+	if s == nil || s.readDB() == nil {
 		return nil, sql.ErrNoRows
 	}
 	var e AssetURLCacheEntry
-	err := s.DB.QueryRowContext(ctx, `
+	err := s.readDB().QueryRowContext(ctx, `
 		SELECT source_url, asset_path, etag, last_modified, verified_at
 		FROM asset_url_cache WHERE source_url = ?
 	`, sourceURL).Scan(&e.SourceURL, &e.AssetPath, &e.ETag, &e.LastModified, &e.VerifiedAt)

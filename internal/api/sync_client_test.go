@@ -909,15 +909,12 @@ func TestScheduledRefreshHooksAndSyncRefreshRunning(t *testing.T) {
 
 	// Manual job must not be overridden or clobbered by scheduled hooks.
 	now := time.Now().UTC()
-	apiSrv.refreshMu.Lock()
-	apiSrv.refreshJobs[userID] = &userRefreshStatus{
+	apiSrv.jobs.SetRefreshStatus(userID, userRefreshStatus{
 		Running:   true,
 		Total:     5,
 		Completed: 1,
 		StartedAt: &now,
-		scheduled: false,
-	}
-	apiSrv.refreshMu.Unlock()
+	})
 
 	apiSrv.onScheduledRefreshStart(userID, 99)
 	apiSrv.onScheduledRefreshItemDone(userID, 10, nil)

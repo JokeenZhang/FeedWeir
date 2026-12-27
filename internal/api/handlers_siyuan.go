@@ -9,8 +9,13 @@ import (
 	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/httputil"
+	"github.com/feedweir/feedweir/internal/integrations"
 	"github.com/feedweir/feedweir/internal/siyuan"
 )
+
+func (s *Server) noteSyncTarget() integrations.NoteSyncTarget {
+	return siyuan.NewNoteSyncTarget(s.store, s.cfg.AllowPrivateFeeds)
+}
 
 func siyuanTagMatches(ruleList, tagName string) bool {
 	trimmedTag := strings.TrimSpace(tagName)
@@ -270,7 +275,7 @@ func (s *Server) handleSyncSiYuanEntry(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid entry id")
 		return
 	}
-	res, err := siyuan.SyncEntry(r.Context(), s.store, s.cfg.AllowPrivateFeeds, user.ID, entryID, true)
+	res, err := s.noteSyncTarget().SyncEntry(r.Context(), user.ID, entryID, true)
 	if err != nil {
 		applog.L("siyuan").Warn("manual siyuan sync failed",
 			"req_id", applog.RequestID(r.Context()),
@@ -289,19 +294,11 @@ func (s *Server) handleSyncSiYuanProtected(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	s.siyuanMu.Lock()
-	if s.siyuanBatchActive[user.ID] {
-		s.siyuanMu.Unlock()
+	if !s.jobs.TryAcquireSiYuanBatch(user.ID) {
 		writeErr(w, http.StatusConflict, "思源批量同步正在进行中，请稍候")
 		return
 	}
-	s.siyuanBatchActive[user.ID] = true
-	s.siyuanMu.Unlock()
-	defer func() {
-		s.siyuanMu.Lock()
-		delete(s.siyuanBatchActive, user.ID)
-		s.siyuanMu.Unlock()
-	}()
+	defer s.jobs.ReleaseSiYuanBatch(user.ID)
 
 	ids, err := s.store.ListUnsyncedProtectedEntryIDs(r.Context(), user.ID, 50)
 	if err != nil {
@@ -314,7 +311,7 @@ func (s *Server) handleSyncSiYuanProtected(w http.ResponseWriter, r *http.Reques
 		if r.Context().Err() != nil {
 			break
 		}
-		res, sErr := siyuan.SyncEntry(r.Context(), s.store, s.cfg.AllowPrivateFeeds, user.ID, eid, false)
+		res, sErr := s.noteSyncTarget().SyncEntry(r.Context(), user.ID, eid, false)
 		if sErr != nil {
 			failed++
 			continue
@@ -337,9 +334,7 @@ func (s *Server) triggerSiYuanSyncAsync(userID, entryID int64, trigger, tagName 
 	if userID <= 0 || entryID <= 0 {
 		return
 	}
-	s.bgWG.Add(1)
-	go func() {
-		defer s.bgWG.Done()
+	s.jobs.Go(func() {
 		defer func() {
 			if rec := recover(); rec != nil {
 				applog.L("siyuan").Error("async siyuan sync panicked",
@@ -385,13 +380,12 @@ func (s *Server) triggerSiYuanSyncAsync(userID, entryID int64, trigger, tagName 
 			return
 		}
 		// Use a dedicated semaphore so slow/unreachable SiYuan instances never starve media archiving.
-		select {
-		case s.siyuanSem <- struct{}{}:
-			defer func() { <-s.siyuanSem }()
-		case <-ctx.Done():
+		releaseSlot, ok := s.jobs.AcquireSiYuanSlot(ctx)
+		if !ok {
 			return
 		}
-		if _, sErr := siyuan.SyncEntry(ctx, s.store, s.cfg.AllowPrivateFeeds, userID, entryID, false); sErr != nil {
+		defer releaseSlot()
+		if _, sErr := s.noteSyncTarget().SyncEntry(ctx, userID, entryID, false); sErr != nil {
 			applog.L("siyuan").Warn("async siyuan sync finished with error",
 				"user_id", userID,
 				"entry_id", entryID,
@@ -399,5 +393,5 @@ func (s *Server) triggerSiYuanSyncAsync(userID, entryID int64, trigger, tagName 
 				"error", applog.RedactError(sErr),
 			)
 		}
-	}()
+	})
 }

@@ -210,7 +210,7 @@ func (s *Store) ListEntryLinks(ctx context.Context, userID, entryID int64) (*Ent
 		return nil, sql.ErrNoRows
 	}
 	var owned int
-	if err := s.DB.QueryRowContext(ctx, `SELECT 1 FROM entries WHERE id = ? AND user_id = ?`, entryID, userID).Scan(&owned); err != nil {
+	if err := s.readDB().QueryRowContext(ctx, `SELECT 1 FROM entries WHERE id = ? AND user_id = ?`, entryID, userID).Scan(&owned); err != nil {
 		return nil, err
 	}
 
@@ -219,7 +219,7 @@ func (s *Store) ListEntryLinks(ctx context.Context, userID, entryID int64) (*Ent
 		Incoming: []EntryLink{},
 	}
 
-	outRows, err := s.DB.QueryContext(ctx, `
+	outRows, err := s.readDB().QueryContext(ctx, `
 		SELECT l.id, l.user_id, l.source_entry_id, l.target_entry_id, l.relation_type,
 		       l.annotation_id, l.comment_id, l.note, l.created_at,
 		       e.id, e.title, COALESCE(f.title, e.feed_title_snapshot, ''), e.published_at
@@ -245,7 +245,7 @@ func (s *Store) ListEntryLinks(ctx context.Context, userID, entryID int64) (*Ent
 		return nil, err
 	}
 
-	inRows, err := s.DB.QueryContext(ctx, `
+	inRows, err := s.readDB().QueryContext(ctx, `
 		SELECT l.id, l.user_id, l.source_entry_id, l.target_entry_id, l.relation_type,
 		       l.annotation_id, l.comment_id, l.note, l.created_at,
 		       e.id, e.title, COALESCE(f.title, e.feed_title_snapshot, ''), e.published_at
@@ -351,7 +351,7 @@ func (s *Store) ListAllManualEntryLinksForUser(ctx context.Context, userID int64
 	if userID <= 0 {
 		return []EntryLink{}, nil
 	}
-	rows, err := s.DB.QueryContext(ctx, `
+	rows, err := s.readDB().QueryContext(ctx, `
 		SELECT id, user_id, source_entry_id, target_entry_id, relation_type, note, created_at
 		FROM entry_links
 		WHERE user_id = ? AND relation_type = 'manual'

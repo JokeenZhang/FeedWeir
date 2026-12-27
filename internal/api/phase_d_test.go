@@ -668,6 +668,10 @@ func TestAnnotationCommentsTimelineAndMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	aID, _ := aRes.LastInsertId()
+	// Simulate upgrading a pre-baseline database that has not yet recorded version 1.
+	if _, err := st1.DB.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 1`); err != nil {
+		t.Fatal(err)
+	}
 	st1.Close()
 
 	for round := 0; round < 2; round++ {

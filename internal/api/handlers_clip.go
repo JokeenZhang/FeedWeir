@@ -1,7 +1,6 @@
 package api
 
 import (
-	"database/sql"
 	"errors"
 	"net/http"
 	"strings"
@@ -120,7 +119,7 @@ func (s *Server) handleClipArticle(w http.ResponseWriter, r *http.Request) {
 		titleOverride = string([]rune(titleOverride)[:maxClipTitleRunes])
 	}
 
-	feedID, err := s.store.EnsureClipperFeed(r.Context(), user.ID)
+	feedID, err := s.clips.EnsureFeed(r.Context(), user.ID)
 	if err != nil {
 		applog.L("api").Error("ensure clipper feed failed",
 			"req_id", applog.RequestID(r.Context()),
@@ -131,62 +130,20 @@ func (s *Server) handleClipArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var existingID int64
-	err = s.store.DB.QueryRowContext(r.Context(), `
-		SELECT id FROM entries WHERE user_id = ? AND feed_id = ? AND guid = ?
-	`, user.ID, feedID, normalizedURL).Scan(&existingID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	existingID, alreadyExists, err := s.clips.FindExisting(r.Context(), user.ID, feedID, normalizedURL)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "查询既有剪藏记录失败")
 		return
 	}
-	alreadyExists := err == nil && existingID > 0
 
 	// Short-circuit duplicate URL clips while ensuring protection flags and requested tags are applied.
 	if alreadyExists && !body.ForceRefresh {
-		now := time.Now().UTC()
-		tx, txErr := s.store.DB.BeginTx(r.Context(), nil)
-		if txErr != nil {
-			applog.L("api").Error("clip duplicate begin tx failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(txErr))
+		entry, pErr := s.clips.ProtectDuplicate(r.Context(), user.ID, existingID, tags, time.Now().UTC())
+		if pErr != nil {
+			applog.L("api").Error("clip duplicate protect failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(pErr))
 			writeErr(w, http.StatusInternalServerError, "更新剪藏记录失败")
 			return
 		}
-		defer func() { _ = tx.Rollback() }()
-		updRes, uErr := tx.ExecContext(r.Context(), `
-			UPDATE entries
-			SET is_read_later = 1,
-			    is_media_pinned = 1,
-			    read_later_updated_at = COALESCE(read_later_updated_at, ?)
-			WHERE id = ? AND user_id = ? AND (is_read_later = 0 OR is_media_pinned = 0)
-		`, now, existingID, user.ID)
-		if uErr != nil {
-			applog.L("api").Error("clip duplicate update flags failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(uErr))
-			writeErr(w, http.StatusInternalServerError, "更新剪藏记录失败")
-			return
-		}
-		changedFlags, _ := updRes.RowsAffected()
-		attachedTags := false
-		if len(tags) > 0 {
-			var tErr error
-			attachedTags, tErr = db.AttachTagsTx(r.Context(), tx, user.ID, existingID, tags)
-			if tErr != nil {
-				applog.L("api").Error("clip duplicate attach tags failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(tErr))
-				writeErr(w, http.StatusInternalServerError, "更新剪藏标签失败")
-				return
-			}
-		}
-		if changedFlags > 0 || attachedTags {
-			if _, sErr := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{existingID}); sErr != nil {
-				applog.L("api").Error("clip duplicate bump sync_seq failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(sErr))
-				writeErr(w, http.StatusInternalServerError, "更新剪藏记录失败")
-				return
-			}
-		}
-		if cErr := tx.Commit(); cErr != nil {
-			applog.L("api").Error("clip duplicate commit failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(cErr))
-			writeErr(w, http.StatusInternalServerError, "更新剪藏记录失败")
-			return
-		}
-		entry, _ := s.store.GetEntryForUser(r.Context(), user.ID, existingID)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"entry":     entry,
 			"duplicate": true,
@@ -260,97 +217,37 @@ func (s *Server) handleClipArticle(w http.ResponseWriter, r *http.Request) {
 	thumb := httputil.SafeExternalURL(res.ImageURL)
 	now := time.Now().UTC()
 
-	tx, err := s.store.DB.BeginTx(r.Context(), nil)
+	entry, concurrentDup, err := s.clips.Upsert(r.Context(), db.ClipUpsertParams{
+		UserID:        user.ID,
+		FeedID:        feedID,
+		ExistingID:    existingID,
+		AlreadyExists: alreadyExists,
+		NormalizedURL: normalizedURL,
+		Title:         finalTitle,
+		Summary:       summary,
+		ContentHTML:   res.ContentHTML,
+		PlainText:     res.PlainText,
+		ThumbnailURL:  thumb,
+		Tags:          tags,
+		Now:           now,
+	})
 	if err != nil {
-		applog.L("api").Error("clip begin tx failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(err))
+		applog.L("api").Error("clip upsert failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(err))
 		writeErr(w, http.StatusInternalServerError, "保存剪藏文章失败")
 		return
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	var entryID int64
-	if alreadyExists {
-		entryID = existingID
-		if _, err := tx.ExecContext(r.Context(), `
-			UPDATE entries
-			SET title = ?,
-			    summary = ?,
-			    content_html = ?,
-			    fulltext_html = ?,
-			    has_fulltext = 1,
-			    thumbnail_url = CASE WHEN ? != '' THEN ? ELSE thumbnail_url END,
-			    is_read_later = 1,
-			    is_media_pinned = 1,
-			    read_later_updated_at = COALESCE(read_later_updated_at, ?)
-			WHERE id = ? AND user_id = ?
-		`, finalTitle, summary, res.ContentHTML, res.ContentHTML, thumb, thumb, now, entryID, user.ID); err != nil {
-			applog.L("api").Error("clip update entry failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(err))
-			writeErr(w, http.StatusInternalServerError, "保存剪藏文章失败")
-			return
-		}
-	} else {
-		// Use INSERT OR IGNORE then SELECT so concurrent clips of the same URL never fail on UNIQUE(feed_id, guid).
-		insRes, iErr := tx.ExecContext(r.Context(), `
-			INSERT OR IGNORE INTO entries(
-				user_id, feed_id, feed_title_snapshot, guid, title, url, summary,
-				content_html, fulltext_html, has_fulltext, thumbnail_url,
-				published_at, is_read, is_read_later, is_media_pinned, read_later_updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, 1, 1, ?)
-		`, user.ID, feedID, db.ClipperFeedTitle, normalizedURL, finalTitle, normalizedURL, summary,
-			res.ContentHTML, res.ContentHTML, thumb, now, now)
-		if iErr != nil {
-			applog.L("api").Error("clip insert entry failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(iErr))
-			writeErr(w, http.StatusInternalServerError, "保存剪藏文章失败")
-			return
-		}
-		affected, _ := insRes.RowsAffected()
-		if affected == 0 {
-			// Another request inserted the same normalized URL concurrently; keep winner content/FTS intact.
-			if qErr := tx.QueryRowContext(r.Context(), `
-				SELECT id FROM entries WHERE user_id = ? AND feed_id = ? AND guid = ?
-			`, user.ID, feedID, normalizedURL).Scan(&entryID); qErr != nil {
-				applog.L("api").Error("clip lookup concurrent entry failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(qErr))
-				writeErr(w, http.StatusInternalServerError, "保存剪藏文章失败")
-				return
-			}
-			_ = tx.Rollback()
-			entry, _ := s.store.GetEntryForUser(r.Context(), user.ID, entryID)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"entry":     entry,
-				"duplicate": true,
-			})
-			return
-		}
-		entryID, err = insRes.LastInsertId()
-		if err != nil {
-			applog.L("api").Error("clip last insert id failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(err))
-			writeErr(w, http.StatusInternalServerError, "保存剪藏文章失败")
-			return
-		}
-	}
-
-	if len(tags) > 0 {
-		if _, tErr := db.AttachTagsTx(r.Context(), tx, user.ID, entryID, tags); tErr != nil {
-			applog.L("api").Error("clip attach tags failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(tErr))
-			writeErr(w, http.StatusInternalServerError, "保存剪藏标签失败")
-			return
-		}
-	}
-	if _, sErr := db.TouchEntriesSyncSeqTx(r.Context(), tx, []int64{entryID}); sErr != nil {
-		applog.L("api").Error("clip bump sync_seq failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(sErr))
-		writeErr(w, http.StatusInternalServerError, "保存剪藏文章失败")
+	if concurrentDup {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"entry":     entry,
+			"duplicate": true,
+		})
 		return
 	}
-	if fErr := db.SyncEntryFTSTx(r.Context(), tx, entryID, finalTitle, summary, res.PlainText, res.PlainText); fErr != nil {
-		applog.L("api").Error("clip sync fts failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(fErr))
-		writeErr(w, http.StatusInternalServerError, "保存剪藏索引失败")
+	if entry == nil {
+		writeErr(w, http.StatusInternalServerError, "读取已剪藏文章失败")
 		return
 	}
-	if cErr := tx.Commit(); cErr != nil {
-		applog.L("api").Error("clip commit failed", "req_id", applog.RequestID(r.Context()), "user_id", user.ID, "error", applog.RedactError(cErr))
-		writeErr(w, http.StatusInternalServerError, "保存剪藏文章失败")
-		return
-	}
+	entryID := entry.ID
 
 	// Localize article images immediately since clipped articles are permanently protected.
 	s.triggerArchiveMediaAsync(entryID, true)
@@ -365,11 +262,6 @@ func (s *Server) handleClipArticle(w http.ResponseWriter, r *http.Request) {
 		"tag_count", len(tags),
 	)
 
-	entry, err := s.store.GetEntryForUser(r.Context(), user.ID, entryID)
-	if err != nil || entry == nil {
-		writeErr(w, http.StatusInternalServerError, "读取已剪藏文章失败")
-		return
-	}
 	status := http.StatusCreated
 	if alreadyExists {
 		status = http.StatusOK

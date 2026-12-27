@@ -14,9 +14,10 @@ import (
 	"sync"
 	"time"
 
-	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
 	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
+	"github.com/feedweir/feedweir/internal/exporter"
+	"github.com/feedweir/feedweir/internal/integrations"
 )
 
 var (
@@ -126,8 +127,8 @@ func renderEntryMarkdown(e db.Entry, anns []db.EntryAnnotation) string {
 		htmlBody = e.FulltextHTML
 	}
 	if strings.TrimSpace(htmlBody) != "" {
-		if mdBody, err := htmltomarkdown.ConvertString(htmlBody); err == nil && strings.TrimSpace(mdBody) != "" {
-			b.WriteString(strings.TrimSpace(mdBody))
+		if mdBody, err := exporter.ConvertHTMLToMarkdown(htmlBody); err == nil && mdBody != "" {
+			b.WriteString(mdBody)
 			b.WriteString("\n")
 		}
 	} else if strings.TrimSpace(e.Summary) != "" {
@@ -216,6 +217,38 @@ func uploadAndRewriteLocalAssets(ctx context.Context, client *Client, assetsDir,
 		out = strings.ReplaceAll(out, orig, remote)
 	}
 	return out, uploaded
+}
+
+// Target adapts SiYuan Note sync to the integrations.NoteSyncTarget interface.
+type Target struct {
+	store        *db.Store
+	allowPrivate bool
+}
+
+var _ integrations.NoteSyncTarget = (*Target)(nil)
+
+// NewNoteSyncTarget constructs a SiYuan implementation of integrations.NoteSyncTarget.
+func NewNoteSyncTarget(store *db.Store, allowPrivate bool) *Target {
+	return &Target{store: store, allowPrivate: allowPrivate}
+}
+
+// Name returns the stable identifier for this note sync target.
+func (t *Target) Name() string {
+	return "siyuan"
+}
+
+// SyncEntry pushes entryID for userID to SiYuan Note and returns a normalized NoteSyncResult.
+func (t *Target) SyncEntry(ctx context.Context, userID, entryID int64, force bool) (*integrations.NoteSyncResult, error) {
+	res, err := SyncEntry(ctx, t.store, t.allowPrivate, userID, entryID, force)
+	if err != nil || res == nil {
+		return nil, err
+	}
+	return &integrations.NoteSyncResult{
+		DocID:          res.DocID,
+		Path:           res.Path,
+		Status:         res.Status,
+		UploadedAssets: res.UploadedAssets,
+	}, nil
 }
 
 // SyncEntry syncs a single FeedWeir entry (and its annotations) to the user's configured SiYuan Note instance.

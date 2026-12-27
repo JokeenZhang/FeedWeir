@@ -14,6 +14,7 @@ import (
 	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/readability"
+	"github.com/feedweir/feedweir/internal/service"
 	"github.com/feedweir/feedweir/internal/vector"
 	"github.com/feedweir/feedweir/internal/version"
 )
@@ -93,17 +94,28 @@ type ToolCallResult struct {
 type Server struct {
 	store            *db.Store
 	vector           *vector.Service
+	entries          *service.EntryService
+	tags             *service.TagService
 	onEntryProtected func(entryID int64)
 }
 
 // NewServer constructs an embedded MCP Server backed by store.
 func NewServer(store *db.Store) *Server {
-	return &Server{store: store}
+	return &Server{
+		store:   store,
+		entries: service.NewEntryService(store),
+		tags:    service.NewTagService(store),
+	}
 }
 
 // NewServerWithVector constructs an embedded MCP Server with optional semantic vector search support.
 func NewServerWithVector(store *db.Store, vecSvc *vector.Service) *Server {
-	return &Server{store: store, vector: vecSvc}
+	return &Server{
+		store:   store,
+		vector:  vecSvc,
+		entries: service.NewEntryService(store),
+		tags:    service.NewTagService(store),
+	}
 }
 
 // SetOnEntryProtected registers an optional callback invoked after an MCP write tool marks an entry protected (read-later or tagged).
@@ -796,60 +808,8 @@ func (s *Server) toolListFeeds(ctx context.Context, userID int64, rawArgs json.R
 		return toolError("invalid arguments for list_feeds"), nil
 	}
 
-	var conds []string
-	var qArgs []any
-	conds = append(conds, "f.user_id = ?", "f.unsubscribed_at IS NULL", db.ExcludeVirtualFeedAliasSQL)
-	qArgs = append(qArgs, userID)
-	if !args.IncludeArchived {
-		conds = append(conds, "f.archived_at IS NULL")
-	}
-	if args.FolderID > 0 {
-		conds = append(conds, "f.folder_id = ?")
-		qArgs = append(qArgs, args.FolderID)
-	}
-
-	rows, err := s.store.DB.QueryContext(ctx, `
-		SELECT f.id, f.folder_id, COALESCE(fl.name, ''), f.title, f.feed_url, f.site_url,
-		       f.is_pinned, f.archived_at IS NOT NULL,
-		       COALESCE((SELECT COUNT(*) FROM entries e WHERE e.feed_id = f.id AND e.user_id = f.user_id AND e.is_read = 0 AND e.archived_at IS NULL), 0) AS unread_count
-		FROM feeds f
-		LEFT JOIN folders fl ON fl.id = f.folder_id AND fl.user_id = f.user_id
-		WHERE `+strings.Join(conds, " AND ")+`
-		ORDER BY f.is_pinned DESC, f.title COLLATE NOCASE ASC
-	`, qArgs...)
+	feeds, err := s.store.ListMCPFeeds(ctx, userID, args.IncludeArchived, args.FolderID)
 	if err != nil {
-		return ToolCallResult{}, err
-	}
-	defer rows.Close()
-
-	type feedItem struct {
-		ID          int64  `json:"id"`
-		FolderID    *int64 `json:"folder_id,omitempty"`
-		FolderName  string `json:"folder_name,omitempty"`
-		Title       string `json:"title"`
-		FeedURL     string `json:"feed_url"`
-		SiteURL     string `json:"site_url,omitempty"`
-		IsPinned    bool   `json:"is_pinned"`
-		IsArchived  bool   `json:"is_archived"`
-		UnreadCount int    `json:"unread_count"`
-	}
-	feeds := []feedItem{}
-	for rows.Next() {
-		var item feedItem
-		var fid sql.NullInt64
-		var pinned, archived int
-		if err := rows.Scan(&item.ID, &fid, &item.FolderName, &item.Title, &item.FeedURL, &item.SiteURL, &pinned, &archived, &item.UnreadCount); err != nil {
-			return ToolCallResult{}, err
-		}
-		if fid.Valid {
-			v := fid.Int64
-			item.FolderID = &v
-		}
-		item.IsPinned = pinned != 0
-		item.IsArchived = archived != 0
-		feeds = append(feeds, item)
-	}
-	if err := rows.Err(); err != nil {
 		return ToolCallResult{}, err
 	}
 	return toolJSON(map[string]any{
@@ -928,35 +888,19 @@ func (s *Server) toolGetEntryLinks(ctx context.Context, userID int64, rawArgs js
 }
 
 func (s *Server) toolListTags(ctx context.Context, userID int64) (ToolCallResult, error) {
-	rows, err := s.store.DB.QueryContext(ctx, `
-		SELECT t.id, t.name, t.color, COUNT(et.entry_id) AS cnt
-		FROM tags t
-		LEFT JOIN entry_tags et ON et.tag_id = t.id
-		WHERE t.user_id = ?
-		GROUP BY t.id
-		ORDER BY t.name COLLATE NOCASE ASC
-	`, userID)
+	list, err := s.tags.List(ctx, userID)
 	if err != nil {
 		return ToolCallResult{}, err
 	}
-	defer rows.Close()
-
 	type tagItem struct {
 		ID    int64  `json:"id"`
 		Name  string `json:"name"`
 		Color string `json:"color"`
 		Count int    `json:"count"`
 	}
-	tags := []tagItem{}
-	for rows.Next() {
-		var t tagItem
-		if err := rows.Scan(&t.ID, &t.Name, &t.Color, &t.Count); err != nil {
-			return ToolCallResult{}, err
-		}
-		tags = append(tags, t)
-	}
-	if err := rows.Err(); err != nil {
-		return ToolCallResult{}, err
+	tags := make([]tagItem, 0, len(list))
+	for _, t := range list {
+		tags = append(tags, tagItem{ID: t.ID, Name: t.Name, Color: t.Color, Count: t.Count})
 	}
 	return toolJSON(map[string]any{
 		"total": len(tags),
@@ -1050,30 +994,10 @@ func (s *Server) toolSaveReadLater(ctx context.Context, userID int64, rawArgs js
 		want = *args.ReadLater
 	}
 
-	tx, err := s.store.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return ToolCallResult{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	val := 0
-	if want {
-		val = 1
-	}
-	res, err := tx.ExecContext(ctx, `
-		UPDATE entries SET is_read_later = ?, read_later_updated_at = ?
-		WHERE id = ? AND user_id = ?
-	`, val, time.Now().UTC(), args.EntryID, userID)
-	if err != nil {
-		return ToolCallResult{}, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return toolError("entry not found"), nil
-	}
-	if _, err := db.TouchEntriesSyncSeqTx(ctx, tx, []int64{args.EntryID}); err != nil {
-		return ToolCallResult{}, err
-	}
-	if err := tx.Commit(); err != nil {
+	if _, err := s.entries.UpdateState(ctx, userID, args.EntryID, db.EntryStateUpdate{IsReadLater: &want}); err != nil {
+		if errors.Is(err, service.ErrNotFound) {
+			return toolError("entry not found"), nil
+		}
 		return ToolCallResult{}, err
 	}
 	if want && s.onEntryProtected != nil {
@@ -1126,39 +1050,11 @@ func (s *Server) toolAddEntryTag(ctx context.Context, userID int64, rawArgs json
 		color = "#0ea5e9"
 	}
 
-	tx, err := s.store.DB.BeginTx(ctx, nil)
+	tagID, attached, err := s.tags.CreateOrAttachNamed(ctx, userID, args.EntryID, name, color)
 	if err != nil {
-		return ToolCallResult{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var owned int
-	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM entries WHERE id = ? AND user_id = ?`, args.EntryID, userID).Scan(&owned); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, service.ErrNotFound) {
 			return toolError("entry not found"), nil
 		}
-		return ToolCallResult{}, err
-	}
-
-	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tags(user_id, name, color) VALUES (?, ?, ?)`, userID, name, color); err != nil {
-		return ToolCallResult{}, err
-	}
-	var tagID int64
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM tags WHERE user_id = ? AND name = ?`, userID, name).Scan(&tagID); err != nil {
-		return ToolCallResult{}, err
-	}
-	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO entry_tags(entry_id, tag_id) VALUES (?, ?)`, args.EntryID, tagID)
-	if err != nil {
-		return ToolCallResult{}, err
-	}
-	attached := false
-	if n, _ := res.RowsAffected(); n > 0 {
-		attached = true
-		if _, err := db.TouchEntriesSyncSeqTx(ctx, tx, []int64{args.EntryID}); err != nil {
-			return ToolCallResult{}, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
 		return ToolCallResult{}, err
 	}
 	if attached && s.onEntryProtected != nil {
