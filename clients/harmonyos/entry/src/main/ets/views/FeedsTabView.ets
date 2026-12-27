@@ -1,5 +1,6 @@
 import { CachedRemoteImage } from '../components/CachedRemoteImage';
 import { CircleIconButton, IconButtonMetrics } from '../components/CircleIconButton';
+import { FolderTagManageSheet } from '../components/FolderTagManageSheet';
 import { HeaderGradientBlurOverlay } from '../components/HeaderGradientBlurOverlay';
 import { PageHeader } from '../components/PageHeader';
 import { RefreshProgressBar } from '../components/RefreshProgressBar';
@@ -24,6 +25,7 @@ export struct FeedsTabView {
   @Local private addSheetOpen: boolean = false;
   @Local private feedUrlInput: string = '';
   @Local private addingFeed: boolean = false;
+  @Local private manageSheetOpen: boolean = false;
 
   private readonly listScroller: Scroller = new Scroller();
 
@@ -160,6 +162,17 @@ export struct FeedsTabView {
   @Builder
   private trailingActionsBuilder() {
     Row({ space: 8 }) {
+      CircleIconButton({
+        symbol: $r('sys.symbol.folder_badge_plus'),
+        iconSize: IconButtonMetrics.GLYPH_SIZE,
+        bgColor: $r('app.color.surface_subtle'),
+        iconColor: $r('app.color.text_main'),
+        label: '管理文件夹与标签',
+        onTap: () => {
+          this.manageSheetOpen = true;
+        }
+      })
+
       CircleIconButton({
         symbol: $r('sys.symbol.plus'),
         iconSize: IconButtonMetrics.GLYPH_SIZE,
@@ -464,9 +477,9 @@ export struct FeedsTabView {
               .layoutWeight(1)
               .alignItems(HorizontalAlign.Start)
 
-              SymbolGlyph($r('sys.symbol.chevron_right'))
-                .fontSize(16)
-                .fontColor([$r('app.color.text_subtle')])
+      SymbolGlyph($r('sys.symbol.chevron_right'))
+        .fontSize(18)
+        .fontColor([$r('app.color.text_subtle')])
             }
             .width('100%')
             .padding(14)
@@ -518,13 +531,15 @@ export struct FeedsTabView {
               Column() {
                 Row({ space: 8 }) {
                   Button({ type: ButtonType.Circle }) {
-                    SymbolGlyph(
-                      this.isFolderCollapsed(folder.id)
-                        ? $r('sys.symbol.chevron_right')
-                        : $r('sys.symbol.chevron_down')
-                    )
-                      .fontSize(16)
-                      .fontColor([$r('app.color.text_muted')])
+                    if (this.isFolderCollapsed(folder.id)) {
+                      SymbolGlyph($r('sys.symbol.chevron_right'))
+                        .fontSize(18)
+                        .fontColor([$r('app.color.text_muted')])
+                    } else {
+                      SymbolGlyph($r('sys.symbol.chevron_down'))
+                        .fontSize(18)
+                        .fontColor([$r('app.color.text_muted')])
+                    }
                   }
                   .width(40)
                   .height(40)
@@ -700,9 +715,28 @@ export struct FeedsTabView {
             this.addSheetOpen = false;
           }
         })
+
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet(this.manageSheetOpen, this.manageFolderTagSheetBuilder(), {
+          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          dragBar: true,
+          showClose: true,
+          backgroundColor: $r('app.color.page_background'),
+          onDisappear: () => {
+            this.manageSheetOpen = false;
+          }
+        })
     }
     .width('100%')
     .height('100%')
     .backgroundColor($r('app.color.page_background'))
+  }
+
+  @Builder
+  private manageFolderTagSheetBuilder() {
+    FolderTagManageSheet({ controller: this.controller })
   }
 }

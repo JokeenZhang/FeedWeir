@@ -1,10 +1,10 @@
 import { common, Want } from '@kit.AbilityKit';
-import { preferences } from '@kit.ArkData';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { systemShare } from '@kit.ShareKit';
 import {
-  AnnotationColor,
   BreakpointType,
   CreateAnnotationPayload,
+  createEmptySyncCapabilities,
   Entry,
   EntryAnnotation,
   EntryDataSource,
@@ -21,40 +21,36 @@ import {
   ReadingListSource,
   ReadMode,
   RecoveryRequest,
-  RecoveryStatus,
   RefreshStatus,
   ScopeFilter,
-  ScopeType,
   ServerProfile,
+  SyncCapabilities,
   SyncMutationOp,
   Tag,
   TokenSession,
   UndoAction,
   UpdateAnnotationPayload,
-  UpdateFeedPayload,
   UserInfo,
-  VaultPayload,
   WorkspaceStateSnapshot
 } from '../model/Types';
-import { ApiClient } from '../network/ApiClient';
-import { normalizeServerUrl, probeServerEndpoints } from '../network/ServerProbe';
 import { CachedMedia, MediaCache } from '../media/MediaCache';
 import { PodcastPlayer } from '../media/PodcastPlayer';
 import { TtsController } from '../media/TtsController';
+import { ApiClient } from '../network/ApiClient';
 import { AccountDatabase } from '../storage/AccountDatabase';
-import { TokenVault } from '../storage/TokenVault';
 import { SyncEngine } from '../sync/SyncEngine';
 import { appLogger } from '../utils/AppLogger';
+import { AnnotationStore } from './AnnotationStore';
+import { AuthSessionStore, ProfilePatch } from './AuthSessionStore';
+import { FeedCatalogStore, RefreshPollCallbacks } from './FeedCatalogStore';
+import {
+  formatRecoverySummaryText,
+  HandoffAndRecoveryStore,
+  parseLocatorUrl
+} from './HandoffAndRecoveryStore';
+import { ReadingQueueStore } from './ReadingQueueStore';
 
 const TAG = 'FeedWeirController';
-const SEARCH_DEBOUNCE_MS = 180;
-
-interface ProfilePatch {
-  activeUrl?: string;
-  username?: string;
-  role?: string;
-  token?: string;
-}
 
 @ObservedV2
 export class AppController {
@@ -102,7 +98,7 @@ export class AppController {
   @Trace readingQueueIndex: number = -1;
   @Trace readingQueueLength: number = 0;
   @Trace lastUndoAction: UndoAction | null = null;
-  private readingQueue: Entry[] = [];
+  @Trace lastBatchUndoIds: number[] = [];
 
   @Trace selectedEntry: Entry | null = null;
   @Trace hydratingSelectedEntry: boolean = false;
@@ -110,6 +106,10 @@ export class AppController {
   @Trace loadingStatusText: string = '';
   @Trace syncing: boolean = false;
   @Trace lastSyncError: string = '';
+
+  @Trace capabilities: SyncCapabilities = createEmptySyncCapabilities();
+  @Trace serverVersion: string = '';
+  @Trace crossFeedDedupEnabled: boolean = false;
 
   @Trace readerTheme: ReaderTheme = 'auto';
   @Trace fontSize: number = 17;
@@ -161,52 +161,55 @@ export class AppController {
   readonly podcastPlayer: PodcastPlayer = new PodcastPlayer();
   readonly ttsController: TtsController = new TtsController();
 
+  readonly authStore: AuthSessionStore = new AuthSessionStore();
+  readonly catalogStore: FeedCatalogStore = new FeedCatalogStore();
+  readonly queueStore: ReadingQueueStore = new ReadingQueueStore();
+  readonly annotationStore: AnnotationStore = new AnnotationStore();
+  readonly handoffStore: HandoffAndRecoveryStore = new HandoffAndRecoveryStore();
+
   private appContext: common.UIAbilityContext | null = null;
-  private vault: TokenVault = new TokenVault();
   private db: AccountDatabase = new AccountDatabase();
   private api: ApiClient = new ApiClient();
   private syncEngine: SyncEngine = new SyncEngine(this.db, this.api);
   private mediaCache: MediaCache = new MediaCache();
   private imageUriCache: Map<string, string> = new Map();
 
-  private connectSeq: number = 0;
   private entryDetailSeq: number = 0;
-  private annotationsSeq: number = 0;
   private subScopeSeq: number = 0;
   private mutationSeq: number = 0;
   private toastTimerId: number = -1;
   private deferredReloadTimerId: number = -1;
-  private searchTimerIds: Map<ReadingListSource, number> = new Map();
-  private listReloadSeqs: Map<ReadingListSource, number> = new Map();
-  private refreshPollTimerId: number = -1;
-  private recoveryPollTimerId: number = -1;
-  private recoveryPollFailures: number = 0;
   private settingsSyncTimerId: number = -1;
+  private lastBatchUndoEpoch: number = -1;
   private pendingSettingsPatch: Record<string, string> = {};
   private workspaceRestoredLocalForAccount: string = '';
   private workspaceRestoredRemoteForAccount: string = '';
   private hasUserNavigatedThisSession: boolean = false;
-  private deviceId: string = '';
-  private handoffPrefs: preferences.Preferences | null = null;
-  private lastReadingRatio: number = 0;
-  private lastReadingEntryId: number = 0;
-  private lastProgressPersistTs: number = 0;
-  private progressFlushTimerId: number = -1;
-  private progressFlushEntryId: number = 0;
-  private dismissedHandoffTs: number = 0;
-  private lastLocateFallbackLocator: ParsedLocator | null = null;
 
-  private stopRefreshStatusPolling(resetState: boolean = true): void {
-    if (this.refreshPollTimerId >= 0) {
-      clearTimeout(this.refreshPollTimerId);
-      this.refreshPollTimerId = -1;
-    }
-    if (resetState) {
-      this.refreshRunning = false;
-      this.refreshCompleted = 0;
-      this.refreshTotal = 0;
-      this.refreshLabel = '';
-    }
+  private refreshPollCallbacks(): RefreshPollCallbacks {
+    return {
+      isAuthenticated: () => Boolean(this.user && this.connectedUrl && this.api.getToken()),
+      onStatus: (st: RefreshStatus) => {
+        this.applyRefreshStatus(st);
+      },
+      onStopped: () => {
+        this.refreshRunning = false;
+        this.refreshCompleted = 0;
+        this.refreshTotal = 0;
+        this.refreshLabel = '';
+      },
+      onNewEntriesToast: (count: number) => {
+        this.showToast(`刷新完成，新增 ${count} 篇文章`);
+      },
+      onSync: () => this.syncNow(false)
+    };
+  }
+
+  private resetRefreshUi(): void {
+    this.refreshRunning = false;
+    this.refreshCompleted = 0;
+    this.refreshTotal = 0;
+    this.refreshLabel = '';
   }
 
   private cancelPendingSettingsSync(): void {
@@ -217,59 +220,26 @@ export class AppController {
     this.pendingSettingsPatch = {};
   }
 
-  private stopRecoveryStatusPolling(): void {
-    if (this.recoveryPollTimerId >= 0) {
-      clearTimeout(this.recoveryPollTimerId);
-      this.recoveryPollTimerId = -1;
-    }
-  }
-
-  private nextListReloadSeq(source: ReadingListSource): number {
-    const next = (this.listReloadSeqs.get(source) ?? 0) + 1;
-    this.listReloadSeqs.set(source, next);
-    return next;
-  }
-
-  private isLatestListReloadSeq(source: ReadingListSource, seq: number): boolean {
-    return (this.listReloadSeqs.get(source) ?? 0) === seq;
-  }
-
-  private cancelSearchDebounce(source?: ReadingListSource): void {
-    if (source !== undefined) {
-      const id = this.searchTimerIds.get(source);
-      if (id !== undefined && id >= 0) {
-        clearTimeout(id);
-        this.searchTimerIds.delete(source);
-      }
-      return;
-    }
-    this.searchTimerIds.forEach((id: number) => {
-      if (id >= 0) {
-        clearTimeout(id);
-      }
-    });
-    this.searchTimerIds.clear();
-  }
-
   private resetTransientSessionState(): void {
     this.entryDetailSeq += 1;
-    this.annotationsSeq += 1;
-    this.nextListReloadSeq('main');
-    this.nextListReloadSeq('readlater');
-    this.nextListReloadSeq('scope');
+    this.annotationStore.nextSeq();
+    this.queueStore.nextReloadSeq('main');
+    this.queueStore.nextReloadSeq('readlater');
+    this.queueStore.nextReloadSeq('scope');
     this.cancelDeferredReload();
-    this.cancelSearchDebounce();
-    this.stopRefreshStatusPolling(true);
-    this.stopRecoveryStatusPolling();
+    this.queueStore.cancelSearchDebounce();
+    this.catalogStore.stopRefreshStatusPolling(() => {
+      this.resetRefreshUi();
+    });
+    this.handoffStore.stopRecoveryStatusPolling();
     this.recoveryRunning = false;
     this.recoveryPhase = 'idle';
     this.recoverySummary = '';
     this.cancelPendingSettingsSync();
-    if (this.progressFlushTimerId >= 0) {
-      clearTimeout(this.progressFlushTimerId);
-      this.progressFlushTimerId = -1;
-    }
-    this.progressFlushEntryId = 0;
+    this.handoffStore.clearProgressTimer();
+    this.handoffStore.lastLocateFallbackLocator = null;
+    this.handoffStore.lastReadingRatio = 0;
+    this.handoffStore.lastReadingEntryId = 0;
     this.workspaceRestoredLocalForAccount = '';
     this.workspaceRestoredRemoteForAccount = '';
     this.hasUserNavigatedThisSession = false;
@@ -278,9 +248,6 @@ export class AppController {
     this.locateFallbackBusy = false;
     this.handoffPrompt = null;
     this.pendingScrollRatio = 0;
-    this.lastLocateFallbackLocator = null;
-    this.lastReadingRatio = 0;
-    this.lastReadingEntryId = 0;
     this.entryAnnotations = [];
     this.loadingAnnotations = false;
     this.collapsedFolderIds = [];
@@ -289,6 +256,12 @@ export class AppController {
     this.loadingEntryDetail = false;
     this.loadingStatusText = '';
     this.lastUndoAction = null;
+    this.lastBatchUndoIds = [];
+    this.lastBatchUndoEpoch = -1;
+    this.syncEngine.resetSessionState();
+    this.capabilities = createEmptySyncCapabilities();
+    this.serverVersion = '';
+    this.crossFeedDedupEnabled = false;
   }
 
   private cancelDeferredReload(): void {
@@ -312,8 +285,8 @@ export class AppController {
     let pendingProfileId = '';
     let hasOptimisticSession = false;
     try {
-      await this.vault.init(context);
-      await this.initHandoffPrefs(context);
+      await this.authStore.vault.init(context);
+      await this.handoffStore.initHandoffPrefs(context);
       this.mediaCache.init(context);
       this.podcastPlayer.init(context);
       this.cacheSizeBytes = this.mediaCache.getCacheSizeBytes();
@@ -323,7 +296,7 @@ export class AppController {
         void this.handleUnauthorized();
       });
 
-      const loaded = await this.vault.load();
+      const loaded = await this.authStore.vault.load();
       this.profiles = loaded.profiles;
       this.activeProfileId = loaded.activeProfileId;
 
@@ -356,7 +329,6 @@ export class AppController {
       this.ready = true;
     }
 
-    // Probe server, validate token, and sync after dismissing splash so slow/offline networks never block startup.
     if (pendingProfileId) {
       void this.connectProfile(pendingProfileId, hasOptimisticSession);
     }
@@ -406,29 +378,11 @@ export class AppController {
   }
 
   private async persistVault(): Promise<void> {
-    const payload: VaultPayload = {
-      activeProfileId: this.activeProfileId,
-      profiles: this.profiles
-    };
-    await this.vault.save(payload);
+    await this.authStore.saveVault(this.activeProfileId, this.profiles);
   }
 
   private patchProfile(profileId: string, patch: ProfilePatch): void {
-    this.profiles = this.profiles.map((p): ServerProfile => {
-      if (p.id !== profileId) {
-        return p;
-      }
-      return {
-        id: p.id,
-        name: p.name,
-        localUrl: p.localUrl,
-        remoteUrl: p.remoteUrl,
-        activeUrl: patch.activeUrl !== undefined ? patch.activeUrl : p.activeUrl,
-        username: patch.username !== undefined ? patch.username : p.username,
-        role: patch.role !== undefined ? patch.role : p.role,
-        token: patch.token !== undefined ? patch.token : p.token
-      };
-    });
+    this.profiles = this.authStore.applyProfilePatch(this.profiles, profileId, patch);
   }
 
   private getActiveProfile(): ServerProfile | null {
@@ -437,7 +391,7 @@ export class AppController {
   }
 
   private async handleUnauthorized(): Promise<void> {
-    this.connectSeq += 1;
+    this.authStore.nextConnectSeq();
     const targetId = this.activeProfileId;
     if (targetId) {
       this.patchProfile(targetId, { role: '', token: '' });
@@ -458,26 +412,12 @@ export class AppController {
   }
 
   async probeUrls(localUrl: string, remoteUrl: string): Promise<ProbeResult> {
-    return probeServerEndpoints(localUrl, remoteUrl);
+    return this.authStore.probeUrls(localUrl, remoteUrl);
   }
 
   async saveProfile(draft: ServerProfile): Promise<void> {
-    const normLocal = normalizeServerUrl(draft.localUrl);
-    const normRemote = normalizeServerUrl(draft.remoteUrl);
-    if (!normLocal && !normRemote) {
-      throw new Error('请至少填写一个合法的 http:// 或 https:// 服务器地址');
-    }
     const existing = this.profiles.find((p) => p.id === draft.id);
-    const nextProfile: ServerProfile = {
-      id: draft.id,
-      name: draft.name.trim() || normLocal || normRemote,
-      localUrl: normLocal,
-      remoteUrl: normRemote,
-      activeUrl: existing?.activeUrl ?? draft.activeUrl ?? '',
-      username: existing?.username ?? draft.username ?? '',
-      role: existing?.role ?? draft.role ?? '',
-      token: existing?.token ?? draft.token ?? ''
-    };
+    const nextProfile = this.authStore.buildValidatedProfile(draft, existing);
     if (existing) {
       this.profiles = this.profiles.map((p) => (p.id === nextProfile.id ? nextProfile : p));
     } else {
@@ -495,13 +435,13 @@ export class AppController {
     await this.persistVault();
     this.imageUriCache.clear();
     if (!nextId) {
-      this.connectSeq += 1;
+      this.authStore.nextConnectSeq();
       this.pendingLocatorUrl = '';
       this.resetTransientSessionState();
       this.connectedUrl = '';
       this.user = null;
       this.selectedEntry = null;
-      this.readingQueue = [];
+      this.queueStore.resetQueue();
       this.readingQueueIndex = -1;
       this.readingQueueLength = 0;
       this.api.setConnection('', '');
@@ -525,7 +465,7 @@ export class AppController {
     }
     this.user = null;
     this.selectedEntry = null;
-    this.readingQueue = [];
+    this.queueStore.resetQueue();
     this.readingQueueIndex = -1;
     this.readingQueueLength = 0;
     this.imageUriCache.clear();
@@ -551,18 +491,16 @@ export class AppController {
   }
 
   async connectProfile(profileId: string, preserveSessionWhileProbing: boolean = false): Promise<void> {
-    const seq = ++this.connectSeq;
+    const seq = this.authStore.nextConnectSeq();
     const profile = this.profiles.find((p) => p.id === profileId);
     this.activeProfileId = profileId;
     this.authError = '';
     if (!preserveSessionWhileProbing) {
       await this.resetSessionData(true);
     }
-
-    if (seq !== this.connectSeq) {
+    if (!this.authStore.isLatestConnectSeq(seq)) {
       return;
     }
-
     if (!profile || (!profile.localUrl && !profile.remoteUrl && !profile.activeUrl)) {
       return;
     }
@@ -570,15 +508,15 @@ export class AppController {
     this.probing = true;
     appLogger.info(TAG, `connectProfile start keepView=${preserveSessionWhileProbing}`);
     try {
-      const probed = await probeServerEndpoints(profile.localUrl, profile.remoteUrl || profile.activeUrl);
-      if (seq !== this.connectSeq) {
+      const probed = await this.authStore.probeUrls(profile.localUrl, profile.remoteUrl || profile.activeUrl);
+      if (!this.authStore.isLatestConnectSeq(seq)) {
         return;
       }
       this.connectedUrl = probed.url;
       if (profile.activeUrl !== probed.url) {
         this.patchProfile(profile.id, { activeUrl: probed.url });
         await this.persistVault();
-        if (seq !== this.connectSeq) {
+        if (!this.authStore.isLatestConnectSeq(seq)) {
           return;
         }
       }
@@ -586,17 +524,17 @@ export class AppController {
       this.api.setConnection(probed.url, profile.token);
       if (!preserveSessionWhileProbing && profile.token && profile.username && this.appContext) {
         await this.db.openForAccount(this.appContext, profile.id, profile.username);
-        if (seq !== this.connectSeq) {
+        if (!this.authStore.isLatestConnectSeq(seq)) {
           return;
         }
         await this.reloadFromLocalDb();
-        if (seq !== this.connectSeq) {
+        if (!this.authStore.isLatestConnectSeq(seq)) {
           return;
         }
       }
 
       const authRes = await this.api.authStatus();
-      if (seq !== this.connectSeq) {
+      if (!this.authStore.isLatestConnectSeq(seq)) {
         return;
       }
       this.hasUser = authRes.has_user;
@@ -606,7 +544,7 @@ export class AppController {
           profile.username.toLowerCase() === authRes.user.username.toLowerCase();
         if (preserveSessionWhileProbing && !sameHydratedAccount) {
           await this.resetSessionData(false);
-          if (seq !== this.connectSeq) {
+          if (!this.authStore.isLatestConnectSeq(seq)) {
             return;
           }
         }
@@ -622,14 +560,14 @@ export class AppController {
           } catch (persistErr) {
             appLogger.warn(TAG, `connectProfile clear token persist failed: ${String(persistErr)}`);
           }
-          if (seq !== this.connectSeq) {
+          if (!this.authStore.isLatestConnectSeq(seq)) {
             return;
           }
           this.api.setConnection(probed.url, '');
         }
         if (preserveSessionWhileProbing) {
           await this.resetSessionData(false);
-          if (seq !== this.connectSeq) {
+          if (!this.authStore.isLatestConnectSeq(seq)) {
             return;
           }
           if (profile.token) {
@@ -640,7 +578,7 @@ export class AppController {
         }
       }
     } catch (err) {
-      if (seq === this.connectSeq) {
+      if (this.authStore.isLatestConnectSeq(seq)) {
         const errMsg = (err as Error).message || '无法连接 FeedWeir 服务';
         appLogger.warn(TAG, `connectProfile failed: ${errMsg}`);
         if (profile.token && profile.username && this.appContext) {
@@ -652,7 +590,7 @@ export class AppController {
           }
           try {
             await this.db.openForAccount(this.appContext, profile.id, profile.username);
-            if (seq !== this.connectSeq) {
+            if (!this.authStore.isLatestConnectSeq(seq)) {
               return;
             }
             this.user = { id: 0, username: profile.username, role: profile.role || 'user' };
@@ -668,7 +606,7 @@ export class AppController {
         this.authError = errMsg;
       }
     } finally {
-      if (seq === this.connectSeq) {
+      if (this.authStore.isLatestConnectSeq(seq)) {
         this.probing = false;
       }
     }
@@ -680,12 +618,12 @@ export class AppController {
       throw new Error('请先配置并探通可用的服务器地址');
     }
     const targetUrl = this.connectedUrl;
-    const seq = ++this.connectSeq;
+    const seq = this.authStore.nextConnectSeq();
     const startedAt = Date.now();
     this.probing = false;
     appLogger.info(TAG, 'login start');
     const res = await this.api.login(username.trim(), password, 'FeedWeir HarmonyOS');
-    if (seq !== this.connectSeq) {
+    if (!this.authStore.isLatestConnectSeq(seq)) {
       return;
     }
     const nextToken = (res.token ?? '').trim();
@@ -700,7 +638,7 @@ export class AppController {
       token: nextToken
     });
     await this.persistVault();
-    if (seq !== this.connectSeq) {
+    if (!this.authStore.isLatestConnectSeq(seq)) {
       return;
     }
     this.api.setConnection(targetUrl, nextToken);
@@ -711,7 +649,7 @@ export class AppController {
   }
 
   async logout(): Promise<void> {
-    this.connectSeq += 1;
+    this.authStore.nextConnectSeq();
     appLogger.info(TAG, 'logout start');
     try {
       if (this.connectedUrl && this.api.getToken()) {
@@ -730,7 +668,7 @@ export class AppController {
     this.resetTransientSessionState();
     this.user = null;
     this.selectedEntry = null;
-    this.readingQueue = [];
+    this.queueStore.resetQueue();
     this.readingQueueIndex = -1;
     this.readingQueueLength = 0;
     this.imageUriCache.clear();
@@ -755,17 +693,17 @@ export class AppController {
       return;
     }
     await this.db.openForAccount(this.appContext, profileId, u.username);
-    if (expectedSeq !== undefined && expectedSeq !== this.connectSeq) {
+    if (expectedSeq !== undefined && !this.authStore.isLatestConnectSeq(expectedSeq)) {
       return;
     }
     if (!skipInitialReload) {
       await this.reloadFromLocalDb();
-      if (expectedSeq !== undefined && expectedSeq !== this.connectSeq) {
+      if (expectedSeq !== undefined && !this.authStore.isLatestConnectSeq(expectedSeq)) {
         return;
       }
     }
     await this.syncNow(false);
-    if (expectedSeq !== undefined && expectedSeq !== this.connectSeq) {
+    if (expectedSeq !== undefined && !this.authStore.isLatestConnectSeq(expectedSeq)) {
       return;
     }
     void this.checkInitialRefreshStatus();
@@ -779,7 +717,7 @@ export class AppController {
       const status = await this.api.getRefreshStatus();
       if (status.running) {
         this.applyRefreshStatus(status);
-        this.scheduleNextRefreshPoll();
+        this.catalogStore.scheduleNextRefreshPoll(this.api, this.refreshPollCallbacks());
       }
     } catch {
       // ignore offline or unsupported server error
@@ -799,59 +737,26 @@ export class AppController {
     }
   }
 
-  private scheduleNextRefreshPoll(): void {
-    if (this.refreshPollTimerId >= 0) {
-      clearTimeout(this.refreshPollTimerId);
-      this.refreshPollTimerId = -1;
-    }
-    this.refreshPollTimerId = setTimeout(() => {
-      this.refreshPollTimerId = -1;
-      void this.pollRefreshStatusTick();
-    }, 1200);
-  }
-
-  private async pollRefreshStatusTick(): Promise<void> {
-    if (!this.user || !this.connectedUrl || !this.api.getToken()) {
-      this.stopRefreshStatusPolling(true);
-      return;
-    }
-    try {
-      const status = await this.api.getRefreshStatus();
-      if (status.running) {
-        this.applyRefreshStatus(status);
-        this.scheduleNextRefreshPoll();
-        return;
-      }
-      this.stopRefreshStatusPolling(true);
-      if (status.new_entries > 0) {
-        this.showToast(`刷新完成，新增 ${status.new_entries} 篇文章`);
-      }
-      await this.syncNow(false);
-    } catch {
-      this.stopRefreshStatusPolling(true);
-    }
-  }
-
   async syncNow(forceBootstrap: boolean = false): Promise<void> {
     if (!this.user || !this.connectedUrl || !this.api.getToken()) {
       return;
     }
-    const epoch = this.connectSeq;
+    const epoch = this.authStore.connectSeq;
     this.syncing = true;
     this.lastSyncError = '';
     try {
       await this.syncEngine.sync(forceBootstrap);
-      if (epoch !== this.connectSeq || !this.user) {
+      if (!this.authStore.isLatestConnectSeq(epoch) || !this.user) {
         return;
       }
       await this.reloadFromLocalDb(true);
     } catch (err) {
-      if (epoch === this.connectSeq) {
+      if (this.authStore.isLatestConnectSeq(epoch)) {
         this.lastSyncError = (err as Error).message || '同步失败';
       }
       appLogger.warn(TAG, `Sync failed: ${(err as Error).message || String(err)}`);
     } finally {
-      if (epoch === this.connectSeq) {
+      if (this.authStore.isLatestConnectSeq(epoch)) {
         this.syncing = false;
       }
     }
@@ -865,7 +770,7 @@ export class AppController {
       this.refreshCompleted = 0;
       this.refreshTotal = this.feeds.length;
       this.refreshLabel = this.feeds.length > 0 ? `正在刷新订阅 (0/${this.feeds.length})` : '正在刷新订阅...';
-      this.scheduleNextRefreshPoll();
+      this.catalogStore.scheduleNextRefreshPoll(this.api, this.refreshPollCallbacks());
     } catch (err) {
       this.showToast((err as Error).message || '触发刷新失败');
     }
@@ -905,6 +810,9 @@ export class AppController {
     if (settings['annotations_panel_pinned'] !== undefined) {
       this.notesPanelPinned = settings['annotations_panel_pinned'] === 'true';
     }
+    if (settings['cross_feed_dedup_enabled'] !== undefined) {
+      this.crossFeedDedupEnabled = settings['cross_feed_dedup_enabled'] === 'true';
+    }
     if (settings['content_width'] !== undefined) {
       const rw = parseInt(settings['content_width'], 10);
       if (!Number.isNaN(rw) && (rw === 0 || (rw >= 560 && rw <= 1200))) {
@@ -942,7 +850,7 @@ export class AppController {
       if (startPage === 'last' && settings['last_workspace_state']) {
         try {
           const snap = JSON.parse(settings['last_workspace_state']) as WorkspaceStateSnapshot;
-          const restored = this.resolveRestoredScope(snap, folders, feeds, tags);
+          const restored = this.handoffStore.resolveRestoredScope(snap, folders, feeds, tags);
           if (restored) {
             this.scope = restored;
           }
@@ -958,46 +866,16 @@ export class AppController {
       }
     }
     if (this.user && settings['last_workspace_state']) {
-      this.maybeOfferRemoteHandoff(settings['last_workspace_state']);
+      const prompt = this.handoffStore.evaluateRemoteHandoff(
+        settings['last_workspace_state'],
+        this.selectedEntry?.id ?? 0
+      );
+      if (prompt) {
+        this.handoffPrompt = prompt;
+      }
     }
     if (this.user && this.pendingLocatorUrl) {
       void this.resolvePendingLocator();
-    }
-  }
-
-  private maybeOfferRemoteHandoff(rawWs: string): void {
-    try {
-      const snap = JSON.parse(rawWs) as WorkspaceStateSnapshot;
-      if (!snap || !snap.device_id || snap.device_id === this.deviceId) {
-        return;
-      }
-      if (!snap.entry_id || snap.entry_id <= 0) {
-        return;
-      }
-      const updatedAt = snap.updated_at ?? 0;
-      if (updatedAt <= 0 || updatedAt <= this.dismissedHandoffTs) {
-        return;
-      }
-      const remoteRatio = typeof snap.scroll_ratio === 'number' && Number.isFinite(snap.scroll_ratio)
-        ? Math.max(0, Math.min(1, snap.scroll_ratio))
-        : 0;
-      if (
-        this.selectedEntry &&
-        this.selectedEntry.id === snap.entry_id &&
-        Math.abs(remoteRatio - this.lastReadingRatio) < 0.08
-      ) {
-        return;
-      }
-      this.handoffPrompt = {
-        entryId: snap.entry_id,
-        entryTitle: snap.entry_title ? snap.entry_title : '未命名文章',
-        deviceLabel: snap.device_label ? snap.device_label : '其他设备',
-        scrollRatio: remoteRatio,
-        readMode: snap.read_mode ? snap.read_mode : 'feed',
-        updatedAt: updatedAt
-      };
-    } catch {
-      // ignore malformed workspace state JSON
     }
   }
 
@@ -1006,7 +884,7 @@ export class AppController {
     if (!prompt) {
       return;
     }
-    this.saveDismissedHandoffTs(prompt.updatedAt);
+    this.handoffStore.saveDismissedHandoffTs(prompt.updatedAt);
     this.handoffPrompt = null;
     try {
       const cached = await this.db.getEntryById(prompt.entryId);
@@ -1029,120 +907,20 @@ export class AppController {
 
   dismissHandoffPrompt(): void {
     if (this.handoffPrompt) {
-      this.saveDismissedHandoffTs(this.handoffPrompt.updatedAt);
+      this.handoffStore.saveDismissedHandoffTs(this.handoffPrompt.updatedAt);
     }
     this.handoffPrompt = null;
-  }
-
-  private async initHandoffPrefs(context: common.UIAbilityContext): Promise<void> {
-    try {
-      this.handoffPrefs = await preferences.getPreferences(context, 'feedweir_handoff_prefs');
-      const savedId = (await this.handoffPrefs.get('device_id', '')) as string;
-      if (savedId && savedId.length <= 64) {
-        this.deviceId = savedId;
-      } else {
-        this.deviceId = `hm-${Date.now().toString(36)}-${Math.floor(Math.random() * 100000).toString(36)}`;
-        await this.handoffPrefs.put('device_id', this.deviceId);
-        await this.handoffPrefs.flush();
-      }
-      const savedDismissed = Number((await this.handoffPrefs.get('dismissed_handoff_ts', 0)) as number);
-      if (Number.isFinite(savedDismissed) && savedDismissed > 0) {
-        this.dismissedHandoffTs = savedDismissed;
-      }
-    } catch (err) {
-      appLogger.warn(TAG, `initHandoffPrefs failed: ${String(err)}`);
-      if (!this.deviceId) {
-        this.deviceId = `hm-${Date.now().toString(36)}-${Math.floor(Math.random() * 100000).toString(36)}`;
-      }
-    }
-  }
-
-  private saveDismissedHandoffTs(ts: number): void {
-    if (!Number.isFinite(ts) || ts <= 0) {
-      return;
-    }
-    this.dismissedHandoffTs = ts;
-    if (!this.handoffPrefs) {
-      return;
-    }
-    void this.handoffPrefs.put('dismissed_handoff_ts', ts)
-      .then(() => this.handoffPrefs?.flush())
-      .catch((err: Error) => {
-        appLogger.warn(TAG, `saveDismissedHandoffTs failed: ${String(err)}`);
-      });
   }
 
   reportReadingProgress(entryId: number, ratio: number): void {
     if (!this.user || entryId <= 0 || typeof ratio !== 'number' || !Number.isFinite(ratio)) {
       return;
     }
-    const clamped = Math.max(0, Math.min(1, Math.round(ratio * 100) / 100));
-    this.lastReadingEntryId = entryId;
-    this.lastReadingRatio = clamped;
-    const nowTs = Date.now();
-    const elapsed = nowTs - this.lastProgressPersistTs;
-    if (elapsed >= 2500) {
-      if (this.progressFlushTimerId >= 0) {
-        clearTimeout(this.progressFlushTimerId);
-        this.progressFlushTimerId = -1;
+    this.handoffStore.recordReadingProgress(entryId, ratio, (id: number) => {
+      if (this.user) {
+        this.persistWorkspaceState(this.scope, id);
       }
-      this.progressFlushEntryId = 0;
-      this.lastProgressPersistTs = nowTs;
-      this.persistWorkspaceState(this.scope, entryId);
-      return;
-    }
-    // Trailing flush ensures the final scroll position in the throttle window is synced.
-    this.progressFlushEntryId = entryId;
-    if (this.progressFlushTimerId >= 0) {
-      clearTimeout(this.progressFlushTimerId);
-    }
-    const waitMs = Math.max(300, 2500 - elapsed);
-    this.progressFlushTimerId = setTimeout(() => {
-      this.progressFlushTimerId = -1;
-      const flushId = this.progressFlushEntryId;
-      this.progressFlushEntryId = 0;
-      if (!this.user || flushId <= 0 || this.lastReadingEntryId !== flushId) {
-        return;
-      }
-      this.lastProgressPersistTs = Date.now();
-      this.persistWorkspaceState(this.scope, flushId);
-    }, waitMs);
-  }
-
-  private resolveRestoredScope(
-    snap: WorkspaceStateSnapshot,
-    folders: Folder[],
-    feeds: Feed[],
-    tags: Tag[]
-  ): ScopeFilter | null {
-    if (!snap || !snap.scope) {
-      return null;
-    }
-    if (snap.scope === 'all') {
-      return { scope: 'all', targetId: 0, label: '全部文章' };
-    }
-    if (snap.scope === 'read_later' || snap.scope === 'readlater') {
-      return { scope: 'readlater', targetId: 0, label: '稍后阅读' };
-    }
-    if (snap.scope === 'feed' && snap.target_id > 0) {
-      const foundFeed = feeds.find((f) => f.id === snap.target_id);
-      if (foundFeed) {
-        return { scope: 'feed', targetId: foundFeed.id, label: foundFeed.title || foundFeed.feed_url };
-      }
-    }
-    if (snap.scope === 'folder' && snap.target_id > 0) {
-      const foundFolder = folders.find((f) => f.id === snap.target_id);
-      if (foundFolder) {
-        return { scope: 'folder', targetId: foundFolder.id, label: foundFolder.name };
-      }
-    }
-    if (snap.scope === 'tag' && snap.target_id > 0) {
-      const foundTag = tags.find((t) => t.id === snap.target_id);
-      if (foundTag) {
-        return { scope: 'tag', targetId: foundTag.id, label: `# ${foundTag.name}` };
-      }
-    }
-    return null;
+    });
   }
 
   private queueRemoteSettingPatch(key: string, value: string): void {
@@ -1156,13 +934,13 @@ export class AppController {
     if (!this.user || !this.connectedUrl || !this.api.getToken()) {
       return;
     }
-    const epoch = this.connectSeq;
+    const epoch = this.authStore.connectSeq;
     if (this.settingsSyncTimerId >= 0) {
       clearTimeout(this.settingsSyncTimerId);
     }
     this.settingsSyncTimerId = setTimeout(() => {
       this.settingsSyncTimerId = -1;
-      if (epoch !== this.connectSeq || !this.user) {
+      if (!this.authStore.isLatestConnectSeq(epoch) || !this.user) {
         return;
       }
       const batch: Record<string, string> = {};
@@ -1176,7 +954,7 @@ export class AppController {
       this.pendingSettingsPatch = {};
       void this.api.updateSettings(batch)
         .then((effective) => {
-          if (epoch === this.connectSeq) {
+          if (this.authStore.isLatestConnectSeq(epoch)) {
             return this.db.setRemoteSettings(effective);
           }
           return Promise.resolve();
@@ -1197,16 +975,18 @@ export class AppController {
       remoteScope = 'read_later';
       targetId = 0;
     }
-    const snap: WorkspaceStateSnapshot = {
-      scope: remoteScope,
-      target_id: targetId,
-      entry_id: entryId,
-      updated_at: Date.now(),
-      scroll_ratio: entryId > 0 && this.lastReadingEntryId === entryId ? this.lastReadingRatio : 0,
-      read_mode: this.readMode,
-      device_id: this.deviceId,
-      device_label: 'HarmonyOS',
-      entry_title: this.selectedEntry && this.selectedEntry.id === entryId
+    const snap: Record<string, string | number> = {
+      'scope': remoteScope,
+      'target_id': targetId,
+      'entry_id': entryId,
+      'updated_at': Date.now(),
+      'scroll_ratio': entryId > 0 && this.handoffStore.lastReadingEntryId === entryId
+        ? this.handoffStore.lastReadingRatio
+        : 0,
+      'read_mode': this.readMode,
+      'device_id': this.handoffStore.deviceId,
+      'device_label': 'HarmonyOS',
+      'entry_title': this.selectedEntry && this.selectedEntry.id === entryId
         ? this.selectedEntry.title.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
         : ''
     };
@@ -1230,6 +1010,44 @@ export class AppController {
   setNotesPanelPinned(pinned: boolean): void {
     this.notesPanelPinned = pinned;
     this.queueRemoteSettingPatch('annotations_panel_pinned', pinned ? 'true' : 'false');
+  }
+
+  currentSessionEpoch(): number {
+    return this.authStore.connectSeq;
+  }
+
+  async setCrossFeedDedupEnabled(enabled: boolean): Promise<void> {
+    if (!this.capabilities.cross_feed_dedup) {
+      this.showToast('当前服务端暂不支持跨源严格 URL 去重，请先升级服务端');
+      return;
+    }
+    if (this.crossFeedDedupEnabled === enabled) {
+      return;
+    }
+    if (!this.user || !this.connectedUrl || !this.api.getToken()) {
+      this.showToast('离线状态下无法修改服务端跨源去重设置');
+      return;
+    }
+    const prev = this.crossFeedDedupEnabled;
+    const epoch = this.authStore.connectSeq;
+    this.crossFeedDedupEnabled = enabled;
+    try {
+      const patch: Record<string, string> = {
+        'cross_feed_dedup_enabled': enabled ? 'true' : 'false'
+      };
+      const effective = await this.api.updateSettings(patch);
+      if (!this.authStore.isLatestConnectSeq(epoch)) {
+        return;
+      }
+      await this.db.setRemoteSettings(effective);
+      this.showToast(enabled ? '已开启跨源严格 URL 去重' : '已关闭跨源严格 URL 去重');
+    } catch (err) {
+      if (this.authStore.isLatestConnectSeq(epoch)) {
+        this.crossFeedDedupEnabled = prev;
+        this.showToast((err as Error).message || '更新跨源去重设置失败，已恢复原状态');
+      }
+      appLogger.warn(TAG, `update cross_feed_dedup_enabled failed: ${(err as Error).message || String(err)}`);
+    }
   }
 
   setReaderWidthPx(widthPx: number): void {
@@ -1277,10 +1095,15 @@ export class AppController {
 
   async reloadFromLocalDb(fromRemoteSync: boolean = false): Promise<void> {
     this.cancelDeferredReload();
-    const mainSeq = this.nextListReloadSeq('main');
-    const rlSeq = this.nextListReloadSeq('readlater');
-    const scopeSeq = this.nextListReloadSeq('scope');
+    const mainSeq = this.queueStore.nextReloadSeq('main');
+    const rlSeq = this.queueStore.nextReloadSeq('readlater');
+    const scopeSeq = this.queueStore.nextReloadSeq('scope');
     try {
+      const caps = await this.db.getCapabilities();
+      const srvVer = await this.db.getServerVersion();
+      this.capabilities = caps;
+      this.serverVersion = srvVer;
+
       const folders = await this.db.listFolders();
       const feeds = await this.db.listFeeds();
       const tags = await this.db.listTags();
@@ -1312,15 +1135,15 @@ export class AppController {
       this.totalUnread = counts.totalUnread;
       this.readLaterCount = counts.readLaterCount;
       this.totalEntries = counts.totalEntries;
-      if (this.isLatestListReloadSeq('main', mainSeq)) {
+      if (this.queueStore.isLatestReloadSeq('main', mainSeq)) {
         this.entryCount = entries.length;
         this.entryDataSource.replaceAll(entries);
       }
-      if (this.isLatestListReloadSeq('readlater', rlSeq)) {
+      if (this.queueStore.isLatestReloadSeq('readlater', rlSeq)) {
         this.readLaterListCount = readLaterEntries.length;
         this.readLaterDataSource.replaceAll(readLaterEntries);
       }
-      if (this.subScopeActive && this.isLatestListReloadSeq('scope', scopeSeq)) {
+      if (this.subScopeActive && this.queueStore.isLatestReloadSeq('scope', scopeSeq)) {
         this.scopeEntryCount = scopeEntries.length;
         this.scopeDataSource.replaceAll(scopeEntries);
       }
@@ -1334,7 +1157,7 @@ export class AppController {
       return;
     }
     try {
-      const seq = this.nextListReloadSeq(source);
+      const seq = this.queueStore.nextReloadSeq(source);
       const rows = source === 'readlater'
         ? await this.db.queryEntries(
             { scope: 'readlater', targetId: 0, label: '稍后阅读' },
@@ -1344,7 +1167,7 @@ export class AppController {
         : source === 'scope'
           ? await this.db.queryEntries(this.subScope, this.subScopeSearchQuery, this.subScopeOnlyUnread)
           : await this.db.queryEntries(this.scope, this.searchQuery, this.onlyUnread);
-      if (!this.isLatestListReloadSeq(source, seq)) {
+      if (!this.queueStore.isLatestReloadSeq(source, seq)) {
         return;
       }
       if (source === 'scope' && !this.subScopeActive) {
@@ -1364,22 +1187,15 @@ export class AppController {
   }
 
   private scheduleListSearch(source: ReadingListSource, rawQuery: string): void {
-    this.cancelSearchDebounce(source);
-    if (rawQuery.trim().length === 0) {
+    this.queueStore.scheduleSearch(source, rawQuery, () => {
       void this.reloadListSource(source);
-      return;
-    }
-    const timerId = setTimeout(() => {
-      this.searchTimerIds.delete(source);
-      void this.reloadListSource(source);
-    }, SEARCH_DEBOUNCE_MS);
-    this.searchTimerIds.set(source, timerId);
+    });
   }
 
   async setScopeFilter(next: ScopeFilter): Promise<void> {
     this.hasUserNavigatedThisSession = true;
     this.scope = next;
-    this.cancelSearchDebounce('main');
+    this.queueStore.cancelSearchDebounce('main');
     this.persistWorkspaceState(next, this.selectedEntry?.id ?? 0);
     await this.reloadListSource('main');
   }
@@ -1396,7 +1212,7 @@ export class AppController {
 
   async toggleOnlyUnread(): Promise<void> {
     this.onlyUnread = !this.onlyUnread;
-    this.cancelSearchDebounce('main');
+    this.queueStore.cancelSearchDebounce('main');
     await this.reloadListSource('main');
   }
 
@@ -1408,7 +1224,7 @@ export class AppController {
     this.loadingSubScope = true;
     this.subScopeSearchQuery = '';
     this.subScopeOnlyUnread = false;
-    this.cancelSearchDebounce('scope');
+    this.queueStore.cancelSearchDebounce('scope');
     try {
       await this.reloadListSource('scope');
     } finally {
@@ -1420,8 +1236,8 @@ export class AppController {
 
   clearSubScope(): void {
     this.subScopeSeq += 1;
-    this.nextListReloadSeq('scope');
-    this.cancelSearchDebounce('scope');
+    this.queueStore.nextReloadSeq('scope');
+    this.queueStore.cancelSearchDebounce('scope');
     this.loadingSubScope = false;
     this.subScopeActive = false;
     this.scopeDataSource.replaceAll([]);
@@ -1435,7 +1251,7 @@ export class AppController {
 
   async toggleSubScopeOnlyUnread(): Promise<void> {
     this.subScopeOnlyUnread = !this.subScopeOnlyUnread;
-    this.cancelSearchDebounce('scope');
+    this.queueStore.cancelSearchDebounce('scope');
     await this.reloadListSource('scope');
   }
 
@@ -1462,12 +1278,12 @@ export class AppController {
       return false;
     }
     const targetIdx = this.readingQueueIndex + delta;
-    if (targetIdx < 0 || targetIdx >= this.readingQueue.length) {
+    if (targetIdx < 0 || targetIdx >= this.queueStore.queue.length) {
       return false;
     }
     this.hasUserNavigatedThisSession = true;
     this.readingQueueIndex = targetIdx;
-    const nextEntry = this.readingQueue[targetIdx];
+    const nextEntry = this.queueStore.queue[targetIdx];
     await this.loadSelectedEntry(nextEntry);
     this.persistWorkspaceState(this.scope, nextEntry.id);
     return true;
@@ -1477,56 +1293,17 @@ export class AppController {
     this.entryDataSource.updateItem(entry.id, () => entry);
     this.readLaterDataSource.updateItem(entry.id, () => entry);
     this.scopeDataSource.updateItem(entry.id, () => entry);
-    const qIdx = this.readingQueue.findIndex((item) => item.id === entry.id);
-    if (qIdx >= 0) {
-      this.readingQueue[qIdx] = entry;
-    }
+    this.queueStore.updateQueueItem(entry);
   }
 
   async openEntry(entry: Entry, source: ReadingListSource = 'main'): Promise<void> {
     this.hasUserNavigatedThisSession = true;
     this.activeReadingSource = source;
-    const snapshot = this.getDataSourceFor(source).getAll().slice();
-    const idx = snapshot.findIndex((item) => item.id === entry.id);
-    if (idx >= 0) {
-      this.readingQueue = snapshot;
-      this.readingQueueIndex = idx;
-      this.readingQueueLength = snapshot.length;
-    } else {
-      this.readingQueue = [entry];
-      this.readingQueueIndex = 0;
-      this.readingQueueLength = 1;
-    }
+    const idx = this.queueStore.replaceQueueFromSource(this.getDataSourceFor(source), entry);
+    this.readingQueueIndex = idx;
+    this.readingQueueLength = this.queueStore.queue.length;
     await this.loadSelectedEntry(entry);
     this.persistWorkspaceState(this.scope, entry.id);
-  }
-
-  private mergeEntryContent(base: Entry, remote: Entry): Entry {
-    return {
-      id: base.id,
-      feed_id: base.feed_id,
-      feed_title: base.feed_title || remote.feed_title,
-      feed_icon_url: base.feed_icon_url || remote.feed_icon_url,
-      title: base.title || remote.title,
-      url: base.url || remote.url,
-      author: base.author || remote.author,
-      summary: base.summary || remote.summary,
-      content_html: remote.content_html || base.content_html,
-      fulltext_html: remote.fulltext_html || base.fulltext_html,
-      has_fulltext: remote.has_fulltext || base.has_fulltext,
-      thumbnail_url: base.thumbnail_url || remote.thumbnail_url,
-      enclosure_url: base.enclosure_url || remote.enclosure_url,
-      enclosure_type: base.enclosure_type || remote.enclosure_type,
-      is_read: base.is_read,
-      is_read_later: base.is_read_later,
-      is_media_archived: remote.is_media_archived !== undefined ? remote.is_media_archived : base.is_media_archived,
-      is_media_pinned: remote.is_media_pinned !== undefined ? remote.is_media_pinned : base.is_media_pinned,
-      published_at: base.published_at || remote.published_at,
-      created_at: base.created_at || remote.created_at,
-      updated_at: remote.updated_at || base.updated_at,
-      sync_seq: Math.max(base.sync_seq, remote.sync_seq),
-      tags: base.tags
-    };
   }
 
   private async loadSelectedEntry(entry: Entry): Promise<void> {
@@ -1591,7 +1368,7 @@ export class AppController {
         if (needsDetail) {
           const remote = await this.api.getEntry(current.id);
           await this.db.saveEntryContent(remote);
-          const merged = (await this.db.getEntryById(current.id)) ?? this.mergeEntryContent(current, remote);
+          const merged = (await this.db.getEntryById(current.id)) ?? this.queueStore.mergeEntryContent(current, remote);
           if (seq !== this.entryDetailSeq) {
             return;
           }
@@ -1602,7 +1379,7 @@ export class AppController {
         if (targetMode === 'fulltext' && !(current.has_fulltext && current.fulltext_html)) {
           const ftUpdated = await this.api.fetchFulltext(current.id, false);
           await this.db.saveEntryContent(ftUpdated);
-          const ftMerged = (await this.db.getEntryById(current.id)) ?? this.mergeEntryContent(current, ftUpdated);
+          const ftMerged = (await this.db.getEntryById(current.id)) ?? this.queueStore.mergeEntryContent(current, ftUpdated);
           if (seq !== this.entryDetailSeq) {
             return;
           }
@@ -1647,7 +1424,7 @@ export class AppController {
     try {
       const updated = await this.api.fetchFulltext(targetId, force);
       await this.db.saveEntryContent(updated);
-      const merged = (await this.db.getEntryById(targetId)) ?? this.mergeEntryContent(cur, updated);
+      const merged = (await this.db.getEntryById(targetId)) ?? this.queueStore.mergeEntryContent(cur, updated);
       if (seq !== this.entryDetailSeq || this.selectedEntry?.id !== targetId) {
         return;
       }
@@ -1661,6 +1438,68 @@ export class AppController {
         this.loadingEntryDetail = false;
         this.loadingStatusText = '';
       }
+    }
+  }
+
+  async copyEntryMarkdown(entryId: number, mode: 'full' | 'highlights' = 'full'): Promise<boolean> {
+    if (!this.capabilities.markdown_export) {
+      this.showToast('当前服务端暂不支持 Markdown 导出，请先升级服务端');
+      return false;
+    }
+    if (!this.connectedUrl || !this.api.getToken()) {
+      this.showToast('当前处于离线模式，无法导出 Markdown');
+      return false;
+    }
+    try {
+      const md = await this.queueStore.exportMarkdown(this.api, entryId, mode);
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, md);
+      await pasteboard.getSystemPasteboard().setData(data);
+      this.showToast(mode === 'highlights' ? '已复制划线与笔记 Markdown' : '已复制文章 Markdown');
+      return true;
+    } catch (err) {
+      this.showToast((err as Error).message || '导出 Markdown 失败');
+      return false;
+    }
+  }
+
+  async shareEntryMarkdown(entryId: number, mode: 'full' | 'highlights' = 'full'): Promise<boolean> {
+    if (!this.capabilities.markdown_export) {
+      this.showToast('当前服务端暂不支持 Markdown 导出，请先升级服务端');
+      return false;
+    }
+    if (!this.connectedUrl || !this.api.getToken()) {
+      this.showToast('当前处于离线模式，无法导出 Markdown');
+      return false;
+    }
+    try {
+      const md = await this.queueStore.exportMarkdown(this.api, entryId, mode);
+      if (!this.appContext) {
+        const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, md);
+        await pasteboard.getSystemPasteboard().setData(data);
+        this.showToast('已复制到剪贴板');
+        return true;
+      }
+      try {
+        const shareData = new systemShare.SharedData({
+          utd: 'general.plain-text',
+          content: md,
+          title: this.selectedEntry?.title || 'FeedWeir Markdown'
+        });
+        const shareController = new systemShare.ShareController(shareData);
+        await shareController.show(this.appContext, {
+          selectionMode: systemShare.SelectionMode.SINGLE
+        });
+        return true;
+      } catch (shareErr) {
+        appLogger.warn(TAG, `system share markdown fallback to clipboard: ${(shareErr as Error).message || String(shareErr)}`);
+        const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, md);
+        await pasteboard.getSystemPasteboard().setData(data);
+        this.showToast('系统分享不可用，已改为复制 Markdown 到剪贴板');
+        return true;
+      }
+    } catch (err) {
+      this.showToast((err as Error).message || '导出 Markdown 失败');
+      return false;
     }
   }
 
@@ -1682,7 +1521,7 @@ export class AppController {
         Boolean(updatedEntry.is_media_pinned),
         Boolean(updatedEntry.is_media_archived)
       );
-      const reloaded = (await this.db.getEntryById(targetId)) ?? this.mergeEntryContent(entry, updatedEntry);
+      const reloaded = (await this.db.getEntryById(targetId)) ?? this.queueStore.mergeEntryContent(entry, updatedEntry);
       if (this.selectedEntry && this.selectedEntry.id === targetId) {
         this.selectedEntry = reloaded;
       }
@@ -1701,18 +1540,18 @@ export class AppController {
     if (!this.user || !this.connectedUrl || !this.api.getToken()) {
       return;
     }
-    const seq = ++this.annotationsSeq;
+    const seq = this.annotationStore.nextSeq();
     this.loadingAnnotations = true;
     try {
       const list = await this.api.listEntryAnnotations(entryId);
       await this.db.replaceEntryAnnotations(entryId, list);
-      if (seq === this.annotationsSeq && this.selectedEntry?.id === entryId) {
+      if (this.annotationStore.isLatestSeq(seq) && this.selectedEntry?.id === entryId) {
         this.entryAnnotations = list;
       }
     } catch {
       // keep local cached annotations on network failure
     } finally {
-      if (seq === this.annotationsSeq) {
+      if (this.annotationStore.isLatestSeq(seq)) {
         this.loadingAnnotations = false;
       }
     }
@@ -1720,8 +1559,7 @@ export class AppController {
 
   async createAnnotation(entryId: number, payload: CreateAnnotationPayload): Promise<EntryAnnotation | null> {
     try {
-      const created = await this.api.createEntryAnnotation(entryId, payload);
-      await this.db.upsertAnnotation(created);
+      const created = await this.annotationStore.create(this.api, this.db, entryId, payload);
       if (this.selectedEntry?.id === entryId) {
         this.entryAnnotations = await this.db.listEntryAnnotations(entryId);
       }
@@ -1734,8 +1572,7 @@ export class AppController {
 
   async updateAnnotation(annotationId: number, payload: UpdateAnnotationPayload): Promise<EntryAnnotation | null> {
     try {
-      const updated = await this.api.updateAnnotation(annotationId, payload);
-      await this.db.upsertAnnotation(updated);
+      const updated = await this.annotationStore.update(this.api, this.db, annotationId, payload);
       if (this.selectedEntry?.id === updated.entry_id) {
         this.entryAnnotations = await this.db.listEntryAnnotations(updated.entry_id);
       }
@@ -1749,8 +1586,7 @@ export class AppController {
   async deleteAnnotation(annotationId: number): Promise<boolean> {
     const entryId = this.selectedEntry?.id ?? 0;
     try {
-      await this.api.deleteAnnotation(annotationId);
-      await this.db.deleteAnnotation(annotationId);
+      await this.annotationStore.remove(this.api, this.db, annotationId);
       if (entryId > 0) {
         this.entryAnnotations = await this.db.listEntryAnnotations(entryId);
       }
@@ -1762,13 +1598,11 @@ export class AppController {
   }
 
   async addAnnotationComment(annotationId: number, content: string): Promise<EntryAnnotation | null> {
-    const clean = content.trim();
-    if (!clean) {
+    if (!content.trim()) {
       return null;
     }
     try {
-      const updated = await this.api.createAnnotationComment(annotationId, clean);
-      await this.db.upsertAnnotation(updated);
+      const updated = await this.annotationStore.addComment(this.api, this.db, annotationId, content);
       if (this.selectedEntry?.id === updated.entry_id) {
         this.entryAnnotations = await this.db.listEntryAnnotations(updated.entry_id);
       }
@@ -1784,13 +1618,11 @@ export class AppController {
     commentId: number,
     content: string
   ): Promise<EntryAnnotation | null> {
-    const clean = content.trim();
-    if (!clean) {
+    if (!content.trim()) {
       return null;
     }
     try {
-      const updated = await this.api.updateAnnotationComment(annotationId, commentId, clean);
-      await this.db.upsertAnnotation(updated);
+      const updated = await this.annotationStore.updateComment(this.api, this.db, annotationId, commentId, content);
       if (this.selectedEntry?.id === updated.entry_id) {
         this.entryAnnotations = await this.db.listEntryAnnotations(updated.entry_id);
       }
@@ -1803,8 +1635,7 @@ export class AppController {
 
   async deleteAnnotationComment(annotationId: number, commentId: number): Promise<EntryAnnotation | null> {
     try {
-      const updated = await this.api.deleteAnnotationComment(annotationId, commentId);
-      await this.db.upsertAnnotation(updated);
+      const updated = await this.annotationStore.deleteComment(this.api, this.db, annotationId, commentId);
       if (this.selectedEntry?.id === updated.entry_id) {
         this.entryAnnotations = await this.db.listEntryAnnotations(updated.entry_id);
       }
@@ -1822,36 +1653,7 @@ export class AppController {
     }
     const attached = Boolean(entry.tags && entry.tags.some((t) => t.id === tag.id));
     try {
-      const updated = attached
-        ? await this.api.detachEntryTag(entry.id, tag.id)
-        : await this.api.attachEntryTag(entry.id, tag.id);
-      await this.db.setEntryTagLocal(entry.id, tag.id, !attached);
-      const localUpdated = await this.db.getEntryById(entry.id);
-      const merged = localUpdated ?? {
-        id: entry.id,
-        feed_id: entry.feed_id,
-        feed_title: entry.feed_title,
-        feed_icon_url: entry.feed_icon_url,
-        title: entry.title,
-        url: entry.url,
-        author: entry.author,
-        summary: entry.summary,
-        content_html: updated.content_html || entry.content_html,
-        fulltext_html: updated.fulltext_html || entry.fulltext_html,
-        has_fulltext: updated.has_fulltext || entry.has_fulltext,
-        thumbnail_url: entry.thumbnail_url,
-        enclosure_url: entry.enclosure_url,
-        enclosure_type: entry.enclosure_type,
-        is_read: entry.is_read,
-        is_read_later: entry.is_read_later,
-        is_media_archived: entry.is_media_archived,
-        is_media_pinned: entry.is_media_pinned,
-        published_at: entry.published_at,
-        created_at: entry.created_at,
-        updated_at: updated.updated_at || entry.updated_at,
-        sync_seq: Math.max(entry.sync_seq, updated.sync_seq),
-        tags: updated.tags ?? []
-      };
+      const merged = await this.annotationStore.toggleEntryTag(this.api, this.db, entry, tag);
       if (this.selectedEntry && this.selectedEntry.id === entry.id) {
         this.selectedEntry = merged;
       }
@@ -1859,6 +1661,66 @@ export class AppController {
       this.showToast(attached ? `已移除标签「${tag.name}」` : `已添加标签「${tag.name}」`);
     } catch (err) {
       this.showToast((err as Error).message || '更新文章标签失败');
+    }
+  }
+
+  async createFolder(name: string): Promise<Folder | null> {
+    try {
+      const created = await this.catalogStore.createFolder(this.api, this.db, name);
+      await this.reloadFromLocalDb();
+      this.showToast(`已创建文件夹「${created.name}」`);
+      return created;
+    } catch (err) {
+      this.showToast((err as Error).message || '创建文件夹失败');
+      return null;
+    }
+  }
+
+  async deleteFolder(folderId: number): Promise<boolean> {
+    try {
+      await this.catalogStore.deleteFolder(this.api, this.db, folderId);
+      if (this.scope.scope === 'folder' && this.scope.targetId === folderId) {
+        this.scope = { scope: 'unread', targetId: 0, label: '阅读' };
+      }
+      if (this.subScope.scope === 'folder' && this.subScope.targetId === folderId) {
+        this.subScope = { scope: 'all', targetId: 0, label: '全部文章' };
+      }
+      await this.reloadFromLocalDb();
+      this.showToast('已删除文件夹');
+      return true;
+    } catch (err) {
+      this.showToast((err as Error).message || '删除文件夹失败');
+      return false;
+    }
+  }
+
+  async createTag(name: string, color: string = '#0ea5e9'): Promise<Tag | null> {
+    try {
+      const created = await this.catalogStore.createTag(this.api, this.db, name, color);
+      await this.reloadFromLocalDb();
+      this.showToast(`已创建标签「${created.name}」`);
+      return created;
+    } catch (err) {
+      this.showToast((err as Error).message || '创建标签失败');
+      return null;
+    }
+  }
+
+  async deleteTag(tagId: number): Promise<boolean> {
+    try {
+      await this.catalogStore.deleteTag(this.api, this.db, tagId);
+      if (this.scope.scope === 'tag' && this.scope.targetId === tagId) {
+        this.scope = { scope: 'unread', targetId: 0, label: '阅读' };
+      }
+      if (this.subScope.scope === 'tag' && this.subScope.targetId === tagId) {
+        this.subScope = { scope: 'all', targetId: 0, label: '全部文章' };
+      }
+      await this.reloadFromLocalDb();
+      this.showToast('已删除标签');
+      return true;
+    } catch (err) {
+      this.showToast((err as Error).message || '删除标签失败');
+      return false;
     }
   }
 
@@ -1886,10 +1748,8 @@ export class AppController {
   }
 
   async toggleFeedPin(feed: Feed): Promise<void> {
-    const patch: UpdateFeedPayload = { is_pinned: !feed.is_pinned };
     try {
-      const updated = await this.api.updateFeed(feed.id, patch);
-      await this.db.upsertFeed(updated);
+      const updated = await this.catalogStore.updateFeedPin(this.api, this.db, feed);
       await this.reloadFromLocalDb();
       this.showToast(updated.is_pinned ? `已置顶「${updated.title}」` : `已取消置顶「${updated.title}」`);
     } catch (err) {
@@ -1898,13 +1758,8 @@ export class AppController {
   }
 
   async updateFeedDefaultView(feed: Feed, view: FeedDefaultView): Promise<Feed | null> {
-    const patch: UpdateFeedPayload = {
-      default_view: view,
-      auto_fulltext: view === 'fulltext'
-    };
     try {
-      const updated = await this.api.updateFeed(feed.id, patch);
-      await this.db.upsertFeed(updated);
+      const updated = await this.catalogStore.updateFeedDefaultView(this.api, this.db, feed, view);
       await this.reloadFromLocalDb();
       return updated;
     } catch (err) {
@@ -1914,10 +1769,8 @@ export class AppController {
   }
 
   async updateFeedMarginNotesMode(feed: Feed, mode: FeedMarginNotesMode): Promise<void> {
-    const patch: UpdateFeedPayload = { margin_notes_mode: mode };
     try {
-      const updated = await this.api.updateFeed(feed.id, patch);
-      await this.db.upsertFeed(updated);
+      const updated = await this.catalogStore.updateFeedMarginNotesMode(this.api, this.db, feed, mode);
       await this.reloadFromLocalDb();
       const label = mode === 'on' ? '开启' : mode === 'off' ? '关闭' : '跟随全局';
       this.showToast(`已设置「${updated.title}」侧边备注：${label}`);
@@ -1943,8 +1796,7 @@ export class AppController {
 
   async unsubscribeFeed(feed: Feed): Promise<void> {
     try {
-      await this.api.deleteFeed(feed.id, 'unprotected');
-      await this.db.deleteFeedLocal(feed.id);
+      await this.catalogStore.unsubscribeFeed(this.api, this.db, feed.id);
       if (this.scope.scope === 'feed' && this.scope.targetId === feed.id) {
         this.scope = { scope: 'unread', targetId: 0, label: '阅读' };
       }
@@ -1994,7 +1846,7 @@ export class AppController {
       new Date().toISOString()
     );
     if (this.selectedEntry && this.selectedEntry.id === entry.id) {
-      this.selectedEntry = this.cloneEntryWithFlags(this.selectedEntry, nextRead, nextReadLater);
+      this.selectedEntry = this.queueStore.cloneEntryWithFlags(this.selectedEntry, nextRead, nextReadLater);
     }
     if (deferReloadMs > 0) {
       this.scheduleDeferredReload(deferReloadMs);
@@ -2066,34 +1918,6 @@ export class AppController {
     }
   }
 
-  private cloneEntryWithFlags(src: Entry, isRead: boolean, isReadLater: boolean): Entry {
-    return {
-      id: src.id,
-      feed_id: src.feed_id,
-      feed_title: src.feed_title,
-      feed_icon_url: src.feed_icon_url,
-      title: src.title,
-      url: src.url,
-      author: src.author,
-      summary: src.summary,
-      content_html: src.content_html,
-      fulltext_html: src.fulltext_html,
-      has_fulltext: src.has_fulltext,
-      thumbnail_url: src.thumbnail_url,
-      enclosure_url: src.enclosure_url,
-      enclosure_type: src.enclosure_type,
-      is_read: isRead,
-      is_read_later: isReadLater,
-      is_media_archived: src.is_media_archived,
-      is_media_pinned: src.is_media_pinned,
-      published_at: src.published_at,
-      created_at: src.created_at,
-      updated_at: src.updated_at,
-      sync_seq: src.sync_seq,
-      tags: src.tags
-    };
-  }
-
   private async tryFlushMutations(): Promise<void> {
     if (!this.connectedUrl || !this.api.getToken()) {
       return;
@@ -2105,23 +1929,88 @@ export class AppController {
     }
   }
 
-  async markScopeAllRead(overrideScope?: ScopeFilter): Promise<void> {
+  async markScopeAllRead(overrideScope?: ScopeFilter): Promise<number[]> {
+    const epoch = this.authStore.connectSeq;
     try {
-      const activeScope = overrideScope ?? this.scope;
-      let backendScope = activeScope.scope as string;
-      let targetId = activeScope.targetId;
-      if (backendScope === 'unread') {
-        backendScope = 'all';
-        targetId = 0;
-      } else if (backendScope === 'readlater') {
-        backendScope = 'read_later';
-        targetId = 0;
+      const res = await this.queueStore.markScopeRead(this.api, overrideScope ?? this.scope);
+      if (!this.authStore.isLatestConnectSeq(epoch)) {
+        return [];
       }
-      await this.api.markAllRead(backendScope, targetId);
+      const undoIds = this.capabilities.mark_unread && res.undoable && res.marked_entry_ids ? res.marked_entry_ids : [];
+      this.lastBatchUndoIds = undoIds;
+      this.lastBatchUndoEpoch = epoch;
       await this.syncNow(false);
-      this.showToast('已全部标为已读');
+      if (!this.authStore.isLatestConnectSeq(epoch)) {
+        return [];
+      }
+      const count = res.marked_count ?? 0;
+      this.showToast(count > 0 ? `已将 ${count} 篇文章标为已读` : '已全部标为已读');
+      return undoIds;
     } catch (err) {
-      this.showToast((err as Error).message || '全部标已读失败');
+      if (this.authStore.isLatestConnectSeq(epoch)) {
+        this.showToast((err as Error).message || '全部标已读失败');
+      }
+      return [];
+    }
+  }
+
+  async markScopeReadBefore(publishedBeforeIso: string, overrideScope?: ScopeFilter): Promise<number[]> {
+    if (!this.capabilities.mark_read_published_before) {
+      this.showToast('当前服务端暂不支持按发布时间标已读，请先升级服务端');
+      return [];
+    }
+    const epoch = this.authStore.connectSeq;
+    try {
+      const res = await this.queueStore.markScopeRead(this.api, overrideScope ?? this.scope, publishedBeforeIso);
+      if (!this.authStore.isLatestConnectSeq(epoch)) {
+        return [];
+      }
+      const undoIds = this.capabilities.mark_unread && res.undoable && res.marked_entry_ids ? res.marked_entry_ids : [];
+      this.lastBatchUndoIds = undoIds;
+      this.lastBatchUndoEpoch = epoch;
+      await this.syncNow(false);
+      if (!this.authStore.isLatestConnectSeq(epoch)) {
+        return [];
+      }
+      const count = res.marked_count ?? 0;
+      this.showToast(count > 0 ? `已将 ${count} 篇旧文章标为已读` : '该时间前无未读文章');
+      return undoIds;
+    } catch (err) {
+      if (this.authStore.isLatestConnectSeq(epoch)) {
+        this.showToast((err as Error).message || '按时间标已读失败');
+      }
+      return [];
+    }
+  }
+
+  async undoBatchMarkRead(entryIds?: number[], expectedEpoch?: number): Promise<void> {
+    if (expectedEpoch !== undefined && !this.authStore.isLatestConnectSeq(expectedEpoch)) {
+      return;
+    }
+    if (expectedEpoch === undefined && this.lastBatchUndoEpoch !== this.authStore.connectSeq) {
+      return;
+    }
+    const ids = entryIds && entryIds.length > 0 ? entryIds : this.lastBatchUndoIds;
+    if (ids.length === 0 || !this.capabilities.mark_unread) {
+      return;
+    }
+    const epoch = this.authStore.connectSeq;
+    try {
+      const res = await this.queueStore.undoBatchMarkRead(this.api, ids);
+      if (!this.authStore.isLatestConnectSeq(epoch)) {
+        return;
+      }
+      this.lastBatchUndoIds = [];
+      this.lastBatchUndoEpoch = -1;
+      await this.syncNow(false);
+      if (!this.authStore.isLatestConnectSeq(epoch)) {
+        return;
+      }
+      this.showToast(`已撤销并恢复 ${res.restored_count ?? ids.length} 篇未读`);
+    } catch (err) {
+      if (this.authStore.isLatestConnectSeq(epoch)) {
+        this.showToast((err as Error).message || '撤销批量已读失败');
+      }
     }
   }
 
@@ -2160,7 +2049,7 @@ export class AppController {
   }
 
   async subscribeFeedUrl(feedUrl: string): Promise<void> {
-    const created = await this.api.createFeed(feedUrl.trim());
+    const created = await this.catalogStore.subscribeFeedUrl(this.api, feedUrl);
     this.showToast(`已订阅「${created.title || created.feed_url}」`);
     await this.syncNow(false);
   }
@@ -2200,10 +2089,7 @@ export class AppController {
 
   openExternalUrl(rawUrl: string): void {
     const clean = rawUrl.trim();
-    if (!clean || (!clean.startsWith('http://') && !clean.startsWith('https://'))) {
-      return;
-    }
-    if (!this.appContext) {
+    if (!clean || (!clean.startsWith('http://') && !clean.startsWith('https://')) || !this.appContext) {
       return;
     }
     const want: Want = {
@@ -2254,73 +2140,47 @@ export class AppController {
     this.showToast('已清空客户端日志');
   }
 
-  private formatRecoverySummary(st: RecoveryStatus): string {
-    const parts: string[] = [];
-    if (st.phase === 'feeds') {
-      parts.push(`正在重拉订阅源 (${st.feeds_completed}/${st.feeds_total})`);
-    } else if (st.phase === 'fulltext') {
-      parts.push(`正在补抓全文 (${st.fulltext_completed}/${st.fulltext_total})`);
-    } else if (st.phase === 'media') {
-      parts.push(`正在补抓图片 (${st.media_entries_completed}/${st.media_entries_total})`);
-    } else if (st.phase === 'queued') {
-      parts.push('正在排队启动补拉…');
-    } else if (st.phase === 'done') {
-      parts.push(
-        `完成：源 ${st.feeds_succeeded}/${st.feeds_total}（+${st.new_entries} 篇）· 全文 ${st.fulltext_succeeded} 篇 · 补图 ${st.media_images_downloaded} 张`
-      );
-      if (st.media_images_failed > 0 || st.feeds_failed > 0) {
-        parts.push(`（失败 源 ${st.feeds_failed} / 图 ${st.media_images_failed}）`);
-      }
-    } else if (st.phase === 'failed') {
-      parts.push(`补拉未完成：${st.last_error || '任务中断'}`);
-    }
-    return parts.join('');
-  }
-
   async refreshRecoveryStatusOnce(): Promise<void> {
-    const epoch = this.connectSeq;
+    const epoch = this.authStore.connectSeq;
     try {
       const st = await this.api.getRecoveryStatus();
-      if (epoch !== this.connectSeq || !this.user) {
+      if (!this.authStore.isLatestConnectSeq(epoch) || !this.user) {
         return;
       }
-      this.recoveryPollFailures = 0;
+      this.handoffStore.recoveryPollFailures = 0;
       const wasRunning = this.recoveryRunning;
       this.recoveryRunning = st.running;
       this.recoveryPhase = st.phase;
-      this.recoverySummary = this.formatRecoverySummary(st);
+      this.recoverySummary = formatRecoverySummaryText(st);
       if (st.running) {
-        this.scheduleNextRecoveryPoll(1500);
+        this.handoffStore.scheduleNextRecoveryPoll(1500, () => {
+          void this.refreshRecoveryStatusOnce();
+        });
       } else if (wasRunning) {
-        this.stopRecoveryStatusPolling();
+        this.handoffStore.stopRecoveryStatusPolling();
         this.mediaRetrySeq += 1;
         this.showToast(st.phase === 'done' ? '网络恢复与补拉已完成' : (st.last_error || '补拉已结束'));
         await this.syncNow(false);
       }
     } catch (err) {
-      if (epoch !== this.connectSeq || !this.user) {
+      if (!this.authStore.isLatestConnectSeq(epoch) || !this.user) {
         return;
       }
       appLogger.warn('Recovery', `poll status failed: ${String(err)}`);
       if (this.recoveryRunning) {
-        this.recoveryPollFailures += 1;
-        if (this.recoveryPollFailures >= 5) {
-          this.stopRecoveryStatusPolling();
+        this.handoffStore.recoveryPollFailures += 1;
+        if (this.handoffStore.recoveryPollFailures >= 5) {
+          this.handoffStore.stopRecoveryStatusPolling();
           this.recoveryRunning = false;
           this.recoverySummary = '网络异常，已暂停状态轮询，稍后可重新查看';
         } else {
-          this.scheduleNextRecoveryPoll(Math.min(8000, 1500 * this.recoveryPollFailures));
+          const waitMs = Math.min(8000, 1500 * this.handoffStore.recoveryPollFailures);
+          this.handoffStore.scheduleNextRecoveryPoll(waitMs, () => {
+            void this.refreshRecoveryStatusOnce();
+          });
         }
       }
     }
-  }
-
-  private scheduleNextRecoveryPoll(delayMs: number = 1500): void {
-    this.stopRecoveryStatusPolling();
-    this.recoveryPollTimerId = setTimeout(() => {
-      this.recoveryPollTimerId = -1;
-      void this.refreshRecoveryStatusOnce();
-    }, delayMs);
   }
 
   async startRecovery(req: RecoveryRequest): Promise<void> {
@@ -2328,21 +2188,23 @@ export class AppController {
       this.showToast('请至少选择一项补拉操作');
       return;
     }
-    const epoch = this.connectSeq;
+    const epoch = this.authStore.connectSeq;
     try {
       const res = await this.api.runRecovery(req);
-      if (epoch !== this.connectSeq || !this.user) {
+      if (!this.authStore.isLatestConnectSeq(epoch) || !this.user) {
         return;
       }
-      this.recoveryPollFailures = 0;
+      this.handoffStore.recoveryPollFailures = 0;
       this.recoveryRunning = res.status.running;
       this.recoveryPhase = res.status.phase;
-      this.recoverySummary = this.formatRecoverySummary(res.status);
-      this.scheduleNextRecoveryPoll(1500);
+      this.recoverySummary = formatRecoverySummaryText(res.status);
+      this.handoffStore.scheduleNextRecoveryPoll(1500, () => {
+        void this.refreshRecoveryStatusOnce();
+      });
       this.showToast(res.already_running ? '已有补拉任务在后台运行' : '已在后台启动网络恢复与补拉');
       appLogger.info('Recovery', `started window=${req.window} scope=${req.feed_scope} ignore_cache=${req.ignore_cache}`);
     } catch (err) {
-      if (epoch !== this.connectSeq || !this.user) {
+      if (!this.authStore.isLatestConnectSeq(epoch) || !this.user) {
         return;
       }
       const msg = (err as Error).message || '启动补拉失败';
@@ -2371,12 +2233,11 @@ export class AppController {
   }
 
   async listTokens(): Promise<TokenSession[]> {
-    const res = await this.api.listTokens();
-    return res.tokens;
+    return this.authStore.listTokens(this.api);
   }
 
   async revokeToken(id: number): Promise<void> {
-    await this.api.revokeToken(id);
+    await this.authStore.revokeToken(this.api, id);
   }
 
   handleIncomingWant(want: Want): void {
@@ -2402,7 +2263,7 @@ export class AppController {
     const match = candidate.match(/https?:\/\/[^\s"'<>]+/i);
     if (match && match[0]) {
       const httpUrl = match[0];
-      if (this.isFeedWeirLocatorHttpUrl(httpUrl)) {
+      if (this.handoffStore.isFeedWeirLocatorHttpUrl(httpUrl, this.connectedUrl, this.profiles)) {
         this.pendingLocatorUrl = httpUrl;
         if (this.user && this.connectedUrl && this.api.getToken()) {
           void this.resolvePendingLocator();
@@ -2413,292 +2274,13 @@ export class AppController {
     }
   }
 
-  private extractOrigin(raw: string): string {
-    const m = raw.trim().match(/^(https?:\/\/[^/?#]+)/i);
-    return m && m[1] ? m[1].toLowerCase() : '';
-  }
-
-  private isKnownFeedWeirOrigin(raw: string): boolean {
-    const targetOrigin = this.extractOrigin(raw);
-    if (!targetOrigin) {
-      return false;
-    }
-    if (this.connectedUrl && this.extractOrigin(this.connectedUrl) === targetOrigin) {
-      return true;
-    }
-    for (let i = 0; i < this.profiles.length; i++) {
-      const p = this.profiles[i];
-      if ((p.activeUrl && this.extractOrigin(p.activeUrl) === targetOrigin) ||
-        (p.localUrl && this.extractOrigin(p.localUrl) === targetOrigin) ||
-        (p.remoteUrl && this.extractOrigin(p.remoteUrl) === targetOrigin)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private isFeedWeirLocatorHttpUrl(raw: string): boolean {
-    // Only treat /s/:code and /post/:id as internal locators when the origin matches a configured FeedWeir server.
-    if (this.isKnownFeedWeirOrigin(raw)) {
-      if (/^https?:\/\/[^/?#]+\/s\/[0-9A-Za-z]{6,16}\/?(?:[?#].*)?$/i.test(raw)) {
-        return true;
-      }
-      if (/^https?:\/\/[^/?#]+\/post\/(?:p[0-9A-Za-z]{10}|\d+)\/?(?:[?#].*)?$/i.test(raw)) {
-        return true;
-      }
-      if (/^https?:\/\/[^/?#]+\/feeds\/(?:f[0-9A-Za-z]{10}|\d+)\/?(?:[?#].*)?$/i.test(raw)) {
-        return true;
-      }
-    }
-    const qIdx = raw.indexOf('?');
-    if (qIdx < 0) {
-      return false;
-    }
-    const beforeQuery = raw.slice(0, qIdx).toLowerCase();
-    return beforeQuery.endsWith('/open') || beforeQuery.endsWith('/open/');
-  }
-
-  private parseLocatorUrl(raw: string): ParsedLocator | null {
-    if (/[\x00-\x1f\x7f]/.test(raw)) {
-      return null;
-    }
-    const shortDeep = raw.match(/^feedweir:\/\/s\/([0-9A-Za-z]{6,16})(?:[?#].*)?$/i);
-    if (shortDeep && shortDeep[1]) {
-      return {
-        type: 'entry',
-        code: shortDeep[1],
-        entryId: 0,
-        feedId: 0,
-        articleUrl: '',
-        feedUrl: '',
-        title: '',
-        pos: 0,
-        quote: ''
-      };
-    }
-    const postDeep = raw.match(/^feedweir:\/\/post\/(p[0-9A-Za-z]{10}|\d+)(?:\?([^#]*))?(?:#.*)?$/i);
-    if (postDeep && postDeep[1]) {
-      const rawRef = postDeep[1];
-      const isPub = /^p[0-9A-Za-z]{10}$/.test(rawRef);
-      const pid = isPub ? 0 : parseInt(rawRef, 10);
-      if (!isPub && pid <= 0) {
-        return null;
-      }
-      let p = 0;
-      if (postDeep[2]) {
-        const qp = postDeep[2].match(/(?:^|&)(?:p|pos)=([0-9.]+)/i);
-        if (qp && qp[1]) {
-          const parsedP = parseFloat(qp[1]);
-          if (!Number.isNaN(parsedP) && Number.isFinite(parsedP)) {
-            p = Math.max(0, Math.min(100, Math.round(parsedP)));
-          }
-        }
-      }
-      return {
-        type: 'entry',
-        entryId: pid,
-        entryPublicId: isPub ? rawRef : undefined,
-        feedId: 0,
-        articleUrl: '',
-        feedUrl: '',
-        title: '',
-        pos: p,
-        quote: ''
-      };
-    }
-    const feedDeep = raw.match(/^feedweir:\/\/feed\/(f[0-9A-Za-z]{10}|\d+)(?:[?#].*)?$/i);
-    if (feedDeep && feedDeep[1]) {
-      const rawRef = feedDeep[1];
-      if (/^f[0-9A-Za-z]{10}$/.test(rawRef)) {
-        return {
-          type: 'feed',
-          entryId: 0,
-          feedId: 0,
-          feedPublicId: rawRef,
-          articleUrl: '',
-          feedUrl: '',
-          title: '',
-          pos: 0,
-          quote: ''
-        };
-      }
-      const fid = parseInt(rawRef, 10);
-      return fid > 0
-        ? { type: 'feed', entryId: 0, feedId: fid, articleUrl: '', feedUrl: '', title: '', pos: 0, quote: '' }
-        : null;
-    }
-    const httpShort = raw.match(/^https?:\/\/[^/?#]+\/s\/([0-9A-Za-z]{6,16})\/?(?:[?#].*)?$/i);
-    if (httpShort && httpShort[1]) {
-      return {
-        type: 'entry',
-        code: httpShort[1],
-        entryId: 0,
-        feedId: 0,
-        articleUrl: '',
-        feedUrl: '',
-        title: '',
-        pos: 0,
-        quote: ''
-      };
-    }
-    const httpPost = raw.match(/^https?:\/\/[^/?#]+\/post\/(p[0-9A-Za-z]{10}|\d+)\/?(?:\?([^#]*))?(?:#.*)?$/i);
-    if (httpPost && httpPost[1]) {
-      const rawRef = httpPost[1];
-      const isPub = /^p[0-9A-Za-z]{10}$/.test(rawRef);
-      const pid = isPub ? 0 : parseInt(rawRef, 10);
-      if (!isPub && pid <= 0) {
-        return null;
-      }
-      let p = 0;
-      if (httpPost[2]) {
-        const qp = httpPost[2].match(/(?:^|&)(?:p|pos)=([0-9.]+)/i);
-        if (qp && qp[1]) {
-          const parsedP = parseFloat(qp[1]);
-          if (!Number.isNaN(parsedP) && Number.isFinite(parsedP)) {
-            p = Math.max(0, Math.min(100, Math.round(parsedP)));
-          }
-        }
-      }
-      return {
-        type: 'entry',
-        entryId: pid,
-        entryPublicId: isPub ? rawRef : undefined,
-        feedId: 0,
-        articleUrl: '',
-        feedUrl: '',
-        title: '',
-        pos: p,
-        quote: ''
-      };
-    }
-    const httpFeed = raw.match(/^https?:\/\/[^/?#]+\/feeds\/(f[0-9A-Za-z]{10}|\d+)\/?(?:[?#].*)?$/i);
-    if (httpFeed && httpFeed[1]) {
-      const rawRef = httpFeed[1];
-      if (/^f[0-9A-Za-z]{10}$/.test(rawRef)) {
-        return {
-          type: 'feed',
-          entryId: 0,
-          feedId: 0,
-          feedPublicId: rawRef,
-          articleUrl: '',
-          feedUrl: '',
-          title: '',
-          pos: 0,
-          quote: ''
-        };
-      }
-      const fid = parseInt(rawRef, 10);
-      return fid > 0
-        ? { type: 'feed', entryId: 0, feedId: fid, articleUrl: '', feedUrl: '', title: '', pos: 0, quote: '' }
-        : null;
-    }
-    const qIdx = raw.indexOf('?');
-    if (qIdx < 0) {
-      return null;
-    }
-    let queryStr = raw.slice(qIdx + 1);
-    const hashIdx = queryStr.indexOf('#');
-    if (hashIdx >= 0) {
-      queryStr = queryStr.slice(0, hashIdx);
-    }
-    const pairs = queryStr.split('&');
-    let rawType = '';
-    let entryId = 0;
-    let entryPublicId: string | undefined = undefined;
-    let feedId = 0;
-    let feedPublicId: string | undefined = undefined;
-    let articleUrl = '';
-    let feedUrl = '';
-    let title = '';
-    let pos = 0;
-    let quote = '';
-    for (let i = 0; i < pairs.length; i++) {
-      const pair = pairs[i];
-      if (!pair) {
-        continue;
-      }
-      const eqIdx = pair.indexOf('=');
-      if (eqIdx <= 0) {
-        continue;
-      }
-      const k = this.safeDecodeParam(pair.slice(0, eqIdx)).toLowerCase();
-      const v = this.safeDecodeParam(pair.slice(eqIdx + 1));
-      if (k === 'type') {
-        rawType = v.toLowerCase();
-      } else if (k === 'entry' || k === 'entry_id') {
-        const trimmedV = v.trim();
-        if (/^p[0-9A-Za-z]{10}$/.test(trimmedV)) {
-          entryPublicId = trimmedV;
-        } else if (/^\d+$/.test(trimmedV)) {
-          const parsed = parseInt(trimmedV, 10);
-          if (parsed > 0) {
-            entryId = parsed;
-          }
-        }
-      } else if (k === 'feed' || k === 'feed_id') {
-        const trimmedV = v.trim();
-        if (/^f[0-9A-Za-z]{10}$/.test(trimmedV)) {
-          feedPublicId = trimmedV;
-        } else if (/^\d+$/.test(trimmedV)) {
-          const parsed = parseInt(trimmedV, 10);
-          if (parsed > 0) {
-            feedId = parsed;
-          }
-        }
-      } else if (k === 'u' || k === 'url') {
-        if (/^https?:\/\//i.test(v)) {
-          articleUrl = v;
-        }
-      } else if (k === 'f' || k === 'feed_url') {
-        if (/^https?:\/\//i.test(v)) {
-          feedUrl = v;
-        }
-      } else if (k === 't' || k === 'title') {
-        title = v;
-      } else if (k === 'pos') {
-        const parsedPos = parseFloat(v);
-        if (!Number.isNaN(parsedPos) && Number.isFinite(parsedPos)) {
-          pos = Math.max(0, Math.min(100, Math.round(parsedPos)));
-        }
-      } else if (k === 'quote') {
-        quote = v;
-      }
-    }
-    const locType: 'entry' | 'feed' = rawType === 'feed' || (rawType !== 'entry' && entryId === 0 && !entryPublicId && !articleUrl && (feedId > 0 || Boolean(feedPublicId) || feedUrl !== ''))
-      ? 'feed'
-      : 'entry';
-    if (entryId === 0 && !entryPublicId && feedId === 0 && !feedPublicId && !articleUrl && !feedUrl) {
-      return null;
-    }
-    return {
-      type: locType,
-      entryId,
-      entryPublicId,
-      feedId,
-      feedPublicId,
-      articleUrl,
-      feedUrl,
-      title,
-      pos,
-      quote
-    };
-  }
-
-  private safeDecodeParam(raw: string): string {
-    try {
-      return decodeURIComponent(raw.replace(/\+/g, '%20'));
-    } catch {
-      return raw;
-    }
-  }
-
   async resolvePendingLocator(): Promise<void> {
     const raw = this.pendingLocatorUrl;
     if (!raw) {
       return;
     }
     this.pendingLocatorUrl = '';
-    const locator = this.parseLocatorUrl(raw);
+    const locator = parseLocatorUrl(raw);
     if (!locator) {
       this.showToast('无效的接续或分享链接');
       return;
@@ -2730,7 +2312,7 @@ export class AppController {
       const effectiveTitle = locator.title || res.title || '';
       if (res.status === 'matched_entry' && res.entry) {
         this.locateFallback = null;
-        this.lastLocateFallbackLocator = null;
+        this.handoffStore.lastLocateFallbackLocator = null;
         if (effectivePos > 0) {
           this.pendingScrollRatio = Math.min(1, effectivePos / 100);
           this.pendingScrollSeq += 1;
@@ -2742,12 +2324,12 @@ export class AppController {
       }
       if (res.status === 'matched_feed' && res.feed) {
         this.locateFallback = null;
-        this.lastLocateFallbackLocator = null;
+        this.handoffStore.lastLocateFallbackLocator = null;
         this.jumpToFeed(res.feed.id);
         this.showToast(`已定位到订阅源「${res.feed.title}」`);
         return;
       }
-      this.lastLocateFallbackLocator = locator;
+      this.handoffStore.lastLocateFallbackLocator = locator;
       this.locateFallbackTitle = effectiveTitle || (res.feed ? res.feed.title : '') || res.article_url || res.feed_url || '未命名内容';
       this.locateFallback = res;
     } catch (err) {
@@ -2759,12 +2341,12 @@ export class AppController {
   dismissLocateFallback(): void {
     this.locateFallback = null;
     this.locateFallbackTitle = '';
-    this.lastLocateFallbackLocator = null;
+    this.handoffStore.lastLocateFallbackLocator = null;
   }
 
   async refreshFallbackFeed(): Promise<void> {
     const fb = this.locateFallback;
-    const loc = this.lastLocateFallbackLocator;
+    const loc = this.handoffStore.lastLocateFallbackLocator;
     if (!fb || !fb.feed || !loc || this.locateFallbackBusy) {
       return;
     }
@@ -2783,7 +2365,7 @@ export class AppController {
 
   async subscribeFallbackFeed(): Promise<void> {
     const fb = this.locateFallback;
-    const loc = this.lastLocateFallbackLocator;
+    const loc = this.handoffStore.lastLocateFallbackLocator;
     const feedUrl = fb?.feed_url || loc?.feedUrl || '';
     if (!feedUrl || !loc || this.locateFallbackBusy) {
       return;
@@ -2817,7 +2399,7 @@ export class AppController {
 
   async clipFallbackArticle(): Promise<void> {
     const fb = this.locateFallback;
-    const loc = this.lastLocateFallbackLocator;
+    const loc = this.handoffStore.lastLocateFallbackLocator;
     const articleUrl = fb?.article_url || loc?.articleUrl || '';
     if (!articleUrl || this.locateFallbackBusy) {
       return;
@@ -2842,8 +2424,8 @@ export class AppController {
       return '';
     }
     const base = this.connectedUrl.replace(/\/+$/, '');
-    const pct = this.lastReadingEntryId === cur.id && this.lastReadingRatio > 0
-      ? Math.round(this.lastReadingRatio * 100)
+    const pct = this.handoffStore.lastReadingEntryId === cur.id && this.handoffStore.lastReadingRatio > 0
+      ? Math.round(this.handoffStore.lastReadingRatio * 100)
       : 0;
     const entryRef = cur.public_id ? cur.public_id : String(cur.id);
     return pct > 0 ? `${base}/post/${entryRef}?p=${pct}` : `${base}/post/${entryRef}`;
@@ -2856,8 +2438,8 @@ export class AppController {
       return;
     }
     const base = this.connectedUrl.replace(/\/+$/, '');
-    const pct = this.lastReadingEntryId === cur.id && this.lastReadingRatio > 0
-      ? Math.round(this.lastReadingRatio * 100)
+    const pct = this.handoffStore.lastReadingEntryId === cur.id && this.handoffStore.lastReadingRatio > 0
+      ? Math.round(this.handoffStore.lastReadingRatio * 100)
       : 0;
     let link = this.buildShareLinkForCurrentEntry();
     let usedShortCode = false;
@@ -2890,15 +2472,11 @@ export class AppController {
 
   async destroy(): Promise<void> {
     this.cancelDeferredReload();
-    this.cancelSearchDebounce();
-    this.stopRefreshStatusPolling(false);
-    this.stopRecoveryStatusPolling();
+    this.queueStore.cancelSearchDebounce();
+    this.catalogStore.stopRefreshStatusPolling();
+    this.handoffStore.stopRecoveryStatusPolling();
     this.cancelPendingSettingsSync();
-    if (this.progressFlushTimerId >= 0) {
-      clearTimeout(this.progressFlushTimerId);
-      this.progressFlushTimerId = -1;
-    }
-    this.progressFlushEntryId = 0;
+    this.handoffStore.clearProgressTimer();
     if (this.toastTimerId >= 0) {
       clearTimeout(this.toastTimerId);
       this.toastTimerId = -1;

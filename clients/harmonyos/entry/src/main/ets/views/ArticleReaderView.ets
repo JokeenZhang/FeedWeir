@@ -859,6 +859,29 @@ export struct ArticleReaderView {
             })
         }
 
+        if (this.controller.capabilities.markdown_export) {
+          MenuItem({ content: '复制文章 Markdown' })
+            .onClick(() => {
+              if (this.controller.selectedEntry) {
+                void this.controller.copyEntryMarkdown(this.controller.selectedEntry.id, 'full');
+              }
+            })
+
+          MenuItem({ content: '复制划线笔记 Markdown' })
+            .onClick(() => {
+              if (this.controller.selectedEntry) {
+                void this.controller.copyEntryMarkdown(this.controller.selectedEntry.id, 'highlights');
+              }
+            })
+
+          MenuItem({ content: '系统分享 Markdown' })
+            .onClick(() => {
+              if (this.controller.selectedEntry) {
+                void this.controller.shareEntryMarkdown(this.controller.selectedEntry.id, 'full');
+              }
+            })
+        }
+
         if (this.controller.selectedEntry.url) {
           MenuItem({ content: '复制分享/接续链接' })
             .onClick(() => {

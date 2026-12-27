@@ -1,5 +1,6 @@
 import { CachedRemoteImage } from '../components/CachedRemoteImage';
 import { CircleIconButton, IconButtonMetrics } from '../components/CircleIconButton';
+import { FolderTagManageSheet } from '../components/FolderTagManageSheet';
 import { PageHeader } from '../components/PageHeader';
 import { RefreshProgressBar } from '../components/RefreshProgressBar';
 import { Feed, FeedDefaultView, FeedMarginNotesMode, Folder, ScopeFilter, ScopeType, Tag } from '../model/Types';
@@ -24,6 +25,7 @@ export struct SidebarView {
   @Event onOpenSettings: () => void = () => {};
 
   @Local private showAddSheet: boolean = false;
+  @Local private showManageSheet: boolean = false;
   @Local private feedUrlInput: string = '';
   @Local private addingFeed: boolean = false;
 
@@ -403,6 +405,17 @@ export struct SidebarView {
           })
 
           CircleIconButton({
+            symbol: $r('sys.symbol.folder'),
+            iconSize: IconButtonMetrics.INLINE_GLYPH_SIZE,
+            bgColor: $r('app.color.surface_subtle'),
+            iconColor: $r('app.color.text_secondary'),
+            label: '管理文件夹与标签',
+            onTap: () => {
+              this.showManageSheet = true;
+            }
+          })
+
+          CircleIconButton({
             symbol: $r('sys.symbol.arrow_clockwise'),
             iconSize: IconButtonMetrics.INLINE_GLYPH_SIZE,
             bgColor: $r('app.color.surface_subtle'),
@@ -479,13 +492,15 @@ export struct SidebarView {
               ListItem() {
                 Row({ space: 4 }) {
                   Button({ type: ButtonType.Circle }) {
-                    SymbolGlyph(
-                      this.isFolderCollapsed(node.folder.id)
-                        ? $r('sys.symbol.chevron_right')
-                        : $r('sys.symbol.chevron_down')
-                    )
-                      .fontSize(14)
-                      .fontColor([$r('app.color.text_muted')])
+                    if (this.isFolderCollapsed(node.folder.id)) {
+                      SymbolGlyph($r('sys.symbol.chevron_right'))
+                        .fontSize(14)
+                        .fontColor([$r('app.color.text_muted')])
+                    } else {
+                      SymbolGlyph($r('sys.symbol.chevron_down'))
+                        .fontSize(14)
+                        .fontColor([$r('app.color.text_muted')])
+                    }
                   }
                   .width(40)
                   .height(40)
@@ -669,8 +684,27 @@ export struct SidebarView {
             this.showAddSheet = false;
           }
         })
+
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet(this.showManageSheet, this.manageFolderTagSheetBuilder(), {
+          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          dragBar: true,
+          showClose: true,
+          backgroundColor: $r('app.color.page_background'),
+          onDisappear: () => {
+            this.showManageSheet = false;
+          }
+        })
     }
     .width('100%')
     .height('100%')
+  }
+
+  @Builder
+  private manageFolderTagSheetBuilder() {
+    FolderTagManageSheet({ controller: this.controller })
   }
 }

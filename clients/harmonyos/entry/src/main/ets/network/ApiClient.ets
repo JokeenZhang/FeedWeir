@@ -7,15 +7,21 @@ import {
   ClipArticlePayload,
   ClipArticleResponse,
   CreateAnnotationPayload,
+  CreateFolderPayload,
   CreateShareLinkPayload,
+  CreateTagPayload,
   Entry,
   EntryAnnotation,
   EntryAnnotationsResponse,
   ErrorResponse,
   Feed,
+  Folder,
   LocateQueryParams,
   LocateResult,
   LoginResponse,
+  MarkReadRequest,
+  MarkReadResponse,
+  MarkUnreadResponse,
   MediaSignResponse,
   OkResponse,
   RecoveryRequest,
@@ -27,6 +33,7 @@ import {
   SyncChangesResponse,
   SyncMutationsRequest,
   SyncMutationsResponse,
+  Tag,
   TokenListResponse,
   UpdateAnnotationPayload,
   UpdateFeedPayload
@@ -45,10 +52,8 @@ interface AddFeedPayload {
   feed_url: string;
 }
 
-interface MarkReadPayload {
-  scope?: string;
-  target_id?: number;
-  entry_ids?: number[];
+interface MarkUnreadPayload {
+  entry_ids: number[];
 }
 
 interface MediaSignRequestPayload {
@@ -80,10 +85,41 @@ export class HttpStatusError extends Error {
   }
 }
 
+export interface HttpTransportResponse {
+  responseCode: number;
+  result: string;
+  header: Record<string, string>;
+}
+
+export interface HttpTransport {
+  request(url: string, options: http.HttpRequestOptions): Promise<HttpTransportResponse>;
+}
+
+class DefaultHttpTransport implements HttpTransport {
+  async request(url: string, options: http.HttpRequestOptions): Promise<HttpTransportResponse> {
+    const req = http.createHttp();
+    try {
+      const resp = await req.request(url, options);
+      return {
+        responseCode: resp.responseCode,
+        result: typeof resp.result === 'string' ? resp.result : '',
+        header: (resp.header as Record<string, string>) ?? {}
+      };
+    } finally {
+      req.destroy();
+    }
+  }
+}
+
 export class ApiClient {
   private baseUrl: string = '';
   private token: string = '';
   private onUnauthorized: (() => void) | null = null;
+  private transport: HttpTransport;
+
+  constructor(transport?: HttpTransport) {
+    this.transport = transport ?? new DefaultHttpTransport();
+  }
 
   setConnection(baseUrl: string, token: string): void {
     this.baseUrl = normalizeServerUrl(baseUrl);
@@ -102,16 +138,15 @@ export class ApiClient {
     this.onUnauthorized = cb;
   }
 
-  private async request<T>(
+  private async requestRaw(
     method: http.RequestMethod,
     path: string,
     payloadJson?: string,
     isPublicAuth: boolean = false
-  ): Promise<T> {
+  ): Promise<string> {
     if (!this.baseUrl) {
       throw new Error('尚未连接 FeedWeir 服务器');
     }
-    const req = http.createHttp();
     const pathOnly = path.split('?')[0];
     const startedAt = Date.now();
     try {
@@ -122,7 +157,7 @@ export class ApiClient {
       if (payloadJson !== undefined) {
         headers['Content-Type'] = 'application/json';
       }
-      const resp = await req.request(`${this.baseUrl}${path}`, {
+      const resp = await this.transport.request(`${this.baseUrl}${path}`, {
         method,
         header: headers,
         extraData: payloadJson,
@@ -130,8 +165,8 @@ export class ApiClient {
         connectTimeout: 15000,
         readTimeout: 45000
       });
-      const rawBody = typeof resp.result === 'string' ? resp.result : '';
-      const respHeaders = resp.header as Record<string, string>;
+      const rawBody = resp.result;
+      const respHeaders = resp.header;
       const reqId = respHeaders['x-request-id'] ?? respHeaders['X-Request-Id'] ?? '';
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
         if (resp.responseCode === 401 && !isPublicAuth && this.onUnauthorized) {
@@ -155,19 +190,35 @@ export class ApiClient {
         }
         throw new HttpStatusError(resp.responseCode, msg);
       }
-      if (!rawBody) {
-        return JSON.parse('{}') as T;
-      }
-      return JSON.parse(rawBody) as T;
+      return rawBody;
     } catch (err) {
       if (!(err instanceof HttpStatusError)) {
         const durMs = Date.now() - startedAt;
         appLogger.warn('ApiClient', `${method} ${pathOnly} network error (${durMs}ms): ${String(err)}`);
       }
       throw err as Error;
-    } finally {
-      req.destroy();
     }
+  }
+
+  private async request<T>(
+    method: http.RequestMethod,
+    path: string,
+    payloadJson?: string,
+    isPublicAuth: boolean = false
+  ): Promise<T> {
+    const rawBody = await this.requestRaw(method, path, payloadJson, isPublicAuth);
+    if (!rawBody) {
+      return JSON.parse('{}') as T;
+    }
+    return JSON.parse(rawBody) as T;
+  }
+
+  private async requestText(
+    method: http.RequestMethod,
+    path: string,
+    isPublicAuth: boolean = false
+  ): Promise<string> {
+    return this.requestRaw(method, path, undefined, isPublicAuth);
   }
 
   async authStatus(): Promise<AuthStatusResponse> {
@@ -268,9 +319,51 @@ export class ApiClient {
     return this.request<Entry>(http.RequestMethod.POST, `/api/entries/${id}/fulltext${suffix}`, '{}');
   }
 
+  async markRead(payload: MarkReadRequest): Promise<MarkReadResponse> {
+    return this.request<MarkReadResponse>(
+      http.RequestMethod.POST,
+      '/api/entries/mark-read',
+      JSON.stringify(payload)
+    );
+  }
+
   async markAllRead(scope: string, targetId: number): Promise<OkResponse> {
-    const body: MarkReadPayload = { scope, target_id: targetId };
-    return this.request<OkResponse>(http.RequestMethod.POST, '/api/entries/mark-read', JSON.stringify(body));
+    const res = await this.markRead({ scope, target_id: targetId });
+    return { ok: res.ok };
+  }
+
+  async markUnread(entryIds: number[]): Promise<MarkUnreadResponse> {
+    const body: MarkUnreadPayload = { entry_ids: entryIds };
+    return this.request<MarkUnreadResponse>(
+      http.RequestMethod.POST,
+      '/api/entries/mark-unread',
+      JSON.stringify(body)
+    );
+  }
+
+  async exportEntryMarkdown(entryId: number, mode: 'full' | 'highlights' = 'full'): Promise<string> {
+    return this.requestText(
+      http.RequestMethod.GET,
+      `/api/entries/${entryId}/markdown?mode=${mode}`
+    );
+  }
+
+  async createFolder(name: string, sortOrder: number = 0): Promise<Folder> {
+    const body: CreateFolderPayload = { name: name.trim(), sort_order: sortOrder };
+    return this.request<Folder>(http.RequestMethod.POST, '/api/folders', JSON.stringify(body));
+  }
+
+  async deleteFolder(folderId: number): Promise<OkResponse> {
+    return this.request<OkResponse>(http.RequestMethod.DELETE, `/api/folders/${folderId}`);
+  }
+
+  async createTag(name: string, color: string = '#0ea5e9'): Promise<Tag> {
+    const body: CreateTagPayload = { name: name.trim(), color };
+    return this.request<Tag>(http.RequestMethod.POST, '/api/tags', JSON.stringify(body));
+  }
+
+  async deleteTag(tagId: number): Promise<OkResponse> {
+    return this.request<OkResponse>(http.RequestMethod.DELETE, `/api/tags/${tagId}`);
   }
 
   async createFeed(feedUrl: string): Promise<Feed> {

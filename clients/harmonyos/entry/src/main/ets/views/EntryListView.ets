@@ -156,14 +156,79 @@ export struct EntryListView {
     }
   }
 
+  private activeScopeTarget(): ScopeFilter {
+    return this.mode === 'readlater'
+      ? { scope: 'readlater', targetId: 0, label: '稍后阅读' }
+      : this.mode === 'scope'
+        ? this.controller.subScope
+        : this.controller.scope;
+  }
+
+  private showBatchUndoSnackBar(undoIds: number[], sessionEpoch: number): void {
+    if (undoIds.length === 0 || !this.controller.capabilities.mark_unread) {
+      return;
+    }
+    try {
+      if (!this.snackBar) {
+        this.snackBar = new HdsSnackBar(this.getUIContext());
+      }
+      let undone = false;
+      this.snackBar.show(
+        {
+          iconType: SnackBarIconType.SMALL,
+          iconSymbolModifier: new SymbolGlyphModifier($r('sys.symbol.checkmark_circle'))
+        },
+        { title: `已将 ${undoIds.length} 篇文章标为已读` },
+        {
+          operationType: SnackBarOperationType.TEXT_ONLY,
+          content: '撤销',
+          onContentClick: () => {
+            if (undone) {
+              return;
+            }
+            undone = true;
+            void this.controller.undoBatchMarkRead(undoIds, sessionEpoch);
+          }
+        }
+      );
+    } catch {
+      this.controller.showToast(`已将 ${undoIds.length} 篇文章标为已读`);
+    }
+  }
+
+  private runBatchMarkReadBeforeHours(hours: number): void {
+    const scopeTarget = this.activeScopeTarget();
+    const epoch = this.controller.currentSessionEpoch();
+    const cutoffIso = new Date(Date.now() - hours * 3600 * 1000).toISOString();
+    void this.controller.markScopeReadBefore(cutoffIso, scopeTarget).then((undoIds: number[]) => {
+      this.showBatchUndoSnackBar(undoIds, epoch);
+    });
+  }
+
+  @Builder
+  private markReadMenuBuilder() {
+    Menu() {
+      MenuItem({ content: '全部标为已读' })
+        .onClick(() => {
+          this.confirmMarkAllRead();
+        })
+      if (this.controller.capabilities.mark_read_published_before) {
+        MenuItem({ content: '24 小时前标为已读' })
+          .onClick(() => {
+            this.runBatchMarkReadBeforeHours(24);
+          })
+        MenuItem({ content: '7 天前标为已读' })
+          .onClick(() => {
+            this.runBatchMarkReadBeforeHours(24 * 7);
+          })
+      }
+    }
+  }
+
   private confirmMarkAllRead(): void {
-    const scopeTarget: ScopeFilter =
-      this.mode === 'readlater'
-        ? { scope: 'readlater', targetId: 0, label: '稍后阅读' }
-        : this.mode === 'scope'
-          ? this.controller.subScope
-          : this.controller.scope;
+    const scopeTarget = this.activeScopeTarget();
     const count = this.activeEntryCount();
+    const epoch = this.controller.currentSessionEpoch();
     this.getUIContext().showAlertDialog({
       title: '确认全部标为已读？',
       message: `将把「${this.resolvedTitle()}」下当前共 ${count} 篇范围文章在服务端标记为已读。`,
@@ -177,7 +242,9 @@ export struct EntryListView {
         value: '确认标已读',
         fontColor: $r('app.color.danger_text'),
         action: () => {
-          void this.controller.markScopeAllRead(scopeTarget);
+          void this.controller.markScopeAllRead(scopeTarget).then((undoIds: number[]) => {
+            this.showBatchUndoSnackBar(undoIds, epoch);
+          });
         }
       }
     });
@@ -260,9 +327,15 @@ export struct EntryListView {
     Row() {
       Button() {
         Column({ space: 2 }) {
-          SymbolGlyph(entry.is_read_later ? $r('sys.symbol.bookmark') : $r('sys.symbol.bookmark_fill'))
-            .fontSize(18)
-            .fontColor([$r('app.color.on_accent_text')])
+          if (entry.is_read_later) {
+            SymbolGlyph($r('sys.symbol.bookmark'))
+              .fontSize(18)
+              .fontColor([$r('app.color.on_accent_text')])
+          } else {
+            SymbolGlyph($r('sys.symbol.bookmark_fill'))
+              .fontSize(18)
+              .fontColor([$r('app.color.on_accent_text')])
+          }
           Text(entry.is_read_later ? '取消稍后' : '稍后读')
             .fontSize(11)
             .fontColor($r('app.color.on_accent_text'))
@@ -354,16 +427,30 @@ export struct EntryListView {
       })
 
       if (this.activeEntryCount() > 0 && this.mode !== 'readlater') {
-        CircleIconButton({
-          symbol: $r('sys.symbol.checkmark_circle'),
-          iconSize: IconButtonMetrics.GLYPH_SIZE,
-          bgColor: $r('app.color.surface_subtle'),
-          iconColor: $r('app.color.text_secondary'),
-          label: '全部标已读',
-          onTap: () => {
-            this.confirmMarkAllRead();
-          }
-        })
+        if (this.controller.capabilities.mark_read_published_before) {
+          CircleIconButton({
+            symbol: $r('sys.symbol.checkmark_circle'),
+            iconSize: IconButtonMetrics.GLYPH_SIZE,
+            bgColor: $r('app.color.surface_subtle'),
+            iconColor: $r('app.color.text_secondary'),
+            label: '批量标已读选项',
+            hasMenu: true,
+            menuBuilder: (): void => {
+              this.markReadMenuBuilder();
+            }
+          })
+        } else {
+          CircleIconButton({
+            symbol: $r('sys.symbol.checkmark_circle'),
+            iconSize: IconButtonMetrics.GLYPH_SIZE,
+            bgColor: $r('app.color.surface_subtle'),
+            iconColor: $r('app.color.text_secondary'),
+            label: '全部标已读',
+            onTap: () => {
+              this.confirmMarkAllRead();
+            }
+          })
+        }
       }
 
       if (this.showMenuButton) {
@@ -537,13 +624,15 @@ export struct EntryListView {
             if (!(this.mode === 'scope' && this.controller.loadingSubScope)) {
               ListItem() {
                 Column({ space: 12 }) {
-                  SymbolGlyph(
-                    this.mode === 'readlater'
-                      ? $r('sys.symbol.bookmark')
-                      : $r('sys.symbol.doc_text')
-                  )
-                    .fontSize(40)
-                    .fontColor([$r('app.color.text_subtle')])
+                  if (this.mode === 'readlater') {
+                    SymbolGlyph($r('sys.symbol.bookmark'))
+                      .fontSize(40)
+                      .fontColor([$r('app.color.text_subtle')])
+                  } else {
+                    SymbolGlyph($r('sys.symbol.doc_text'))
+                      .fontSize(40)
+                      .fontColor([$r('app.color.text_subtle')])
+                  }
 
                   Text(
                     this.controller.syncing

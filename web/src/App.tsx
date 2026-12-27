@@ -1,13 +1,20 @@
 import { Loader2, RefreshCw, Server, Smartphone, X } from 'lucide-react'
 import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, setTokenUpdatedHandler, setUnauthorizedHandler } from './api/client'
-import { ActionDialog, type ActionDialogConfig } from './components/ActionDialog'
+import { ActionDialog } from './components/ActionDialog'
 import { ArticleReader } from './components/ArticleReader'
 import { GlobalPodcastBar } from './components/AudioPlayer'
 import { EntryList } from './components/EntryList'
 import type { CommandPaletteItem, GlobalSearchTab } from './components/GlobalSearchModal'
 import { OnboardingGuide } from './components/OnboardingGuide'
 import { Sidebar } from './components/Sidebar'
+import { useAuthAndDesktopProfile } from './hooks/useAuthAndDesktopProfile'
+import { useEntryDetailCache } from './hooks/useEntryDetailCache'
+import { useFeedAndFolderTree } from './hooks/useFeedAndFolderTree'
+import { useGlobalShortcuts } from './hooks/useGlobalShortcuts'
+import { useModalCoordinator } from './hooks/useModalCoordinator'
+import { HANDOFF_DISMISSED_TS_KEY, useReadingProgressAndHandoff } from './hooks/useReadingProgressAndHandoff'
+import { useToastAndUndo } from './hooks/useToastAndUndo'
 import { AuthPage } from './pages/AuthPage'
 import type { SettingsSection } from './pages/SettingsPage'
 
@@ -34,19 +41,15 @@ const LocateFallbackModal = lazy(() =>
 )
 const UnsubscribeModal = lazy(() => import('./components/UnsubscribeModal').then((m) => ({ default: m.UnsubscribeModal })))
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })))
-import type { LocateFallbackState } from './components/LocateFallbackModal'
-import type { ShareHandoffModalState } from './components/ShareHandoffModal'
 import {
   type DesktopConfig,
   type ServerProfile,
-  isDesktopApp,
   isDesktopFullscreen,
   isMacDesktopApp,
   loadDesktopConfig,
   normalizeServerURL,
   openExternalURL,
   probeServer,
-  saveDesktopConfig,
   setDesktopTransportFailoverHandler,
   setDownloadUnauthorizedHandler,
   syncActiveConnection,
@@ -67,7 +70,6 @@ import type {
   PodcastTrack,
   ReadMode,
   RefreshBarState,
-  RefreshStatus,
   ScopeState,
   SettingsMap,
   Tag,
@@ -77,7 +79,6 @@ import type {
 import {
   type ExtendedWorkspaceState,
   type ParsedLocator,
-  getLocalDeviceIdentity,
   parseLocatorURL,
 } from './utils/handoff'
 import { clientLog } from './utils/logger'
@@ -99,25 +100,11 @@ import {
 
 type Pane = 'sidebar' | 'list' | 'article'
 
-const ENTRY_DETAIL_CACHE_LIMIT = 10
-const ENTRY_DETAIL_CACHE_MAX_CHARS = 2_000_000
 const AUX_SET_CACHE_LIMIT = 200
 const SCROLL_MARK_FLUSH_MS = 400
 const PANE_WIDTHS_STORAGE_KEY = 'feedweir.pane_widths'
 const DEFAULT_SIDEBAR_WIDTH = 256
 const DEFAULT_LIST_WIDTH = 384
-
-const HANDOFF_DISMISSED_TS_KEY = 'feedweir.handoff_dismissed_ts'
-
-function loadDismissedHandoffTs(): number {
-  try {
-    const raw = window.localStorage.getItem(HANDOFF_DISMISSED_TS_KEY)
-    const n = Number(raw || 0)
-    return Number.isFinite(n) && n > 0 ? n : 0
-  } catch {
-    return 0
-  }
-}
 
 function saveDismissedHandoffTs(ts: number): void {
   try {
@@ -194,10 +181,6 @@ function shallowEqualSettings(a: SettingsMap, b: SettingsMap): boolean {
     if (a[k] !== b[k]) return false
   }
   return true
-}
-
-function entryContentSize(e: Entry): number {
-  return (e.content_html?.length ?? 0) + (e.fulltext_html?.length ?? 0)
 }
 
 function addBoundedSetItem(set: Set<number>, id: number, limit = AUX_SET_CACHE_LIMIT): void {
@@ -346,17 +329,40 @@ export default function App() {
 
   const [settings, setSettings] = useState<SettingsMap>({})
   const [metadataReady, setMetadataReady] = useState(false)
-  const [folders, setFolders] = useState<Folder[]>([])
-  const [feeds, setFeeds] = useState<Feed[]>([])
-  const [tags, setTags] = useState<Tag[]>([])
-  const [totalUnread, setTotalUnread] = useState(0)
-  const [pinnedUnread, setPinnedUnread] = useState(0)
-  const [readLaterCount, setReadLaterCount] = useState(0)
-  const [annotationsCount, setAnnotationsCount] = useState(0)
-  const annotationsCountRef = useRef(annotationsCount)
-  annotationsCountRef.current = annotationsCount
-  const [focusFeedRequest, setFocusFeedRequest] = useState<{ seq: number; feedId: number } | null>(null)
-  const pendingAutoOpenFeedIdRef = useRef<number | null>(null)
+  const {
+    folders,
+    setFolders,
+    feeds,
+    setFeeds,
+    tags,
+    setTags,
+    totalUnread,
+    setTotalUnread,
+    pinnedUnread,
+    setPinnedUnread,
+    readLaterCount,
+    setReadLaterCount,
+    annotationsCount,
+    setAnnotationsCount,
+    annotationsCountRef,
+    focusFeedRequest,
+    setFocusFeedRequest,
+    pendingAutoOpenFeedIdRef,
+    refreshStatus,
+    setRefreshStatus,
+    refreshStatusRef,
+    refreshSummary,
+    setRefreshSummary,
+    singleRefreshTarget,
+    setSingleRefreshTarget,
+    refreshPollTimerRef,
+    refreshLastSyncCompletedRef,
+    refreshLastSyncNewEntriesRef,
+    refreshPollSeqRef,
+    refreshBootCheckedRef,
+    clearRefreshProgressTimers,
+    showRefreshSummary,
+  } = useFeedAndFolderTree()
   const selectAndOpenEntryRef = useRef<((entry: Entry) => Promise<void>) | null>(null)
 
   const [scope, setScope] = useState<ScopeState>({ scope: 'all', targetId: 0, label: '全部订阅源' })
@@ -368,37 +374,54 @@ export default function App() {
   const [searchScope, setSearchScope] = useState<'current' | 'all'>('current')
   const [searchMode, setSearchMode] = useState<'keyword' | 'semantic'>('keyword')
   const [debouncedQuery, setDebouncedQuery] = useState('')
-  const [globalSearch, setGlobalSearch] = useState<{ open: boolean; tab: GlobalSearchTab }>({
-    open: false,
-    tab: 'all',
-  })
+  const {
+    globalSearch,
+    setGlobalSearch,
+    shareHandoffModal,
+    setShareHandoffModal,
+    locateFallback,
+    setLocateFallback,
+    locateFallbackBusy,
+    setLocateFallbackBusy,
+    shortcutsOpen,
+    setShortcutsOpen,
+    feedbackOpen,
+    setFeedbackOpen,
+    addFeedOpen,
+    setAddFeedOpen,
+    addFeedInitialTab,
+    setAddFeedInitialTab,
+    editingFeed,
+    setEditingFeed,
+    archiveRulesFeed,
+    setArchiveRulesFeed,
+    feedHealthOpen,
+    setFeedHealthOpen,
+    ingestRulesOpen,
+    setIngestRulesOpen,
+    unsubscribingFeed,
+    setUnsubscribingFeed,
+    setReaderOverlayOpen,
+    actionDialog,
+    setActionDialog,
+    hasBlockingModal,
+  } = useModalCoordinator()
   const [readerSearchHighlight, setReaderSearchHighlight] = useState<{ entryId: number; query: string } | null>(null)
-  const [shareHandoffModal, setShareHandoffModal] = useState<ShareHandoffModalState>(null)
-  const [locateFallback, setLocateFallback] = useState<LocateFallbackState | null>(null)
-  const [locateFallbackBusy, setLocateFallbackBusy] = useState<'refresh' | 'subscribe' | 'clip' | null>(null)
-  const [pendingHandoffTarget, setPendingHandoffTarget] = useState<{
-    entryId: number
-    ratio?: number
-    quote?: string
-    seq: number
-  } | null>(null)
-  const handoffSeqRef = useRef(0)
-  const deviceIdentityRef = useRef(getLocalDeviceIdentity())
-  const lastReadingProgressRef = useRef<{ entryId: number; ratio: number; mode: ReadMode }>({
-    entryId: 0,
-    ratio: 0,
-    mode: 'feed',
-  })
-  const dismissedHandoffTsRef = useRef<number>(loadDismissedHandoffTs())
-  const [handoffBanner, setHandoffBanner] = useState<{
-    entryId: number
-    entryTitle: string
-    deviceLabel: string
-    scrollRatio: number
-    readMode?: ReadMode
-    updatedAt: number
-  } | null>(null)
-  const pendingDeepLinkRef = useRef<string | null>(null)
+  const {
+    pendingHandoffTarget,
+    setPendingHandoffTarget,
+    handoffSeqRef,
+    deviceIdentityRef,
+    lastReadingProgressRef,
+    dismissedHandoffTsRef,
+    handoffBanner,
+    setHandoffBanner,
+    pendingDeepLinkRef,
+    collapsedFoldersTimerRef,
+    workspaceSaveTimerRef,
+    lastSavedWorkspaceKeyRef,
+    clearWorkspaceSyncTimers,
+  } = useReadingProgressAndHandoff()
   const [entries, setEntries] = useState<Entry[]>([])
   const [totalEntries, setTotalEntries] = useState(0)
   const [loadingEntries, setLoadingEntries] = useState(false)
@@ -430,17 +453,6 @@ export default function App() {
   const sidebarCollapsedRef = useRef(sidebarCollapsed)
   sidebarCollapsedRef.current = sidebarCollapsed
   const [fullscreen, setFullscreen] = useState(false)
-  const [shortcutsOpen, setShortcutsOpen] = useState(false)
-  const [feedbackOpen, setFeedbackOpen] = useState(false)
-  const [addFeedOpen, setAddFeedOpen] = useState(false)
-  const [addFeedInitialTab, setAddFeedInitialTab] = useState<'feed' | 'clip' | 'opml'>('feed')
-  const [editingFeed, setEditingFeed] = useState<Feed | null>(null)
-  const [archiveRulesFeed, setArchiveRulesFeed] = useState<Feed | null>(null)
-  const [feedHealthOpen, setFeedHealthOpen] = useState(false)
-  const [ingestRulesOpen, setIngestRulesOpen] = useState(false)
-  const [unsubscribingFeed, setUnsubscribingFeed] = useState<Feed | null>(null)
-  const [readerOverlayOpen, setReaderOverlayOpen] = useState(false)
-  const [actionDialog, setActionDialog] = useState<ActionDialogConfig | null>(null)
   const [ttsToggleSeq, setTtsToggleSeq] = useState(0)
   const [readerPageScrollReq, setReaderPageScrollReq] = useState<{ seq: number; dir: 1 | -1 } | null>(null)
   const [loadingFulltext, setLoadingFulltext] = useState(false)
@@ -456,23 +468,22 @@ export default function App() {
   const [activePodcast, setActivePodcast] = useState<PodcastTrack | null>(null)
   const [activePodcastPlaying, setActivePodcastPlaying] = useState(false)
   const [podcastPlayTrigger, setPodcastPlayTrigger] = useState(0)
-  const [toast, setToast] = useState<{ kind: 'error' | 'info'; message: string } | null>(null)
-  const toastTimerRef = useRef<number | null>(null)
-  const [undoToast, setUndoToast] = useState<{
-    token: number
-    message: string
-    entryIds: number[]
-    expectedCount: number
-    undoing: boolean
-    error?: string
-  } | null>(null)
-  const undoToastRef = useRef(undoToast)
-  undoToastRef.current = undoToast
-  const undoToastTimerRef = useRef<number | null>(null)
-  const undoToastStartedAtRef = useRef(0)
-  const undoToastRemainingRef = useRef(8000)
-  const undoToastPausedRef = useRef(false)
-  const undoToastTokenRef = useRef(0)
+  const {
+    toast,
+    setToast,
+    clearToastTimer,
+    undoToast,
+    setUndoToast,
+    undoToastPausedRef,
+    clearUndoToastTimer,
+    dismissUndoToast,
+    openUndoToast,
+    pauseUndoToast,
+    resumeUndoToast,
+    showToast,
+    notifyError,
+    notifyInfo,
+  } = useToastAndUndo()
   const syncRetryTimerRef = useRef<number | null>(null)
   const [serverCapabilities, setServerCapabilities] = useState<{
     mark_read_published_before: boolean
@@ -494,44 +505,26 @@ export default function App() {
   const podcastBarWrapRef = useRef<HTMLDivElement | null>(null)
   const [podcastBarHeight, setPodcastBarHeight] = useState(0)
 
-  const desktopMode = isDesktopApp()
-  const [desktopConfig, setDesktopConfig] = useState<DesktopConfig>({ activeProfileId: '', profiles: [] })
-  const [connectedUrl, setConnectedUrl] = useState('')
-  const [connectionMeta, setConnectionMeta] = useState<{
-    source: 'local' | 'remote'
-    latencyMs: number
-    profileName: string
-  } | null>(null)
-  const [switchingServer, setSwitchingServer] = useState(false)
-  const [probingServer, setProbingServer] = useState(false)
-  const [desktopAuthNotice, setDesktopAuthNotice] = useState('')
-  const desktopConfigRef = useRef<DesktopConfig>(desktopConfig)
-  desktopConfigRef.current = desktopConfig
-  const desktopConnectSeqRef = useRef(0)
-  const switchSnapshotRef = useRef<{
-    activeProfileId: string
-    connectedUrl: string
-    connectionMeta: {
-      source: 'local' | 'remote'
-      latencyMs: number
-      profileName: string
-    } | null
-    token: string
-  } | null>(null)
-  const unauthorizedHandlingRef = useRef(false)
-
-  const updateDesktopConfig = useCallback(
-    async (updater: (cur: DesktopConfig) => DesktopConfig, persist = true): Promise<DesktopConfig> => {
-      const nextCfg = updater(desktopConfigRef.current)
-      desktopConfigRef.current = nextCfg
-      setDesktopConfig(nextCfg)
-      if (persist) {
-        await saveDesktopConfig(nextCfg)
-      }
-      return nextCfg
-    },
-    [],
-  )
+  const {
+    desktopMode,
+    desktopConfig,
+    setDesktopConfig,
+    desktopConfigRef,
+    connectedUrl,
+    setConnectedUrl,
+    connectionMeta,
+    setConnectionMeta,
+    switchingServer,
+    setSwitchingServer,
+    probingServer,
+    setProbingServer,
+    desktopAuthNotice,
+    setDesktopAuthNotice,
+    desktopConnectSeqRef,
+    switchSnapshotRef,
+    unauthorizedHandlingRef,
+    updateDesktopConfig,
+  } = useAuthAndDesktopProfile()
 
   const entryReqSeqRef = useRef(0)
   const urlHydratedRef = useRef(false)
@@ -567,63 +560,21 @@ export default function App() {
   const autoFetchFailedIdsRef = useRef<Set<number>>(new Set())
   const prefetchedIdsRef = useRef<Set<number>>(new Set())
   const openedEntryIdsRef = useRef<Set<number>>(new Set())
-  const fulltextPromiseMapRef = useRef<Map<number, Promise<Entry>>>(new Map())
-  const entryDetailCacheRef = useRef<Map<number, Entry>>(new Map())
-  const entryDetailCacheCharsRef = useRef(0)
-  const entryDetailPromiseMapRef = useRef<Map<number, Promise<Entry>>>(new Map())
+  const {
+    entryDetailCacheRef,
+    entryDetailPromiseMapRef,
+    fulltextPromiseMapRef,
+    clearEntryDetailCache,
+    deleteEntryDetailCacheItem,
+    putEntryDetailCache,
+    fetchEntryDetailDeduped,
+    fetchFulltextDeduped,
+  } = useEntryDetailCache(sessionEpochRef, userRef)
   const scrollMarkQueueRef = useRef<Set<number>>(new Set())
   const scrollMarkTimerRef = useRef<number | null>(null)
   const scrollMarkPendingResolversRef = useRef<Array<{ id: number; resolve: (ok: boolean) => void }>>([])
   const lastNativeThemeRef = useRef<string>('')
   const syncEpochRef = useRef(0)
-  const collapsedFoldersTimerRef = useRef<number | null>(null)
-  const workspaceSaveTimerRef = useRef<number | null>(null)
-  const lastSavedWorkspaceKeyRef = useRef('')
-  const [refreshStatus, setRefreshStatus] = useState<RefreshStatus | null>(null)
-  const refreshStatusRef = useRef<RefreshStatus | null>(null)
-  refreshStatusRef.current = refreshStatus
-  const [refreshSummary, setRefreshSummary] = useState<{ text: string; target: 'sidebar' | 'list' } | null>(null)
-  const [singleRefreshTarget, setSingleRefreshTarget] = useState<'sidebar' | 'list' | null>(null)
-  const refreshPollTimerRef = useRef<number | null>(null)
-  const refreshSummaryTimerRef = useRef<number | null>(null)
-  const refreshLastSyncCompletedRef = useRef(0)
-  const refreshLastSyncNewEntriesRef = useRef(0)
-  const refreshPollSeqRef = useRef(0)
-  const refreshBootCheckedRef = useRef(false)
-
-  const clearRefreshProgressTimers = useCallback(() => {
-    refreshPollSeqRef.current += 1
-    if (refreshPollTimerRef.current !== null) {
-      window.clearTimeout(refreshPollTimerRef.current)
-      refreshPollTimerRef.current = null
-    }
-    if (refreshSummaryTimerRef.current !== null) {
-      window.clearTimeout(refreshSummaryTimerRef.current)
-      refreshSummaryTimerRef.current = null
-    }
-  }, [])
-
-  const showRefreshSummary = useCallback((text: string, target: 'sidebar' | 'list' = 'sidebar') => {
-    if (refreshSummaryTimerRef.current !== null) {
-      window.clearTimeout(refreshSummaryTimerRef.current)
-    }
-    setRefreshSummary({ text, target })
-    refreshSummaryTimerRef.current = window.setTimeout(() => {
-      refreshSummaryTimerRef.current = null
-      setRefreshSummary(null)
-    }, 3500)
-  }, [])
-
-  const clearWorkspaceSyncTimers = useCallback(() => {
-    if (collapsedFoldersTimerRef.current !== null) {
-      window.clearTimeout(collapsedFoldersTimerRef.current)
-      collapsedFoldersTimerRef.current = null
-    }
-    if (workspaceSaveTimerRef.current !== null) {
-      window.clearTimeout(workspaceSaveTimerRef.current)
-      workspaceSaveTimerRef.current = null
-    }
-  }, [])
 
   const clearScrollMarkQueue = useCallback(() => {
     if (scrollMarkTimerRef.current !== null) {
@@ -637,98 +588,12 @@ export default function App() {
     scrollMarkPendingResolversRef.current = []
   }, [])
 
-  const clearEntryDetailCache = useCallback(() => {
-    entryDetailCacheRef.current.clear()
-    entryDetailCacheCharsRef.current = 0
-  }, [])
-
-  const deleteEntryDetailCacheItem = useCallback((id: number) => {
-    const old = entryDetailCacheRef.current.get(id)
-    if (!old) return
-    entryDetailCacheCharsRef.current = Math.max(0, entryDetailCacheCharsRef.current - entryContentSize(old))
-    entryDetailCacheRef.current.delete(id)
-  }, [])
-
-  const clearToastTimer = useCallback(() => {
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current)
-      toastTimerRef.current = null
-    }
-  }, [])
-
-  const clearUndoToastTimer = useCallback(() => {
-    if (undoToastTimerRef.current !== null) {
-      window.clearTimeout(undoToastTimerRef.current)
-      undoToastTimerRef.current = null
-    }
-  }, [])
-
-  const dismissUndoToast = useCallback(() => {
-    clearUndoToastTimer()
-    undoToastPausedRef.current = false
-    undoToastRemainingRef.current = 8000
-    setUndoToast(null)
-  }, [clearUndoToastTimer])
-
-  const scheduleUndoToastTimer = useCallback(
-    (token: number, durationMs: number) => {
-      clearUndoToastTimer()
-      undoToastStartedAtRef.current = Date.now()
-      undoToastRemainingRef.current = durationMs
-      undoToastTimerRef.current = window.setTimeout(() => {
-        undoToastTimerRef.current = null
-        undoToastPausedRef.current = false
-        setUndoToast((cur) => (cur && cur.token === token && !cur.undoing ? null : cur))
-      }, durationMs)
-    },
-    [clearUndoToastTimer],
-  )
-
-  const openUndoToast = useCallback(
-    (entryIds: number[], message: string) => {
-      const token = ++undoToastTokenRef.current
-      undoToastPausedRef.current = false
-      setUndoToast({
-        token,
-        message,
-        entryIds,
-        expectedCount: entryIds.length,
-        undoing: false,
-      })
-      scheduleUndoToastTimer(token, 8000)
-    },
-    [scheduleUndoToastTimer],
-  )
-
-  const pauseUndoToast = useCallback(() => {
-    if (undoToastPausedRef.current || undoToastTimerRef.current === null) return
-    const elapsed = Date.now() - undoToastStartedAtRef.current
-    undoToastRemainingRef.current = Math.max(0, undoToastRemainingRef.current - elapsed)
-    undoToastPausedRef.current = true
-    clearUndoToastTimer()
-  }, [clearUndoToastTimer])
-
   const clearSyncRetryTimer = useCallback(() => {
     if (syncRetryTimerRef.current !== null) {
       window.clearTimeout(syncRetryTimerRef.current)
       syncRetryTimerRef.current = null
     }
   }, [])
-
-  const resumeUndoToast = useCallback(() => {
-    if (!undoToastPausedRef.current) return
-    undoToastPausedRef.current = false
-    const token = undoToastTokenRef.current
-    const rem = undoToastRemainingRef.current
-    if (rem <= 0) {
-      setUndoToast((cur) => (cur && cur.token === token && !cur.undoing ? null : cur))
-      return
-    }
-    const cur = undoToastRef.current
-    if (cur && cur.token === token && !cur.undoing) {
-      scheduleUndoToastTimer(token, rem)
-    }
-  }, [scheduleUndoToastTimer])
 
   useEffect(() => {
     if (!activePodcast || pageMode !== 'reader') {
@@ -746,33 +611,6 @@ export default function App() {
     ro.observe(el)
     return () => ro.disconnect()
   }, [activePodcast, pageMode])
-
-  const showToast = useCallback(
-    (kind: 'error' | 'info', message: string, durationMs: number) => {
-      clearToastTimer()
-      setToast({ kind, message })
-      toastTimerRef.current = window.setTimeout(() => {
-        toastTimerRef.current = null
-        setToast((cur) => (cur && cur.kind === kind && cur.message === message ? null : cur))
-      }, durationMs)
-    },
-    [clearToastTimer],
-  )
-
-  const notifyError = useCallback(
-    (err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err)
-      showToast('error', msg, 5500)
-    },
-    [showToast],
-  )
-
-  const notifyInfo = useCallback(
-    (msg: string) => {
-      showToast('info', msg, 3500)
-    },
-    [showToast],
-  )
 
   const resetSessionState = useCallback(
     (clearURL = false, clearOfflineCache = false) => {
@@ -1898,72 +1736,6 @@ export default function App() {
       })
       .catch(() => {})
   }, [user, metadataReady])
-
-  const putEntryDetailCache = useCallback((entry: Entry) => {
-    const cache = entryDetailCacheRef.current
-    deleteEntryDetailCacheItem(entry.id)
-    const nextSize = entryContentSize(entry)
-    cache.set(entry.id, entry)
-    entryDetailCacheCharsRef.current += nextSize
-    while (
-      cache.size > 1 &&
-      (cache.size > ENTRY_DETAIL_CACHE_LIMIT || entryDetailCacheCharsRef.current > ENTRY_DETAIL_CACHE_MAX_CHARS)
-    ) {
-      const oldestKey = cache.keys().next().value
-      if (oldestKey === undefined) break
-      deleteEntryDetailCacheItem(oldestKey)
-    }
-  }, [deleteEntryDetailCacheItem])
-
-  const fetchEntryDetailDeduped = useCallback(
-    (entryId: number): Promise<Entry> => {
-      const existing = entryDetailPromiseMapRef.current.get(entryId)
-      if (existing) return existing
-      const epoch = sessionEpochRef.current
-      const p = api
-        .getEntry(entryId)
-        .then((detail) => {
-          if (sessionEpochRef.current === epoch && userRef.current) {
-            putEntryDetailCache(detail)
-          }
-          return detail
-        })
-        .finally(() => {
-          if (sessionEpochRef.current === epoch) {
-            entryDetailPromiseMapRef.current.delete(entryId)
-          }
-        })
-      entryDetailPromiseMapRef.current.set(entryId, p)
-      return p
-    },
-    [putEntryDetailCache],
-  )
-
-  const fetchFulltextDeduped = useCallback(
-    (entryId: number, force = false): Promise<Entry> => {
-      if (!force) {
-        const existing = fulltextPromiseMapRef.current.get(entryId)
-        if (existing) return existing
-      }
-      const epoch = sessionEpochRef.current
-      const p = api
-        .fetchFulltext(entryId, force)
-        .then((updated) => {
-          if (sessionEpochRef.current === epoch && userRef.current) {
-            putEntryDetailCache(updated)
-          }
-          return updated
-        })
-        .finally(() => {
-          if (sessionEpochRef.current === epoch && fulltextPromiseMapRef.current.get(entryId) === p) {
-            fulltextPromiseMapRef.current.delete(entryId)
-          }
-        })
-      fulltextPromiseMapRef.current.set(entryId, p)
-      return p
-    },
-    [putEntryDetailCache],
-  )
 
   const triggerFulltextFetch = useCallback(
     async (entry: Entry, isAuto = false, force = false) => {
@@ -3245,35 +3017,18 @@ export default function App() {
   )
 
   // Global Keyboard Shortcuts (including H / L / ArrowLeft / ArrowRight)
-  useEffect(() => {
-    if (
-      !user ||
-      pageMode !== 'reader' ||
-      feedbackOpen ||
-      globalSearch.open ||
-      Boolean(shareHandoffModal) ||
-      Boolean(locateFallback) ||
-      Boolean(unsubscribingFeed) ||
-      Boolean(editingFeed) ||
-      Boolean(archiveRulesFeed) ||
-      feedHealthOpen ||
-      ingestRulesOpen ||
-      shortcutsOpen ||
-      addFeedOpen ||
-      readerOverlayOpen ||
-      Boolean(actionDialog)
-    ) {
+  useGlobalShortcuts((e: KeyboardEvent) => {
+    if (!user || pageMode !== 'reader' || hasBlockingModal) {
       return
     }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isIMEComposing(e)) return
-      const target = e.target as HTMLElement | null
-      const tag = target?.tagName
-      const isEditable =
-        tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target?.isContentEditable)
-      const isInteractiveTarget = Boolean(
-        target?.closest('button, a, [role="button"], [role="menuitem"], summary'),
-      )
+    if (isIMEComposing(e)) return
+    const target = e.target as HTMLElement | null
+    const tag = target?.tagName
+    const isEditable =
+      tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target?.isContentEditable)
+    const isInteractiveTarget = Boolean(
+      target?.closest('button, a, [role="button"], [role="menuitem"], summary'),
+    )
 
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
         const lowerMeta = e.key.toLowerCase()
@@ -3462,51 +3217,7 @@ export default function App() {
         e.preventDefault()
         setTtsToggleSeq((n) => n + 1)
       }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [
-    user,
-    pageMode,
-    feedbackOpen,
-    globalSearch.open,
-    shareHandoffModal,
-    locateFallback,
-    unsubscribingFeed,
-    editingFeed,
-    archiveRulesFeed,
-    feedHealthOpen,
-    ingestRulesOpen,
-    shortcutsOpen,
-    addFeedOpen,
-    readerOverlayOpen,
-    actionDialog,
-    activePane,
-    isMobile,
-    fullscreen,
-    desktopMode,
-    sidebarCollapsed,
-    stepEntry,
-    selectedEntry,
-    entries,
-    selectAndOpenEntry,
-    handleRefresh,
-    viewConfig,
-    isCustomFeed,
-    handleUpdateViewConfig,
-    handleMarkAllRead,
-    handleMarkAboveRead,
-    handleToggleRead,
-    handleToggleReadLater,
-    handleToggleArchiveEntry,
-    handleArchiveMedia,
-    handleFetchFulltext,
-    handleChangeReadMode,
-    readMode,
-    handleChangeFontSize,
-    notifyInfo,
-    notifyError,
-  ])
+  })
 
   // Native desktop menu commands (Cmd+, settings, Cmd+R refresh)
   useEffect(() => {

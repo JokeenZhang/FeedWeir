@@ -2,5 +2,7 @@
   "modelVersion": "5.0.0",
   "description": "讯堰 FeedWeir HarmonyOS 7 原生客户端",
   "dependencies": {},
-  "devDependencies": {}
+  "devDependencies": {
+    "@ohos/hypium": "1.0.30"
+  }
 }

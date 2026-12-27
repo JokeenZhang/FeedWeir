@@ -1,5 +1,5 @@
 import { PendingMutationRow, SyncMutationItem } from '../model/Types';
-import { ApiClient } from '../network/ApiClient';
+import { ApiClient, HttpStatusError } from '../network/ApiClient';
 import { AccountDatabase } from '../storage/AccountDatabase';
 import { appLogger } from '../utils/AppLogger';
 
@@ -10,10 +10,17 @@ export class SyncEngine {
   private pendingForceBootstrap: boolean = false;
   private pushInFlight: Promise<void> | null = null;
   private pushDirty: boolean = false;
+  private capabilitiesProbedThisSession: boolean = false;
+  private sessionGen: number = 0;
 
   constructor(db: AccountDatabase, api: ApiClient) {
     this.db = db;
     this.api = api;
+  }
+
+  resetSessionState(): void {
+    this.sessionGen += 1;
+    this.capabilitiesProbedThisSession = false;
   }
 
   async sync(forceBootstrap: boolean = false): Promise<void> {
@@ -55,6 +62,11 @@ export class SyncEngine {
     if (forceBootstrap || currentSeq <= 0) {
       await this.runFullBootstrap();
       return;
+    }
+
+    const storedCaps = await this.db.getMeta('server_capabilities');
+    if (!this.capabilitiesProbedThisSession || !storedCaps) {
+      await this.probeCapabilitiesWithoutReset();
     }
 
     const mediaBackfilled = await this.db.getMeta('media_cols_backfilled');
@@ -125,10 +137,35 @@ export class SyncEngine {
     }
   }
 
+  private async probeCapabilitiesWithoutReset(): Promise<void> {
+    const gen = this.sessionGen;
+    try {
+      const boot = await this.api.bootstrap();
+      if (this.sessionGen !== gen) {
+        return;
+      }
+      await this.db.refreshServerCapabilities(boot);
+      if (this.sessionGen !== gen) {
+        return;
+      }
+      this.capabilitiesProbedThisSession = true;
+      appLogger.info('SyncEngine', `capabilities refreshed server_version=${boot.server_version ?? ''}`);
+    } catch (err) {
+      if (this.sessionGen !== gen) {
+        return;
+      }
+      if (err instanceof HttpStatusError && err.status === 401) {
+        throw err;
+      }
+      appLogger.warn('SyncEngine', `capabilities probe failed: ${(err as Error).message || String(err)}`);
+    }
+  }
+
   private async runFullBootstrap(): Promise<void> {
     appLogger.info('SyncEngine', 'starting full bootstrap sync');
     const boot = await this.api.bootstrap();
     await this.db.applyBootstrapMetadata(boot);
+    this.capabilitiesProbedThisSession = true;
     await this.pullChangesFrom(0, false);
     await this.db.setMeta('media_cols_backfilled', '1');
     await this.db.setMeta('phase5_sync_backfilled', '1');

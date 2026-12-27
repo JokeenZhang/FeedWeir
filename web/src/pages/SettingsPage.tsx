@@ -1,40 +1,28 @@
 import {
-  Archive,
-  Ban,
   BookOpen,
-  Check,
-  CheckCircle2,
-  Clock,
-  Cloud,
-  Database,
-  Download,
-  FileArchive,
-  HardDrive,
   KeyRound,
   Loader2,
-  LogOut,
   MessageSquarePlus,
   Palette,
-  Plus,
   RefreshCw,
-  RotateCcw,
-  Save,
   Search,
   ShieldCheck,
   Sparkles,
-  Trash2,
-  UploadCloud,
-  UserPlus,
   Users,
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import { ActionDialog, type ActionDialogConfig } from '../components/ActionDialog'
-import { ClashProxyCard } from '../components/ClashProxyCard'
 import { ClipperSettingsCard } from '../components/ClipperSettingsCard'
 import { McpSettingsPanel } from '../components/McpSettingsPanel'
-import { RecoveryAndDiagnosticsSection } from '../components/RecoveryAndDiagnosticsSection'
+import { SettingsAccountSection } from '../components/settings/SettingsAccountSection'
+import { SettingsFetcherSection } from '../components/settings/SettingsFetcherSection'
+import { SettingsReaderSection } from '../components/settings/SettingsReaderSection'
+import { SettingsSafetySection } from '../components/settings/SettingsSafetySection'
+import { SettingsThemeSection } from '../components/settings/SettingsThemeSection'
+import { SettingsUsersSection } from '../components/settings/SettingsUsersSection'
+import { GLOBAL_RETENTION_KEYS, GLOBAL_SETTING_KEYS, USER_RETENTION_KEYS } from '../components/settings/constants'
 import { SiYuanSettingsCard } from '../components/SiYuanSettingsCard'
 import { VectorSettingsCard } from '../components/VectorSettingsCard'
 import {
@@ -45,14 +33,7 @@ import {
   isDesktopApp,
   isMacDesktopApp,
 } from '../platform/bridge'
-import {
-  DARK_THEME_PRESETS,
-  DEFAULT_DARK_THEME_ID,
-  DEFAULT_LIGHT_THEME_ID,
-  LIGHT_THEME_PRESETS,
-  resolveThemeState,
-  type ThemePreset,
-} from '../themes/presets'
+import { resolveThemeState } from '../themes/presets'
 import type {
   AdminUser,
   BackupRecord,
@@ -66,15 +47,9 @@ import type {
   WebDAVBackupFile,
   WebDAVMode,
 } from '../types'
-import {
-  formatBytes,
-  getAnnotationDisplayMode,
-  getAnnotationMarkStyle,
-  isReaderTocEnabled,
-  parseReaderToolbarPins,
-  READER_TOOLBAR_PIN_OPTIONS,
-} from '../utils/viewConfig'
+import { formatBytes } from '../utils/viewConfig'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
+
 
 export type SettingsSection = 'safety' | 'theme' | 'reader' | 'ai' | 'fetcher' | 'users' | 'account'
 
@@ -124,31 +99,6 @@ const SETTINGS_SEARCH_INDEX: ReadonlyArray<SettingsSearchEntry> = [
   { id: 'users', label: '用户管理与配额', sectionLabel: '用户管理', keywords: '用户 账号 管理员 密码 配额', target: 'users', adminOnly: true },
   { id: 'account', label: '修改密码、退出与客户端信息', sectionLabel: '账号与客户端', keywords: '密码 退出 版本 客户端 托盘', target: 'account' },
 ]
-
-const GLOBAL_FETCHER_KEYS = [
-  'proxy_url',
-  'renderer_url',
-  'renderer_token',
-  'default_refresh_min',
-  'initial_fetch_max_entries',
-] as const
-
-const GLOBAL_RETENTION_KEYS = [
-  'retention_days',
-  'unread_retention_days',
-  'max_user_retention_days',
-  'archive_all_media',
-  'archive_media_on_save',
-  'backup_enabled',
-  'backup_hour',
-  'backup_keep_count',
-] as const
-
-const GLOBAL_SETTING_KEYS = [...GLOBAL_FETCHER_KEYS, ...GLOBAL_RETENTION_KEYS] as const
-
-const USER_RETENTION_KEYS = ['user_retention_days', 'user_unread_retention_days'] as const
-
-const READER_CSS_KEYS = ['custom_css'] as const
 
 export function SettingsPage({
   user,
@@ -1383,1391 +1333,118 @@ export function SettingsPage({
         {/* Right Panel */}
         <div className="min-w-0 flex-1 space-y-6 md:min-h-0 md:overflow-y-auto md:p-6">
           {section === 'safety' && (
-            <>
-              {/* Stats Grid */}
-              {stats && (
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  {isAdmin ? (
-                    <>
-                      <StatCard label="SQLite 主库" value={formatBytes(stats.db_bytes)} sub={`${stats.entry_count} 篇文章`} />
-                      <StatCard label="全站受保护文章" value={String(stats.protected_count)} sub="稍后阅读/标签/笔记/永久珍藏免删" />
-                      <StatCard label="本地图片资产" value={formatBytes(stats.assets_bytes)} sub={`${stats.assets_count} 个本地文件`} />
-                      <StatCard label="热备份快照" value={String(stats.backups_count)} sub={formatBytes(stats.backups_bytes)} />
-                    </>
-                  ) : (
-                    <>
-                      <StatCard label="我的订阅源" value={String(stats.feed_count)} sub="独立订阅空间" />
-                      <StatCard label="我的文章" value={String(stats.entry_count)} sub={`未读 ${stats.unread_count} 篇`} />
-                      <StatCard label="受保护文章" value={String(stats.protected_count)} sub="稍后阅读/标签/笔记/永久珍藏免删" />
-                      <StatCard label="已转内链文章" value={String(stats.media_archived_count)} sub="配图已存本地" />
-                    </>
-                  )}
-                </div>
-              )}
-
-              {/* Network Recovery & Diagnostics */}
-              <RecoveryAndDiagnosticsSection
-                isAdmin={isAdmin}
-                onFeedsChanged={onFeedsChanged}
-                onNotice={handleRecoveryNotice}
-              />
-
-              {/* Zero lock-in personal exports */}
-              <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
-                <h2 className="mb-1 flex items-center gap-2 text-base font-semibold">
-                  <HardDrive className="h-4 w-4 text-teal-600" />
-                  零锁定个人数据导出
-                </h2>
-                <p className="mb-4 text-xs text-stone-500 dark:text-zinc-400">
-                  随时以开放标准格式带走你名下的全部订阅、阅读状态与珍藏文章，可直接导入 Obsidian / 思源笔记或其他 RSS 阅读器。
-                </p>
-                <div className="flex flex-wrap gap-3">
-                  <a
-                    href="/api/opml/export"
-                    download="feedweir-subscriptions.opml"
-                    onClick={(e) => handleDesktopDownload(e, '/api/opml/export', 'feedweir-subscriptions.opml')}
-                    className="inline-flex items-center gap-2 rounded-xl border border-stone-300 px-4 py-2 text-sm font-medium hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                  >
-                    <Download className="h-4 w-4" />
-                    导出我的订阅 OPML
-                  </a>
-                  <a
-                    href="/api/export/archive"
-                    download="feedweir-archive.zip"
-                    onClick={(e) => handleDesktopDownload(e, '/api/export/archive', 'feedweir-archive.zip')}
-                    className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700"
-                  >
-                    <FileArchive className="h-4 w-4" />
-                    下载我的全量归档 (.zip)
-                  </a>
-                </div>
-                <p className="mt-2.5 text-[11px] text-stone-400">
-                  归档包内含：subscriptions.opml + metadata.json + saved/*.md（含 YAML Frontmatter）+ 关联的离线图片 assets/*
-                </p>
-              </div>
-
-              {/* Per-user WebDAV backup & restore */}
-              <form
-                onSubmit={(e) => void handleSaveWebDAVConfig(e)}
-                className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <h2 className="flex flex-wrap items-center gap-2 text-base font-semibold">
-                      <Cloud className="h-4 w-4 text-teal-600" />
-                      WebDAV 个人云备份与恢复
-                      {wdDirtyRef.current && (
-                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                          未保存更改
-                        </span>
-                      )}
-                    </h2>
-                    <p className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
-                      支持将个人配置（阅读偏好、主题、视图与划线笔记）、订阅 OPML 与全量归档推送到自有 WebDAV 网盘（密码仅只写加密存储，不回显、不导出）。
-                    </p>
-                  </div>
-                  {wdLastBackupAt && (
-                    <span className="rounded-lg bg-stone-100 px-2.5 py-1 text-[11px] text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
-                      上次备份：{new Date(wdLastBackupAt).toLocaleString('zh-CN')}
-                    </span>
-                  )}
-                </div>
-
-                {wdLastError && (
-                  <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-300">
-                    最近备份异常：{wdLastError}
-                  </div>
-                )}
-
-                {wdRestartNotice && (
-                  <div className="flex items-start justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                    <span className="leading-relaxed">{wdRestartNotice}</span>
-                    <button
-                      type="button"
-                      onClick={() => setWdRestartNotice(null)}
-                      aria-label="关闭重启提示"
-                      className="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                )}
-
-                <div className="grid gap-4 text-sm sm:grid-cols-2">
-                  <div className="sm:col-span-2">
-                    <label className="mb-1 block text-xs text-stone-500">WebDAV 服务根地址</label>
-                    <input
-                      type="url"
-                      placeholder="https://dav.example.com/dav"
-                      value={wdUrl}
-                      onChange={(e) => {
-                        wdDirtyRef.current = true
-                        setWdUrl(e.target.value)
-                      }}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-stone-500">账号 / 用户名</label>
-                    <input
-                      type="text"
-                      value={wdUsername}
-                      onChange={(e) => {
-                        wdDirtyRef.current = true
-                        setWdUsername(e.target.value)
-                      }}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                  <div>
-                    <div className="mb-1 flex items-center justify-between text-xs text-stone-500">
-                      <span>应用密码</span>
-                      {wdHasPassword && (
-                        <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-stone-500">
-                          <input
-                            type="checkbox"
-                            checked={wdClearPassword}
-                            onChange={(e) => {
-                              wdDirtyRef.current = true
-                              setWdClearPassword(e.target.checked)
-                            }}
-                          />
-                          清除已存密码
-                        </label>
-                      )}
-                    </div>
-                    <input
-                      type="password"
-                      disabled={wdClearPassword}
-                      placeholder={wdHasPassword ? '已保存密码，留空保持不变' : '输入 WebDAV 密码或应用专用密码'}
-                      value={wdPassword}
-                      onChange={(e) => {
-                        wdDirtyRef.current = true
-                        setWdPassword(e.target.value)
-                      }}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-stone-500">远端存放目录</label>
-                    <input
-                      type="text"
-                      placeholder="/FeedWeir"
-                      value={wdPath}
-                      onChange={(e) => {
-                        wdDirtyRef.current = true
-                        setWdPath(e.target.value)
-                      }}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="mb-1 block text-xs text-stone-500">备份内容模式</label>
-                      <select
-                        value={wdMode}
-                        onChange={(e) => {
-                          wdDirtyRef.current = true
-                          setWdMode(e.target.value as WebDAVMode)
-                        }}
-                        className="w-full rounded-lg border border-stone-300 px-2.5 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-800"
-                      >
-                        <option value="profile">轻量快照 (配置 + OPML + 笔记，不含图片)</option>
-                        <option value="full">全量便携归档 (.zip，含文章、笔记与可选图片)</option>
-                        {isAdmin && (
-                          <option value="db">整库 SQLite 快照 (.zip，用于新容器完整灾备)</option>
-                        )}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-xs text-stone-500">云端保留份数</label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={100}
-                        value={wdKeepCount}
-                        onChange={(e) => {
-                          wdDirtyRef.current = true
-                          setWdKeepCount(e.target.value)
-                        }}
-                        className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                      />
-                    </div>
-                  </div>
-                  {wdMode === 'full' && (
-                    <div className="sm:col-span-2">
-                      <label className="mb-1 block text-xs text-stone-500">全量归档图片打包策略</label>
-                      <select
-                        value={wdAssetScope}
-                        onChange={(e) => {
-                          wdDirtyRef.current = true
-                          setWdAssetScope(e.target.value as WebDAVAssetScope)
-                        }}
-                        className="w-full rounded-lg border border-stone-300 px-2.5 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-800"
-                      >
-                        <option value="protected">仅受保护文章图片（推荐：稍后阅读 / 标签 / 笔记 / 永久珍藏）</option>
-                        <option value="none">不打包图片（最小体积，仅保留文字与订阅结构）</option>
-                        <option value="all">打包全部本地缓存图片（体积较大）</option>
-                      </select>
-                      <p className="mt-1 text-[11px] text-stone-400">
-                        普通未收藏文章的历史配图无需打包到云盘；恢复订阅后若需看图仍可直接回源拉取。
-                      </p>
-                    </div>
-                  )}
-                  <div className="sm:col-span-2">
-                    <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={wdEnabled}
-                        onChange={(e) => {
-                          wdDirtyRef.current = true
-                          setWdEnabled(e.target.checked)
-                        }}
-                      />
-                      <span>开启每日自动 WebDAV 个人备份</span>
-                    </label>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="button"
-                    disabled={wdTesting}
-                    onClick={() => void handleTestWebDAV()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-3.5 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    {wdTesting ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
-                    测试连接
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={wdSaving}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-                  >
-                    {wdSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-                    保存 WebDAV 配置
-                  </button>
-                  <button
-                    type="button"
-                    disabled={wdBackingUp}
-                    onClick={() => void handleRunWebDAVBackupNow()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-teal-600/40 bg-teal-50/70 px-3.5 py-2 text-sm font-medium text-teal-700 hover:bg-teal-100/70 disabled:opacity-50 dark:bg-teal-950/30 dark:text-teal-300 dark:hover:bg-teal-950/50"
-                  >
-                    {wdBackingUp ? <Loader2 className="h-4 w-4 animate-spin" /> : <UploadCloud className="h-4 w-4" />}
-                    立即备份到云端
-                  </button>
-                  <button
-                    type="button"
-                    disabled={wdLoadingFiles}
-                    onClick={() => void handleLoadWebDAVBackups()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-3.5 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    {wdLoadingFiles ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-                    查看云端备份
-                  </button>
-                </div>
-
-                {wdFilesLoaded && wdFiles.length === 0 && (
-                  <div className="mt-2 rounded-xl border border-dashed border-stone-200 px-3 py-4 text-center text-xs text-stone-400 dark:border-zinc-800 dark:text-zinc-500">
-                    云端暂无历史备份文件
-                  </div>
-                )}
-
-                {wdFiles.length > 0 && (
-                  <div className="mt-2 divide-y divide-stone-100 rounded-xl border border-stone-200 text-xs dark:divide-zinc-800 dark:border-zinc-800">
-                    {wdFiles.map((wf) => (
-                      <div key={wf.name} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <span className="truncate font-mono font-medium text-stone-800 dark:text-zinc-100">{wf.name}</span>
-                            <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
-                              {wf.mode === 'db' ? '整库 DB' : wf.mode === 'full' ? '全量 ZIP' : '轻量配置'}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 text-[11px] text-stone-500">
-                            {formatBytes(wf.size)}
-                            {wf.modified_at && !wf.modified_at.startsWith('0001-')
-                              ? ` · ${new Date(wf.modified_at).toLocaleString('zh-CN')}`
-                              : ''}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={Boolean(wdRestoringFile)}
-                          onClick={() => setWdRestoreTarget(wf)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-stone-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-stone-700 disabled:opacity-50 dark:bg-zinc-700 dark:hover:bg-zinc-600"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          从该备份恢复
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </form>
-
-              {/* Per-user cache retention policy */}
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault()
-                  void saveFormKeys(USER_RETENTION_KEYS)
-                }}
-                className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <h2 className="flex flex-wrap items-center gap-2 text-base font-semibold">
-                      <Clock className="h-4 w-4 text-teal-600" />
-                      个人文章缓存保留策略
-                      {hasDirtyKeys(USER_RETENTION_KEYS) && (
-                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                          未保存更改
-                        </span>
-                      )}
-                    </h2>
-                    <p className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
-                      留空跟随全站默认；填 <code className="rounded bg-stone-100 px-1 dark:bg-zinc-800">0</code> 表示不自动清理；或填 <code className="rounded bg-stone-100 px-1 dark:bg-zinc-800">3~3650</code> 天。受保护文章（稍后阅读 / 标签 / 永久珍藏）始终免删。
-                    </p>
-                  </div>
-                  {retentionPolicy && (
-                    <span className="rounded-lg bg-stone-100 px-2.5 py-1 text-xs text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
-                      当前生效：已读 {retentionPolicy.effective_read_days === 0 ? '不清理' : `${retentionPolicy.effective_read_days} 天`} · 未读 {retentionPolicy.effective_unread_days === 0 ? '不清理' : `${retentionPolicy.effective_unread_days} 天`}
-                      {retentionPolicy.max_days > 0 ? `（上限 ${retentionPolicy.max_days} 天）` : ''}
-                    </span>
-                  )}
-                </div>
-
-                <div className="grid gap-4 text-sm sm:grid-cols-2">
-                  <div>
-                    <label className="mb-1 block text-xs text-stone-500">
-                      我的普通已读文章保留天数（留空跟随全站 {retentionPolicy?.global_read_days ?? 180} 天）
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={3650}
-                      placeholder={retentionPolicy ? `跟随全局 (${retentionPolicy.global_read_days} 天)` : '跟随全局'}
-                      value={form.user_retention_days ?? ''}
-                      onChange={(e) => setVal('user_retention_days', e.target.value)}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-stone-500">
-                      我的普通未读文章保留天数（留空跟随全站 {retentionPolicy?.global_unread_days ?? 180} 天）
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={3650}
-                      placeholder={retentionPolicy ? `跟随全局 (${retentionPolicy.global_unread_days} 天)` : '跟随全局'}
-                      value={form.user_unread_retention_days ?? ''}
-                      onChange={(e) => setVal('user_unread_retention_days', e.target.value)}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    type="submit"
-                    disabled={saving}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-                  >
-                    <Save className="h-4 w-4" />
-                    保存个人保留策略
-                  </button>
-                  <button
-                    type="button"
-                    disabled={pruningMy}
-                    onClick={() => void handleRunMyPruneNow()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-4 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    {pruningMy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
-                    立即清理我的过期文章
-                  </button>
-                </div>
-              </form>
-
-              {/* Soft-unsubscribed archived feeds */}
-              <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
-                <div className="mb-3 flex items-center justify-between gap-2">
-                  <div>
-                    <h2 className="flex items-center gap-2 text-base font-semibold">
-                      <Archive className="h-4 w-4 text-teal-600" />
-                      已退订保留源 ({unsubscribedFeeds.length})
-                    </h2>
-                    <p className="text-xs text-stone-500 dark:text-zinc-400">
-                      退订时选择「保留全部历史数据」的订阅源会暂存于此；恢复订阅或重新导入 OPML 时将自动无损衔接历史文章且不重复抓取。
-                    </p>
-                  </div>
-                </div>
-                {unsubscribedFeeds.length === 0 ? (
-                  <p className="py-5 text-center text-sm text-stone-400">暂无保留历史数据的已退订订阅源。</p>
-                ) : (
-                  <div className="divide-y divide-stone-100 text-sm dark:divide-zinc-800">
-                    {unsubscribedFeeds.map((uf) => {
-                      const busy = Boolean(workingFeedIds[uf.id])
-                      return (
-                        <div key={uf.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate font-medium text-stone-900 dark:text-zinc-100">{uf.title}</div>
-                            <div className="truncate text-xs text-stone-500 dark:text-zinc-400">
-                              {uf.feed_url} · {uf.entry_count ?? 0} 篇历史文章
-                              {uf.unsubscribed_at ? ` · 退订于 ${new Date(uf.unsubscribed_at).toLocaleString('zh-CN')}` : ''}
-                            </div>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleRestoreArchivedFeed(uf)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-                            >
-                              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
-                              恢复订阅
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handlePurgeArchivedFeed(uf, 'unprotected')}
-                              className="rounded-lg border border-stone-200 px-2.5 py-1.5 text-xs text-stone-600 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                            >
-                              删普通文章
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handlePurgeArchivedFeed(uf, 'all')}
-                              className="rounded-lg border border-red-200 px-2.5 py-1.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50 dark:border-red-900/50 dark:text-red-400 dark:hover:bg-red-950/30"
-                            >
-                              彻底删除
-                            </button>
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {isAdmin && stats?.data_dir && (
-                <div className="rounded-2xl border border-stone-200 bg-white p-4 text-xs text-stone-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
-                  <div className="mb-2 font-semibold text-stone-800 dark:text-zinc-100">当前生效存储挂载路径</div>
-                  <div className="grid gap-1.5 font-mono sm:grid-cols-3">
-                    <div className="truncate" title={stats.data_dir}>主库：{stats.data_dir}</div>
-                    <div className="truncate" title={stats.assets_dir}>图片：{stats.assets_dir}</div>
-                    <div className="truncate" title={stats.backups_dir}>备份：{stats.backups_dir}</div>
-                  </div>
-                </div>
-              )}
-
-              {isAdmin && (
-                <>
-                  {/* Global Retention & Backup Strategy */}
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault()
-                      void saveFormKeys(GLOBAL_SETTING_KEYS)
-                    }}
-                    className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900"
-                  >
-                    <h2 className="flex flex-wrap items-center gap-2 text-base font-semibold">
-                      <span>全站保留策略、图片内链与自动备份规则（管理员）</span>
-                      {hasDirtyKeys(GLOBAL_RETENTION_KEYS) && (
-                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                          未保存更改
-                        </span>
-                      )}
-                    </h2>
-                    <div className="grid gap-4 text-sm sm:grid-cols-2">
-                      <div>
-                        <label className="mb-1 block text-xs text-stone-500">普通已读文章保留天数（0 = 不清理，最小 3 天，默认 180）</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={3650}
-                          value={form.retention_days ?? '180'}
-                          onChange={(e) => setVal('retention_days', e.target.value)}
-                          className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                        />
-                        <p className="mt-1 text-[11px] text-stone-400">仅「稍后阅读」、带标签与手动「永久珍藏」的文章免于自动清理；清理文章时同步回收其独占的本地图片。</p>
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-xs text-stone-500">普通未读文章保留天数（0 = 不清理，最小 3 天，默认 180）</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={3650}
-                          value={form.unread_retention_days ?? '180'}
-                          onChange={(e) => setVal('unread_retention_days', e.target.value)}
-                          className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                        />
-                        <p className="mt-1 text-[11px] text-stone-400">超期未读普通文章自动清理并同步回收对应图片，防止订阅积累爆盘。</p>
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-xs text-stone-500">热备份保留份数</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={100}
-                          value={form.backup_keep_count ?? '14'}
-                          onChange={(e) => setVal('backup_keep_count', e.target.value)}
-                          className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-xs text-stone-500">每日自动维护/备份时间（小时 0-23）</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={23}
-                          value={form.backup_hour ?? '3'}
-                          onChange={(e) => setVal('backup_hour', e.target.value)}
-                          className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                        />
-                      </div>
-                      <div className="sm:col-span-2">
-                        <label className="mb-1 block text-xs text-stone-500">
-                          普通用户个人保留天数上限（0 = 不限制，最小 3 天，默认 0）
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={3650}
-                          value={form.max_user_retention_days ?? '0'}
-                          onChange={(e) => setVal('max_user_retention_days', e.target.value)}
-                          className="w-full rounded-lg border border-stone-300 px-3 py-2 sm:w-64 dark:border-zinc-700 dark:bg-zinc-800"
-                        />
-                        <p className="mt-1 text-[11px] text-stone-400">
-                          大于 0 时限制普通用户（含个人覆盖设置）的最大保留天数，且禁止其设为 0（不清理）。
-                        </p>
-                      </div>
-                      <div className="flex flex-col justify-center gap-2 sm:col-span-2">
-                        <label className="flex cursor-pointer items-center gap-2">
-                          <input
-                            type="checkbox"
-                            checked={form.archive_all_media !== 'false'}
-                            onChange={(e) => setVal('archive_all_media', String(e.target.checked))}
-                          />
-                          <span>所有新文章与抓全文后的图片自动下载为本地内链（推荐，防源站删图）</span>
-                        </label>
-                        <label className="flex cursor-pointer items-center gap-2">
-                          <input
-                            type="checkbox"
-                            checked={form.archive_media_on_save === 'true'}
-                            onChange={(e) => setVal('archive_media_on_save', String(e.target.checked))}
-                          />
-                          <span>加入稍后阅读或打标签时补全缺失配图</span>
-                        </label>
-                        <label className="flex cursor-pointer items-center gap-2">
-                          <input
-                            type="checkbox"
-                            checked={form.backup_enabled === 'true'}
-                            onChange={(e) => setVal('backup_enabled', String(e.target.checked))}
-                          />
-                          <span>启用每日 SQLite 一致性热备份</span>
-                        </label>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-3">
-                      <button
-                        type="submit"
-                        disabled={saving}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700"
-                      >
-                        <Save className="h-4 w-4" />
-                        保存策略
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleRunPruneNow}
-                        disabled={pruning}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-4 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                      >
-                        {pruning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
-                        立即执行清理与图片回收
-                      </button>
-                    </div>
-                  </form>
-
-                  {/* Global SQLite Backup List */}
-                  <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
-                    <div className="mb-3 flex items-center justify-between">
-                      <div>
-                        <h2 className="flex items-center gap-2 text-base font-semibold">
-                          <Database className="h-4 w-4 text-teal-600" />
-                          全站 SQLite 热备份快照
-                        </h2>
-                        <p className="text-xs text-stone-500">建议配合 NAS 的同步备份功能将 backups 目录同步至网盘实现 3-2-1 备份。</p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleCreateBackup}
-                        disabled={creatingBackup}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-stone-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-stone-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
-                      >
-                        {creatingBackup ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
-                        立即备份
-                      </button>
-                    </div>
-
-                    {backups.length === 0 ? (
-                      <p className="py-6 text-center text-sm text-stone-400">暂无备份记录，点击右上角「立即备份」生成首份快照。</p>
-                    ) : (
-                      <div className="divide-y divide-stone-100 dark:divide-zinc-800">
-                        {backups.map((b) => (
-                          <div key={b.id} className="flex items-center justify-between py-2.5 text-sm">
-                            <div>
-                              <div className="font-mono text-xs font-medium">{b.filename}</div>
-                              <div className="text-xs text-stone-500">
-                                {new Date(b.created_at).toLocaleString('zh-CN')} · {formatBytes(b.size_bytes)} ·{' '}
-                                {b.trigger_type === 'auto' ? '自动备份' : '手动备份'}
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <a
-                                href={`/api/backups/${encodeURIComponent(b.filename)}/download`}
-                                download={b.filename}
-                                onClick={(e) =>
-                                  handleDesktopDownload(
-                                    e,
-                                    `/api/backups/${encodeURIComponent(b.filename)}/download`,
-                                    b.filename,
-                                  )
-                                }
-                                className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1 text-xs hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                              >
-                                <Download className="h-3.5 w-3.5" />
-                                下载
-                              </a>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteBackup(b.filename)}
-                                className="rounded-lg p-1.5 text-stone-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </>
-              )}
-            </>
+            <SettingsSafetySection
+              isAdmin={isAdmin}
+              form={form}
+              saving={saving}
+              stats={stats}
+              retentionPolicy={retentionPolicy}
+              backups={backups}
+              unsubscribedFeeds={unsubscribedFeeds}
+              workingFeedIds={workingFeedIds}
+              creatingBackup={creatingBackup}
+              pruning={pruning}
+              pruningMy={pruningMy}
+              webdav={{
+                state: {
+                  enabled: wdEnabled,
+                  url: wdUrl,
+                  username: wdUsername,
+                  password: wdPassword,
+                  hasPassword: wdHasPassword,
+                  clearPassword: wdClearPassword,
+                  path: wdPath,
+                  mode: wdMode,
+                  assetScope: wdAssetScope,
+                  keepCount: wdKeepCount,
+                  lastBackupAt: wdLastBackupAt,
+                  lastError: wdLastError,
+                  files: wdFiles,
+                  filesLoaded: wdFilesLoaded,
+                  saving: wdSaving,
+                  testing: wdTesting,
+                  backingUp: wdBackingUp,
+                  loadingFiles: wdLoadingFiles,
+                  restoringFile: wdRestoringFile,
+                  restartNotice: wdRestartNotice,
+                  dirtyRef: wdDirtyRef,
+                },
+                actions: {
+                  setEnabled: setWdEnabled,
+                  setUrl: setWdUrl,
+                  setUsername: setWdUsername,
+                  setPassword: setWdPassword,
+                  setClearPassword: setWdClearPassword,
+                  setPath: setWdPath,
+                  setMode: setWdMode,
+                  setAssetScope: setWdAssetScope,
+                  setKeepCount: setWdKeepCount,
+                  setRestoreTarget: setWdRestoreTarget,
+                  setRestartNotice: setWdRestartNotice,
+                  saveConfig: handleSaveWebDAVConfig,
+                  testConnection: handleTestWebDAV,
+                  runBackupNow: handleRunWebDAVBackupNow,
+                  loadBackups: handleLoadWebDAVBackups,
+                },
+              }}
+              setVal={setVal}
+              hasDirtyKeys={hasDirtyKeys}
+              saveFormKeys={saveFormKeys}
+              handleRunMyPruneNow={handleRunMyPruneNow}
+              handleRunPruneNow={handleRunPruneNow}
+              handleCreateBackup={handleCreateBackup}
+              handleDeleteBackup={handleDeleteBackup}
+              handleDesktopDownload={handleDesktopDownload}
+              handleRestoreArchivedFeed={handleRestoreArchivedFeed}
+              handlePurgeArchivedFeed={handlePurgeArchivedFeed}
+              handleRecoveryNotice={handleRecoveryNotice}
+              onFeedsChanged={onFeedsChanged}
+            />
           )}
 
           {section === 'users' && isAdmin && (
-            <>
-              <form
-                onSubmit={handleCreateUser}
-                className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
-              >
-                <h2 className="flex items-center gap-2 text-base font-semibold">
-                  <UserPlus className="h-4 w-4 text-teal-600" />
-                  创建新用户（不开放公开注册）
-                </h2>
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <div>
-                    <label className="mb-1 block text-xs text-stone-500">用户名（2-64位）</label>
-                    <input
-                      type="text"
-                      required
-                      minLength={2}
-                      maxLength={64}
-                      value={newUsername}
-                      onChange={(e) => setNewUsername(e.target.value)}
-                      placeholder="例如 family1"
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-stone-500">初始密码（至少6位）</label>
-                    <input
-                      type="password"
-                      required
-                      minLength={6}
-                      maxLength={72}
-                      value={newUserPwd}
-                      onChange={(e) => setNewUserPwd(e.target.value)}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-stone-500">角色权限</label>
-                    <select
-                      value={newUserRole}
-                      onChange={(e) => setNewUserRole(e.target.value as 'user' | 'admin')}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                    >
-                      <option value="user">普通用户（独立阅读空间）</option>
-                      <option value="admin">管理员</option>
-                    </select>
-                  </div>
-                </div>
-                <button
-                  type="submit"
-                  disabled={creatingUser}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-                >
-                  {creatingUser ? <Loader2 className="h-4 w-4 animate-spin" /> : <UserPlus className="h-4 w-4" />}
-                  创建账号
-                </button>
-              </form>
-
-              <div className="rounded-2xl border border-stone-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
-                <h2 className="mb-3 text-base font-semibold">用户列表 ({users.length})</h2>
-                <div className="divide-y divide-stone-100 dark:divide-zinc-800">
-                  {users.map((u) => {
-                    const isSelf = u.id === user.id
-                    return (
-                      <div key={u.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="font-medium">{u.username}</span>
-                            <span
-                              className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
-                                u.role === 'admin'
-                                  ? 'bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300'
-                                  : 'bg-stone-100 text-stone-700 dark:bg-zinc-800 dark:text-zinc-300'
-                              }`}
-                            >
-                              {u.role === 'admin' ? '管理员' : '普通用户'}
-                            </span>
-                            {u.disabled && (
-                              <span className="rounded bg-red-100 px-1.5 py-0.5 text-[11px] font-medium text-red-700 dark:bg-red-950 dark:text-red-300">
-                                已禁用
-                              </span>
-                            )}
-                            {isSelf && <span className="text-xs text-stone-400">(当前登录)</span>}
-                          </div>
-                          <div className="mt-0.5 text-xs text-stone-500">
-                            {u.feed_count} 个订阅 · {u.entry_count} 篇文章
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={isSelf}
-                            onClick={() => void handleToggleUserRole(u)}
-                            className="rounded-lg border border-stone-200 px-2.5 py-1 text-xs hover:bg-stone-50 disabled:opacity-40 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                          >
-                            {u.role === 'admin' ? '降为普通用户' : '设为管理员'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleResetUserPassword(u)}
-                            className="rounded-lg border border-stone-200 px-2.5 py-1 text-xs hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                          >
-                            重置密码
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isSelf}
-                            onClick={() => void handleToggleUserDisabled(u)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1 text-xs hover:bg-stone-50 disabled:opacity-40 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                          >
-                            {u.disabled ? (
-                              <>
-                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                                启用
-                              </>
-                            ) : (
-                              <>
-                                <Ban className="h-3.5 w-3.5 text-amber-600" />
-                                禁用
-                              </>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isSelf || u.role === 'admin'}
-                            onClick={() => void handleDeleteUser(u)}
-                            title={u.role === 'admin' ? '管理员不可直接删除' : '删除用户'}
-                            className="rounded-lg p-1.5 text-stone-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-30 dark:hover:bg-red-950/30"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            </>
+            <SettingsUsersSection
+              user={user}
+              users={users}
+              newUsername={newUsername}
+              newUserPwd={newUserPwd}
+              newUserRole={newUserRole}
+              creatingUser={creatingUser}
+              setNewUsername={setNewUsername}
+              setNewUserPwd={setNewUserPwd}
+              setNewUserRole={setNewUserRole}
+              handleCreateUser={handleCreateUser}
+              handleToggleUserRole={handleToggleUserRole}
+              handleToggleUserDisabled={handleToggleUserDisabled}
+              handleResetUserPassword={handleResetUserPassword}
+              handleDeleteUser={handleDeleteUser}
+            />
           )}
 
           {section === 'theme' && (
-            <div className="space-y-5">
-              <div className="rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h2 className="flex items-center gap-2 text-base font-semibold">
-                      <Palette className="h-4 w-4 text-teal-600" />
-                      外观主题与墨水屏
-                    </h2>
-                    <p className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
-                      当前生效：<span className="font-medium text-stone-800 dark:text-zinc-200">{themeState.summaryLabel}</span>
-                      {!themeState.eink && (
-                        <>
-                          {' '}· 浅色首选「{themeState.lightPreset.name}」/ 深色首选「{themeState.darkPreset.name}」
-                        </>
-                      )}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={savingTheme}
-                    onClick={() =>
-                      void applyThemePatch(
-                        {
-                          theme_mode: 'auto',
-                          light_theme: DEFAULT_LIGHT_THEME_ID,
-                          dark_theme: DEFAULT_DARK_THEME_ID,
-                          eink_mode: 'false',
-                        },
-                        '已恢复默认外观主题',
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 px-2.5 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    恢复默认
-                  </button>
-                </div>
-
-                <div className="mt-4 divide-y divide-stone-100 rounded-xl border border-stone-200/80 dark:divide-zinc-800 dark:border-zinc-800">
-                  <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
-                    <div>
-                      <div className="font-medium text-stone-900 dark:text-zinc-100">自动切换</div>
-                      <div className="text-xs text-stone-500 dark:text-zinc-400">
-                        跟随系统浅色 / 深色外观自动切换下面选定的浅色与深色主题
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={!themeState.eink && themeState.mode === 'auto'}
-                      disabled={savingTheme}
-                      onChange={(e) => {
-                        const checked = e.target.checked
-                        const nextMode = checked ? 'auto' : prefersDark ? 'dark' : 'light'
-                        void applyThemePatch(
-                          {
-                            theme_mode: nextMode,
-                            eink_mode: 'false',
-                          },
-                          checked ? '已开启跟随系统自动切换' : `已锁定为${nextMode === 'dark' ? '深色' : '浅色'}外观`,
-                        )
-                      }}
-                      className="h-4 w-4 accent-teal-600"
-                    />
-                  </label>
-
-                  <div className="px-4 py-3">
-                    <label className="flex cursor-pointer items-center justify-between gap-4">
-                      <div>
-                        <div className="font-medium text-stone-900 dark:text-zinc-100">电子墨水屏幕</div>
-                        <div className="text-xs text-stone-500 dark:text-zinc-400">
-                          纯黑白高对比度显示，关闭过渡动画、毛玻璃与阴影，适合墨水屏与电纸书设备
-                        </div>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={themeState.eink}
-                        disabled={savingTheme}
-                        onChange={(e) => {
-                          const enabled = e.target.checked
-                          void applyThemePatch(
-                            { eink_mode: String(enabled) },
-                            enabled ? '已开启电子墨水屏模式' : '已退出电子墨水屏模式',
-                          )
-                        }}
-                        className="h-4 w-4 accent-teal-600"
-                      />
-                    </label>
-                    <label className="mt-2.5 flex cursor-pointer items-center gap-2 border-t border-stone-100 pt-2.5 text-xs text-stone-600 dark:border-zinc-800 dark:text-zinc-400">
-                      <input
-                        type="checkbox"
-                        checked={form.click_to_page === 'true'}
-                        disabled={savingTheme}
-                        onChange={(e) =>
-                          void applyThemePatch(
-                            { click_to_page: String(e.target.checked) },
-                            e.target.checked ? '已开启单击页面翻页' : '已关闭单击页面翻页',
-                          )
-                        }
-                        className="h-3.5 w-3.5 accent-teal-600"
-                      />
-                      <span>联动开启「单击页面翻页」（点击正文上下区域快速翻页）</span>
-                    </label>
-                  </div>
-                </div>
-              </div>
-
-              <div className="rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
-                <div className="mb-3 flex items-center justify-between">
-                  <div>
-                    <h3 className="font-semibold text-stone-900 dark:text-zinc-100">浅色主题 (16 套)</h3>
-                    <p className="text-xs text-stone-500 dark:text-zinc-400">
-                      {themeState.mode === 'auto'
-                        ? '系统处于浅色模式时生效'
-                        : '点击立即应用该浅色主题'}
-                    </p>
-                  </div>
-                  <span className="text-xs font-medium text-stone-500">{themeState.lightPreset.name}</span>
-                </div>
-                <div className="grid grid-cols-4 gap-2.5 sm:gap-3">
-                  {LIGHT_THEME_PRESETS.map((preset) => {
-                    const selected =
-                      !themeState.eink &&
-                      themeState.lightPreset.id === preset.id &&
-                      (themeState.mode === 'light' || themeState.mode === 'auto')
-                    const isPreferred = themeState.lightPreset.id === preset.id
-                    return (
-                      <ThemeSwatchCard
-                        key={preset.id}
-                        preset={preset}
-                        selected={selected}
-                        preferred={isPreferred}
-                        disabled={savingTheme}
-                        onSelect={() => {
-                          const keepAuto = themeState.mode === 'auto'
-                          const noticeMsg =
-                            keepAuto && prefersDark
-                              ? `已设「${preset.name}」为浅色首选（当前系统为深色模式）`
-                              : `已切换浅色主题：${preset.name}`
-                          void applyThemePatch(
-                            {
-                              light_theme: preset.id,
-                              eink_mode: 'false',
-                              ...(keepAuto ? {} : { theme_mode: 'light' }),
-                            },
-                            noticeMsg,
-                          )
-                        }}
-                      />
-                    )
-                  })}
-                </div>
-              </div>
-
-              <div className="rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
-                <div className="mb-3 flex items-center justify-between">
-                  <div>
-                    <h3 className="font-semibold text-stone-900 dark:text-zinc-100">深色主题 (16 套)</h3>
-                    <p className="text-xs text-stone-500 dark:text-zinc-400">
-                      {themeState.mode === 'auto'
-                        ? '系统处于深色模式时生效'
-                        : '点击立即应用该深色主题'}
-                    </p>
-                  </div>
-                  <span className="text-xs font-medium text-stone-500">{themeState.darkPreset.name}</span>
-                </div>
-                <div className="grid grid-cols-4 gap-2.5 sm:gap-3">
-                  {DARK_THEME_PRESETS.map((preset) => {
-                    const selected =
-                      !themeState.eink &&
-                      themeState.darkPreset.id === preset.id &&
-                      (themeState.mode === 'dark' || themeState.mode === 'auto')
-                    const isPreferred = themeState.darkPreset.id === preset.id
-                    return (
-                      <ThemeSwatchCard
-                        key={preset.id}
-                        preset={preset}
-                        selected={selected}
-                        preferred={isPreferred}
-                        disabled={savingTheme}
-                        onSelect={() => {
-                          const keepAuto = themeState.mode === 'auto'
-                          const noticeMsg =
-                            keepAuto && !prefersDark
-                              ? `已设「${preset.name}」为深色首选（当前系统为浅色模式）`
-                              : `已切换深色主题：${preset.name}`
-                          void applyThemePatch(
-                            {
-                              dark_theme: preset.id,
-                              eink_mode: 'false',
-                              ...(keepAuto ? {} : { theme_mode: 'dark' }),
-                            },
-                            noticeMsg,
-                          )
-                        }}
-                      />
-                    )
-                  })}
-                </div>
-              </div>
-
-              <div className="rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="font-semibold text-stone-900 dark:text-zinc-100">独立阅读纸面配色</h3>
-                    <p className="text-xs text-stone-500 dark:text-zinc-400">
-                      可将正文阅读区域与工作台外壳解耦（例如「深邃炭灰」外壳搭配「护眼暖沙」纸面）；电子墨水屏模式始终优先使用黑白高对比度。
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={savingTheme || themeState.eink}
-                    onClick={() => void applyThemePatch({ reader_paper_theme: '' }, '阅读纸面已恢复跟随外壳主题')}
-                    className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition disabled:opacity-50 ${
-                      !(form.reader_paper_theme || '').trim()
-                        ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                        : 'border-stone-200 text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800'
-                    }`}
-                  >
-                    跟随外壳主题
-                  </button>
-                </div>
-                {themeState.eink && (
-                  <p className="mb-3 rounded-lg bg-stone-100 px-3 py-2 text-xs text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
-                    当前已开启电子墨水屏模式，纸面配色暂不生效；关闭墨水屏模式后即可应用所选纸面。
-                  </p>
-                )}
-                <div className="space-y-3">
-                  <div className="grid grid-cols-4 gap-2.5 sm:grid-cols-4">
-                    {LIGHT_THEME_PRESETS.slice(0, 8).map((preset) => {
-                      const selected = !themeState.eink && (form.reader_paper_theme || '') === preset.id
-                      return (
-                        <ThemeSwatchCard
-                          key={`paper-${preset.id}`}
-                          preset={preset}
-                          selected={selected}
-                          preferred={selected}
-                          disabled={savingTheme || themeState.eink}
-                          onSelect={() =>
-                            void applyThemePatch(
-                              { reader_paper_theme: preset.id },
-                              `阅读纸面已切换为「${preset.name}」`,
-                            )
-                          }
-                        />
-                      )
-                    })}
-                  </div>
-                  <div className="grid grid-cols-4 gap-2.5 sm:grid-cols-4">
-                    {DARK_THEME_PRESETS.slice(0, 4).map((preset) => {
-                      const selected = !themeState.eink && (form.reader_paper_theme || '') === preset.id
-                      return (
-                        <ThemeSwatchCard
-                          key={`paper-${preset.id}`}
-                          preset={preset}
-                          selected={selected}
-                          preferred={selected}
-                          disabled={savingTheme || themeState.eink}
-                          onSelect={() =>
-                            void applyThemePatch(
-                              { reader_paper_theme: preset.id },
-                              `阅读纸面已切换为「${preset.name}」`,
-                            )
-                          }
-                        />
-                      )
-                    })}
-                  </div>
-                </div>
-              </div>
-            </div>
+            <SettingsThemeSection
+              form={form}
+              prefersDark={prefersDark}
+              savingTheme={savingTheme}
+              themeState={themeState}
+              applyThemePatch={applyThemePatch}
+            />
           )}
 
           {section === 'reader' && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                void saveFormKeys(READER_CSS_KEYS)
-              }}
-              className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-base font-semibold">阅读排版与交互设置</h2>
-                <span className="inline-flex items-center gap-1 rounded-full bg-stone-100 px-2.5 py-0.5 text-[11px] font-medium text-stone-500 dark:bg-zinc-800 dark:text-zinc-400">
-                  {savingReader && <Loader2 className="h-3 w-3 animate-spin" />}
-                  {savingReader ? '保存中…' : '自动保存'}
-                </span>
-              </div>
-              <div className="grid gap-4 sm:grid-cols-3">
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">默认阅读模式</label>
-                  <select
-                    value={form.default_read_mode ?? 'feed'}
-                    onChange={(e) => void commitReaderPatch({ default_read_mode: e.target.value })}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  >
-                    <option value="feed">RSS 原文（默认）</option>
-                    <option value="fulltext">提取全文（自动加载）</option>
-                    <option value="embed">内嵌网页</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">外观主题</label>
-                  <button
-                    type="button"
-                    onClick={() => handleSelectSection('theme')}
-                    className="flex w-full items-center justify-between rounded-lg border border-stone-300 px-3 py-2 text-left hover:bg-stone-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700/70"
-                  >
-                    <span className="truncate">{themeState.summaryLabel}</span>
-                    <span className="ml-2 shrink-0 text-xs text-teal-600 dark:text-teal-400">配置 →</span>
-                  </button>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">正文字体</label>
-                  <select
-                    value={form.font_family ?? 'sans'}
-                    onChange={(e) => void commitReaderPatch({ font_family: e.target.value })}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  >
-                    <option value="sans">系统无衬线</option>
-                    <option value="serif">衬线阅读体</option>
-                    <option value="mono">等宽字体</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">默认字号 (px)</label>
-                  <input
-                    type="number"
-                    min={13}
-                    max={28}
-                    value={form.font_size ?? '17'}
-                    onChange={(e) => handleFontSizeInput(e.target.value)}
-                    onBlur={handleFontSizeBlur}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">行高</label>
-                  <select
-                    value={form.line_height ?? '1.78'}
-                    onChange={(e) => void commitReaderPatch({ line_height: e.target.value })}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  >
-                    <option value="1.5">紧凑 (1.5)</option>
-                    <option value="1.78">舒适 (1.78)</option>
-                    <option value="2.0">宽松 (2.0)</option>
-                    <option value="2.2">超宽 (2.2)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">版心宽度 (px)</label>
-                  <select
-                    value={form.content_width ?? '720'}
-                    onChange={(e) => void commitReaderPatch({ content_width: e.target.value })}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  >
-                    <option value="620">窄版 (620px)</option>
-                    <option value="720">标准 (720px)</option>
-                    <option value="840">较宽 (840px)</option>
-                    <option value="960">超宽 (960px)</option>
-                    <option value="0">自适应全宽</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">默认启动页</label>
-                  <select
-                    value={form.start_page ?? 'all'}
-                    onChange={(e) => void commitReaderPatch({ start_page: e.target.value })}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  >
-                    <option value="all">全部订阅源（无历史则默认）</option>
-                    <option value="today">今日文章</option>
-                    <option value="history">最近阅读</option>
-                    <option value="last">恢复上次阅读位置</option>
-                    <option value="pinned">特别关注（置顶订阅）</option>
-                    <option value="read_later">稍后阅读</option>
-                    {/^((feed|folder|tag):\d+)$/.test(form.start_page ?? '') && (
-                      <option value={form.start_page}>固定视图 ({form.start_page})</option>
-                    )}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">批注正文标记形态</label>
-                  <select
-                    value={getAnnotationMarkStyle(form)}
-                    onChange={(e) => void commitReaderPatch({ annotation_mark_style: e.target.value })}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  >
-                    <option value="underline">下划线（默认，沉浸无遮挡）</option>
-                    <option value="highlight">荧光高亮（色块 + 底线）</option>
-                    <option value="wavy">波浪下划线（手绘批注感）</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">批注笔记展示方式（可按订阅源单独覆写）</label>
-                  <select
-                    value={getAnnotationDisplayMode(form)}
-                    onChange={(e) => {
-                      const nextMode = e.target.value === 'sidebar' ? 'sidebar' : 'popup'
-                      void commitReaderPatch({
-                        annotation_display_mode: nextMode,
-                        annotation_margin_notes: nextMode === 'sidebar' ? 'true' : 'false',
-                      })
-                    }}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  >
-                    <option value="popup">悬停气泡 Popup（默认，不占右侧版心）</option>
-                    <option value="sidebar">侧栏边注展示（宽屏随行排列）</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="space-y-2.5 pt-1">
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={isReaderTocEnabled(form)}
-                    onChange={(e) => void commitReaderPatch({ reader_toc_enabled: String(e.target.checked) })}
-                  />
-                  <span>启用文章目录（在阅读器顶栏与右侧统一面板提供目录导航）</span>
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={form.list_infinite_scroll !== 'false'}
-                    onChange={(e) => void commitReaderPatch({ list_infinite_scroll: String(e.target.checked) })}
-                  />
-                  <span>文章列表滚底自动加载下一页</span>
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={form.show_feed_icons !== 'false'}
-                    onChange={(e) => void commitReaderPatch({ show_feed_icons: String(e.target.checked) })}
-                  />
-                  <span>列表显示订阅源图标</span>
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={form.show_failed_feed_badge !== 'false'}
-                    onChange={(e) => void commitReaderPatch({ show_failed_feed_badge: String(e.target.checked) })}
-                  />
-                  <span>侧边栏显示订阅源异常计数标签</span>
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={form.lazy_load_images !== 'false'}
-                    onChange={(e) => void commitReaderPatch({ lazy_load_images: String(e.target.checked) })}
-                  />
-                  <span>启用图像按需懒加载</span>
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={form.hide_toolbar_on_scroll === 'true'}
-                    onChange={(e) => void commitReaderPatch({ hide_toolbar_on_scroll: String(e.target.checked) })}
-                  />
-                  <span>向下滚动正文时隐藏顶部工具栏（默认固定展示）</span>
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={form.show_reading_progress === 'true'}
-                    onChange={(e) => void commitReaderPatch({ show_reading_progress: String(e.target.checked) })}
-                  />
-                  <span>显示阅读器顶部进度条（中性灰）</span>
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={form.click_to_page === 'true'}
-                    onChange={(e) => void commitReaderPatch({ click_to_page: String(e.target.checked) })}
-                  />
-                  <span>单击页面翻页（墨水屏/电纸书推荐开启）</span>
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={form.wrap_code_blocks !== 'false'}
-                    onChange={(e) => void commitReaderPatch({ wrap_code_blocks: String(e.target.checked) })}
-                  />
-                  <span>代码块自动换行</span>
-                </label>
-              </div>
-
-              <div className="rounded-xl border border-stone-200/80 bg-stone-50/60 p-3.5 dark:border-zinc-800 dark:bg-zinc-950/40">
-                <div className="mb-1 flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-stone-700 dark:text-zinc-200">
-                    阅读器顶栏固定按钮（最多 3 项）
-                  </span>
-                  <span className="text-[11px] text-stone-500 dark:text-zinc-400">
-                    已固定 {parseReaderToolbarPins(form.reader_toolbar_pins).length} / 3
-                  </span>
-                </div>
-                <p className="mb-2.5 text-[11px] text-stone-500 dark:text-zinc-400">
-                  未勾选的动作仍会保留在阅读器右上角「更多」菜单中，保持顶栏清爽专注。
-                </p>
-                <div className="grid gap-2 sm:grid-cols-2">
-                  {READER_TOOLBAR_PIN_OPTIONS.map((opt) => {
-                    const currentPins = parseReaderToolbarPins(form.reader_toolbar_pins)
-                    const checked = currentPins.includes(opt.id)
-                    const disabled = savingReader || (!checked && currentPins.length >= 3)
-                    return (
-                      <label
-                        key={opt.id}
-                        className={`flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 text-xs transition ${
-                          checked
-                            ? 'border-teal-500/70 bg-teal-50/60 dark:border-teal-700 dark:bg-teal-950/40'
-                            : 'border-stone-200 bg-white dark:border-zinc-800 dark:bg-zinc-900'
-                        } ${disabled ? 'cursor-not-allowed opacity-55' : ''}`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={disabled}
-                          onChange={(e) => {
-                            const nextPins = e.target.checked
-                              ? [...currentPins, opt.id].slice(0, 3)
-                              : currentPins.filter((id) => id !== opt.id)
-                            void commitReaderPatch(
-                              { reader_toolbar_pins: JSON.stringify(nextPins) },
-                              '已更新阅读器顶栏固定按钮',
-                            )
-                          }}
-                          className="mt-0.5 accent-teal-600"
-                        />
-                        <div className="min-w-0">
-                          <div className="font-medium text-stone-800 dark:text-zinc-200">{opt.label}</div>
-                          <div className="text-[11px] text-stone-500 dark:text-zinc-400">{opt.desc}</div>
-                        </div>
-                      </label>
-                    )
-                  })}
-                </div>
-              </div>
-
-              <div>
-                <div className="mb-1 flex items-center gap-2">
-                  <label className="block text-xs text-stone-500">自定义阅读区 CSS</label>
-                  {hasDirtyKeys(READER_CSS_KEYS) && (
-                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                      未保存更改
-                    </span>
-                  )}
-                </div>
-                <textarea
-                  rows={5}
-                  value={form.custom_css ?? ''}
-                  onChange={(e) => setVal('custom_css', e.target.value)}
-                  placeholder=".feedweir-prose { max-width: 720px; letter-spacing: 0.01em; }"
-                  className="w-full rounded-xl border border-stone-300 p-3 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-              >
-                <Save className="h-4 w-4" />
-                保存自定义 CSS
-              </button>
-            </form>
+            <SettingsReaderSection
+              form={form}
+              saving={saving}
+              savingReader={savingReader}
+              themeState={themeState}
+              setVal={setVal}
+              commitReaderPatch={commitReaderPatch}
+              handleFontSizeInput={handleFontSizeInput}
+              handleFontSizeBlur={handleFontSizeBlur}
+              handleSelectSection={handleSelectSection}
+              hasDirtyKeys={hasDirtyKeys}
+              saveFormKeys={saveFormKeys}
+            />
           )}
 
           {section === 'ai' && (
@@ -2808,255 +1485,48 @@ export function SettingsPage({
             </div>
           )}
 
-          {section === 'fetcher' && isAdmin && (
-            <div className="space-y-6">
-              <ClashProxyCard
-                isAdmin={isAdmin}
-                showInfo={showInfo}
-                showError={showError}
-                clearNotice={clearNotice}
-                onDirtyChange={handleClashDirtyChange}
-                discardSignal={clashDiscardSignal}
-              />
 
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault()
-                  void saveFormKeys(GLOBAL_SETTING_KEYS)
-                }}
-                className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
-              >
-              <h2 className="flex flex-wrap items-center gap-2 text-base font-semibold">
-                <span>全站抓取调度与代理设置（管理员）</span>
-                {hasDirtyKeys(GLOBAL_FETCHER_KEYS) && (
-                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                    未保存更改
-                  </span>
-                )}
-              </h2>
-              <div className="space-y-2.5">
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">
-                    全局代理地址（可选，支持 http:// / https:// / socks5:// / socks5h://）
-                  </label>
-                  <div className="flex flex-wrap gap-2">
-                    <input
-                      type="text"
-                      value={form.proxy_url ?? ''}
-                      onChange={(e) => {
-                        setVal('proxy_url', e.target.value)
-                        setProxyTestResult(null)
-                        setProxyTestError('')
-                      }}
-                      placeholder="http://192.168.1.2:7890"
-                      className="min-w-[220px] flex-1 rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                    <input
-                      type="url"
-                      value={proxyTestUrl}
-                      onChange={(e) => setProxyTestUrl(e.target.value)}
-                      placeholder="https://cp.cloudflare.com/generate_204"
-                      aria-label="代理测试目标 URL"
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 font-mono text-xs sm:w-64 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                    <button
-                      type="button"
-                      disabled={testingProxy}
-                      onClick={() => void handleTestAdminProxy()}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-3.5 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                    >
-                      {testingProxy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-                      测试代理连通性
-                    </button>
-                  </div>
-                  <p className="mt-1 text-[11px] text-stone-400">
-                    勾选了「优先通过全局代理」的订阅源会直接走此代理；其余订阅源在直连超时、被墙或遇到 403/5xx 时也会自动回退此代理重试一次（覆盖 RSS、全文、WebDAV 与图片下载）。
-                  </p>
-                  {proxyTestResult && (
-                    <div className="mt-2 rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-xs text-teal-800 dark:border-teal-900/60 dark:bg-teal-950/40 dark:text-teal-300">
-                      通过代理 <span className="font-mono">{proxyTestResult.proxy_url}</span> 访问 <span className="font-mono">{proxyTestResult.test_url}</span> 成功：HTTP {proxyTestResult.status_code} · 延迟 {proxyTestResult.latency_ms} ms
-                    </div>
-                  )}
-                  {proxyTestError && (
-                    <div className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
-                      {proxyTestError}
-                    </div>
-                  )}
-                </div>
-                <div className="rounded-xl border border-stone-200 bg-stone-50/80 p-3 text-xs text-stone-600 dark:border-zinc-800 dark:bg-zinc-800/50 dark:text-zinc-300">
-                  <div className="font-medium text-stone-800 dark:text-zinc-100">外部代理与内置 Clash 的优先级说明</div>
-                  <p className="mt-1 leading-relaxed">
-                    若上方已启用「内置 Clash 订阅代理」且内核处于运行状态，所有代理流量将优先经由内置 Clash 本地端口转发；仅在使用外部 Clash Verge / 独立代理网关时，才需要在此填写手动代理地址。
-                  </p>
-                </div>
-              </div>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">
-                    外部 JS 渲染服务地址（可选，兼容 Firecrawl /v1/scrape）
-                  </label>
-                  <input
-                    type="text"
-                    value={form.renderer_url ?? ''}
-                    onChange={(e) => setVal('renderer_url', e.target.value)}
-                    placeholder="http://127.0.0.1:3002/v1/scrape"
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  />
-                  <p className="mt-1 text-[11px] text-stone-400">
-                    默认留空保持零浏览器开销；仅当普通 HTTP 全文抓取失败时回退调用。
-                  </p>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">外部渲染服务 Bearer Token（可选）</label>
-                  <input
-                    type="password"
-                    value={form.renderer_token ?? ''}
-                    onChange={(e) => setVal('renderer_token', e.target.value)}
-                    placeholder="无认证要求留空即可"
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  />
-                </div>
-              </div>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">默认刷新间隔（分钟）</label>
-                  <input
-                    type="number"
-                    min={5}
-                    max={1440}
-                    value={form.default_refresh_min ?? '30'}
-                    onChange={(e) => setVal('default_refresh_min', e.target.value)}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-stone-500">新订阅首次抓取条数上限（0 = 不限）</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={1000}
-                    value={form.initial_fetch_max_entries ?? '0'}
-                    onChange={(e) => setVal('initial_fetch_max_entries', e.target.value)}
-                    className="w-full rounded-lg border border-stone-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-800"
-                  />
-                </div>
-              </div>
-              <button
-                type="submit"
-                disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 font-medium text-white hover:bg-teal-700"
-              >
-                <Save className="h-4 w-4" />
-                保存抓取配置
-              </button>
-              </form>
-            </div>
+          {section === 'fetcher' && isAdmin && (
+            <SettingsFetcherSection
+              form={form}
+              saving={saving}
+              isAdmin={isAdmin}
+              clashDiscardSignal={clashDiscardSignal}
+              proxyTestUrl={proxyTestUrl}
+              testingProxy={testingProxy}
+              proxyTestResult={proxyTestResult}
+              proxyTestError={proxyTestError}
+              setVal={setVal}
+              setProxyTestUrl={setProxyTestUrl}
+              setProxyTestResult={setProxyTestResult}
+              setProxyTestError={setProxyTestError}
+              hasDirtyKeys={hasDirtyKeys}
+              saveFormKeys={saveFormKeys}
+              handleTestAdminProxy={handleTestAdminProxy}
+              handleClashDirtyChange={handleClashDirtyChange}
+              showInfo={showInfo}
+              showError={showError}
+              clearNotice={clearNotice}
+            />
           )}
 
           {section === 'account' && (
-            <div className="space-y-6">
-              <form
-                onSubmit={handleChangePwd}
-                className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
-              >
-                <h2 className="text-base font-semibold">修改当前账号密码 ({user.username})</h2>
-                <div className="max-w-sm space-y-3">
-                  <div>
-                    <label className="mb-1 block text-xs text-stone-500">当前密码</label>
-                    <input
-                      type="password"
-                      required
-                      disabled={changingPwd}
-                      value={curPwd}
-                      onChange={(e) => setCurPwd(e.target.value)}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-stone-500">新密码（至少 6 位）</label>
-                    <input
-                      type="password"
-                      required
-                      minLength={6}
-                      disabled={changingPwd}
-                      value={newPwd}
-                      onChange={(e) => setNewPwd(e.target.value)}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-stone-500">确认新密码</label>
-                    <input
-                      type="password"
-                      required
-                      minLength={6}
-                      disabled={changingPwd}
-                      value={confirmNewPwd}
-                      onChange={(e) => setConfirmNewPwd(e.target.value)}
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={changingPwd}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-                  >
-                    {changingPwd && <Loader2 className="h-4 w-4 animate-spin" />}
-                    {changingPwd ? '更新中…' : '更新密码'}
-                  </button>
-                </div>
-              </form>
-
-              {isDesktopApp() && onToggleCloseToTray && (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
-                  <div>
-                    <div className="font-semibold">关闭主窗口时最小化到托盘</div>
-                    <div className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
-                      开启后点击关闭按钮不会中断播客播放或退出程序，可从系统托盘或 Dock 图标随时恢复。
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    aria-label="关闭主窗口时最小化到托盘"
-                    checked={desktopCloseToTray}
-                    onChange={(e) => void onToggleCloseToTray(e.target.checked)}
-                    className="h-4 w-4 accent-teal-600"
-                  />
-                </div>
-              )}
-
-              {onLogout && (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
-                  <div>
-                    <div className="font-semibold text-stone-900 dark:text-zinc-100">退出当前账号</div>
-                    <div className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
-                      注销当前浏览器或桌面端登录凭证，本地保留的订阅与文章数据不受影响。
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={onLogout}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-4 py-2 font-medium text-red-600 hover:bg-red-100 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-400 dark:hover:bg-red-950/50"
-                  >
-                    <LogOut className="h-4 w-4" />
-                    退出登录
-                  </button>
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
-                <div>
-                  <div className="font-semibold text-stone-900 dark:text-zinc-100">关于讯堰 FeedWeir</div>
-                  <div className="mt-0.5 text-xs text-stone-500 dark:text-zinc-400">
-                    当前版本：{clientVersion.label} v{clientVersion.version}
-                    {clientVersion.platform === 'desktop' && connectionLabel ? ` · ${connectionLabel}` : ''}
-                  </div>
-                </div>
-                <span className="rounded-lg bg-stone-100 px-2.5 py-1 font-mono text-xs text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
-                  v{clientVersion.version}
-                </span>
-              </div>
-            </div>
+            <SettingsAccountSection
+              user={user}
+              clientVersion={clientVersion}
+              curPwd={curPwd}
+              newPwd={newPwd}
+              confirmNewPwd={confirmNewPwd}
+              changingPwd={changingPwd}
+              desktopCloseToTray={desktopCloseToTray}
+              connectionLabel={connectionLabel}
+              setCurPwd={setCurPwd}
+              setNewPwd={setNewPwd}
+              setConfirmNewPwd={setConfirmNewPwd}
+              handleChangePwd={handleChangePwd}
+              onToggleCloseToTray={onToggleCloseToTray}
+              onLogout={onLogout}
+            />
           )}
         </div>
       </div>
@@ -3132,68 +1602,3 @@ export function SettingsPage({
   )
 }
 
-function StatCard({ label, value, sub }: { label: string; value: string; sub: string }) {
-  return (
-    <div className="rounded-2xl border border-stone-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
-      <div className="text-xs text-stone-500 dark:text-zinc-400">{label}</div>
-      <div className="mt-1 text-xl font-bold text-stone-900 dark:text-zinc-100">{value}</div>
-      <div className="mt-0.5 text-[11px] text-stone-400">{sub}</div>
-    </div>
-  )
-}
-
-function ThemeSwatchCard({
-  preset,
-  selected,
-  preferred,
-  disabled,
-  onSelect,
-}: {
-  preset: ThemePreset
-  selected: boolean
-  preferred: boolean
-  disabled?: boolean
-  onSelect: () => void
-}) {
-  return (
-    <button
-      type="button"
-      data-theme-swatch="true"
-      aria-pressed={selected}
-      disabled={disabled}
-      onClick={onSelect}
-      title={preset.name}
-      style={{
-        backgroundColor: preset.surface,
-        color: preset.text,
-        borderColor: selected ? preset.accent : preset.border,
-      }}
-      className={`relative flex aspect-square flex-col items-center justify-center rounded-2xl border-2 p-2 transition hover:scale-[1.02] disabled:opacity-60 ${
-        selected ? 'ring-2 ring-teal-500/35' : ''
-      }`}
-    >
-      {preferred && (
-        <span
-          data-theme-swatch="true"
-          style={{
-            backgroundColor: preset.accent,
-            color: preset.mode === 'dark' ? '#09090b' : '#ffffff',
-          }}
-          className="absolute right-1.5 top-1.5 inline-flex h-4 w-4 items-center justify-center rounded-full"
-        >
-          <Check className="h-2.5 w-2.5 stroke-[3]" />
-        </span>
-      )}
-      <span data-theme-swatch="true" className="text-lg font-semibold tracking-tight sm:text-xl">
-        Aa
-      </span>
-      <span
-        data-theme-swatch="true"
-        style={{ color: preset.muted }}
-        className="mt-1 max-w-full truncate text-[10px] font-medium"
-      >
-        {preset.name}
-      </span>
-    </button>
-  )
-}

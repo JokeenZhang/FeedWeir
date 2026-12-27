@@ -744,6 +744,37 @@ export struct SettingsView {
                 })
             }
             .width('100%')
+
+            Row() {
+              Column({ space: 2 }) {
+                Text('跨源严格 URL 去重')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_main'))
+                Text(
+                  this.controller.capabilities.cross_feed_dedup
+                    ? '按规范链接合并重复文章，不覆盖受保护内容'
+                    : '当前服务端暂不支持，请升级服务端后启用'
+                )
+                  .fontSize(11)
+                  .fontColor($r('app.color.text_muted'))
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.controller.crossFeedDedupEnabled })
+                .selectedColor($r('app.color.accent_primary'))
+                .switchPointColor($r('app.color.on_accent_text'))
+                .switchStyle({ unselectedColor: $r('app.color.input_border') })
+                .enabled(this.controller.capabilities.cross_feed_dedup)
+                .accessibilityText('切换跨源严格 URL 去重')
+                .onChange((isOn: boolean) => {
+                  if (isOn !== this.controller.crossFeedDedupEnabled) {
+                    void this.controller.setCrossFeedDedupEnabled(isOn);
+                  }
+                })
+            }
+            .width('100%')
           }
           .padding(16)
           .borderRadius(16)
@@ -814,8 +845,12 @@ export struct SettingsView {
           .backgroundColor($r('app.color.surface_background'))
           .border({ width: 0.5, color: $r('app.color.card_border') })
 
-          if (this.appVersionName.length > 0) {
-            Text(`讯堰 FeedWeir · HarmonyOS v${this.appVersionName}`)
+          if (this.appVersionName.length > 0 || this.controller.serverVersion.length > 0) {
+            Text(
+              `讯堰 FeedWeir · HarmonyOS${this.appVersionName ? ` v${this.appVersionName}` : ''}${
+                this.controller.serverVersion ? ` · Server ${this.controller.serverVersion}` : ''
+              }`
+            )
               .fontSize(12)
               .fontColor($r('app.color.text_muted'))
               .width('100%')

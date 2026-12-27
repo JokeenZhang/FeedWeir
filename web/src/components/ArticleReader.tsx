@@ -1,39 +1,15 @@
 import {
-  Archive,
   Bookmark,
   BookOpen,
-  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
-  Circle,
-  Copy,
-  Download,
   ExternalLink,
-  FileCode2,
   FileText,
-  Globe,
-  Highlighter,
-  ListTree,
   Loader2,
-  Maximize2,
-  MessageSquareText,
   Minimize2,
-  Minus,
-  MoreVertical,
-  Palette,
-  Plus,
-  RefreshCw,
-  Search,
-  Send,
-  Settings2,
-  Share2,
-  Tag as TagIcon,
-  Trash2,
   Type,
-  Volume2,
-  VolumeX,
   X,
   ZoomIn,
   ZoomOut,
@@ -46,7 +22,6 @@ import {
   isInternalMediaProtocolURL,
   isMacDesktopApp,
   openExternalURL,
-  resolveMediaURL,
 } from '../platform/bridge'
 import type { AnnotationColor, Entry, EntryAnnotation, EntryLinksResult, Feed, FeedDefaultView, FeedMarginNotesMode, PodcastTrack, ReadMode, SettingsMap, Tag } from '../types'
 import { resolvePaperPreset, resolveThemeState } from '../themes/presets'
@@ -54,15 +29,12 @@ import { ANNOTATION_COLORS, applyAnnotationsToDOM, captureSelectionAnchor, type 
 import { extractArticleToc, findActiveTocId, type TocItem } from '../utils/articleToc'
 import { highlightCodeBlocks } from '../utils/highlight'
 import { clientLog } from '../utils/logger'
-import { applySearchHighlightsToDOM, clearSearchHighlights, renderHighlightedText } from '../utils/searchHighlight'
+import { applySearchHighlightsToDOM, clearSearchHighlights } from '../utils/searchHighlight'
 import { useModalFocusTrap } from '../utils/useModalFocusTrap'
 import {
-  ANNOTATION_DISPLAY_MODE_LABELS,
-  ANNOTATION_MARK_STYLE_LABELS,
   type AnnotationDisplayMode,
   type AnnotationMarkStyle,
   estimateReadingStats,
-  FEED_MARGIN_NOTES_LABELS,
   formatRelativeTime,
   getAnnotationDisplayMode,
   getAnnotationMarkStyle,
@@ -71,15 +43,17 @@ import {
   isReaderTocEnabled,
   isSearchProxyURL,
   parseReaderToolbarPins,
-  READ_MODE_LABELS,
   rewriteContentImages,
   safeEmbedURL,
   safeExternalURL,
 } from '../utils/viewConfig'
-import { AnnotationHoverPopup, type PopupAnchorRect } from './AnnotationHoverPopup'
+import { ReaderAnnotationLayer } from './reader/ReaderAnnotationLayer'
+import { ReaderContentBody } from './reader/ReaderContentBody'
+import { ReaderTocDrawer } from './reader/ReaderTocDrawer'
+import { ReaderToolbar } from './reader/ReaderToolbar'
+import { type PopupAnchorRect } from './AnnotationHoverPopup'
 import { MentionText } from './MentionText'
-import { MentionTextarea } from './MentionTextarea'
-import { AnnotationCommentsSection, ReaderSidePanelBody, type ReaderSidePanelTab } from './ReaderSidePanel'
+import { type ReaderSidePanelTab } from './ReaderSidePanel'
 
 interface Props {
   entry: Entry | null
@@ -2334,6 +2308,63 @@ export const ArticleReader = memo(function ArticleReader({
       (readMode !== 'embed' || Boolean(embedArticleURL)),
   )
 
+  const contentProps = {
+    entry,
+    entryFeed,
+    readMode,
+    embedArticleURL,
+    safeArticleURL,
+    safeEnclosureURL,
+    canRememberCurrentMode,
+    canJumpToFeed,
+    isResizing,
+    anyHeaderMenuOpen,
+    typography: {
+      paperPreset,
+      paperStyleVars,
+      fontFamily,
+      fontSize,
+      lineHeight,
+      wrapCode,
+      contentWidth,
+      isAdaptiveWidth,
+    },
+    loadingContent,
+    loadingFulltext,
+    fulltextError,
+    renderedHTML,
+    proseHTMLObj,
+    readingStats,
+    trimmedSearchHighlight,
+    searchHitCount,
+    activeSearchHitIdx,
+    hasAudio,
+    activePodcastEntryId,
+    activePodcastPlaying,
+    annotationsLoadErr,
+    otherModeAnnotations,
+    otherModeKey,
+    annotationMarkStyle,
+    showMarginRail,
+    proseRef,
+    onQuickUpdateFeedDefaultView,
+    onChangeReadMode,
+    onFetchFulltext,
+    onJumpToFeed,
+    onEditFeed,
+    onSelectTagScope,
+    onToggleTag,
+    onPlayPodcast,
+    onDismissFulltextError,
+    onClearSearchHighlight,
+    focusSearchHitAt,
+    loadAnnotationsForEntry,
+    handleProseMouseUp,
+    handleProseClick,
+    handleProseMouseOver,
+    handleProseMouseOut,
+  }
+
   return (
     <main
       ref={mainRef}
@@ -2380,985 +2411,87 @@ export const ArticleReader = memo(function ArticleReader({
       )}
 
       {/* Toolbar (in-flow by default; collapses together with the pinned article header only when hide_toolbar_on_scroll is enabled) */}
-      <header
-        data-tauri-drag-region={macDesktop ? '' : undefined}
-        inert={effectiveToolbarHidden || undefined}
-        className={`relative shrink-0 ${
-          anyHeaderMenuOpen ? 'z-[35]' : 'z-20'
-        } flex items-center justify-between gap-1 bg-white px-2 transition-[max-height,opacity] duration-200 sm:gap-2 sm:px-3 dark:bg-zinc-950 ${
-          effectiveToolbarHidden
-            ? 'pointer-events-none max-h-0 overflow-hidden border-b-0 opacity-0'
-            : 'h-12 max-h-12 overflow-visible border-b border-stone-200 opacity-100 dark:border-zinc-800'
-        } ${showMacInset ? 'pl-[76px]' : ''}`}
-      >
-        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
-          <button
-            type="button"
-            onClick={onBackToList}
-            className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 md:hidden dark:hover:bg-zinc-800"
-            title="回到文章列表"
-          >
-            <ChevronLeft className="h-5 w-5" />
-          </button>
-          <button
-            type="button"
-            disabled={!hasPrev}
-            onClick={onPrev}
-            title="前一篇文章 (P)"
-            className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-30 dark:hover:bg-zinc-800"
-          >
-            <ChevronLeft className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            disabled={!hasNext}
-            onClick={onNext}
-            title="下一篇文章 (N)"
-            className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-30 dark:hover:bg-zinc-800"
-          >
-            <ChevronRight className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            onClick={onToggleRead}
-            title={entry.is_read ? '标记为未读 (,)' : '标记为已读 (,)'}
-            className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-              entry.is_read ? 'text-stone-400' : 'text-teal-600'
-            }`}
-          >
-            <Circle className={`h-4 w-4 ${entry.is_read ? '' : 'fill-current'}`} />
-          </button>
-          <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-stone-200 dark:bg-zinc-800" />
-          <div
-            role="group"
-            aria-label="当前文章阅读模式"
-            className="inline-flex items-center rounded-lg border border-stone-200 bg-stone-100/70 p-0.5 dark:border-zinc-700 dark:bg-zinc-800/80"
-          >
-            <button
-              type="button"
-              aria-pressed={readMode === 'feed'}
-              onClick={() => onChangeReadMode('feed')}
-              title="订阅源自带的 RSS 正文 (I)"
-              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium transition sm:px-2 ${
-                readMode === 'feed'
-                  ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
-                  : 'text-stone-600 hover:text-stone-900 dark:text-zinc-300 dark:hover:text-zinc-100'
-              }`}
-            >
-              <FileText className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">RSS原文</span>
-            </button>
-            <button
-              type="button"
-              aria-pressed={readMode === 'fulltext'}
-              onClick={() => {
-                if (entry.has_fulltext) {
-                  onChangeReadMode('fulltext')
-                } else {
-                  onFetchFulltext()
-                }
-              }}
-              disabled={loadingFulltext}
-              title={
-                entry.has_fulltext
-                  ? '切换至提取的网页全文（若订阅源已是全文源，内容可能与 RSS 原文相近，I）'
-                  : searchProxyURL
-                    ? '当前原文为搜狗搜索链接，订阅源通常已包含完整正文'
-                    : '从原网页重新提取正文全文（仅当前文章，I）'
-              }
-              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium transition disabled:opacity-60 sm:px-2 ${
-                readMode === 'fulltext'
-                  ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
-                  : 'text-stone-600 hover:text-stone-900 dark:text-zinc-300 dark:hover:text-zinc-100'
-              }`}
-            >
-              {loadingFulltext ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <BookOpen className="h-3.5 w-3.5" />}
-              <span className="hidden sm:inline">提取全文</span>
-            </button>
-            {embedArticleURL && (
-              <button
-                type="button"
-                aria-pressed={readMode === 'embed'}
-                onClick={() => onChangeReadMode('embed')}
-                title="内嵌源网页（仅当前文章）"
-                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium transition sm:px-2 ${
-                  readMode === 'embed'
-                    ? 'bg-white text-teal-700 shadow-xs dark:bg-zinc-900 dark:text-teal-300'
-                    : 'text-stone-600 hover:text-stone-900 dark:text-zinc-300 dark:hover:text-zinc-100'
-                }`}
-              >
-                <Globe className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">网页</span>
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
-          <button
-            type="button"
-            onClick={onToggleReadLater}
-            title="稍后阅读 (Y)"
-            className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-              entry.is_read_later ? 'text-amber-500' : 'text-stone-500'
-            }`}
-          >
-            <Bookmark className={`h-4 w-4 ${entry.is_read_later ? 'fill-current' : ''}`} />
-          </button>
-
-          {/* Tag dropdown */}
-          <div ref={tagMenuRef} className="relative">
-            <button
-              type="button"
-              aria-haspopup="true"
-              aria-expanded={tagMenuOpen}
-              onClick={() => {
-                setStyleMenuOpen(false)
-                setMoreMenuOpen(false)
-                setTagMenuOpen((v) => !v)
-              }}
-              title="标签"
-              className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-                tagMenuOpen
-                  ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                  : entry.tags.length > 0
-                    ? 'text-teal-600'
-                    : 'text-stone-500'
-              }`}
-            >
-              <TagIcon className="h-4 w-4" />
-            </button>
-            {tagMenuOpen && (
-              <div
-                onContextMenu={(e) => e.preventDefault()}
-                className="absolute right-0 top-9 z-40 w-52 rounded-xl border border-stone-200 bg-white p-2 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
-              >
-                <div className="mb-1 flex items-center justify-between px-1">
-                  <span className="text-xs font-semibold text-stone-500">文章标签</span>
-                  <button
-                    type="button"
-                    onClick={() => setTagMenuOpen(false)}
-                    aria-label="关闭标签菜单"
-                    className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-600 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                {allTags.length === 0 ? (
-                  <p className="px-1 py-2 text-xs text-stone-400">暂无标签</p>
-                ) : (
-                  <div className="max-h-60 overflow-y-auto">
-                    {allTags.map((t) => {
-                      const attached = entry.tags.some((et) => et.id === t.id)
-                      return (
-                        <label
-                          key={t.id}
-                          className="flex cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-xs hover:bg-stone-100 dark:hover:bg-zinc-800"
-                        >
-                          <span className="inline-flex items-center gap-1.5 truncate">
-                            <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: t.color }} />
-                            <span className="truncate">{t.name}</span>
-                          </span>
-                          <input
-                            type="checkbox"
-                            checked={attached}
-                            onChange={() => onToggleTag(t.id, attached)}
-                          />
-                        </label>
-                      )
-                    })}
-                  </div>
-                )}
-                {onOpenCreateTagForEntry && (
-                  <div className="mt-1.5 border-t border-stone-100 pt-1.5 dark:border-zinc-800">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTagMenuOpen(false)
-                        onOpenCreateTagForEntry()
-                      }}
-                      className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-teal-700 hover:bg-teal-50 dark:text-teal-300 dark:hover:bg-teal-950/40"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      新建标签
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {pinnedToolbarSet.has('archive_media') && (
-            <button
-              type="button"
-              onClick={onArchiveMedia}
-              disabled={archivingMedia}
-              title={
-                entry.is_media_pinned
-                  ? '已设为永久珍藏（免自动清理 · 本地存图，点击取消）'
-                  : '设为永久珍藏（免自动清理并本地保存全部配图）'
-              }
-              className={`hidden rounded-lg p-1.5 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800 ${
-                entry.is_media_pinned
-                  ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400'
-                  : 'text-stone-500'
-              }`}
-            >
-              {archivingMedia ? <Loader2 className="h-4 w-4 animate-spin" /> : <Archive className="h-4 w-4" />}
-            </button>
-          )}
-
-          {pinnedToolbarSet.has('share') && onOpenShareHandoff && (
-            <button
-              type="button"
-              onClick={() => {
-                const el = scrollRef.current
-                const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : 0
-                const scrollRatio = el && maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 0
-                const selectedQuote = (window.getSelection()?.toString() || '').trim().slice(0, 160)
-                onOpenShareHandoff({ scrollRatio, selectedQuote })
-              }}
-              title="分享与跨端接续"
-              aria-label="分享与跨端接续"
-              className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800"
-            >
-              <Share2 className="h-4 w-4" />
-            </button>
-          )}
-
-          {pinnedToolbarSet.has('siyuan') && onSyncToSiYuan && (
-            <button
-              type="button"
-              onClick={onSyncToSiYuan}
-              disabled={syncingSiYuan}
-              title="推送当前文章与批注到思源笔记"
-              className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-50 sm:inline-flex dark:hover:bg-zinc-800"
-            >
-              {syncingSiYuan ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-            </button>
-          )}
-
-          {tocEnabled && readMode !== 'embed' && (
-            <button
-              type="button"
-              onClick={() => {
-                if (effectiveSidePanelTab === 'toc') {
-                  updateSidePanelTab(null)
-                } else {
-                  updateSidePanelTab('toc', { autoPinOnWide: true })
-                }
-              }}
-              title={tocItems.length > 0 ? `文章目录 (${tocItems.length})` : '文章目录（本文暂无章节标题）'}
-              aria-label="文章目录"
-              aria-pressed={effectiveSidePanelTab === 'toc'}
-              className={`hidden rounded-lg p-1.5 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800 ${
-                effectiveSidePanelTab === 'toc'
-                  ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                  : tocItems.length > 0
-                    ? 'text-stone-600 dark:text-zinc-300'
-                    : 'text-stone-400 dark:text-zinc-500'
-              }`}
-            >
-              <ListTree className="h-4 w-4" />
-            </button>
-          )}
-
-          {(() => {
-            const linksTotal = entryLinks.outgoing.length + entryLinks.incoming.length
-            const badgeCount = annotations.length + linksTotal
-            return (
-              <button
-                type="button"
-                onClick={() => {
-                  if (effectiveSidePanelTab === 'annotations') {
-                    updateSidePanelTab(null)
-                  } else {
-                    updateSidePanelTab('annotations')
-                  }
-                }}
-                title={`划线、笔记与关联 (${annotations.length} 条批注 · ${linksTotal} 条关联)`}
-                aria-label="划线、笔记与关联"
-                aria-pressed={effectiveSidePanelTab === 'annotations'}
-                className={`relative hidden rounded-lg p-1.5 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800 ${
-                  effectiveSidePanelTab === 'annotations'
-                    ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                    : annotations.length > 0
-                      ? 'text-amber-600 dark:text-amber-400'
-                      : linksTotal > 0
-                        ? 'text-teal-600 dark:text-teal-400'
-                        : 'text-stone-500'
-                }`}
-              >
-                <Highlighter className="h-4 w-4" />
-                {badgeCount > 0 && (
-                  <span
-                    className={`absolute -right-0.5 -top-0.5 min-w-[14px] rounded-full px-1 text-center text-[9px] font-bold leading-[14px] text-white ${
-                      annotations.length > 0 ? 'bg-amber-500' : 'bg-teal-600'
-                    }`}
-                  >
-                    {badgeCount}
-                  </span>
-                )}
-              </button>
-            )
-          })()}
-
-          {pinnedToolbarSet.has('tts') && (
-            <button
-              type="button"
-              onClick={toggleSpeech}
-              title={speaking ? '停止语音朗读 (T)' : '语音朗读 (T)'}
-              aria-label={speaking ? '停止语音朗读' : '语音朗读'}
-              className={`hidden rounded-lg p-1.5 hover:bg-stone-100 sm:inline-flex dark:hover:bg-zinc-800 ${
-                speaking
-                  ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                  : 'text-stone-500'
-              }`}
-            >
-              {speaking ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-            </button>
-          )}
-
-          {/* Typography Aa Popover */}
-          <div ref={styleMenuRef} className="relative">
-            <button
-              type="button"
-              aria-haspopup="true"
-              aria-expanded={styleMenuOpen}
-              onClick={() => {
-                setTagMenuOpen(false)
-                setMoreMenuOpen(false)
-                setStyleMenuOpen((v) => !v)
-              }}
-              title="排版与主题设置"
-              className={`rounded-lg px-1.5 py-1.5 text-xs font-semibold hover:bg-stone-100 sm:px-2 dark:hover:bg-zinc-800 ${
-                styleMenuOpen ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300' : 'text-stone-600 dark:text-zinc-300'
-              }`}
-            >
-              <span className="inline-flex items-center gap-1">
-                <Type className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Aa</span>
-              </span>
-            </button>
-            {styleMenuOpen && (
-              <div
-                onContextMenu={(e) => e.preventDefault()}
-                className="absolute right-0 top-9 z-40 max-h-[calc(100vh-72px)] w-72 space-y-3 overflow-y-auto rounded-xl border border-stone-200 bg-white p-3.5 text-xs shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
-              >
-                <div>
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="font-medium text-stone-500">外观主题</span>
-                    <div className="flex items-center gap-1.5">
-                      {onOpenThemeSettings && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setStyleMenuOpen(false)
-                            onOpenThemeSettings()
-                          }}
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-600 hover:underline dark:text-teal-400"
-                        >
-                          <Palette className="h-3 w-3" />
-                          32套主题 / 墨水屏
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => setStyleMenuOpen(false)}
-                        aria-label="关闭排版设置"
-                        className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-600 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                    <div className="grid grid-cols-4 gap-1">
-                      {[
-                        { id: 'auto', label: '自动' },
-                        { id: 'light', label: '浅色' },
-                        { id: 'dark', label: '深色' },
-                      ].map((t) => (
-                        <button
-                          key={t.id}
-                          type="button"
-                          onClick={() =>
-                            onUpdateReadingStyle({
-                              theme_mode: t.id,
-                              eink_mode: 'false',
-                            })
-                          }
-                          className={`rounded-lg border px-2 py-1.5 font-medium ${
-                            !einkMode && currentThemeMode === t.id
-                              ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                              : 'border-stone-200 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800'
-                          }`}
-                        >
-                          {t.label}
-                        </button>
-                      ))}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateReadingStyle({
-                            eink_mode: einkMode ? 'false' : 'true',
-                          })
-                        }
-                        className={`rounded-lg border px-1.5 py-1.5 font-medium ${
-                          einkMode
-                            ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                            : 'border-stone-200 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800'
-                        }`}
-                      >
-                        墨水屏
-                      </button>
-                    </div>
-                  </div>
-                  <div>
-                    <div className="mb-1.5 font-medium text-stone-500">正文字体</div>
-                    <div className="grid grid-cols-3 gap-1">
-                      {[
-                        { id: 'sans', label: '无衬线' },
-                        { id: 'serif', label: '衬线' },
-                        { id: 'mono', label: '等宽' },
-                      ].map((f) => (
-                        <button
-                          key={f.id}
-                          type="button"
-                          onClick={() => onUpdateReadingStyle({ font_family: f.id })}
-                          className={`rounded-lg border px-2 py-1.5 font-medium ${
-                            fontFamily === f.id
-                              ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                              : 'border-stone-200 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800'
-                          }`}
-                        >
-                          {f.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-stone-500">字号</span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        aria-label="减小字号"
-                        title="减小字号 (-)"
-                        onClick={() => onChangeFontSize(-1)}
-                        className="rounded-lg border border-stone-200 p-1 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                      >
-                        <Minus className="h-3.5 w-3.5" />
-                      </button>
-                      <span className="w-10 text-center font-mono">{fontSize}px</span>
-                      <button
-                        type="button"
-                        aria-label="增大字号"
-                        title="增大字号 (+)"
-                        onClick={() => onChangeFontSize(1)}
-                        className="rounded-lg border border-stone-200 p-1 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                  <div>
-                    <div className="mb-1.5 font-medium text-stone-500">行高</div>
-                    <div className="grid grid-cols-4 gap-1">
-                      {['1.5', '1.78', '2.0', '2.2'].map((lh) => (
-                        <button
-                          key={lh}
-                          type="button"
-                          onClick={() => onUpdateReadingStyle({ line_height: lh })}
-                          className={`rounded-lg border px-2 py-1 font-mono ${
-                            Math.abs(lineHeight - Number(lh)) < 0.01
-                              ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                              : 'border-stone-200 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800'
-                          }`}
-                        >
-                          {lh}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="mb-1.5 font-medium text-stone-500">版心宽度</div>
-                    <div className="grid grid-cols-3 gap-1">
-                      {[
-                        { val: '620', label: '窄 (620)' },
-                        { val: '720', label: '标准 (720)' },
-                        { val: '840', label: '较宽 (840)' },
-                        { val: '960', label: '超宽 (960)' },
-                        { val: '0', label: '自适应' },
-                      ].map((w) => (
-                        <button
-                          key={w.val}
-                          type="button"
-                          onClick={() => onUpdateReadingStyle({ content_width: w.val })}
-                          className={`rounded-lg border px-2 py-1 ${
-                            (isAdaptiveWidth ? w.val === '0' : String(contentWidth) === w.val)
-                              ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                              : 'border-stone-200 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800'
-                          }`}
-                        >
-                          {w.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="mb-1.5 font-medium text-stone-500">批注标记形态</div>
-                    <div className="grid grid-cols-3 gap-1">
-                      {(['underline', 'highlight', 'wavy'] as const).map((style) => (
-                        <button
-                          key={style}
-                          type="button"
-                          onClick={() => onUpdateReadingStyle({ annotation_mark_style: style })}
-                          className={`rounded-lg border px-2 py-1 font-medium ${
-                            annotationMarkStyle === style
-                              ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                              : 'border-stone-200 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800'
-                          }`}
-                        >
-                          {ANNOTATION_MARK_STYLE_LABELS[style]}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="mb-1.5 flex items-center justify-between gap-2">
-                      <span className="font-medium text-stone-500">阅读纸面</span>
-                      <span className="text-[10px] text-stone-400">
-                        {paperPreset ? paperPreset.name : '跟随外壳'}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-3 gap-1">
-                      {[
-                        { id: '', label: '跟随外壳' },
-                        { id: 'pure-white', label: '纯白' },
-                        { id: 'warm-sand', label: '暖沙' },
-                        { id: 'parchment', label: '羊皮' },
-                        { id: 'zinc-dark', label: '炭灰' },
-                        { id: 'oled-black', label: '纯黑' },
-                      ].map((opt) => {
-                        const active = !einkMode && (settings.reader_paper_theme || '') === opt.id
-                        return (
-                          <button
-                            key={opt.id || 'follow'}
-                            type="button"
-                            disabled={einkMode}
-                            onClick={() => onUpdateReadingStyle({ reader_paper_theme: opt.id })}
-                            className={`rounded-lg border px-1.5 py-1 text-[11px] font-medium disabled:opacity-45 ${
-                              active
-                                ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                                : 'border-stone-200 hover:bg-stone-50 dark:border-zinc-700 dark:hover:bg-zinc-800'
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                  <div className="border-t border-stone-100 pt-2.5 dark:border-zinc-800">
-                    <label className="flex cursor-pointer items-center justify-between gap-2">
-                      <span className="font-medium text-stone-500">滚动时固定顶部工具栏</span>
-                      <input
-                        type="checkbox"
-                        checked={!hideToolbarOnScroll}
-                        onChange={(e) => onUpdateReadingStyle({ hide_toolbar_on_scroll: String(!e.target.checked) })}
-                        className="h-3.5 w-3.5 accent-teal-600"
-                      />
-                    </label>
-                  </div>
-                </div>
-            )}
-          </div>
-
-          {speaking && !pinnedToolbarSet.has('tts') && (
-            <button
-              type="button"
-              onClick={toggleSpeech}
-              title="停止语音朗读 (T)"
-              aria-label="停止语音朗读"
-              className="inline-flex items-center gap-1 rounded-lg bg-teal-50 px-2 py-1 text-xs font-medium text-teal-700 hover:bg-teal-100 dark:bg-teal-950/50 dark:text-teal-300 dark:hover:bg-teal-950/80"
-            >
-              <VolumeX className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">停止朗读</span>
-            </button>
-          )}
-
-          {pinnedToolbarSet.has('fullscreen') && (
-            <button
-              type="button"
-              onClick={onToggleFullscreen}
-              title="切换全屏 (U)"
-              className="hidden rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 md:inline-flex dark:hover:bg-zinc-800"
-            >
-              {fullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
-            </button>
-          )}
-
-          {/* More actions menu */}
-          <div ref={moreMenuRef} className="relative">
-            <button
-              type="button"
-              aria-haspopup="true"
-              aria-expanded={moreMenuOpen}
-              onClick={() => {
-                setTagMenuOpen(false)
-                setStyleMenuOpen(false)
-                setCopiedUrl(false)
-                setMoreMenuOpen((v) => !v)
-              }}
-              title="更多文章与订阅源操作"
-              className={`rounded-lg p-1.5 hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-                moreMenuOpen ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300' : 'text-stone-500'
-              }`}
-            >
-              <MoreVertical className="h-4 w-4" />
-            </button>
-            {moreMenuOpen && (
-              <div
-                onContextMenu={(e) => e.preventDefault()}
-                className="absolute right-0 top-9 z-40 max-h-[calc(100vh-72px)] w-64 overflow-y-auto rounded-xl border border-stone-200 bg-white py-1.5 text-xs text-stone-800 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
-              >
-                {entryFeed && (
-                  <>
-                    {onQuickUpdateFeedMarginNotes && (
-                      <div className="border-b border-stone-100 px-3 py-2 dark:border-zinc-800">
-                        <div className="mb-1.5 text-[11px] text-stone-500 dark:text-zinc-400">此源文章边注</div>
-                        <div className="grid grid-cols-3 gap-1">
-                          {(['global', 'on', 'off'] as const).map((mode) => {
-                            const active = (entryFeed.margin_notes_mode || 'global') === mode
-                            return (
-                              <button
-                                key={mode}
-                                type="button"
-                                onClick={() => {
-                                  setMoreMenuOpen(false)
-                                  onQuickUpdateFeedMarginNotes(entryFeed, mode)
-                                }}
-                                className={`rounded-lg border px-1.5 py-1 text-[11px] font-medium transition ${
-                                  active
-                                    ? 'border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
-                                    : 'border-stone-200 text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800'
-                                }`}
-                              >
-                                {FEED_MARGIN_NOTES_LABELS[mode]}
-                              </button>
-                            )
-                          })}
-                        </div>
-                      </div>
-                    )}
-                    {onEditFeed && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMoreMenuOpen(false)
-                          onEditFeed(entryFeed)
-                        }}
-                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                      >
-                        <Settings2 className="h-3.5 w-3.5 text-teal-600" />
-                        编辑此订阅源设置
-                      </button>
-                    )}
-                    {onQuickUpdateFeedDefaultView && (entryFeed.default_view || 'global') !== 'global' && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMoreMenuOpen(false)
-                          onQuickUpdateFeedDefaultView(entryFeed, 'global')
-                        }}
-                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                      >
-                        <RefreshCw className="h-3.5 w-3.5 text-stone-500" />
-                        默认阅读模式恢复跟随全局
-                      </button>
-                    )}
-                  </>
-                )}
-
-                {onRefetchFulltext && (
-                  <button
-                    type="button"
-                    disabled={loadingFulltext || searchProxyURL || !safeArticleURL}
-                    title={
-                      loadingFulltext
-                        ? '正在提取网页全文…'
-                        : searchProxyURL
-                          ? '当前为搜索代理链接，无需重新提取'
-                          : !safeArticleURL
-                            ? '暂无可用的原文链接'
-                            : undefined
-                    }
-                    onClick={() => {
-                      setMoreMenuOpen(false)
-                      onRefetchFulltext()
-                    }}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-zinc-800"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${loadingFulltext ? 'animate-spin' : ''}`} />
-                    重新提取网页全文
-                  </button>
-                )}
-
-                {(entryFeed || onRefetchFulltext) && (
-                  <div className="my-1 border-t border-stone-100 dark:border-zinc-800" />
-                )}
-
-                {onOpenShareHandoff && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMoreMenuOpen(false)
-                      const el = scrollRef.current
-                      const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : 0
-                      const scrollRatio = el && maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 0
-                      const selectedQuote = (window.getSelection()?.toString() || '').trim().slice(0, 160)
-                      onOpenShareHandoff({ scrollRatio, selectedQuote })
-                    }}
-                    className={`flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-                      pinnedToolbarSet.has('share') ? 'sm:hidden' : ''
-                    }`}
-                  >
-                    <Share2 className="h-3.5 w-3.5 text-teal-600" />
-                    分享与跨端接续
-                  </button>
-                )}
-
-                {safeArticleURL && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMoreMenuOpen(false)
-                        openExternalURL(safeArticleURL)
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      在浏览器打开原文 (V)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const writeP = navigator.clipboard?.writeText(safeArticleURL)
-                        if (!writeP) return
-                        void writeP
-                          .then(() => {
-                            setCopiedUrl(true)
-                            if (copiedTimerRef.current !== null) {
-                              window.clearTimeout(copiedTimerRef.current)
-                            }
-                            copiedTimerRef.current = window.setTimeout(() => {
-                              copiedTimerRef.current = null
-                              setCopiedUrl(false)
-                            }, 1200)
-                          })
-                          .catch(() => {})
-                      }}
-                      className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                    >
-                      <span className="inline-flex items-center gap-2">
-                        {copiedUrl ? <Check className="h-3.5 w-3.5 text-teal-600" /> : <Copy className="h-3.5 w-3.5" />}
-                        {copiedUrl ? '已复制链接' : '复制原文链接 (Shift+C)'}
-                      </span>
-                    </button>
-                  </>
-                )}
-
-                <button
-                  type="button"
-                  disabled={archivingMedia}
-                  onClick={() => {
-                    setMoreMenuOpen(false)
-                    onArchiveMedia()
-                  }}
-                  className={`flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-zinc-800 ${
-                    pinnedToolbarSet.has('archive_media') ? 'sm:hidden' : ''
-                  }`}
-                >
-                  <Archive className={`h-3.5 w-3.5 ${entry.is_media_pinned ? 'text-emerald-600' : ''}`} />
-                  {entry.is_media_pinned ? '取消永久珍藏' : '设为永久珍藏'}
-                </button>
-
-                {onSyncToSiYuan && (
-                  <button
-                    type="button"
-                    disabled={syncingSiYuan}
-                    onClick={() => {
-                      setMoreMenuOpen(false)
-                      onSyncToSiYuan()
-                    }}
-                    className={`flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:opacity-40 dark:hover:bg-zinc-800 ${
-                      pinnedToolbarSet.has('siyuan') ? 'sm:hidden' : ''
-                    }`}
-                  >
-                    {syncingSiYuan ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5 text-teal-600" />}
-                    推送到思源笔记
-                  </button>
-                )}
-
-                {(onCopyEntryMarkdown || onDownloadEntryMarkdown) && (
-                  <div className="my-1 border-t border-stone-100 dark:border-zinc-800">
-                    {onCopyEntryMarkdown && (
-                      <button
-                        type="button"
-                        disabled={markdownExporting || Boolean(markdownExportState?.disabled)}
-                        title={
-                          markdownExportState?.disabled
-                            ? markdownExportState.reason
-                            : '复制正文与划线批注为 Markdown'
-                        }
-                        onClick={() => {
-                          if (markdownExporting || markdownExportState?.disabled) return
-                          setMoreMenuOpen(false)
-                          void onCopyEntryMarkdown('full', readMode)
-                        }}
-                        className="mt-1 flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-zinc-800"
-                      >
-                        {markdownExporting ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <FileCode2 className="h-3.5 w-3.5 text-teal-600" />
-                        )}
-                        复制为 Markdown
-                      </button>
-                    )}
-                    {onDownloadEntryMarkdown && (
-                      <button
-                        type="button"
-                        disabled={markdownExporting || Boolean(markdownExportState?.disabled)}
-                        title={
-                          markdownExportState?.disabled
-                            ? markdownExportState.reason
-                            : '下载正文与划线批注为 .md 文件'
-                        }
-                        onClick={() => {
-                          if (markdownExporting || markdownExportState?.disabled) return
-                          setMoreMenuOpen(false)
-                          void onDownloadEntryMarkdown(readMode)
-                        }}
-                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-zinc-800"
-                      >
-                        {markdownExporting ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Download className="h-3.5 w-3.5 text-teal-600" />
-                        )}
-                        下载 .md
-                      </button>
-                    )}
-                    {markdownExportState?.disabled && markdownExportState.reason && (
-                      <p className="px-3 pb-1 text-[11px] leading-snug text-stone-500 dark:text-zinc-400">
-                        {markdownExportState.reason}
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMoreMenuOpen(false)
-                    const nextMode: AnnotationDisplayMode = annotationDisplayMode === 'sidebar' ? 'popup' : 'sidebar'
-                    onUpdateReadingStyle({
-                      annotation_display_mode: nextMode,
-                      annotation_margin_notes: nextMode === 'sidebar' ? 'true' : 'false',
-                    })
-                  }}
-                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <MessageSquareText className="h-3.5 w-3.5 text-teal-600" />
-                    批注展示方式
-                  </span>
-                  <span className="text-[11px] text-stone-500 dark:text-zinc-400">
-                    {ANNOTATION_DISPLAY_MODE_LABELS[annotationDisplayMode]}
-                  </span>
-                </button>
-
-                {tocEnabled && readMode !== 'embed' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMoreMenuOpen(false)
-                      if (effectiveSidePanelTab === 'toc') {
-                        updateSidePanelTab(null)
-                      } else {
-                        updateSidePanelTab('toc', { autoPinOnWide: true })
-                      }
-                    }}
-                    className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 sm:hidden dark:hover:bg-zinc-800"
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <ListTree className="h-3.5 w-3.5 text-teal-600" />
-                      文章目录
-                    </span>
-                    {tocItems.length > 0 && (
-                      <span className="rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-semibold text-stone-600 dark:bg-zinc-800 dark:text-zinc-300">
-                        {tocItems.length}
-                      </span>
-                    )}
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMoreMenuOpen(false)
-                    if (effectiveSidePanelTab === 'annotations') {
-                      updateSidePanelTab(null)
-                    } else {
-                      updateSidePanelTab('annotations')
-                    }
-                  }}
-                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-stone-100 sm:hidden dark:hover:bg-zinc-800"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <Highlighter className="h-3.5 w-3.5 text-amber-500" />
-                    划线、笔记与关联
-                  </span>
-                  {annotations.length + entryLinks.outgoing.length + entryLinks.incoming.length > 0 && (
-                    <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-300">
-                      {annotations.length + entryLinks.outgoing.length + entryLinks.incoming.length}
-                    </span>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMoreMenuOpen(false)
-                    toggleSpeech()
-                  }}
-                  className={`flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-                    pinnedToolbarSet.has('tts') ? 'sm:hidden' : ''
-                  }`}
-                >
-                  {speaking ? <VolumeX className="h-3.5 w-3.5 text-teal-600" /> : <Volume2 className="h-3.5 w-3.5" />}
-                  {speaking ? '停止语音朗读 (T)' : '语音朗读 (T)'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMoreMenuOpen(false)
-                    onToggleFullscreen()
-                  }}
-                  className={`hidden w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-stone-100 dark:hover:bg-zinc-800 ${
-                    pinnedToolbarSet.has('fullscreen') ? '' : 'md:flex'
-                  }`}
-                >
-                  {fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-                  {fullscreen ? '退出全屏 (U)' : '进入全屏 (U)'}
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      </header>
+      <ReaderToolbar
+        entry={entry}
+        entryFeed={entryFeed}
+        allTags={allTags}
+        settings={settings}
+        fullscreen={fullscreen}
+        readMode={readMode}
+        hasPrev={hasPrev}
+        hasNext={hasNext}
+        loadingFulltext={loadingFulltext}
+        archivingMedia={archivingMedia}
+        syncingSiYuan={syncingSiYuan}
+        markdownExportState={markdownExportState}
+        markdownExporting={markdownExporting}
+        macDesktop={macDesktop}
+        showMacInset={showMacInset}
+        effectiveToolbarHidden={effectiveToolbarHidden}
+        hideToolbarOnScroll={hideToolbarOnScroll}
+        anyHeaderMenuOpen={anyHeaderMenuOpen}
+        einkMode={einkMode}
+        currentThemeMode={currentThemeMode}
+        typography={{
+          paperPreset,
+          fontSize,
+          fontFamily,
+          lineHeight,
+          contentWidth,
+          isAdaptiveWidth,
+        }}
+        menuState={{
+          tagMenuOpen,
+          styleMenuOpen,
+          moreMenuOpen,
+          tagMenuRef,
+          styleMenuRef,
+          moreMenuRef,
+          setTagMenuOpen,
+          setStyleMenuOpen,
+          setMoreMenuOpen,
+        }}
+        pinnedToolbarSet={pinnedToolbarSet}
+        speaking={speaking}
+        copiedUrl={copiedUrl}
+        safeArticleURL={safeArticleURL}
+        embedArticleURL={embedArticleURL}
+        searchProxyURL={searchProxyURL}
+        tocEnabled={tocEnabled}
+        tocItems={tocItems}
+        annotations={annotations}
+        entryLinks={entryLinks}
+        effectiveSidePanelTab={effectiveSidePanelTab}
+        scrollRef={scrollRef}
+        copiedTimerRef={copiedTimerRef}
+        annotationDisplayMode={annotationDisplayMode}
+        annotationMarkStyle={annotationMarkStyle}
+        setCopiedUrl={setCopiedUrl}
+        updateSidePanelTab={updateSidePanelTab}
+        toggleSpeech={toggleSpeech}
+        onBackToList={onBackToList}
+        onPrev={onPrev}
+        onNext={onNext}
+        onChangeReadMode={onChangeReadMode}
+        onToggleRead={onToggleRead}
+        onToggleReadLater={onToggleReadLater}
+        onFetchFulltext={onFetchFulltext}
+        onRefetchFulltext={onRefetchFulltext}
+        onArchiveMedia={onArchiveMedia}
+        onSyncToSiYuan={onSyncToSiYuan}
+        onCopyEntryMarkdown={onCopyEntryMarkdown}
+        onDownloadEntryMarkdown={onDownloadEntryMarkdown}
+        onOpenShareHandoff={onOpenShareHandoff}
+        onToggleTag={onToggleTag}
+        onOpenCreateTagForEntry={onOpenCreateTagForEntry}
+        onToggleFullscreen={onToggleFullscreen}
+        onChangeFontSize={onChangeFontSize}
+        onUpdateReadingStyle={onUpdateReadingStyle}
+        onOpenThemeSettings={onOpenThemeSettings}
+        onQuickUpdateFeedDefaultView={onQuickUpdateFeedDefaultView}
+        onQuickUpdateFeedMarginNotes={onQuickUpdateFeedMarginNotes}
+        onEditFeed={onEditFeed}
+      />
 
       {annotationErr && !noteModal && (
         <button
@@ -3374,58 +2507,7 @@ export const ArticleReader = memo(function ArticleReader({
 
       {/* Scrollable article body or embedded webpage */}
       {readMode === 'embed' && embedArticleURL ? (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-stone-50 px-4 py-1.5 text-xs text-stone-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
-            <span className="truncate">内嵌源网页视图 · 若页面因站点防嵌入策略显示空白，可一键切换：</span>
-            <div className="flex items-center gap-2 shrink-0">
-              {canRememberCurrentMode && entryFeed && onQuickUpdateFeedDefaultView && (
-                <button
-                  type="button"
-                  onClick={() => onQuickUpdateFeedDefaultView(entryFeed, 'embed')}
-                  className="rounded-md border border-teal-300 bg-teal-50 px-2 py-0.5 font-medium text-teal-700 hover:bg-teal-100 dark:border-teal-800 dark:bg-teal-950/50 dark:text-teal-300"
-                >
-                  设为本源默认
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  if (entry.has_fulltext) {
-                    onChangeReadMode('fulltext')
-                  } else {
-                    onFetchFulltext()
-                  }
-                }}
-                className="rounded-md border border-stone-300 bg-white px-2 py-0.5 font-medium text-stone-700 hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
-              >
-                提取全文
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeReadMode('feed')}
-                className="rounded-md border border-stone-300 bg-white px-2 py-0.5 font-medium text-stone-700 hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
-              >
-                RSS原文
-              </button>
-              <a
-                href={embedArticleURL}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => handleExternalAnchorClick(e, embedArticleURL)}
-                className="rounded-md bg-teal-600 px-2 py-0.5 font-medium text-white hover:bg-teal-700"
-              >
-                {isDesktopApp() ? '在默认浏览器打开' : '新标签页打开'}
-              </a>
-            </div>
-          </div>
-          <iframe
-            src={embedArticleURL}
-            title={entry.title}
-            className={`h-full w-full flex-1 border-0 bg-white ${isResizing || anyHeaderMenuOpen ? 'pointer-events-none' : ''}`}
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-            referrerPolicy="no-referrer"
-          />
-        </div>
+        <ReaderContentBody mode="embed" {...contentProps} />
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -3439,195 +2521,10 @@ export const ArticleReader = memo(function ArticleReader({
               </div>
             )}
 
-            {/* Always-pinned article title & metadata (stays visible while scrolling, inherits custom paper theme) */}
-            <div
-              data-fw-paper={paperPreset ? 'custom' : undefined}
-              data-fw-paper-mode={paperPreset?.mode}
-              style={paperStyleVars}
-              className="fw-paper-divider max-h-[38vh] shrink-0 overflow-y-auto border-b border-stone-200/80 bg-white px-5 py-3.5 sm:px-10 sm:py-4 dark:border-zinc-800 dark:bg-zinc-950"
-            >
-              <div className={showMarginRail ? 'mx-auto flex items-start justify-center gap-6' : ''}>
-                <div
-                  className={showMarginRail ? 'min-w-0 flex-1' : 'mx-auto'}
-                  style={{ maxWidth: isAdaptiveWidth ? '100%' : `${contentWidth}px` }}
-                >
-                  <h1 className="fw-paper-title text-lg font-bold leading-snug tracking-tight text-stone-900 sm:text-2xl dark:text-zinc-50">
-                    {safeArticleURL ? (
-                      <a
-                        href={safeArticleURL}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={(e) => handleExternalAnchorClick(e, safeArticleURL)}
-                        className="hover:text-teal-600 dark:hover:text-teal-400"
-                      >
-                        {renderHighlightedText(entry.title, trimmedSearchHighlight)}
-                      </a>
-                    ) : (
-                      renderHighlightedText(entry.title, trimmedSearchHighlight)
-                    )}
-                  </h1>
-                  <div className="fw-paper-meta mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-stone-500 dark:text-zinc-400">
-                    <div className="inline-flex items-center gap-1">
-                      {canJumpToFeed && onJumpToFeed && entry.feed_id > 0 ? (
-                        <button
-                          type="button"
-                          onClick={() => onJumpToFeed(entry.feed_id, entry.feed_title, { keepEntry: true })}
-                          title={`在左侧定位订阅源：${entry.feed_title}`}
-                          className="fw-paper-accent font-medium text-teal-700 hover:underline dark:text-teal-400"
-                        >
-                          {entry.feed_title}
-                        </button>
-                      ) : (
-                        <span className="fw-paper-accent font-medium text-teal-700 dark:text-teal-400">{entry.feed_title}</span>
-                      )}
-                      {entryFeed?.is_archived && (
-                        <span className="rounded bg-stone-200/80 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:bg-zinc-800 dark:text-zinc-400">
-                          低噪源
-                        </span>
-                      )}
-                    </div>
-                    {canRememberCurrentMode && entryFeed && onQuickUpdateFeedDefaultView && (
-                      <button
-                        type="button"
-                        onClick={() => onQuickUpdateFeedDefaultView(entryFeed, readMode)}
-                        title={`将「${READ_MODE_LABELS[readMode]}」设为「${entryFeed.title}」的默认阅读模式`}
-                        className="inline-flex items-center gap-1 rounded-full border border-teal-300/80 bg-teal-50/70 px-2 py-0.5 text-[11px] font-medium text-teal-700 hover:bg-teal-100/80 dark:border-teal-800 dark:bg-teal-950/40 dark:text-teal-300 dark:hover:bg-teal-950/70"
-                      >
-                        将「{READ_MODE_LABELS[readMode]}」设为本源默认
-                      </button>
-                    )}
-                    {entry.author && <span>作者：{entry.author}</span>}
-                    <span>{new Date(entry.published_at).toLocaleString('zh-CN')}</span>
-                    {readingStats.chars > 0 && (
-                      <span className="fw-paper-muted tabular-nums">
-                        {readingStats.label}
-                      </span>
-                    )}
-                    {entry.is_media_pinned ? (
-                      <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                        永久珍藏（免清理）
-                      </span>
-                    ) : (
-                      entry.is_media_archived && (
-                        <span className="rounded bg-teal-100 px-1.5 py-0.5 text-[11px] text-teal-800 dark:bg-teal-950 dark:text-teal-300">
-                          图片已转内链
-                        </span>
-                      )
-                    )}
-                    {entry.tags.map((t) => (
-                      <span
-                        key={t.id}
-                        className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium text-white"
-                        style={{ backgroundColor: t.color }}
-                      >
-                        {onSelectTagScope ? (
-                          <button
-                            type="button"
-                            onClick={() => onSelectTagScope(t)}
-                            title={`查看「${t.name}」标签下的全部文章`}
-                            className="hover:underline"
-                          >
-                            {t.name}
-                          </button>
-                        ) : (
-                          <span>{t.name}</span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onToggleTag(t.id, true)}
-                          title={`移除标签「${t.name}」`}
-                          aria-label={`移除标签 ${t.name}`}
-                          className="rounded-full p-0.5 opacity-80 hover:bg-black/20 hover:opacity-100"
-                        >
-                          <X className="h-2.5 w-2.5" />
-                        </button>
-                      </span>
-                    ))}
-                    {otherModeAnnotations.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
-                            onFetchFulltext()
-                          } else {
-                            onChangeReadMode(otherModeKey)
-                          }
-                        }}
-                        className="inline-flex items-center gap-1 rounded-full border border-amber-300/80 bg-amber-50/80 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100/80 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-950/70"
-                      >
-                        <Highlighter className="h-3 w-3" />
-                        {otherModeKey === 'fulltext' ? '提取全文' : 'RSS原文'}中有 {otherModeAnnotations.length} 条划线 · 切换查看
-                      </button>
-                    )}
-                    {annotationsLoadErr && (
-                      <button
-                        type="button"
-                        onClick={() => loadAnnotationsForEntry(entry.id)}
-                        className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300 dark:hover:bg-red-950/70"
-                      >
-                        划线加载失败 · 点击重试
-                      </button>
-                    )}
-                  </div>
-                </div>
-                {showMarginRail && <div aria-hidden="true" className="w-56 shrink-0" />}
-              </div>
-            </div>
+            <ReaderContentBody mode="header" {...contentProps} />
 
             <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-              {trimmedSearchHighlight && (
-                <div className="absolute left-1/2 top-2.5 z-[19] flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-1.5 rounded-full border border-stone-200 bg-white/95 px-3 py-1 text-xs shadow-md backdrop-blur-xs dark:border-zinc-700 dark:bg-zinc-900/95">
-                  <Search className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <span className="max-w-[140px] truncate font-medium text-stone-800 dark:text-zinc-200" title={trimmedSearchHighlight}>
-                    {trimmedSearchHighlight}
-                  </span>
-                  <span className="shrink-0 tabular-nums text-[11px] text-stone-500 dark:text-zinc-400">
-                    {searchHitCount > 0 ? `${activeSearchHitIdx + 1} / ${searchHitCount}` : '本视图未命中'}
-                  </span>
-                  {searchHitCount === 0 && readMode === 'feed' && entry.has_fulltext && (
-                    <button
-                      type="button"
-                      onClick={() => onChangeReadMode('fulltext')}
-                      className="shrink-0 rounded-md bg-teal-50 px-1.5 py-0.5 text-[11px] font-medium text-teal-700 hover:bg-teal-100 dark:bg-teal-950/50 dark:text-teal-300"
-                    >
-                      看全文
-                    </button>
-                  )}
-                  {searchHitCount > 1 && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => focusSearchHitAt(activeSearchHitIdx - 1, true)}
-                        title="上一处匹配"
-                        aria-label="上一处匹配"
-                        className="rounded-full p-0.5 text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-                      >
-                        <ChevronUp className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => focusSearchHitAt(activeSearchHitIdx + 1, true)}
-                        title="下一处匹配"
-                        aria-label="下一处匹配"
-                        className="rounded-full p-0.5 text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-                      >
-                        <ChevronDown className="h-3.5 w-3.5" />
-                      </button>
-                    </>
-                  )}
-                  {onClearSearchHighlight && (
-                    <button
-                      type="button"
-                      onClick={onClearSearchHighlight}
-                      title="关闭搜索高亮"
-                      aria-label="关闭搜索高亮"
-                      className="rounded-full p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </div>
-              )}
+              <ReaderContentBody mode="searchBar" {...contentProps} />
 
               <div
                 ref={scrollRef}
@@ -3639,123 +2536,7 @@ export const ArticleReader = memo(function ArticleReader({
                 className="min-h-0 min-w-0 flex-1 overflow-y-auto px-5 pb-16 pt-5 sm:px-10 sm:pt-6"
               >
                 <div ref={bodyWrapRef} className={showMarginRail ? 'mx-auto flex items-start justify-center gap-6' : ''}>
-                  <article
-                    className={showMarginRail ? 'min-w-0 flex-1' : 'mx-auto'}
-                    style={{ maxWidth: isAdaptiveWidth ? '100%' : `${contentWidth}px`, fontSize: `${fontSize}px` }}
-                  >
-            {loadingFulltext && (
-              <div className="mb-5 flex items-center gap-2 rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2 text-xs text-teal-800 dark:border-teal-900 dark:bg-teal-950/40 dark:text-teal-300">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                正在提取网页全文…
-              </div>
-            )}
-            {fulltextError && fulltextError.entryId === entry.id && !loadingFulltext && (
-              <div className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-200">
-                <span className="min-w-0 flex-1 break-words">全文提取失败：{fulltextError.message}</span>
-                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                  {embedArticleURL && (
-                    <button
-                      type="button"
-                      onClick={() => onChangeReadMode('embed')}
-                      className="rounded-md border border-amber-300 bg-white px-2 py-0.5 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-zinc-900 dark:text-amber-200 dark:hover:bg-amber-950/70"
-                    >
-                      改用内嵌网页
-                    </button>
-                  )}
-                  {safeArticleURL && (
-                    <button
-                      type="button"
-                      onClick={() => openExternalURL(safeArticleURL)}
-                      className="rounded-md border border-amber-300 bg-white px-2 py-0.5 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-zinc-900 dark:text-amber-200 dark:hover:bg-amber-950/70"
-                    >
-                      浏览器打开
-                    </button>
-                  )}
-                  {entryFeed && onEditFeed && (
-                    <button
-                      type="button"
-                      onClick={() => onEditFeed(entryFeed)}
-                      className="rounded-md border border-amber-300 bg-white px-2 py-0.5 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-zinc-900 dark:text-amber-200 dark:hover:bg-amber-950/70"
-                    >
-                      编辑源规则
-                    </button>
-                  )}
-                  {onDismissFulltextError && (
-                    <button
-                      type="button"
-                      aria-label="关闭全文提取失败提示"
-                      onClick={onDismissFulltextError}
-                      className="rounded p-0.5 opacity-70 hover:opacity-100"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-          {hasAudio && (
-            <div className="my-4 flex items-center justify-between gap-3 rounded-xl border border-teal-200/80 bg-teal-50/70 px-4 py-3 dark:border-teal-900/60 dark:bg-teal-950/30">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <Volume2 className="h-4 w-4 shrink-0 text-teal-600" />
-                <div className="min-w-0">
-                  <div className="truncate text-xs font-semibold text-teal-900 dark:text-teal-200">播客音频附件</div>
-                  <div className="truncate text-[11px] text-teal-700/80 dark:text-teal-400">
-                    在底部全局播放器中持续收听（切文章不中断）
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  onPlayPodcast({
-                    entryId: entry.id,
-                    title: entry.title,
-                    feedTitle: entry.feed_title,
-                    src: resolveMediaURL(safeEnclosureURL),
-                  })
-                }
-                className="shrink-0 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700"
-              >
-                {activePodcastEntryId === entry.id
-                  ? activePodcastPlaying
-                    ? '正在底部播放 · 点击暂停'
-                    : '底部已暂停 · 点击继续'
-                  : '播放播客'}
-              </button>
-            </div>
-          )}
-
-          {renderedHTML ? (
-            <ArticleProse
-              proseRef={proseRef}
-              proseHTMLObj={proseHTMLObj}
-              lineHeight={lineHeight}
-              wrapCode={wrapCode}
-              fontFamily={fontFamily}
-              markStyle={annotationMarkStyle}
-              onMouseUp={handleProseMouseUp}
-              onTouchEnd={handleProseMouseUp}
-              onClick={handleProseClick}
-              onMouseOver={handleProseMouseOver}
-              onMouseOut={handleProseMouseOut}
-            />
-          ) : readMode === 'fulltext' && loadingFulltext && !entry.has_fulltext ? (
-            <div className="flex items-center gap-2 py-8 text-sm text-teal-700 dark:text-teal-300">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              正在提取网页全文…
-            </div>
-          ) : loadingContent || (readMode === 'fulltext' && loadingFulltext) ? (
-            <div className="flex items-center gap-2 py-8 text-sm text-stone-400 dark:text-zinc-500">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              正在加载正文…
-            </div>
-          ) : (
-            <div className="feedweir-prose" style={{ lineHeight }}>
-              <p>{entry.summary || '（无正文内容）'}</p>
-            </div>
-          )}
-              </article>
+                  <ReaderContentBody mode="article" {...contentProps} />
 
               {showMarginRail && (
                 <aside
@@ -3844,399 +2625,131 @@ export const ArticleReader = memo(function ArticleReader({
             </div>
           </div>
 
-          {isDockedPanel && effectiveSidePanelTab && (
-            <aside
-              style={{ width: `${panelWidth}px` }}
-              className="relative flex h-full shrink-0 flex-col border-l border-stone-200 bg-white dark:border-zinc-800 dark:bg-zinc-900"
-            >
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="拖拽调整侧栏宽度"
-                title="拖拽调整宽度（260~480px）"
-                onMouseDown={(e) => {
-                  if (e.button !== 0) return
-                  e.preventDefault()
-                  panelResizeCleanupRef.current?.()
-                  const startX = e.clientX
-                  const startW = panelWidth
-                  let latestW = startW
-                  let rafId: number | null = null
-                  const prevUserSelect = document.body.style.userSelect
-                  const prevCursor = document.body.style.cursor
-                  document.body.style.userSelect = 'none'
-                  document.body.style.cursor = 'col-resize'
-                  const onMove = (ev: MouseEvent) => {
-                    latestW = Math.max(260, Math.min(480, Math.round(startW + (startX - ev.clientX))))
-                    if (rafId === null) {
-                      rafId = window.requestAnimationFrame(() => {
-                        rafId = null
-                        setDragPanelWidth(latestW)
-                      })
-                    }
-                  }
-                  const onUp = () => {
-                    cleanup()
-                    setDragPanelWidth(null)
-                    if (latestW !== savedPanelWidth) {
-                      onUpdateReadingStyle({ annotations_panel_width: String(latestW) })
-                    }
-                  }
-                  const cleanup = () => {
-                    if (rafId !== null) {
-                      window.cancelAnimationFrame(rafId)
-                      rafId = null
-                    }
-                    window.removeEventListener('mousemove', onMove)
-                    window.removeEventListener('mouseup', onUp)
-                    window.removeEventListener('blur', onUp)
-                    document.body.style.userSelect = prevUserSelect
-                    document.body.style.cursor = prevCursor
-                    panelResizeCleanupRef.current = null
-                  }
-                  panelResizeCleanupRef.current = cleanup
-                  window.addEventListener('mousemove', onMove)
-                  window.addEventListener('mouseup', onUp)
-                  window.addEventListener('blur', onUp)
-                }}
-                className="absolute bottom-0 left-0 top-0 z-10 w-1.5 -ml-0.5 cursor-col-resize select-none transition-colors hover:bg-teal-500/40"
-              />
-              <ReaderSidePanelBody
-                activeTab={effectiveSidePanelTab}
-                tocEnabled={effectiveTocEnabled}
-                tocItems={tocItems}
-                activeTocId={activeTocId}
-                activeAnnotationId={activeAnnotationId}
-                entry={entry}
-                annotations={annotations}
-                annotationsLoadErr={annotationsLoadErr}
-                entryLinks={entryLinks}
-                linksLoadErr={linksLoadErr}
-                savingLink={savingLink}
-                vectorAvailable={settings.vector_available === 'true'}
-                otherModeAnnotationsCount={otherModeAnnotations.length}
-                otherModeKey={otherModeKey}
-                savingAnnotation={savingAnnotation}
-                canPinPanel={canPinPanel}
-                isPanelPinned={isPanelPinned}
-                onSelectTab={(tab) => updateSidePanelTab(tab)}
-                onSelectTocItem={handleSelectTocItem}
-                onRetryLoad={() => loadAnnotationsForEntry(entry.id)}
-                onRetryLinks={() => loadLinksForEntry(entry.id)}
-                onSwitchOtherMode={() => {
-                  if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
-                    onFetchFulltext()
-                  } else {
-                    onChangeReadMode(otherModeKey)
-                  }
-                }}
-                onTogglePin={handleTogglePanelPin}
-                onClose={() => updateSidePanelTab(null)}
-                onJump={handleJumpToAnnotation}
-                onOpenEdit={openEditModalForAnnotation}
-                onDelete={(annId) => void handleDeleteAnnotation(annId)}
-                onAddComment={handleAddAnnotationComment}
-                onUpdateComment={handleUpdateAnnotationComment}
-                onDeleteComment={handleDeleteAnnotationComment}
-                onCreateLink={handleCreateEntryLink}
-                onDeleteLink={handleDeleteEntryLink}
-                onOpenLinkedEntry={onOpenLinkedEntry}
-                markdownExportState={markdownExportState}
-                onCopyHighlightsMarkdown={
-                  onCopyEntryMarkdown
-                    ? async () => Boolean(await onCopyEntryMarkdown('highlights', readMode))
-                    : undefined
-                }
-              />
-            </aside>
-          )}
+          <ReaderTocDrawer mode="docked"
+        effectiveSidePanelTab={effectiveSidePanelTab}
+        isDockedPanel={isDockedPanel}
+        panelWidth={panelWidth}
+        savedPanelWidth={savedPanelWidth}
+        panelResizeCleanupRef={panelResizeCleanupRef}
+        setDragPanelWidth={setDragPanelWidth}
+        onUpdateReadingStyle={onUpdateReadingStyle}
+        effectiveTocEnabled={effectiveTocEnabled}
+        tocEnabled={tocEnabled}
+        tocItems={tocItems}
+        activeTocId={activeTocId}
+        activeAnnotationId={activeAnnotationId}
+        entry={entry}
+        readMode={readMode}
+        settings={settings}
+        annotations={annotations}
+        annotationsLoadErr={annotationsLoadErr}
+        otherModeAnnotations={otherModeAnnotations}
+        otherModeKey={otherModeKey}
+        canPinPanel={canPinPanel}
+        isPanelPinned={isPanelPinned}
+        savingAnnotation={savingAnnotation}
+        entryLinks={entryLinks}
+        linksLoadErr={linksLoadErr}
+        savingLink={savingLink}
+        markdownExportState={markdownExportState}
+        onCopyEntryMarkdown={onCopyEntryMarkdown}
+        onTogglePanelPin={handleTogglePanelPin}
+        updateSidePanelTab={updateSidePanelTab}
+        handleSelectTocItem={handleSelectTocItem}
+        handleJumpToAnnotation={handleJumpToAnnotation}
+        openEditModalForAnnotation={openEditModalForAnnotation}
+        handleDeleteAnnotation={handleDeleteAnnotation}
+        handleAddAnnotationComment={handleAddAnnotationComment}
+        handleUpdateAnnotationComment={handleUpdateAnnotationComment}
+        handleDeleteAnnotationComment={handleDeleteAnnotationComment}
+        loadAnnotationsForEntry={loadAnnotationsForEntry}
+        onChangeReadMode={onChangeReadMode}
+        onFetchFulltext={onFetchFulltext}
+        handleCreateEntryLink={handleCreateEntryLink}
+        handleDeleteEntryLink={handleDeleteEntryLink}
+        loadLinksForEntry={loadLinksForEntry}
+        onOpenLinkedEntry={onOpenLinkedEntry}
+          />
         </div>
       )}
 
-      {/* Unified Floating Drawer (TOC / Annotations mutually exclusive) */}
-      {effectiveSidePanelTab && !isDockedPanel && (
-        <aside className="absolute bottom-3 right-3 top-14 z-30 flex w-80 max-w-[calc(100vw-1.5rem)] flex-col rounded-2xl border border-stone-200 bg-white shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
-          <ReaderSidePanelBody
-            activeTab={effectiveSidePanelTab}
-            tocEnabled={effectiveTocEnabled}
-            tocItems={tocItems}
-            activeTocId={activeTocId}
-            activeAnnotationId={activeAnnotationId}
-            entry={entry}
-            annotations={annotations}
-            annotationsLoadErr={annotationsLoadErr}
-            entryLinks={entryLinks}
-            linksLoadErr={linksLoadErr}
-            savingLink={savingLink}
-            vectorAvailable={settings.vector_available === 'true'}
-            otherModeAnnotationsCount={otherModeAnnotations.length}
-            otherModeKey={otherModeKey}
-            savingAnnotation={savingAnnotation}
-            canPinPanel={canPinPanel && readMode !== 'embed'}
-            isPanelPinned={isPanelPinned}
-            onSelectTab={(tab) => updateSidePanelTab(tab)}
-            onSelectTocItem={handleSelectTocItem}
-            onRetryLoad={() => loadAnnotationsForEntry(entry.id)}
-            onRetryLinks={() => loadLinksForEntry(entry.id)}
-            onSwitchOtherMode={() => {
-              if (otherModeKey === 'fulltext' && !entry.has_fulltext) {
-                onFetchFulltext()
-              } else {
-                onChangeReadMode(otherModeKey)
-              }
-            }}
-            onTogglePin={handleTogglePanelPin}
-            onClose={() => updateSidePanelTab(null)}
-            onJump={handleJumpToAnnotation}
-            onOpenEdit={openEditModalForAnnotation}
-            onDelete={(annId) => void handleDeleteAnnotation(annId)}
-            onAddComment={handleAddAnnotationComment}
-            onUpdateComment={handleUpdateAnnotationComment}
-            onDeleteComment={handleDeleteAnnotationComment}
-            onCreateLink={handleCreateEntryLink}
-            onDeleteLink={handleDeleteEntryLink}
-            onOpenLinkedEntry={onOpenLinkedEntry}
-            markdownExportState={markdownExportState}
-            onCopyHighlightsMarkdown={
-              onCopyEntryMarkdown
-                ? async () => Boolean(await onCopyEntryMarkdown('highlights', readMode))
-                : undefined
-            }
-          />
-        </aside>
-      )}
+      <ReaderTocDrawer mode="floating"
+        effectiveSidePanelTab={effectiveSidePanelTab}
+        isDockedPanel={isDockedPanel}
+        panelWidth={panelWidth}
+        savedPanelWidth={savedPanelWidth}
+        panelResizeCleanupRef={panelResizeCleanupRef}
+        setDragPanelWidth={setDragPanelWidth}
+        onUpdateReadingStyle={onUpdateReadingStyle}
+        effectiveTocEnabled={effectiveTocEnabled}
+        tocEnabled={tocEnabled}
+        tocItems={tocItems}
+        activeTocId={activeTocId}
+        activeAnnotationId={activeAnnotationId}
+        entry={entry}
+        readMode={readMode}
+        settings={settings}
+        annotations={annotations}
+        annotationsLoadErr={annotationsLoadErr}
+        otherModeAnnotations={otherModeAnnotations}
+        otherModeKey={otherModeKey}
+        canPinPanel={canPinPanel}
+        isPanelPinned={isPanelPinned}
+        savingAnnotation={savingAnnotation}
+        entryLinks={entryLinks}
+        linksLoadErr={linksLoadErr}
+        savingLink={savingLink}
+        markdownExportState={markdownExportState}
+        onCopyEntryMarkdown={onCopyEntryMarkdown}
+        onTogglePanelPin={handleTogglePanelPin}
+        updateSidePanelTab={updateSidePanelTab}
+        handleSelectTocItem={handleSelectTocItem}
+        handleJumpToAnnotation={handleJumpToAnnotation}
+        openEditModalForAnnotation={openEditModalForAnnotation}
+        handleDeleteAnnotation={handleDeleteAnnotation}
+        handleAddAnnotationComment={handleAddAnnotationComment}
+        handleUpdateAnnotationComment={handleUpdateAnnotationComment}
+        handleDeleteAnnotationComment={handleDeleteAnnotationComment}
+        loadAnnotationsForEntry={loadAnnotationsForEntry}
+        onChangeReadMode={onChangeReadMode}
+        onFetchFulltext={onFetchFulltext}
+        handleCreateEntryLink={handleCreateEntryLink}
+        handleDeleteEntryLink={handleDeleteEntryLink}
+        loadLinksForEntry={loadLinksForEntry}
+        onOpenLinkedEntry={onOpenLinkedEntry}
+      />
 
-      {/* Annotation Hover / Tap Preview Popup */}
-      {hoverPopup && !noteModal && !selectionAnchor && (() => {
-        const popupAnn = visibleAnnotations.find((a) => a.id === hoverPopup.annotationId)
-        if (!popupAnn) return null
-        return (
-          <AnnotationHoverPopup
-            annotation={popupAnn}
-            anchorRect={hoverPopup.anchorRect}
-            saving={savingAnnotation}
-            isTouchTriggered={hoverPopup.touch}
-            onMouseEnter={() => {
-              if (hoverLeaveTimerRef.current !== null) {
-                window.clearTimeout(hoverLeaveTimerRef.current)
-                hoverLeaveTimerRef.current = null
-              }
-            }}
-            onMouseLeave={scheduleCloseHoverPopup}
-            onClose={() => setHoverPopup(null)}
-            onChangeColor={(annId, color) => void handleQuickChangeAnnotationColor(annId, color)}
-            onOpenEdit={openEditModalForAnnotation}
-            onLocateInSidebar={(ann) => {
-              clearHoverTimers()
-              setHoverPopup(null)
-              flashActiveAnnotation(ann.id)
-              updateSidePanelTab('annotations')
-            }}
-            onDelete={(annId) => void handleDeleteAnnotation(annId)}
-            onOpenLinkedEntry={(targetId) => {
-              clearHoverTimers()
-              setHoverPopup(null)
-              onOpenLinkedEntry?.(targetId)
-            }}
-          />
-        )
-      })()}
-
-      {/* Floating Selection Toolbar */}
-      {selectionAnchor && !noteModal && (
-        <div
-          style={{
-            top: `${
-              selectionAnchor.rect.top < 96
-                ? Math.min(window.innerHeight - 52, selectionAnchor.rect.bottom + 8)
-                : Math.max(54, selectionAnchor.rect.top - 46)
-            }px`,
-            left: `${Math.max(16, Math.min(window.innerWidth - 260, selectionAnchor.rect.left + selectionAnchor.rect.width / 2 - 115))}px`,
-          }}
-          onMouseDown={(e) => e.preventDefault()}
-          className="fixed z-40 flex items-center gap-1.5 rounded-full border border-stone-200 bg-white px-2.5 py-1.5 shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
-        >
-          {ANNOTATION_COLORS.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              disabled={savingAnnotation}
-              onClick={() => void handleCreateQuickHighlight(c.id, false)}
-              title={`高亮：${c.label}`}
-              className={`h-5 w-5 rounded-full ${c.dotClass} ring-2 ring-transparent transition hover:scale-110 hover:ring-stone-400 disabled:opacity-50`}
-            />
-          ))}
-          <div className="mx-0.5 h-4 w-px bg-stone-200 dark:bg-zinc-700" />
-          <button
-            type="button"
-            onClick={() => void handleCreateQuickHighlight('yellow', true)}
-            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium text-stone-700 hover:bg-stone-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-          >
-            <MessageSquareText className="h-3.5 w-3.5 text-teal-600" />
-            写笔记
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              void navigator.clipboard?.writeText(selectionAnchor.quote_text).catch(() => {})
-              setSelectionAnchor(null)
-              window.getSelection()?.removeAllRanges()
-            }}
-            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs text-stone-600 hover:bg-stone-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
-          >
-            <Copy className="h-3.5 w-3.5" />
-            复制
-          </button>
-        </div>
-      )}
-
-      {/* Annotation Note Editor Modal */}
-      {noteModal && (() => {
-        const modalAnn =
-          noteModal.mode === 'edit' && noteModal.annotationId
-            ? annotations.find((a) => a.id === noteModal.annotationId) ?? null
-            : null
-        return (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="编辑划线与笔记"
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
-            onMouseDown={(e) => {
-              if (e.target === e.currentTarget && !savingAnnotation) setNoteModal(null)
-            }}
-          >
-            <form
-              ref={noteModalRef}
-              onSubmit={(e) => void handleSaveNoteModal(e)}
-              className="flex max-h-[88vh] w-full max-w-md flex-col space-y-3 overflow-y-auto rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold">{noteModal.mode === 'create' ? '添加划线笔记' : '编辑划线与笔记'}</h3>
-                <button
-                  type="button"
-                  disabled={savingAnnotation}
-                  aria-label="关闭"
-                  onClick={() => {
-                    if (!savingAnnotation) setNoteModal(null)
-                  }}
-                  className="rounded-lg p-1 text-stone-400 hover:bg-stone-100 disabled:opacity-50 dark:hover:bg-zinc-800"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <blockquote className="max-h-28 overflow-y-auto rounded-lg border-l-2 border-amber-400 bg-stone-50 p-2.5 text-xs text-stone-700 dark:bg-zinc-800/70 dark:text-zinc-300">
-                {noteModal.quote_text}
-              </blockquote>
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-stone-500">颜色：</span>
-                {ANNOTATION_COLORS.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => setNoteModal((prev) => (prev ? { ...prev, color: c.id } : prev))}
-                    title={c.label}
-                    className={`h-5 w-5 rounded-full ${c.dotClass} ${
-                      noteModal.color === c.id ? 'ring-2 ring-teal-600 ring-offset-2 dark:ring-offset-zinc-900' : 'opacity-70 hover:opacity-100'
-                    }`}
-                  />
-                ))}
-              </div>
-              {modalAnn && (
-                <AnnotationCommentsSection
-                  ann={modalAnn}
-                  currentEntryId={entry.id}
-                  saving={savingAnnotation}
-                  showInlineAdd={false}
-                  flushEditRef={flushCommentEditRef}
-                  onAddComment={handleAddAnnotationComment}
-                  onUpdateComment={handleUpdateAnnotationComment}
-                  onDeleteComment={handleDeleteAnnotationComment}
-                  onOpenLinkedEntry={(targetId) => {
-                    setNoteModal(null)
-                    onOpenLinkedEntry?.(targetId)
-                  }}
-                />
-              )}
-              <div>
-                <MentionTextarea
-                  rows={modalAnn ? 3 : 4}
-                  value={noteModal.note}
-                  onChange={(next) => setNoteModal((prev) => (prev ? { ...prev, note: next } : prev))}
-                  currentEntryId={entry.id}
-                  placeholder={modalAnn ? '追加一条新笔记（输入 @ 可引用其他文章，留空仅保存颜色）…' : '输入阅读笔记或想法（输入 @ 可引用其他文章，可留空仅保留划线）…'}
-                  autoFocus
-                  className="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
-                />
-              </div>
-              {annotationErr && (
-                <div className="rounded-lg bg-red-50 px-3 py-1.5 text-xs text-red-600 dark:bg-red-950/40 dark:text-red-400">
-                  {annotationErr}
-                </div>
-              )}
-              <div className="flex items-center justify-between gap-2 pt-1">
-                {noteModal.mode === 'edit' && noteModal.annotationId ? (
-                  confirmDeleteNoteId === noteModal.annotationId ? (
-                    <div className="inline-flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={savingAnnotation}
-                        onClick={() => {
-                          setConfirmDeleteNoteId(null)
-                          void handleDeleteAnnotation(noteModal.annotationId!)
-                        }}
-                        className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-50"
-                      >
-                        确认删除
-                      </button>
-                      <button
-                        type="button"
-                        disabled={savingAnnotation}
-                        onClick={() => setConfirmDeleteNoteId(null)}
-                        className="rounded-lg border border-stone-200 px-2 py-1.5 text-xs text-stone-600 hover:bg-stone-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                      >
-                        取消
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={savingAnnotation}
-                      onClick={() => setConfirmDeleteNoteId(noteModal.annotationId!)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 disabled:opacity-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      删除
-                    </button>
-                  )
-                ) : (
-                  <span />
-                )}
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={savingAnnotation}
-                    onClick={() => {
-                      if (!savingAnnotation) setNoteModal(null)
-                    }}
-                    className="rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={savingAnnotation}
-                    className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-                  >
-                    {savingAnnotation && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    {modalAnn && noteModal.note.trim() ? '追加并保存' : '保存'}
-                  </button>
-                </div>
-              </div>
-            </form>
-          </div>
-        )
-      })()}
+      <ReaderAnnotationLayer
+        entry={entry}
+        annotations={annotations}
+        visibleAnnotations={visibleAnnotations}
+        hoverPopup={hoverPopup}
+        selectionAnchor={selectionAnchor}
+        noteModal={noteModal}
+        noteModalRef={noteModalRef}
+        savingAnnotation={savingAnnotation}
+        annotationErr={annotationErr}
+        confirmDeleteNoteId={confirmDeleteNoteId}
+        hoverLeaveTimerRef={hoverLeaveTimerRef}
+        flushCommentEditRef={flushCommentEditRef}
+        clearHoverTimers={clearHoverTimers}
+        scheduleCloseHoverPopup={scheduleCloseHoverPopup}
+        setHoverPopup={setHoverPopup}
+        setSelectionAnchor={setSelectionAnchor}
+        setNoteModal={setNoteModal}
+        setConfirmDeleteNoteId={setConfirmDeleteNoteId}
+        flashActiveAnnotation={flashActiveAnnotation}
+        updateSidePanelTab={updateSidePanelTab}
+        openEditModalForAnnotation={openEditModalForAnnotation}
+        handleCreateQuickHighlight={handleCreateQuickHighlight}
+        handleQuickChangeAnnotationColor={handleQuickChangeAnnotationColor}
+        handleSaveNoteModal={handleSaveNoteModal}
+        handleDeleteAnnotation={handleDeleteAnnotation}
+        handleAddAnnotationComment={handleAddAnnotationComment}
+        handleUpdateAnnotationComment={handleUpdateAnnotationComment}
+        handleDeleteAnnotationComment={handleDeleteAnnotationComment}
+        onOpenLinkedEntry={onOpenLinkedEntry}
+      />
 
       {lightboxURL && (
         <div
@@ -4430,48 +2943,6 @@ export const ArticleReader = memo(function ArticleReader({
         </nav>
       )}
     </main>
-  )
-})
-
-const ArticleProse = memo(function ArticleProse({
-  proseRef,
-  proseHTMLObj,
-  lineHeight,
-  wrapCode,
-  fontFamily,
-  markStyle,
-  onMouseUp,
-  onTouchEnd,
-  onClick,
-  onMouseOver,
-  onMouseOut,
-}: {
-  proseRef: React.RefObject<HTMLDivElement | null>
-  proseHTMLObj: { __html: string }
-  lineHeight: number
-  wrapCode: boolean
-  fontFamily: string
-  markStyle: AnnotationMarkStyle
-  onMouseUp: () => void
-  onTouchEnd: () => void
-  onClick: (e: React.MouseEvent<HTMLDivElement>) => void
-  onMouseOver: (e: React.MouseEvent<HTMLDivElement>) => void
-  onMouseOut: (e: React.MouseEvent<HTMLDivElement>) => void
-}) {
-  return (
-    <div
-      ref={proseRef}
-      onMouseUp={onMouseUp}
-      onTouchEnd={onTouchEnd}
-      onClick={onClick}
-      onMouseOver={onMouseOver}
-      onMouseOut={onMouseOut}
-      style={{ lineHeight }}
-      className={`feedweir-prose fw-hl-style-${markStyle} ${wrapCode ? 'wrap-code' : ''} ${
-        fontFamily === 'serif' ? 'font-serif-reading' : fontFamily === 'mono' ? 'font-mono-reading' : ''
-      }`}
-      dangerouslySetInnerHTML={proseHTMLObj}
-    />
   )
 })
 

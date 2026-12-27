@@ -33,6 +33,7 @@ clients/desktop/src-tauri/target/
 clients/desktop/src-tauri/gen/
 clients/harmonyos/.hvigor/
 clients/harmonyos/*/build/
+clients/harmonyos/*/.test/
 clients/harmonyos/oh_modules/
 clients/harmonyos/*/oh_modules/
 clients/harmonyos/local.properties

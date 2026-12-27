@@ -14,7 +14,9 @@ import {
   FeedMarginNotesMode,
   Folder,
   PendingMutationRow,
+  resolveSyncCapabilities,
   ScopeFilter,
+  SyncCapabilities,
   SyncChangesResponse,
   SyncMutationOp,
   Tag
@@ -292,6 +294,14 @@ export class AccountDatabase {
             ['remote_settings_json', JSON.stringify(resp.settings)]
           );
         }
+        await rdb.executeSql(
+          'INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)',
+          ['server_capabilities', JSON.stringify(resolveSyncCapabilities(resp.capabilities))]
+        );
+        await rdb.executeSql(
+          'INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)',
+          ['server_version', resp.server_version ?? '']
+        );
         await rdb.executeSql(
           'INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)',
           ['last_sync_seq', '0']
@@ -1110,6 +1120,67 @@ export class AccountDatabase {
       const tagMap = await this.loadTagsForEntryIds(rdb, [entry.id]);
       entry.tags = tagMap.get(entry.id) ?? [];
       return entry;
+    });
+  }
+
+  async getCapabilities(): Promise<SyncCapabilities> {
+    const raw = await this.getMeta('server_capabilities');
+    if (!raw) {
+      return resolveSyncCapabilities(null);
+    }
+    try {
+      const parsed = JSON.parse(raw) as SyncCapabilities;
+      return resolveSyncCapabilities(parsed);
+    } catch {
+      return resolveSyncCapabilities(null);
+    }
+  }
+
+  getServerVersion(): Promise<string> {
+    return this.getMeta('server_version');
+  }
+
+  refreshServerCapabilities(resp: BootstrapResponse): Promise<void> {
+    return this.runSerialized(async (): Promise<void> => {
+      const rdb = this.requireStore();
+      await rdb.executeSql(
+        'INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)',
+        ['server_capabilities', JSON.stringify(resolveSyncCapabilities(resp.capabilities))]
+      );
+      await rdb.executeSql(
+        'INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)',
+        ['server_version', resp.server_version ?? '']
+      );
+    });
+  }
+
+  upsertFolderLocal(folder: Folder): Promise<void> {
+    return this.runSerialized(async (): Promise<void> => {
+      const rdb = this.requireStore();
+      await this.upsertFolders(rdb, [folder]);
+    });
+  }
+
+  deleteFolderLocal(folderId: number): Promise<void> {
+    return this.runSerialized(async (): Promise<void> => {
+      const rdb = this.requireStore();
+      await rdb.executeSql('UPDATE feeds SET folder_id = NULL WHERE folder_id = ?', [folderId]);
+      await rdb.executeSql('DELETE FROM folders WHERE id = ?', [folderId]);
+    });
+  }
+
+  upsertTagLocal(tag: Tag): Promise<void> {
+    return this.runSerialized(async (): Promise<void> => {
+      const rdb = this.requireStore();
+      await this.upsertTags(rdb, [tag]);
+    });
+  }
+
+  deleteTagLocal(tagId: number): Promise<void> {
+    return this.runSerialized(async (): Promise<void> => {
+      const rdb = this.requireStore();
+      await rdb.executeSql('DELETE FROM entry_tags WHERE tag_id = ?', [tagId]);
+      await rdb.executeSql('DELETE FROM tags WHERE id = ?', [tagId]);
     });
   }
 }

@@ -358,6 +358,68 @@ export interface UndoAction {
   message: string;
 }
 
+export interface SyncCapabilities {
+  mark_read_published_before: boolean;
+  mark_unread: boolean;
+  markdown_export: boolean;
+  cross_feed_dedup: boolean;
+}
+
+export function createEmptySyncCapabilities(): SyncCapabilities {
+  return {
+    mark_read_published_before: false,
+    mark_unread: false,
+    markdown_export: false,
+    cross_feed_dedup: false
+  };
+}
+
+export function resolveSyncCapabilities(raw?: SyncCapabilities | null): SyncCapabilities {
+  if (!raw) {
+    return createEmptySyncCapabilities();
+  }
+  return {
+    mark_read_published_before: raw.mark_read_published_before === true,
+    mark_unread: raw.mark_unread === true,
+    markdown_export: raw.markdown_export === true,
+    cross_feed_dedup: raw.cross_feed_dedup === true
+  };
+}
+
+export interface MarkReadRequest {
+  scope?: string;
+  target_id?: number;
+  entry_ids?: number[];
+  published_before?: string;
+  before?: string;
+  since?: string;
+  q?: string;
+}
+
+export interface MarkReadResponse {
+  ok: boolean;
+  marked_count?: number;
+  undoable?: boolean;
+  marked_entry_ids?: number[];
+  server_time?: string;
+}
+
+export interface MarkUnreadResponse {
+  ok: boolean;
+  restored_count?: number;
+  server_time?: string;
+}
+
+export interface CreateFolderPayload {
+  name: string;
+  sort_order?: number;
+}
+
+export interface CreateTagPayload {
+  name: string;
+  color: string;
+}
+
 export interface BootstrapResponse {
   server_version?: string;
   user?: UserInfo;
@@ -369,6 +431,7 @@ export interface BootstrapResponse {
   feeds: Feed[];
   tags: Tag[];
   settings?: Record<string, string>;
+  capabilities?: SyncCapabilities;
 }
 
 export interface SyncChangesResponse {

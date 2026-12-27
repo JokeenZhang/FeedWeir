@@ -10,13 +10,17 @@ import {
   HdsNavigationMenuItemOptions,
   HdsNavigationTitleBarOptions,
   HdsNavigationTitleMode,
+  HdsSnackBar,
   HdsTabs,
   HdsTabsController,
   HdsTabsFloatingStyle,
   HdsTabsMiniBar,
-  hdsMaterial
+  hdsMaterial,
+  SnackBarIconType,
+  SnackBarOperationType
 } from '@kit.UIDesignKit';
 import { CircleIconButton, IconButtonMetrics } from '../components/CircleIconButton';
+import { FolderTagManageSheet } from '../components/FolderTagManageSheet';
 import { buildImmersiveTitleBarOptions, makeHdsMenuItem } from '../components/HdsTitleBarHelper';
 import { PageHeader } from '../components/PageHeader';
 import { Entry, ReadingListSource, ScopeFilter } from '../model/Types';
@@ -59,7 +63,13 @@ struct Index {
   @Local private addFeedUrlInput: string = '';
   @Local private addingFeed: boolean = false;
   @Local private readerMoreSheetOpen: boolean = false;
+  @Local private manageFolderTagSheetOpen: boolean = false;
+  @Local private markReadSheetOpen: boolean = false;
+  @Local private markReadTargetScope: ScopeFilter = { scope: 'unread', targetId: 0, label: '阅读' };
+  @Local private markReadTargetTitle: string = '';
+  @Local private markReadTargetCount: number = 0;
 
+  private snackBar: HdsSnackBar | null = null;
   private splashMinElapsed: boolean = false;
   private splashTimerId: number = -1;
 
@@ -223,7 +233,61 @@ struct Index {
     );
   }
 
+  private showBatchUndoSnackBar(undoIds: number[], sessionEpoch: number): void {
+    if (undoIds.length === 0 || !this.controller.capabilities.mark_unread) {
+      return;
+    }
+    try {
+      if (!this.snackBar) {
+        this.snackBar = new HdsSnackBar(this.getUIContext());
+      }
+      let undone = false;
+      this.snackBar.show(
+        {
+          iconType: SnackBarIconType.SMALL,
+          iconSymbolModifier: new SymbolGlyphModifier($r('sys.symbol.checkmark_circle'))
+        },
+        { title: `已将 ${undoIds.length} 篇文章标为已读` },
+        {
+          operationType: SnackBarOperationType.TEXT_ONLY,
+          content: '撤销',
+          onContentClick: () => {
+            if (undone) {
+              return;
+            }
+            undone = true;
+            void this.controller.undoBatchMarkRead(undoIds, sessionEpoch);
+          }
+        }
+      );
+    } catch {
+      this.controller.showToast(`已将 ${undoIds.length} 篇文章标为已读`);
+    }
+  }
+
+  private openMarkReadAction(scopeTarget: ScopeFilter, title: string, count: number): void {
+    if (this.controller.capabilities.mark_read_published_before) {
+      this.markReadTargetScope = scopeTarget;
+      this.markReadTargetTitle = title;
+      this.markReadTargetCount = count;
+      this.markReadSheetOpen = true;
+      return;
+    }
+    this.confirmMarkAllRead(scopeTarget, title, count);
+  }
+
+  private runPhoneMarkReadBeforeHours(hours: number): void {
+    const scopeTarget = this.markReadTargetScope;
+    const epoch = this.controller.currentSessionEpoch();
+    const cutoffIso = new Date(Date.now() - hours * 3600 * 1000).toISOString();
+    this.markReadSheetOpen = false;
+    void this.controller.markScopeReadBefore(cutoffIso, scopeTarget).then((undoIds: number[]) => {
+      this.showBatchUndoSnackBar(undoIds, epoch);
+    });
+  }
+
   private confirmMarkAllRead(scopeTarget: ScopeFilter, title: string, count: number): void {
+    const epoch = this.controller.currentSessionEpoch();
     this.getUIContext().showAlertDialog({
       title: '确认全部标为已读？',
       message: `将把「${title}」下当前共 ${count} 篇范围文章在服务端标记为已读。`,
@@ -237,7 +301,9 @@ struct Index {
         value: '确认标已读',
         fontColor: $r('app.color.danger_text'),
         action: () => {
-          void this.controller.markScopeAllRead(scopeTarget);
+          void this.controller.markScopeAllRead(scopeTarget).then((undoIds: number[]) => {
+            this.showBatchUndoSnackBar(undoIds, epoch);
+          });
         }
       }
     });
@@ -401,6 +467,9 @@ struct Index {
         makeHdsMenuItem($r('sys.symbol.plus'), '添加订阅源', () => {
           this.addFeedSheetOpen = true;
         }),
+        makeHdsMenuItem($r('sys.symbol.folder'), '管理文件夹与标签', () => {
+          this.manageFolderTagSheetOpen = true;
+        }),
         makeHdsMenuItem(
           $r('sys.symbol.arrow_clockwise'),
           '刷新全部订阅源',
@@ -453,8 +522,8 @@ struct Index {
     ];
     if (this.controller.entryCount > 0) {
       mainMenu.push(
-        makeHdsMenuItem($r('sys.symbol.checkmark_circle'), '全部标已读', () => {
-          this.confirmMarkAllRead(this.controller.scope, this.controller.scope.label, this.controller.entryCount);
+        makeHdsMenuItem($r('sys.symbol.checkmark_circle'), '批量标已读', () => {
+          this.openMarkReadAction(this.controller.scope, this.controller.scope.label, this.controller.entryCount);
         })
       );
     }
@@ -479,8 +548,8 @@ struct Index {
     ];
     if (this.controller.scopeEntryCount > 0) {
       menu.push(
-        makeHdsMenuItem($r('sys.symbol.checkmark_circle'), '全部标已读', () => {
-          this.confirmMarkAllRead(
+        makeHdsMenuItem($r('sys.symbol.checkmark_circle'), '批量标已读', () => {
+          this.openMarkReadAction(
             this.controller.subScope,
             this.controller.subScope.label,
             this.controller.scopeEntryCount
@@ -644,6 +713,65 @@ struct Index {
                 void this.controller.toggleEntryMediaPin(this.controller.selectedEntry);
               }
             })
+
+          if (this.controller.capabilities.markdown_export) {
+            Button('复制文章 Markdown')
+              .type(ButtonType.Normal)
+              .width('100%')
+              .height(44)
+              .fontSize(14)
+              .borderRadius(12)
+              .backgroundColor($r('app.color.surface_background'))
+              .fontColor($r('app.color.text_main'))
+              .stateStyles({
+                pressed: { .opacity(0.75) },
+                normal: { .opacity(1) }
+              })
+              .onClick(() => {
+                this.readerMoreSheetOpen = false;
+                if (this.controller.selectedEntry) {
+                  void this.controller.copyEntryMarkdown(this.controller.selectedEntry.id, 'full');
+                }
+              })
+
+            Button('复制划线笔记 Markdown')
+              .type(ButtonType.Normal)
+              .width('100%')
+              .height(44)
+              .fontSize(14)
+              .borderRadius(12)
+              .backgroundColor($r('app.color.surface_background'))
+              .fontColor($r('app.color.text_main'))
+              .stateStyles({
+                pressed: { .opacity(0.75) },
+                normal: { .opacity(1) }
+              })
+              .onClick(() => {
+                this.readerMoreSheetOpen = false;
+                if (this.controller.selectedEntry) {
+                  void this.controller.copyEntryMarkdown(this.controller.selectedEntry.id, 'highlights');
+                }
+              })
+
+            Button('系统分享 Markdown')
+              .type(ButtonType.Normal)
+              .width('100%')
+              .height(44)
+              .fontSize(14)
+              .borderRadius(12)
+              .backgroundColor($r('app.color.surface_background'))
+              .fontColor($r('app.color.text_main'))
+              .stateStyles({
+                pressed: { .opacity(0.75) },
+                normal: { .opacity(1) }
+              })
+              .onClick(() => {
+                this.readerMoreSheetOpen = false;
+                if (this.controller.selectedEntry) {
+                  void this.controller.shareEntryMarkdown(this.controller.selectedEntry.id, 'full');
+                }
+              })
+          }
 
           Button('定位所属订阅源')
             .type(ButtonType.Normal)
@@ -1472,6 +1600,36 @@ struct Index {
           }
         })
 
+      // Zero-size non-intercepting anchor for Folder/Tag management sheet from phone Feeds tab
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet(this.manageFolderTagSheetOpen, this.phoneManageFolderTagSheetBuilder(), {
+          detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+          dragBar: true,
+          showClose: true,
+          backgroundColor: $r('app.color.page_background'),
+          onDisappear: () => {
+            this.manageFolderTagSheetOpen = false;
+          }
+        })
+
+      // Zero-size non-intercepting anchor for batch Mark-Read options sheet on phone
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet(this.markReadSheetOpen, this.markReadOptionsSheetBuilder(), {
+          detents: [SheetSize.FIT_CONTENT],
+          dragBar: true,
+          showClose: true,
+          backgroundColor: $r('app.color.page_background'),
+          onDisappear: () => {
+            this.markReadSheetOpen = false;
+          }
+        })
+
       ImageLightboxOverlay({ controller: this.controller })
 
       if (this.showSplash) {
@@ -1481,5 +1639,74 @@ struct Index {
     .width('100%')
     .height('100%')
     .backgroundColor($r('app.color.start_window_background'))
+  }
+
+  @Builder
+  private phoneManageFolderTagSheetBuilder() {
+    FolderTagManageSheet({ controller: this.controller })
+  }
+
+  @Builder
+  private markReadOptionsSheetBuilder() {
+    Column({ space: 10 }) {
+      PageHeader({
+        title: '批量标为已读',
+        subtitle: `范围：「${this.markReadTargetTitle}」`,
+        titleSize: 18,
+        showBack: false,
+        hasTrailing: false
+      })
+
+      Button('24 小时前标为已读')
+        .type(ButtonType.Normal)
+        .width('100%')
+        .height(44)
+        .fontSize(14)
+        .borderRadius(12)
+        .backgroundColor($r('app.color.surface_background'))
+        .fontColor($r('app.color.text_main'))
+        .stateStyles({
+          pressed: { .opacity(0.75) },
+          normal: { .opacity(1) }
+        })
+        .onClick(() => {
+          this.runPhoneMarkReadBeforeHours(24);
+        })
+
+      Button('7 天前标为已读')
+        .type(ButtonType.Normal)
+        .width('100%')
+        .height(44)
+        .fontSize(14)
+        .borderRadius(12)
+        .backgroundColor($r('app.color.surface_background'))
+        .fontColor($r('app.color.text_main'))
+        .stateStyles({
+          pressed: { .opacity(0.75) },
+          normal: { .opacity(1) }
+        })
+        .onClick(() => {
+          this.runPhoneMarkReadBeforeHours(24 * 7);
+        })
+
+      Button('全部标为已读')
+        .type(ButtonType.Normal)
+        .width('100%')
+        .height(44)
+        .fontSize(14)
+        .borderRadius(12)
+        .backgroundColor($r('app.color.danger_soft_bg'))
+        .fontColor($r('app.color.danger_text'))
+        .stateStyles({
+          pressed: { .opacity(0.75) },
+          normal: { .opacity(1) }
+        })
+        .onClick(() => {
+          this.markReadSheetOpen = false;
+          this.confirmMarkAllRead(this.markReadTargetScope, this.markReadTargetTitle, this.markReadTargetCount);
+        })
+    }
+    .width('100%')
+    .padding({ left: 20, right: 20, top: 12, bottom: this.controller.bottomAvoidVp + 24 })
   }
 }

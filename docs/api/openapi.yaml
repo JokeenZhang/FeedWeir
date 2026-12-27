@@ -1,0 +1,2031 @@
+openapi: 3.1.0
+info:
+  title: FeedWeir (讯堰) REST API
+  version: "1.0"
+  description: >
+    Self-hosted multi-user RSS reader API shared by the Web PWA, Tauri v2 desktop client,
+    HarmonyOS native client, MCP endpoint, and Web Clipper.
+    Compatibility policy: additive-only (existing routes, columns, and JSON fields are never removed or renamed).
+    All user data is strictly isolated by authenticated `user_id`.
+servers:
+  - url: /
+    description: Same-origin FeedWeir server
+security:
+  - cookieAuth: []
+  - bearerAuth: []
+tags:
+  - name: System
+  - name: Auth
+  - name: Folders
+  - name: Feeds
+  - name: OPML
+  - name: Recovery
+  - name: Entries
+  - name: Annotations
+  - name: Links
+  - name: Tags
+  - name: Sync
+  - name: Locate
+  - name: Settings
+  - name: Safety
+  - name: WebDAV
+  - name: Rules
+  - name: SiYuan
+  - name: Vector
+  - name: Clipper
+  - name: MCP
+  - name: Media
+  - name: Admin
+  - name: Clash
+  - name: Backups
+  - name: Diagnostics
+paths:
+  /api/health:
+    get:
+      tags: [System]
+      summary: Health check and build version
+      security: []
+      responses:
+        "200":
+          description: Server healthy (or maintenance=backup_in_progress)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "503":
+          description: Database unavailable
+
+  /api/auth/status:
+    get:
+      tags: [Auth]
+      summary: Inspect bootstrap and current session authentication status
+      security: []
+      responses:
+        "200":
+          description: Auth status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthStatusResponse"
+  /api/auth/setup:
+    post:
+      tags: [Auth]
+      summary: Create initial admin account (only when no users exist)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+                client_name: { type: string }
+      responses:
+        "200":
+          description: Initial admin created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "201":
+          description: Initial admin created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Authenticate with username/password and receive cookie or Bearer token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+                client_type: { type: string, enum: [web, desktop, harmonyos, android, cli, mcp, clipper] }
+                client_name: { type: string }
+      responses:
+        "200":
+          description: Login succeeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "401":
+          description: Invalid credentials
+        "429":
+          description: Rate limited
+  /api/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke current cookie or Bearer session
+      responses:
+        "200":
+          description: Logged out
+  /api/auth/password:
+    post:
+      tags: [Auth]
+      summary: Change current user password (revokes all cookies and Bearer tokens)
+      responses:
+        "200":
+          description: Password changed
+  /api/auth/tokens:
+    get:
+      tags: [Auth]
+      summary: List active device and personal API tokens
+      responses:
+        "200":
+          description: Token list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tokens:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TokenSession"
+    post:
+      tags: [Auth]
+      summary: Create a scoped personal token (mcp or clipper or client)
+      responses:
+        "201":
+          description: Token created
+  /api/auth/tokens/{id}:
+    delete:
+      tags: [Auth]
+      summary: Revoke a device or personal API token
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Token revoked
+
+  /api/folders:
+    get:
+      tags: [Folders]
+      summary: List folders for current user
+      responses:
+        "200":
+          description: Folder list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  folders:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Folder"
+    post:
+      tags: [Folders]
+      summary: Create a folder
+      responses:
+        "201":
+          description: Folder created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Folder"
+  /api/folders/{id}:
+    patch:
+      tags: [Folders]
+      summary: Update folder name or sort order
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Folder updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Folder"
+    delete:
+      tags: [Folders]
+      summary: Delete a folder
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Folder deleted
+
+  /api/feeds:
+    get:
+      tags: [Feeds]
+      summary: List active and archived feeds with global unread/saved counters
+      responses:
+        "200":
+          description: Feeds response
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  feeds:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Feed"
+                  total_unread: { type: integer }
+                  read_later_count: { type: integer }
+                  pinned_unread: { type: integer }
+                  annotations_count: { type: integer }
+    post:
+      tags: [Feeds]
+      summary: Create a feed or reactivate a previously unsubscribed feed
+      responses:
+        "200":
+          description: Previously unsubscribed feed reactivated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Feed"
+        "201":
+          description: Feed created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Feed"
+  /api/feeds/health:
+    get:
+      tags: [Feeds]
+      summary: Retrieve feed health insights for current user
+      responses:
+        "200":
+          description: Feed health list
+  /api/feeds/unsubscribed:
+    get:
+      tags: [Feeds]
+      summary: List previously unsubscribed feeds
+      responses:
+        "200":
+          description: Unsubscribed feeds
+  /api/feeds/discover:
+    post:
+      tags: [Feeds]
+      summary: Discover RSS/Atom/JSON feeds from a website URL
+      responses:
+        "200":
+          description: Discovered feed candidates
+  /api/feeds/refresh-status:
+    get:
+      tags: [Feeds]
+      summary: Get current user's feed refresh job status
+      responses:
+        "200":
+          description: Refresh status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RefreshStatus"
+  /api/feeds/refresh-all:
+    post:
+      tags: [Feeds]
+      summary: Trigger asynchronous refresh of all active feeds
+      responses:
+        "202":
+          description: Refresh job queued or already running
+  /api/feeds/resubscribe-batch:
+    post:
+      tags: [Feeds]
+      summary: Batch resubscribe or import feeds (up to 500)
+      responses:
+        "200":
+          description: Batch resubscribe summary
+  /api/feeds/{id}:
+    patch:
+      tags: [Feeds]
+      summary: Update feed configuration, pin, archive, or folder assignment
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Feed updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Feed"
+    delete:
+      tags: [Feeds]
+      summary: Unsubscribe or delete feed (cleanup=none|unprotected|all)
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+        - name: cleanup
+          in: query
+          schema: { type: string, enum: [none, unprotected, all], default: unprotected }
+      responses:
+        "200":
+          description: Feed unsubscribed
+  /api/feeds/{id}/restore:
+    post:
+      tags: [Feeds]
+      summary: Restore an unsubscribed feed
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Feed restored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Feed"
+  /api/feeds/{id}/refresh:
+    post:
+      tags: [Feeds]
+      summary: Synchronously refresh a single feed
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Feed refreshed
+  /api/feeds/{id}/backfill-fulltext:
+    post:
+      tags: [Feeds]
+      summary: Queue background fulltext backfill for unread entries in a feed
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 30 }
+      responses:
+        "200":
+          description: Nothing queued
+        "202":
+          description: Backfill queued or already running
+  /api/feeds/{id}/archive-rules:
+    get:
+      tags: [Feeds]
+      summary: List low-noise archive rules for a feed (uses match_type=keywords|regex)
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Archive rules list
+    post:
+      tags: [Feeds]
+      summary: Create a feed archive rule (match_type is keywords or regex, unlike ingest_rules)
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "201":
+          description: Rule created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeedArchiveRule"
+  /api/feeds/{id}/archive-rules/{ruleId}:
+    patch:
+      tags: [Feeds]
+      summary: Update a feed archive rule
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+        - name: ruleId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        "200":
+          description: Rule updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeedArchiveRule"
+    delete:
+      tags: [Feeds]
+      summary: Delete a feed archive rule
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+        - name: ruleId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        "200":
+          description: Rule deleted
+  /api/feeds/{id}/archive-rules/preview:
+    post:
+      tags: [Feeds]
+      summary: Preview feed archive rule matches
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Preview result
+  /api/feeds/{id}/archive-rules/apply:
+    post:
+      tags: [Feeds]
+      summary: Apply enabled archive rules to existing entries of a feed
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Applied count
+
+  /api/recovery/run:
+    post:
+      tags: [Recovery]
+      summary: Trigger unified network recovery (feeds, fulltext, media backfill)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                window: { type: string, enum: [24h, 7d, unread], default: 24h }
+                feed_scope: { type: string, enum: [all, failed], default: all }
+                refresh_feeds: { type: boolean, default: true }
+                ignore_cache: { type: boolean, default: false }
+                backfill_media: { type: boolean, default: true }
+                backfill_fulltext: { type: boolean, default: true }
+      responses:
+        "202":
+          description: Recovery started or already running
+  /api/recovery/status:
+    get:
+      tags: [Recovery]
+      summary: Get current user's recovery job status
+      responses:
+        "200":
+          description: Recovery status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryStatus"
+
+  /api/opml/preview:
+    post:
+      tags: [OPML]
+      summary: Preview OPML import with 4-state classification (new/active/archived/unsubscribed)
+      responses:
+        "200":
+          description: Preview summary
+  /api/opml/import-selected:
+    post:
+      tags: [OPML]
+      summary: Import selected feeds from OPML preview
+      responses:
+        "200":
+          description: Import summary
+  /api/opml/import:
+    post:
+      tags: [OPML]
+      summary: Upload and import OPML XML file (multipart or raw XML)
+      responses:
+        "200":
+          description: Import summary
+  /api/opml/export:
+    get:
+      tags: [OPML]
+      summary: Export current user's subscriptions as OPML XML
+      responses:
+        "200":
+          description: OPML XML download
+
+  /api/locate:
+    get:
+      tags: [Locate]
+      summary: Resolve share short code, public_id, numeric ID, or canonical URL within current user's library
+      parameters:
+        - name: code
+          in: query
+          schema: { type: string }
+        - name: type
+          in: query
+          schema: { type: string, enum: [entry, feed], default: entry }
+        - name: entry_id
+          in: query
+          schema: { type: string }
+        - name: entry
+          in: query
+          schema: { type: string }
+        - name: feed_id
+          in: query
+          schema: { type: string }
+        - name: feed
+          in: query
+          schema: { type: string }
+        - name: u
+          in: query
+          schema: { type: string }
+        - name: url
+          in: query
+          schema: { type: string }
+        - name: f
+          in: query
+          schema: { type: string }
+        - name: feed_url
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Locate match result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LocateResponse"
+  /api/share-links:
+    post:
+      tags: [Locate]
+      summary: Create or reuse an opaque 8-char share short link (returns HTTP 200)
+      responses:
+        "200":
+          description: Share link created or reused
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ShareLinkResponse"
+
+  /api/entries:
+    get:
+      tags: [Entries]
+      summary: List paginated entries scoped by user_id
+      parameters:
+        - name: scope
+          in: query
+          schema: { type: string, enum: [all, today, history, pinned, archived, read_later, annotations, tag, folder, feed] }
+        - name: target_id
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: only_unread
+          in: query
+          schema: { type: boolean }
+        - name: include_archived
+          in: query
+          schema: { type: boolean }
+        - name: archived_only
+          in: query
+          schema: { type: boolean }
+        - name: sort_asc
+          in: query
+          schema: { type: boolean }
+        - name: omit_content
+          in: query
+          schema: { type: boolean }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+        - name: limit
+          in: query
+          schema: { type: integer }
+        - name: offset
+          in: query
+          schema: { type: integer }
+      responses:
+        "200":
+          description: Paginated entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Entry"
+                  total: { type: integer }
+  /api/entries/semantic-search:
+    get:
+      tags: [Entries]
+      summary: Vector semantic search across user's indexed entries
+      responses:
+        "200":
+          description: Semantic search results
+  /api/entries/mark-read:
+    post:
+      tags: [Entries]
+      summary: Mark entries or scope read with optional published_before, before watermark, and undo IDs
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MarkReadRequest"
+      responses:
+        "200":
+          description: Mark-read result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarkReadResponse"
+  /api/entries/mark-unread:
+    post:
+      tags: [Entries]
+      summary: Restore 1..2000 read entries back to unread
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [entry_ids]
+              properties:
+                entry_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 2000
+                  items: { type: integer, format: int64 }
+      responses:
+        "200":
+          description: Restored unread count
+  /api/entries/batch-tags:
+    post:
+      tags: [Entries]
+      summary: Attach a tag to multiple user-owned entries
+      responses:
+        "200":
+          description: Batch attach count
+  /api/entries/{id}:
+    get:
+      tags: [Entries]
+      summary: Get entry detail (supports numeric id or public_id)
+      parameters:
+        - $ref: "#/components/parameters/EntryIDOrPublicID"
+      responses:
+        "200":
+          description: Entry detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Entry"
+        "404":
+          description: Entry not found
+    patch:
+      tags: [Entries]
+      summary: Update entry read/read_later/archived/opened state (opened alone does not bump sync_seq)
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Updated entry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Entry"
+  /api/entries/{id}/markdown:
+    get:
+      tags: [Entries]
+      summary: Export single entry or highlights as portable sanitized Markdown
+      parameters:
+        - $ref: "#/components/parameters/EntryIDOrPublicID"
+        - name: mode
+          in: query
+          schema: { type: string, enum: [full, highlights], default: full }
+        - name: download
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Markdown document (text/markdown; charset=utf-8)
+  /api/entries/{id}/similar:
+    get:
+      tags: [Entries]
+      summary: Find semantically similar entries
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Similar entries
+  /api/entries/{id}/fulltext:
+    post:
+      tags: [Entries]
+      summary: Extract and persist fulltext HTML (force refresh via ?force=true query param)
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+        - name: force
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Updated entry with fulltext
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Entry"
+  /api/entries/{id}/archive-media:
+    post:
+      tags: [Entries]
+      summary: Archive entry media locally and pin media permanently
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Media archived
+    delete:
+      tags: [Entries]
+      summary: Unpin entry permanent media archive flag
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Media unpinned
+  /api/entries/{id}/tags:
+    post:
+      tags: [Entries]
+      summary: Attach a tag to an entry
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Updated entry
+  /api/entries/{id}/tags/{tagId}:
+    delete:
+      tags: [Entries]
+      summary: Detach a tag from an entry
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+        - name: tagId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        "200":
+          description: Updated entry
+
+  /api/annotations:
+    get:
+      tags: [Annotations]
+      summary: List all annotations for current user
+      responses:
+        "200":
+          description: User annotations list
+  /api/annotations/export:
+    get:
+      tags: [Annotations]
+      summary: Export annotations as Markdown (up to 2000; sets X-Export-Truncated when truncated)
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [markdown], default: markdown }
+        - name: q
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Markdown export
+  /api/entries/{id}/annotations:
+    get:
+      tags: [Annotations]
+      summary: List annotations for an entry
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Entry annotations
+    post:
+      tags: [Annotations]
+      summary: Create an annotation on an entry
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "201":
+          description: Created annotation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EntryAnnotation"
+  /api/annotations/{id}:
+    patch:
+      tags: [Annotations]
+      summary: Update annotation color or note
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Updated annotation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EntryAnnotation"
+    delete:
+      tags: [Annotations]
+      summary: Delete an annotation and emit tombstone
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Deleted
+  /api/annotations/{id}/comments:
+    post:
+      tags: [Annotations]
+      summary: Add a follow-up comment to an annotation
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "201":
+          description: Created comment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnnotationComment"
+  /api/annotations/{id}/comments/{commentId}:
+    patch:
+      tags: [Annotations]
+      summary: Update an annotation comment
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+        - name: commentId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        "200":
+          description: Updated comment
+    delete:
+      tags: [Annotations]
+      summary: Delete an annotation comment
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+        - name: commentId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        "200":
+          description: Deleted
+
+  /api/entries/{id}/links:
+    get:
+      tags: [Links]
+      summary: List outgoing links and incoming backlinks for an entry
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Entry links
+    post:
+      tags: [Links]
+      summary: Create a manual link between two entries
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "201":
+          description: Created link
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EntryLink"
+  /api/entries/{id}/links/{linkId}:
+    delete:
+      tags: [Links]
+      summary: Delete a manual entry link
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+        - name: linkId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        "200":
+          description: Deleted
+
+  /api/tags:
+    get:
+      tags: [Tags]
+      summary: List tags with counts for current user
+      responses:
+        "200":
+          description: Tags response
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tags:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Tag"
+    post:
+      tags: [Tags]
+      summary: Create a tag
+      responses:
+        "201":
+          description: Tag created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Tag"
+  /api/tags/{id}:
+    patch:
+      tags: [Tags]
+      summary: Update a tag
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Tag updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Tag"
+    delete:
+      tags: [Tags]
+      summary: Delete a tag
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Tag deleted
+
+  /api/settings:
+    get:
+      tags: [Settings]
+      summary: Get effective settings for current user
+      responses:
+        "200":
+          description: Settings map
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  settings:
+                    type: object
+                    additionalProperties: { type: string }
+    put:
+      tags: [Settings]
+      summary: Update user or (admin-only) global settings
+      responses:
+        "200":
+          description: Updated settings map
+  /api/me/stats:
+    get:
+      tags: [Safety]
+      summary: Get current user's storage and retention statistics
+      responses:
+        "200":
+          description: Storage stats
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StorageStats"
+  /api/me/prune:
+    post:
+      tags: [Safety]
+      summary: Run expiration cleanup for current user (never removes protected entries)
+      responses:
+        "200":
+          description: Prune result
+  /api/export/archive:
+    get:
+      tags: [Safety]
+      summary: Download portable ZIP archive (Markdown + offline assets + OPML)
+      responses:
+        "200":
+          description: ZIP stream
+  /api/media/sign:
+    post:
+      tags: [Media]
+      summary: Issue short-lived HMAC-signed media URLs scoped to user ownership
+      responses:
+        "200":
+          description: Signed URLs
+  /api/media/proxy:
+    get:
+      tags: [Media]
+      summary: Authenticated/signed image and audio proxy
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - mediaQuerySig: []
+      parameters:
+        - name: url
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Proxied media stream
+  /api/media/asset/{prefix}/{file}:
+    get:
+      tags: [Media]
+      summary: Authenticated/signed locally archived media asset (CSP sandboxed)
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - mediaQuerySig: []
+      parameters:
+        - name: prefix
+          in: path
+          required: true
+          schema: { type: string }
+        - name: file
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Media asset bytes
+        "404":
+          description: Missing or not owned by user
+
+  /api/webdav/config:
+    get:
+      tags: [WebDAV]
+      summary: Get personal WebDAV backup config (password masked)
+      responses:
+        "200":
+          description: WebDAV config envelope
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  config:
+                    $ref: "#/components/schemas/WebDAVConfig"
+    put:
+      tags: [WebDAV]
+      summary: Update personal WebDAV backup config (accepts path/mode, returns { config })
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled: { type: boolean }
+                url: { type: string }
+                username: { type: string }
+                password: { type: string }
+                clear_password: { type: boolean }
+                path: { type: string }
+                mode: { type: string }
+                asset_scope: { type: string }
+                keep_count: { type: integer }
+      responses:
+        "200":
+          description: Updated WebDAV config envelope
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  config:
+                    $ref: "#/components/schemas/WebDAVConfig"
+  /api/webdav/test:
+    post:
+      tags: [WebDAV]
+      summary: Test WebDAV connection
+      responses:
+        "200":
+          description: Test result
+  /api/webdav/backup:
+    post:
+      tags: [WebDAV]
+      summary: Trigger personal WebDAV backup upload
+      responses:
+        "200":
+          description: Backup uploaded
+  /api/webdav/backups:
+    get:
+      tags: [WebDAV]
+      summary: List remote WebDAV backup files
+      responses:
+        "200":
+          description: Remote backups list
+  /api/webdav/restore:
+    post:
+      tags: [WebDAV]
+      summary: Restore personal data from a remote WebDAV backup
+      responses:
+        "200":
+          description: Restore summary
+
+  /api/sync/bootstrap:
+    get:
+      tags: [Sync]
+      summary: Initial sync snapshot with user data, sync_seq, and server capabilities
+      responses:
+        "200":
+          description: Bootstrap snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncBootstrapResponse"
+  /api/sync/changes:
+    get:
+      tags: [Sync]
+      summary: Incremental entry/annotation changes and tombstones since since_seq
+      parameters:
+        - name: since_seq
+          in: query
+          schema: { type: integer, format: int64, default: 0 }
+        - name: limit
+          in: query
+          schema: { type: integer }
+        - name: include_content
+          in: query
+          schema: { type: boolean, default: true }
+      responses:
+        "200":
+          description: Incremental sync changes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncChangesResponse"
+  /api/sync/mutations:
+    post:
+      tags: [Sync]
+      summary: Replay idempotent offline mutations (up to 500)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncMutationsRequest"
+      responses:
+        "200":
+          description: Mutation outcomes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncMutationsResponse"
+
+  /api/mcp:
+    post:
+      tags: [MCP]
+      summary: MCP Streamable HTTP JSON-RPC endpoint
+      responses:
+        "200":
+          description: JSON-RPC response
+        "202":
+          description: Notification accepted
+    get:
+      tags: [MCP]
+      summary: MCP SSE stream endpoint
+      responses:
+        "200":
+          description: Stream response
+        "405":
+          description: Not supported
+    delete:
+      tags: [MCP]
+      summary: MCP session termination endpoint
+      responses:
+        "200":
+          description: Closed
+  /api/clip:
+    post:
+      tags: [Clipper]
+      summary: Clip a single web page URL into the user's virtual clipper feed (CORS enabled for Bearer)
+      responses:
+        "200":
+          description: Duplicate or refreshed clip
+        "201":
+          description: Newly clipped article
+
+  /api/rules:
+    get:
+      tags: [Rules]
+      summary: List user ingest automation rules (uses match_type=contains|regex)
+      responses:
+        "200":
+          description: Rules list
+    post:
+      tags: [Rules]
+      summary: Create an ingest rule (match_type is contains or regex, unlike feed_archive_rules)
+      responses:
+        "201":
+          description: Created rule
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestRule"
+  /api/rules/{id}:
+    patch:
+      tags: [Rules]
+      summary: Update an ingest rule
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Updated rule
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestRule"
+    delete:
+      tags: [Rules]
+      summary: Delete an ingest rule
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Deleted
+  /api/rules/preview:
+    post:
+      tags: [Rules]
+      summary: Preview ingest rule matches against recent entries
+      responses:
+        "200":
+          description: Preview result
+  /api/rules/{id}/test-webhook:
+    post:
+      tags: [Rules]
+      summary: Send a test webhook payload for an ingest rule
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Test webhook result
+
+  /api/siyuan/config:
+    get:
+      tags: [SiYuan]
+      summary: Get user SiYuan Note sync config
+      responses:
+        "200":
+          description: SiYuan config view
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SiYuanConfig"
+    put:
+      tags: [SiYuan]
+      summary: Update user SiYuan Note sync config
+      responses:
+        "200":
+          description: Updated config
+  /api/siyuan/test:
+    post:
+      tags: [SiYuan]
+      summary: Test SiYuan Note API connectivity
+      responses:
+        "200":
+          description: Test result
+  /api/siyuan/entry/{id}:
+    get:
+      tags: [SiYuan]
+      summary: Get SiYuan sync status for an entry
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Sync entry status
+  /api/siyuan/sync-entry/{id}:
+    post:
+      tags: [SiYuan]
+      summary: Sync a single entry to SiYuan Note
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Sync result
+  /api/siyuan/sync-protected:
+    post:
+      tags: [SiYuan]
+      summary: Batch sync unsynced protected entries to SiYuan Note
+      responses:
+        "200":
+          description: Batch sync summary
+
+  /api/vector/status:
+    get:
+      tags: [Vector]
+      summary: Get vector indexing status for current user
+      responses:
+        "200":
+          description: Vector status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VectorStatus"
+  /api/vector/reindex:
+    post:
+      tags: [Vector]
+      summary: Trigger background vector reindex for current user
+      responses:
+        "202":
+          description: Reindex started or already running
+
+  /api/admin/users:
+    get:
+      tags: [Admin]
+      summary: List all users (admin only)
+      responses:
+        "200":
+          description: User list
+    post:
+      tags: [Admin]
+      summary: Create a user (admin only)
+      responses:
+        "201":
+          description: Created user
+  /api/admin/users/{id}:
+    patch:
+      tags: [Admin]
+      summary: Update user role, disabled flag, or password (admin only)
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Updated user
+    delete:
+      tags: [Admin]
+      summary: Delete a non-admin user and clean up FTS (admin only)
+      parameters:
+        - $ref: "#/components/parameters/IDParam"
+      responses:
+        "200":
+          description: Deleted
+  /api/admin/proxy/test:
+    post:
+      tags: [Admin]
+      summary: Test outbound HTTP/SOCKS proxy connectivity (admin only)
+      responses:
+        "200":
+          description: Proxy test result
+  /api/admin/embedding/test:
+    post:
+      tags: [Admin]
+      summary: Test OpenAI-compatible embedding API (admin only)
+      responses:
+        "200":
+          description: Embedding test result
+
+  /api/admin/clash/status:
+    get:
+      tags: [Clash]
+      summary: Get built-in Clash/Mihomo runtime status (admin only)
+      responses:
+        "200":
+          description: Clash status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClashStatus"
+  /api/admin/clash/config:
+    put:
+      tags: [Clash]
+      summary: Update built-in Clash config (admin only)
+      responses:
+        "200":
+          description: Updated status
+  /api/admin/clash/refresh:
+    post:
+      tags: [Clash]
+      summary: Refresh Clash subscription (admin only)
+      responses:
+        "200":
+          description: Refreshed status
+  /api/admin/clash/select:
+    post:
+      tags: [Clash]
+      summary: Select active Clash node (admin only)
+      responses:
+        "200":
+          description: Updated status
+  /api/admin/clash/test:
+    post:
+      tags: [Clash]
+      summary: Probe Clash node latencies (admin only)
+      responses:
+        "200":
+          description: Node delay results
+  /api/admin/clash/install-binary:
+    post:
+      tags: [Clash]
+      summary: Install Mihomo binary (admin only)
+      responses:
+        "200":
+          description: Install status
+
+  /api/backups:
+    get:
+      tags: [Backups]
+      summary: List SQLite hot backups (admin only)
+      responses:
+        "200":
+          description: Backup list
+    post:
+      tags: [Backups]
+      summary: Create SQLite hot backup via VACUUM INTO (admin only)
+      responses:
+        "201":
+          description: Created backup
+  /api/backups/{filename}/download:
+    get:
+      tags: [Backups]
+      summary: Download a SQLite backup file (admin only)
+      parameters:
+        - name: filename
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Backup file stream
+  /api/backups/{filename}:
+    delete:
+      tags: [Backups]
+      summary: Delete a SQLite backup file (admin only)
+      parameters:
+        - name: filename
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Deleted
+  /api/maintenance/prune:
+    post:
+      tags: [Backups]
+      summary: Run global expiration cleanup and unreferenced media GC (admin only)
+      responses:
+        "200":
+          description: Prune result
+
+  /api/admin/diagnostics/logs:
+    get:
+      tags: [Diagnostics]
+      summary: Read redacted recent server logs (admin only)
+      responses:
+        "200":
+          description: Log entries
+  /api/admin/diagnostics/log-level:
+    put:
+      tags: [Diagnostics]
+      summary: Temporarily adjust server log level (admin only)
+      responses:
+        "200":
+          description: Updated log level
+  /api/admin/diagnostics/bundle:
+    get:
+      tags: [Diagnostics]
+      summary: Download redacted diagnostics ZIP bundle including version metadata (admin only)
+      responses:
+        "200":
+          description: Diagnostics ZIP stream
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: feedweir_session
+    bearerAuth:
+      type: http
+      scheme: bearer
+    mediaQuerySig:
+      type: apiKey
+      in: query
+      name: sig
+  parameters:
+    IDParam:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
+    EntryIDOrPublicID:
+      name: id
+      in: path
+      required: true
+      description: Numeric entry ID or 11-char opaque public_id (p...)
+      schema: { type: string }
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+    HealthResponse:
+      type: object
+      required: [status, app, version]
+      properties:
+        status: { type: string }
+        app: { type: string }
+        version: { type: string }
+        maintenance: { type: string }
+        error: { type: string }
+    User:
+      type: object
+      required: [id, username, role]
+      properties:
+        id: { type: integer, format: int64 }
+        username: { type: string }
+        role: { type: string, enum: [admin, user] }
+        disabled: { type: boolean }
+        created_at: { type: string, format: date-time }
+    AuthStatusResponse:
+      type: object
+      required: [has_user, authenticated, user]
+      properties:
+        has_user: { type: boolean }
+        authenticated: { type: boolean }
+        user:
+          oneOf:
+            - $ref: "#/components/schemas/User"
+            - type: "null"
+        auth_method: { type: string }
+    LoginResponse:
+      type: object
+      required: [user]
+      properties:
+        user:
+          $ref: "#/components/schemas/User"
+        token: { type: string }
+        expires_at: { type: string, format: date-time }
+    TokenSession:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        client_type: { type: string }
+        client_name: { type: string }
+        created_at: { type: string, format: date-time }
+        last_used_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        is_current: { type: boolean }
+    Folder:
+      type: object
+      required: [id, name, sort_order]
+      properties:
+        id: { type: integer, format: int64 }
+        user_id: { type: integer, format: int64 }
+        name: { type: string }
+        sort_order: { type: integer }
+        created_at: { type: string, format: date-time }
+    Feed:
+      type: object
+      required: [id, folder_id, title, feed_url, site_url, description, auto_fulltext, default_view, is_pinned, unread_count, last_error]
+      properties:
+        id: { type: integer, format: int64 }
+        public_id: { type: string }
+        user_id: { type: integer, format: int64 }
+        folder_id:
+          type: ["integer", "null"]
+          format: int64
+        title: { type: string }
+        feed_url: { type: string }
+        site_url: { type: string }
+        description: { type: string }
+        icon_url: { type: string }
+        auto_fulltext: { type: boolean }
+        use_proxy: { type: boolean }
+        default_view: { type: string, enum: [global, feed, fulltext, embed] }
+        margin_notes_mode: { type: string, enum: [global, "on", "off"] }
+        is_pinned: { type: boolean }
+        is_archived: { type: boolean }
+        archived_at: { type: ["string", "null"], format: date-time }
+        refresh_interval_min: { type: integer }
+        last_fetched_at: { type: ["string", "null"], format: date-time }
+        next_fetch_at: { type: ["string", "null"], format: date-time }
+        last_error: { type: string }
+        error_count: { type: integer }
+        scraper_selector: { type: string }
+        user_agent: { type: string }
+        has_cookie: { type: boolean }
+        unread_count: { type: integer }
+        entry_count: { type: integer }
+        archive_rules_count: { type: integer }
+        archived_entry_count: { type: integer }
+        unsubscribed_at: { type: ["string", "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Tag:
+      type: object
+      required: [id, name, color]
+      properties:
+        id: { type: integer, format: int64 }
+        user_id: { type: integer, format: int64 }
+        name: { type: string }
+        color: { type: string }
+        count: { type: integer }
+        created_at: { type: string, format: date-time }
+    Entry:
+      type: object
+      required: [id, feed_id, feed_title, title, url, author, summary, content_html, fulltext_html, has_fulltext, enclosure_url, enclosure_type, published_at, is_read, is_read_later, created_at, tags]
+      properties:
+        id: { type: integer, format: int64 }
+        public_id: { type: string }
+        user_id: { type: integer, format: int64 }
+        feed_id: { type: integer, format: int64 }
+        feed_title: { type: string }
+        feed_icon_url: { type: string }
+        feed_site_url: { type: string }
+        guid: { type: string }
+        title: { type: string }
+        url: { type: string }
+        author: { type: string }
+        summary: { type: string }
+        content_html: { type: string }
+        fulltext_html: { type: string }
+        has_fulltext: { type: boolean }
+        thumbnail_url: { type: string }
+        enclosure_url: { type: string }
+        enclosure_type: { type: string }
+        enclosure_length: { type: integer, format: int64 }
+        published_at: { type: string, format: date-time }
+        is_read: { type: boolean }
+        is_read_later: { type: boolean }
+        is_media_archived: { type: boolean }
+        is_media_pinned: { type: boolean }
+        is_archived: { type: boolean }
+        archived_at: { type: ["string", "null"], format: date-time }
+        read_updated_at: { type: ["string", "null"], format: date-time }
+        read_later_updated_at: { type: ["string", "null"], format: date-time }
+        opened_at: { type: ["string", "null"], format: date-time }
+        last_opened_at: { type: ["string", "null"], format: date-time }
+        sync_seq: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        tags:
+          type: array
+          items:
+            $ref: "#/components/schemas/Tag"
+        score: { type: number }
+        match_snippet: { type: string }
+    AnnotationComment:
+      type: object
+      required: [id, user_id, annotation_id, content, created_at, updated_at]
+      properties:
+        id: { type: integer, format: int64 }
+        user_id: { type: integer, format: int64 }
+        annotation_id: { type: integer, format: int64 }
+        content: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    EntryAnnotation:
+      type: object
+      required: [id, user_id, entry_id, view_mode, quote_text, prefix_context, suffix_context, color, note, created_at, updated_at]
+      properties:
+        id: { type: integer, format: int64 }
+        user_id: { type: integer, format: int64 }
+        entry_id: { type: integer, format: int64 }
+        view_mode: { type: string, enum: [feed, fulltext] }
+        quote_text: { type: string }
+        prefix_context: { type: string }
+        suffix_context: { type: string }
+        color: { type: string, enum: [yellow, green, blue, pink] }
+        note: { type: string }
+        comments:
+          type: array
+          items:
+            $ref: "#/components/schemas/AnnotationComment"
+        sync_seq: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    EntryLink:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        user_id: { type: integer, format: int64 }
+        source_entry_id: { type: integer, format: int64 }
+        target_entry_id: { type: integer, format: int64 }
+        relation_type: { type: string }
+        annotation_id: { type: ["integer", "null"], format: int64 }
+        comment_id: { type: ["integer", "null"], format: int64 }
+        note: { type: string }
+        created_at: { type: string, format: date-time }
+        peer_entry_id: { type: integer, format: int64 }
+        peer_title: { type: string }
+        peer_feed_title: { type: string }
+        peer_published_at: { type: ["string", "null"], format: date-time }
+    IngestRule:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        user_id: { type: integer, format: int64 }
+        name: { type: string }
+        scope_type: { type: string }
+        scope_id: { type: integer, format: int64 }
+        priority: { type: integer }
+        match_field: { type: string }
+        match_type: { type: string, enum: [contains, regex] }
+        pattern: { type: string }
+        action_drop: { type: boolean }
+        action_mark_read: { type: boolean }
+        action_archive: { type: boolean }
+        action_read_later: { type: boolean }
+        action_pin_media: { type: boolean }
+        action_tags:
+          type: array
+          items: { type: string }
+        has_webhook: { type: boolean }
+        webhook_host: { type: string }
+        webhook_format: { type: string }
+        stop_on_match: { type: boolean }
+        enabled: { type: boolean }
+        hit_count: { type: integer, format: int64 }
+        last_hit_at: { type: ["string", "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    FeedArchiveRule:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        user_id: { type: integer, format: int64 }
+        feed_id: { type: integer, format: int64 }
+        name: { type: string }
+        match_field: { type: string, enum: [title, title_summary, content, author, url] }
+        match_type: { type: string, enum: [keywords, regex] }
+        pattern: { type: string }
+        max_content_chars: { type: integer }
+        mark_read: { type: boolean }
+        enabled: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    MarkReadRequest:
+      type: object
+      properties:
+        entry_ids:
+          type: array
+          items: { type: integer, format: int64 }
+        scope: { type: string, enum: ["", all, today, pinned, archived, read_later, feed, folder, tag, history] }
+        target_id: { type: integer, format: int64 }
+        before: { type: string, format: date-time }
+        published_before: { type: string, format: date-time }
+        since: { type: string, format: date-time }
+        q: { type: string }
+    MarkReadResponse:
+      type: object
+      required: [ok, marked_count, undoable, server_time]
+      properties:
+        ok: { type: boolean }
+        marked_count: { type: integer }
+        undoable: { type: boolean }
+        marked_entry_ids:
+          type: array
+          items: { type: integer, format: int64 }
+        server_time: { type: string, format: date-time }
+    SyncCapabilities:
+      type: object
+      required: [mark_read_published_before, mark_unread, markdown_export, cross_feed_dedup]
+      properties:
+        mark_read_published_before: { type: boolean }
+        mark_unread: { type: boolean }
+        markdown_export: { type: boolean }
+        cross_feed_dedup: { type: boolean }
+    SyncBootstrapResponse:
+      type: object
+      required: [server_version, user, sync_seq, total_unread, read_later_count, pinned_unread, annotations_count, folders, feeds, tags, settings, capabilities]
+      properties:
+        server_version: { type: string }
+        user:
+          $ref: "#/components/schemas/User"
+        sync_seq: { type: integer, format: int64 }
+        total_unread: { type: integer }
+        read_later_count: { type: integer }
+        pinned_unread: { type: integer }
+        annotations_count: { type: integer }
+        folders:
+          type: array
+          items:
+            $ref: "#/components/schemas/Folder"
+        feeds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Feed"
+        tags:
+          type: array
+          items:
+            $ref: "#/components/schemas/Tag"
+        settings:
+          type: object
+          additionalProperties: { type: string }
+        capabilities:
+          $ref: "#/components/schemas/SyncCapabilities"
+    SyncChangesResponse:
+      type: object
+      required: [entries, deleted_entry_ids, annotations, deleted_annotation_ids, has_more, next_seq, latest_seq]
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/Entry"
+        deleted_entry_ids:
+          type: array
+          items: { type: integer, format: int64 }
+        annotations:
+          type: array
+          items:
+            $ref: "#/components/schemas/EntryAnnotation"
+        deleted_annotation_ids:
+          type: array
+          items: { type: integer, format: int64 }
+        has_more: { type: boolean }
+        next_seq: { type: integer, format: int64 }
+        latest_seq: { type: integer, format: int64 }
+        reset_required: { type: boolean }
+        refresh_running: { type: boolean }
+        total_unread: { type: integer }
+        read_later_count: { type: integer }
+        pinned_unread: { type: integer }
+        annotations_count: { type: integer }
+        folders:
+          type: array
+          items:
+            $ref: "#/components/schemas/Folder"
+        feeds:
+          type: array
+          items:
+            $ref: "#/components/schemas/Feed"
+        tags:
+          type: array
+          items:
+            $ref: "#/components/schemas/Tag"
+        settings:
+          type: object
+          additionalProperties: { type: string }
+    SyncMutationsRequest:
+      type: object
+      required: [mutations]
+      properties:
+        mutations:
+          type: array
+          maxItems: 500
+          items:
+            type: object
+            properties:
+              client_mutation_id: { type: string }
+              op: { type: string, enum: [set_read, set_read_later, attach_tag, detach_tag, mark_scope_read] }
+              entry_id: { type: integer, format: int64 }
+              tag_id: { type: integer, format: int64 }
+              value: { type: boolean }
+              scope: { type: string }
+              target_id: { type: integer, format: int64 }
+              client_ts: { type: string, format: date-time }
+    SyncMutationsResponse:
+      type: object
+      required: [results, sync_seq]
+      properties:
+        results:
+          type: array
+          items:
+            type: object
+            properties:
+              client_mutation_id: { type: string }
+              ok: { type: boolean }
+              sync_seq: { type: integer, format: int64 }
+              conflict_skipped: { type: boolean }
+              error: { type: string }
+        sync_seq: { type: integer, format: int64 }
+    ShareLinkResponse:
+      type: object
+      required: [code, type, http_path, deep_link]
+      properties:
+        code: { type: string }
+        type: { type: string, enum: [entry, feed] }
+        http_path: { type: string }
+        deep_link: { type: string }
+    LocateResponse:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [matched_entry, matched_feed, matched_feed_only, not_found] }
+        match_by: { type: string, enum: [entry_id, canonical_url, feed_id, canonical_feed_url] }
+        entry:
+          $ref: "#/components/schemas/Entry"
+        feed:
+          $ref: "#/components/schemas/Feed"
+        article_url: { type: string }
+        feed_url: { type: string }
+        title: { type: string }
+        pos: { type: number }
+        quote: { type: string }
+    RefreshStatus:
+      type: object
+      required: [running, total, completed, succeeded, failed, new_entries]
+      properties:
+        running: { type: boolean }
+        total: { type: integer }
+        completed: { type: integer }
+        succeeded: { type: integer }
+        failed: { type: integer }
+        new_entries: { type: integer }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+    RecoveryStatus:
+      type: object
+      required: [running, phase, feeds_total, feeds_completed, feeds_succeeded, feeds_failed, new_entries, fulltext_total, fulltext_completed, fulltext_succeeded, fulltext_failed, media_entries_total, media_entries_completed, media_entries_recovered, media_images_downloaded, media_images_failed]
+      properties:
+        running: { type: boolean }
+        phase: { type: string }
+        window: { type: string }
+        feed_scope: { type: string }
+        ignore_cache: { type: boolean }
+        feeds_total: { type: integer }
+        feeds_completed: { type: integer }
+        feeds_succeeded: { type: integer }
+        feeds_failed: { type: integer }
+        new_entries: { type: integer }
+        fulltext_total: { type: integer }
+        fulltext_completed: { type: integer }
+        fulltext_succeeded: { type: integer }
+        fulltext_failed: { type: integer }
+        media_entries_total: { type: integer }
+        media_entries_completed: { type: integer }
+        media_entries_recovered: { type: integer }
+        media_images_downloaded: { type: integer }
+        media_images_failed: { type: integer }
+        failed_feeds:
+          type: array
+          items:
+            type: object
+            properties:
+              feed_id: { type: integer, format: int64 }
+              title: { type: string }
+              error: { type: string }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+        last_error: { type: string }
+    StorageStats:
+      type: object
+      properties:
+        db_bytes: { type: integer, format: int64 }
+        assets_bytes: { type: integer, format: int64 }
+        assets_count: { type: integer, format: int64 }
+        backups_bytes: { type: integer, format: int64 }
+        backups_count: { type: integer }
+        feed_count: { type: integer }
+        entry_count: { type: integer }
+        unread_count: { type: integer }
+        read_later_count: { type: integer }
+        protected_count: { type: integer }
+        media_archived_count: { type: integer }
+        data_dir: { type: string }
+        assets_dir: { type: string }
+        backups_dir: { type: string }
+    VectorStatus:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        configured: { type: boolean }
+        ready: { type: boolean }
+        model: { type: string }
+        total_entries: { type: integer }
+        indexed_entries: { type: integer }
+        other_model_entries: { type: integer }
+        job:
+          type: object
+          properties:
+            running: { type: boolean }
+            model: { type: string }
+            total: { type: integer }
+            processed: { type: integer }
+            succeeded: { type: integer }
+            failed: { type: integer }
+            skipped: { type: integer }
+            last_error: { type: string }
+            started_at: { type: string }
+            finished_at: { type: string }
+    WebDAVConfig:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        url: { type: string }
+        username: { type: string }
+        has_password: { type: boolean }
+        path: { type: string }
+        mode: { type: string }
+        asset_scope: { type: string }
+        keep_count: { type: integer }
+    SiYuanConfig:
+      type: object
+      properties:
+        user_id: { type: integer, format: int64 }
+        enabled: { type: boolean }
+        base_url: { type: string }
+        notebook_id: { type: string }
+        path_prefix: { type: string }
+        auto_on_read_later: { type: boolean }
+        auto_on_archive_media: { type: boolean }
+        auto_on_annotation: { type: boolean }
+        auto_on_tag: { type: string }
+        upload_assets: { type: boolean }
+        has_token: { type: boolean }
+        synced_count: { type: integer }
+        failed_count: { type: integer }
+        last_sync_at: { type: ["string", "null"], format: date-time }
+        last_error: { type: string }
+        updated_at: { type: string, format: date-time }
+    ClashStatus:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        running: { type: boolean }
+        binary_found: { type: boolean }
+        binary_path: { type: string }
+        version: { type: string }
+        subscription_url: { type: string }
+        update_interval_hours: { type: integer }
+        mode: { type: string }
+        route_all: { type: boolean }
+        direct_rules: { type: string }
+        proxy_rules: { type: string }
+        cn_rules_ready: { type: boolean }
+        proxy_url: { type: string }
+        selected_node: { type: string }
+        active_node: { type: string }
+        nodes:
+          type: array
+          items: { type: object }
+        last_updated_at: { type: string }
+        last_error: { type: string }
