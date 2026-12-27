@@ -12,6 +12,7 @@ import (
 
 	"github.com/feedweir/feedweir/internal/applog"
 	"github.com/feedweir/feedweir/internal/db"
+	"github.com/feedweir/feedweir/internal/version"
 )
 
 func (s *Server) handleAdminDiagnosticsLogs(w http.ResponseWriter, r *http.Request) {
@@ -201,6 +202,9 @@ func (s *Server) handleAdminDiagnosticsBundle(w http.ResponseWriter, r *http.Req
 	summary := map[string]any{
 		"generated_at":         now.Format(time.RFC3339),
 		"api_version":          serverAPIVersion,
+		"app_version":          version.NormalizedVersion(),
+		"commit":               version.Commit,
+		"build_time":           version.BuildTime,
 		"go_version":           runtime.Version(),
 		"os":                   runtime.GOOS,
 		"arch":                 runtime.GOARCH,

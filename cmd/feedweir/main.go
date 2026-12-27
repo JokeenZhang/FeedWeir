@@ -16,6 +16,7 @@ import (
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/fetcher"
 	"github.com/feedweir/feedweir/internal/media"
+	"github.com/feedweir/feedweir/internal/version"
 	"github.com/feedweir/feedweir/internal/webdav"
 	"github.com/feedweir/feedweir/internal/webui"
 )
@@ -90,6 +91,8 @@ func main() {
 	}
 
 	startupAttrs := []any{
+		"version", version.NormalizedVersion(),
+		"commit", version.Commit,
 		"addr", cfg.Addr,
 		"data_dir", cfg.DataDir,
 		"storage_dir", cfg.StorageDir,
@@ -109,6 +112,9 @@ func main() {
 		"logs_dir", cfg.LogsDir,
 		"log_max_size_mb", cfg.LogMaxSizeMB,
 		"log_max_files", cfg.LogMaxFiles,
+	}
+	if version.BuildTime != "" {
+		startupAttrs = append(startupAttrs, "build_time", version.BuildTime)
 	}
 	if cfg.ProxyURL != "" {
 		startupAttrs = append(startupAttrs, "proxy_host", applog.RedactURL(cfg.ProxyURL))

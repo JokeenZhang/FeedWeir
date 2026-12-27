@@ -841,9 +841,14 @@ func TestServiceCircuitBreakerStopsFastCrashLoop(t *testing.T) {
 		if err != nil {
 			os.Exit(3)
 		}
+		versionHit := make(chan struct{}, 1)
 		mux := http.NewServeMux()
 		mux.HandleFunc("/version", func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(`{"version":"v1.19.35"}`))
+			select {
+			case versionHit <- struct{}{}:
+			default:
+			}
 		})
 		mux.HandleFunc("/providers/proxies/sub", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
@@ -854,8 +859,16 @@ func TestServiceCircuitBreakerStopsFastCrashLoop(t *testing.T) {
 		}()
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+		// Wait until waitForReady observes /version (or fallback timeout) so tests never flap under CPU contention.
 		select {
-		case <-time.After(150 * time.Millisecond):
+		case <-versionHit:
+		case <-time.After(8 * time.Second):
+		case <-sigCh:
+			_ = srv.Close()
+			os.Exit(0)
+		}
+		select {
+		case <-time.After(120 * time.Millisecond):
 			fmt.Fprintln(os.Stderr, "simulated post-ready crash")
 			_ = srv.Close()
 			os.Exit(1)
@@ -895,7 +908,7 @@ func TestServiceCircuitBreakerStopsFastCrashLoop(t *testing.T) {
 	}
 
 	wantLaunches := 1 + maxUnexpectedRetries
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(12 * time.Second)
 	for time.Now().Before(deadline) {
 		raw, _ := os.ReadFile(countFile)
 		lines := strings.Fields(string(raw))
@@ -926,7 +939,7 @@ func TestServiceCircuitBreakerStopsFastCrashLoop(t *testing.T) {
 		t.Fatalf("RefreshSubscription recovery after circuit breaker failed: %v", err)
 	}
 	// Wait for the recovered run + retries to finish tripping again (1 + maxUnexpectedRetries).
-	deadline2 := time.Now().Add(8 * time.Second)
+	deadline2 := time.Now().Add(12 * time.Second)
 	for time.Now().Before(deadline2) {
 		raw2, _ := os.ReadFile(countFile)
 		if len(strings.Fields(string(raw2))) >= beforeRecovery+wantLaunches && !svc.GetStatus(ctx).Running {

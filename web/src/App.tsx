@@ -129,7 +129,12 @@ function saveDismissedHandoffTs(ts: number): void {
 
 function sanitizeWorkspaceTitle(raw: string | undefined): string {
   if (!raw) return ''
-  return raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
+  let out = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    out += code < 0x20 || code === 0x7f ? ' ' : raw[i]
+  }
+  return out.replace(/\s+/g, ' ').trim().slice(0, 200)
 }
 
 function parseWorkspaceState(raw: string | undefined): ExtendedWorkspaceState | null {

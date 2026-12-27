@@ -9,13 +9,18 @@ RUN mkdir -p /app/internal/webui/dist && npm run build
 # Stage 2: Build static Go binary
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
 ARG TARGETARCH
+ARG FEEDWEIR_VERSION=dev
+ARG FEEDWEIR_COMMIT=unknown
+ARG FEEDWEIR_BUILD_TIME=
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY --from=web-builder /app/internal/webui/dist ./internal/webui/dist
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /feedweir ./cmd/feedweir
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH:-amd64} go build -trimpath \
+  -ldflags="-s -w -X github.com/feedweir/feedweir/internal/version.Version=${FEEDWEIR_VERSION} -X github.com/feedweir/feedweir/internal/version.Commit=${FEEDWEIR_COMMIT} -X github.com/feedweir/feedweir/internal/version.BuildTime=${FEEDWEIR_BUILD_TIME}" \
+  -o /feedweir ./cmd/feedweir
 
 # Stage 2.5: Built-in Mihomo (Clash Meta) core binary
 FROM metacubex/mihomo:v1.19.35 AS mihomo-bin

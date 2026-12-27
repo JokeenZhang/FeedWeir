@@ -251,7 +251,8 @@ func TestFailedLoginDoesNotLogUsernameOrPassword(t *testing.T) {
 func TestRecoverMiddlewareRedactsPanicAndReturns500(t *testing.T) {
 	logs := setupTestLogger(t, "info", "json")
 
-	h := withAccessLog(withRecover(withGzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var s *Server
+	h := s.withAccessLog(withRecover(withGzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		panic("boom fetching https://feed.example.com/private?token=SECRET123")
 	}))))
 
@@ -289,7 +290,8 @@ func TestRecoverMiddlewareRedactsPanicAndReturns500(t *testing.T) {
 func TestRecoverAfterWriteHeaderThroughGzip(t *testing.T) {
 	logs := setupTestLogger(t, "info", "json")
 
-	h := withAccessLog(withRecover(withGzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var s *Server
+	h := s.withAccessLog(withRecover(withGzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"partial":true}`))
@@ -325,7 +327,8 @@ func TestRecoverAfterWriteHeaderThroughGzip(t *testing.T) {
 func TestResponseControllerFlushThroughAccessLogAndGzip(t *testing.T) {
 	_ = setupTestLogger(t, "info", "json")
 
-	h := withAccessLog(withGzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var s *Server
+	h := s.withAccessLog(withGzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("chunk1-"))
 		if err := http.NewResponseController(w).Flush(); err != nil {
@@ -356,7 +359,8 @@ func TestResponseControllerFlushThroughAccessLogAndGzip(t *testing.T) {
 func TestWriteErr5xxRecordedThroughGzip(t *testing.T) {
 	logs := setupTestLogger(t, "info", "json")
 
-	h := withAccessLog(withGzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var s *Server
+	h := s.withAccessLog(withGzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, `upstream https://db.example.com/path?token=SECRET5XX failed`)
 	})))
 
@@ -388,7 +392,8 @@ func TestSlowRequestAndAuthMethodsAndCSRFReason(t *testing.T) {
 	logs := setupTestLogger(t, "info", "json")
 
 	// 1. Real slow request (>= 1s) through withAccessLog emits INFO + slow=true
-	slowHandler := withAccessLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var s *Server
+	slowHandler := s.withAccessLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(1020 * time.Millisecond)
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -470,7 +475,8 @@ func TestConcurrentAccessLogAndAbortHandlerAndFetchRedaction(t *testing.T) {
 	logs := setupTestLogger(t, "info", "json")
 
 	// 1. Concurrent access log + SetRequestUser under -race
-	h := withAccessLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var s *Server
+	h := s.withAccessLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		applog.SetRequestUser(r.Context(), 42, auth.AuthMethodBearer)
 		w.WriteHeader(http.StatusCreated)
 	}))
@@ -491,7 +497,7 @@ func TestConcurrentAccessLogAndAbortHandlerAndFetchRedaction(t *testing.T) {
 	logs.Reset()
 
 	// 2. http.ErrAbortHandler re-panics cleanly without ERROR log
-	abortHandler := withAccessLog(withRecover(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	abortHandler := s.withAccessLog(withRecover(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	})))
 	func() {

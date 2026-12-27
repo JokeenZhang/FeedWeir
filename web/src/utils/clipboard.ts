@@ -55,7 +55,7 @@ export async function copyTextWithFallback(text: string): Promise<void> {
     ta.focus()
     ta.select()
     ta.setSelectionRange(0, text.length)
-    let copied = false
+    let copied: boolean
     try {
       copied = document.execCommand('copy')
     } finally {

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"runtime/debug"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 	"github.com/feedweir/feedweir/internal/fetcher"
 	"github.com/feedweir/feedweir/internal/media"
 	"github.com/feedweir/feedweir/internal/vector"
+	"github.com/feedweir/feedweir/internal/version"
 )
 
 // Server wires all REST API handlers, services, and static web UI fallback.
@@ -256,7 +258,7 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("/", s.ui)
 	}
 
-	return withAccessLog(withRecover(withSecurityHeaders(s.withCORS(s.withSameOriginCheck(withGzip(mux))))))
+	return s.withAccessLog(withRecover(withSecurityHeaders(s.withCORS(s.withSameOriginCheck(withGzip(mux))))))
 }
 
 type statusRecorder struct {
@@ -335,7 +337,7 @@ func accessLogLevel(method, path string, status int, durMs int64) slog.Level {
 	}
 }
 
-func withAccessLog(next http.Handler) http.Handler {
+func (s *Server) withAccessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, meta := applog.WithRequestMeta(r.Context())
 		reqID, _, _ := meta.Snapshot()
@@ -363,7 +365,7 @@ func withAccessLog(next http.Handler) http.Handler {
 			"status", rec.status,
 			"bytes", rec.bytes,
 			"duration_ms", durMs,
-			"client_ip", applog.RedactIP(r.RemoteAddr),
+			"client_ip", applog.RedactIP(s.clientIP(r)),
 		)
 		if userID > 0 {
 			attrs = append(attrs, "user_id", userID, "auth_method", authMethod)
@@ -586,11 +588,17 @@ func withGzip(next http.Handler) http.Handler {
 	})
 }
 
+const webContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data: blob:; media-src 'self' https: http: blob:; font-src 'self' data:; connect-src 'self'; frame-src https: http:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+
 func withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Referrer-Policy", "same-origin")
+		// Keep API routes (notably /api/media/* sandbox CSP) untouched.
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Content-Security-Policy", webContentSecurityPolicy)
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -680,11 +688,69 @@ func (s *Server) requireMediaAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) allowAuthAttempt(r *http.Request) bool {
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		ip = r.RemoteAddr
+func (s *Server) isTrustedProxyAddr(addr netip.Addr) bool {
+	if s == nil || s.cfg == nil || len(s.cfg.TrustedProxies) == 0 || !addr.IsValid() {
+		return false
 	}
+	unmapped := addr.Unmap()
+	for _, prefix := range s.cfg.TrustedProxies {
+		if prefix.Contains(unmapped) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	peerAddr, peerErr := netip.ParseAddr(strings.Trim(host, "[]"))
+	if peerErr != nil {
+		return host
+	}
+	peerAddr = peerAddr.Unmap()
+	if s == nil || !s.isTrustedProxyAddr(peerAddr) {
+		return peerAddr.String()
+	}
+
+	// Walk X-Forwarded-For right-to-left, skipping trusted proxies, so spoofed left-hand entries cannot bypass rate limits.
+	var hops []string
+	for _, rawHdr := range r.Header.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(rawHdr, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				hops = append(hops, p)
+			}
+		}
+	}
+	for i := len(hops) - 1; i >= 0; i-- {
+		addr, err := netip.ParseAddr(strings.Trim(hops[i], "[]"))
+		if err != nil {
+			// Stop trusting proxy headers once a malformed hop is encountered.
+			return peerAddr.String()
+		}
+		addr = addr.Unmap()
+		if !s.isTrustedProxyAddr(addr) {
+			return addr.String()
+		}
+	}
+
+	if len(hops) == 0 {
+		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+			if addr, err := netip.ParseAddr(strings.Trim(realIP, "[]")); err == nil {
+				addr = addr.Unmap()
+				if !s.isTrustedProxyAddr(addr) {
+					return addr.String()
+				}
+			}
+		}
+	}
+	return peerAddr.String()
+}
+
+func (s *Server) allowAuthAttempt(r *http.Request) bool {
+	ip := s.clientIP(r)
 	now := time.Now()
 	cutoff := now.Add(-1 * time.Minute)
 
@@ -715,11 +781,13 @@ func (s *Server) allowAuthAttempt(r *http.Request) bool {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
+	ver := version.NormalizedVersion()
 	if s.store == nil || s.store.DB == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"status": "degraded",
-			"app":    "feedweir",
-			"error":  "database unavailable",
+			"status":  "degraded",
+			"app":     "feedweir",
+			"version": ver,
+			"error":   "database unavailable",
 		})
 		return
 	}
@@ -728,19 +796,21 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status":      "ok",
 			"app":         "feedweir",
+			"version":     ver,
 			"maintenance": "backup_in_progress",
 		})
 		return
 	}
 	if err := s.store.DB.PingContext(pingCtx); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"status": "degraded",
-			"app":    "feedweir",
-			"error":  "database unavailable",
+			"status":  "degraded",
+			"app":     "feedweir",
+			"version": ver,
+			"error":   "database unavailable",
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "app": "feedweir"})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "app": "feedweir", "version": ver})
 }
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
@@ -764,7 +834,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	if !s.allowAuthAttempt(r) {
-		applog.L("auth").Warn("setup rate limited", "req_id", applog.RequestID(r.Context()), "client_ip", applog.RedactIP(r.RemoteAddr))
+		applog.L("auth").Warn("setup rate limited", "req_id", applog.RequestID(r.Context()), "client_ip", applog.RedactIP(s.clientIP(r)))
 		writeErr(w, http.StatusTooManyRequests, "尝试过于频繁，请 1 分钟后再试")
 		return
 	}
@@ -801,7 +871,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.allowAuthAttempt(r) {
-		applog.L("auth").Warn("login rate limited", "req_id", applog.RequestID(r.Context()), "client_ip", applog.RedactIP(r.RemoteAddr))
+		applog.L("auth").Warn("login rate limited", "req_id", applog.RequestID(r.Context()), "client_ip", applog.RedactIP(s.clientIP(r)))
 		writeErr(w, http.StatusTooManyRequests, "登录尝试过于频繁，请 1 分钟后再试")
 		return
 	}
@@ -831,11 +901,11 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	user, token, expiresAt, err := s.auth.LoginWithClient(r.Context(), body.Username, body.Password, clientType, body.ClientName)
 	if err != nil {
 		if errors.Is(err, auth.ErrUserDisabled) {
-			applog.L("auth").Warn("login blocked: user disabled", "req_id", applog.RequestID(r.Context()), "client_type", clientType, "client_ip", applog.RedactIP(r.RemoteAddr))
+			applog.L("auth").Warn("login blocked: user disabled", "req_id", applog.RequestID(r.Context()), "client_type", clientType, "client_ip", applog.RedactIP(s.clientIP(r)))
 			writeErr(w, http.StatusForbidden, "该账号已被管理员禁用")
 			return
 		}
-		applog.L("auth").Warn("login failed: invalid credentials", "req_id", applog.RequestID(r.Context()), "client_type", clientType, "client_ip", applog.RedactIP(r.RemoteAddr))
+		applog.L("auth").Warn("login failed: invalid credentials", "req_id", applog.RequestID(r.Context()), "client_type", clientType, "client_ip", applog.RedactIP(s.clientIP(r)))
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,7 @@ func clearEnvForConfigTest(t *testing.T) {
 		"FEEDWEIR_RENDERER_URL",
 		"FEEDWEIR_RENDERER_TOKEN",
 		"FEEDWEIR_CORS_ORIGINS",
+		"FEEDWEIR_TRUSTED_PROXIES",
 		"FEEDWEIR_SECURE_COOKIE",
 		"FEEDWEIR_ALLOW_PRIVATE_FEEDS",
 		"FEEDWEIR_LOG_LEVEL",
@@ -366,5 +368,33 @@ func TestLoadStorageDirResolution(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLoadTrustedProxies(t *testing.T) {
+	clearEnvForConfigTest(t)
+	t.Setenv("FEEDWEIR_TRUSTED_PROXIES", " 127.0.0.1, 10.0.0.0/8, ::1, ::ffff:192.168.1.1, ::ffff:172.16.0.0/108, 127.0.0.1/32, bad-entry, 999.999.999.999/24 ")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want := []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.1/32"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("192.168.1.1/32"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+	}
+	if len(cfg.TrustedProxies) != len(want) {
+		t.Fatalf("TrustedProxies = %v, want %v", cfg.TrustedProxies, want)
+	}
+	for i := range want {
+		if cfg.TrustedProxies[i] != want[i] {
+			t.Fatalf("TrustedProxies[%d] = %v, want %v", i, cfg.TrustedProxies[i], want[i])
+		}
+	}
+	if len(cfg.Warnings) != 2 {
+		t.Fatalf("Warnings = %v, want 2 invalid entry warnings", cfg.Warnings)
 	}
 }

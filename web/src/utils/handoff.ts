@@ -43,7 +43,7 @@ function generateDeviceId(): string {
 }
 
 export function getLocalDeviceIdentity(): DeviceIdentity {
-  let deviceId = ''
+  let deviceId: string
   try {
     deviceId = (window.localStorage.getItem(DEVICE_ID_STORAGE_KEY) || '').trim()
     if (!deviceId || deviceId.length > 64) {

@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -2687,8 +2689,8 @@ func TestMarkReadUndoThresholdAndBatchPerf(t *testing.T) {
 	if resp10k.MarkedCount != 10000 || resp10k.Undoable {
 		t.Fatalf("expected 10000/false, got %+v", resp10k)
 	}
-	if dur10k >= 2*time.Second {
-		t.Fatalf("10k mark-read took %s (>= 2s health timeout)", dur10k)
+	if dur10k >= max10kMarkReadDuration {
+		t.Fatalf("10k mark-read took %s (>= %s health timeout)", dur10k, max10kMarkReadDuration)
 	}
 	t.Logf("perf: 2000 mark-unread=%s, 10000 mark-read=%s", undoDur, dur10k)
 }
@@ -3096,5 +3098,177 @@ func TestCrossFeedDedupCapabilityAndSetting(t *testing.T) {
 	rOK.Body.Close()
 	if rOK.StatusCode != http.StatusOK || okResp.Settings["cross_feed_dedup_enabled"] != "true" {
 		t.Fatalf("expected 200 and true persisted, got %d %+v", rOK.StatusCode, okResp.Settings)
+	}
+}
+
+func TestSecurityHeadersCSPAndHealthVersion(t *testing.T) {
+	dir := t.TempDir()
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := &config.Config{
+		DataDir:    dir,
+		AssetsDir:  filepath.Join(dir, "assets"),
+		BackupsDir: filepath.Join(dir, "backups"),
+		ExportsDir: filepath.Join(dir, "exports"),
+	}
+	srv := NewServer(cfg, store, auth.NewService(store, false), fetcher.NewService(store, "", true), media.NewService(store), webui.Handler())
+	defer srv.Wait()
+	h := srv.Handler()
+
+	// 1. Web root gets strict CSP.
+	recWeb := httptest.NewRecorder()
+	reqWeb := httptest.NewRequest(http.MethodGet, "/", nil)
+	h.ServeHTTP(recWeb, reqWeb)
+	if recWeb.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", recWeb.Code)
+	}
+	csp := recWeb.Header().Get("Content-Security-Policy")
+	for _, want := range []string{"default-src 'self'", "script-src 'self'", "object-src 'none'", "frame-ancestors 'self'"} {
+		if !strings.Contains(csp, want) {
+			t.Fatalf("Web CSP %q missing %q", csp, want)
+		}
+	}
+
+	// 2. /api/health returns version field and does NOT carry Web CSP.
+	recHealth := httptest.NewRecorder()
+	reqHealth := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	h.ServeHTTP(recHealth, reqHealth)
+	if recHealth.Code != http.StatusOK {
+		t.Fatalf("GET /api/health status = %d, want 200", recHealth.Code)
+	}
+	if recHealth.Header().Get("Content-Security-Policy") != "" {
+		t.Fatalf("expected /api/health not to carry Web CSP, got %q", recHealth.Header().Get("Content-Security-Policy"))
+	}
+	var healthBody map[string]string
+	if err := json.NewDecoder(recHealth.Body).Decode(&healthBody); err != nil {
+		t.Fatalf("decode health json: %v", err)
+	}
+	if healthBody["status"] != "ok" || healthBody["app"] != "feedweir" || strings.TrimSpace(healthBody["version"]) == "" {
+		t.Fatalf("unexpected health payload: %+v", healthBody)
+	}
+
+	// 3. Authenticated /api/media/asset/* keeps strict sandbox CSP without Web CSP override.
+	authSvc := auth.NewService(store, false)
+	admin, err := authSvc.SetupUser(context.Background(), "mediaadmin", "secret123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tok, err := authSvc.Login(context.Background(), "mediaadmin", "secret123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resFeed, err := store.DB.ExecContext(context.Background(), `INSERT INTO feeds(user_id, title, feed_url) VALUES (?, 'MediaFeed', 'https://media.example.com/rss')`, admin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedID, _ := resFeed.LastInsertId()
+	assetDir := filepath.Join(cfg.AssetsDir, fmt.Sprintf("feed-%d", feedID))
+	if err := os.MkdirAll(assetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pngName := strings.Repeat("a", 64) + ".png"
+	png1x1 := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52}
+	if err := os.WriteFile(filepath.Join(assetDir, pngName), png1x1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recMedia := httptest.NewRecorder()
+	reqMedia := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/media/asset/feed-%d/%s", feedID, pngName), nil)
+	reqMedia.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: tok})
+	h.ServeHTTP(recMedia, reqMedia)
+	if recMedia.Code != http.StatusOK {
+		t.Fatalf("GET media asset status = %d, want 200", recMedia.Code)
+	}
+	if got := recMedia.Header().Get("Content-Security-Policy"); got != "default-src 'none'; sandbox" {
+		t.Fatalf("media asset CSP = %q, want %q", got, "default-src 'none'; sandbox")
+	}
+}
+
+func TestTrustedProxyClientIPAndAuthRateLimit(t *testing.T) {
+	dir := t.TempDir()
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	authSvc := auth.NewService(store, false)
+	if _, err := authSvc.SetupUser(context.Background(), "admin", "secret123"); err != nil {
+		t.Fatal(err)
+	}
+
+	newSrv := func(trusted []netip.Prefix) http.Handler {
+		cfg := &config.Config{
+			DataDir:        dir,
+			AssetsDir:      filepath.Join(dir, "assets"),
+			BackupsDir:     filepath.Join(dir, "backups"),
+			ExportsDir:     filepath.Join(dir, "exports"),
+			TrustedProxies: trusted,
+		}
+		srv := NewServer(cfg, store, authSvc, fetcher.NewService(store, "", true), media.NewService(store), nil)
+		t.Cleanup(srv.Wait)
+		return srv.Handler()
+	}
+
+	doLoginWithRealIP := func(h http.Handler, remoteAddr, xff, realIP string) int {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"wrong"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = remoteAddr
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		if realIP != "" {
+			req.Header.Set("X-Real-IP", realIP)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	doLogin := func(h http.Handler, remoteAddr, xff string) int {
+		return doLoginWithRealIP(h, remoteAddr, xff, "")
+	}
+
+	// Untrusted peer spoofing X-Forwarded-For MUST share the same peer IP bucket.
+	untrusted := newSrv(nil)
+	for i := 0; i < 15; i++ {
+		code := doLogin(untrusted, net.JoinHostPort("198.51.100.10", "12345"), fmt.Sprintf("203.0.113.%d", i+1))
+		if code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i+1, code)
+		}
+	}
+	if code := doLogin(untrusted, net.JoinHostPort("198.51.100.10", "12345"), "203.0.113.200"); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 16th attempt from untrusted peer despite spoofed XFF, got %d", code)
+	}
+
+	// Trusted proxy: rightmost untrusted XFF hop is used, so spoofed left hop cannot evade limits,
+	// while a different real client IP behind the same proxy gets its own bucket.
+	trusted := newSrv([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")})
+	for i := 0; i < 15; i++ {
+		code := doLogin(trusted, net.JoinHostPort("10.0.0.5", "43210"), fmt.Sprintf("192.0.2.%d, 203.0.113.7, 10.0.0.9", i+1))
+		if code != http.StatusUnauthorized {
+			t.Fatalf("trusted attempt %d expected 401, got %d", i+1, code)
+		}
+	}
+	if code := doLogin(trusted, net.JoinHostPort("10.0.0.5", "43210"), "192.0.2.250, 203.0.113.7, 10.0.0.9"); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for same rightmost untrusted hop despite spoofed left hop, got %d", code)
+	}
+	if code := doLogin(trusted, net.JoinHostPort("10.0.0.5", "43210"), "203.0.113.8, 10.0.0.9"); code != http.StatusUnauthorized {
+		t.Fatalf("expected independent bucket (401) for different real client behind trusted proxy, got %d", code)
+	}
+
+	// Malformed right-hand XFF hop must stop traversal and fall back to peerAddr
+	// without trusting spoofed left-hand XFF or X-Real-IP.
+	malformed := newSrv([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")})
+	for i := 0; i < 15; i++ {
+		code := doLoginWithRealIP(malformed, net.JoinHostPort("10.0.0.5", "43210"), fmt.Sprintf("192.0.2.%d, not-an-ip, 10.0.0.9", i+1), fmt.Sprintf("198.51.100.%d", i+1))
+		if code != http.StatusUnauthorized {
+			t.Fatalf("malformed XFF attempt %d expected 401, got %d", i+1, code)
+		}
+	}
+	if code := doLoginWithRealIP(malformed, net.JoinHostPort("10.0.0.5", "43210"), "192.0.2.250, not-an-ip, 10.0.0.9", "198.51.100.250"); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 16th attempt falling back to peerAddr when XFF has malformed right hop, got %d", code)
 	}
 }

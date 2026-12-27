@@ -112,6 +112,7 @@
 | `FEEDWEIR_RENDERER_URL` | 空 | 可选外挂 JS 渲染服务地址（兼容 Firecrawl `/v1/scrape`），普通 HTTP 抓取正文失败时自动回退 |
 | `FEEDWEIR_RENDERER_TOKEN` | 空 | 外挂 JS 渲染服务认证 Token |
 | `FEEDWEIR_CORS_ORIGINS` | 空 | 允许跨域访问的 Origin 白名单，逗号分隔（如 `tauri://localhost`，自动忽略 `*` 与 `null`） |
+| `FEEDWEIR_TRUSTED_PROXIES` | 空 | 受信任反向代理 IP/CIDR 白名单，逗号分隔（如 `127.0.0.1,172.16.0.0/12`）；仅当直连来源命中白名单时才解析 `X-Forwarded-For` / `X-Real-IP` 用于登录限流与脱敏日志 |
 | `FEEDWEIR_SECURE_COOKIE` | `false` | 经 HTTPS 反向代理访问时设为 `true` |
 | `FEEDWEIR_ALLOW_PRIVATE_FEEDS` | `false` | 允许抓取内网 / 回环地址订阅源（如部署在同一台 NAS 上的 RSSHub）时设为 `true` |
 | `FEEDWEIR_LOG_LEVEL` | `info` | 日志级别（`debug` / `info` / `warn` / `error`）；支持在管理员设置页运行时热切换（`debug` 默认 30 分钟自动回退） |

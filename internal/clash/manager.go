@@ -272,7 +272,7 @@ func (s *Service) queryBinaryVersion(ctx context.Context, bin string) string {
 	s.mu.Unlock()
 
 	// Allow extra headroom under heavy parallel test or NAS CPU load.
-	tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	tCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(tCtx, bin, "-v").Output()
 	if err != nil {
@@ -637,7 +637,7 @@ func (s *Service) watchProcess(cmd *exec.Cmd, doneCh chan struct{}, outBuf *limi
 }
 
 func (s *Service) waitForReady(ctx context.Context, ep controllerEndpoint, doneCh <-chan struct{}, outBuf *limitedBuffer) error {
-	deadline := time.Now().Add(6 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case <-doneCh:
@@ -650,7 +650,7 @@ func (s *Service) waitForReady(ctx context.Context, ep controllerEndpoint, doneC
 			return ctx.Err()
 		default:
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		reqCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		err := s.doControllerJSON(reqCtx, ep, http.MethodGet, "/version", nil, nil)
 		cancel()
 		if err == nil {

@@ -15,13 +15,13 @@ import (
 	"github.com/feedweir/feedweir/internal/db"
 	"github.com/feedweir/feedweir/internal/readability"
 	"github.com/feedweir/feedweir/internal/vector"
+	"github.com/feedweir/feedweir/internal/version"
 )
 
 const (
 	// DefaultProtocolVersion is the MCP Streamable HTTP protocol version advertised by default.
 	DefaultProtocolVersion = "2025-03-26"
 	serverName             = "FeedWeir"
-	serverVersion          = "1.0.0"
 
 	defaultEntryMaxChars = 24000
 	minEntryMaxChars     = 500
@@ -186,7 +186,7 @@ func (s *Server) handleInitialize(rawParams json.RawMessage) map[string]any {
 		},
 		"serverInfo": map[string]any{
 			"name":    serverName,
-			"version": serverVersion,
+			"version": version.NormalizedVersion(),
 		},
 		"instructions": "FeedWeir (讯堰) personal RSS knowledge base. Use search_entries, get_entry (which returns full article content together with highlights, reading notes, and article links by default), list_feeds, list_annotations, get_entry_links, list_tags, and get_reading_stats to explore the authenticated user's subscriptions, articles, highlights, notes, and bidirectional article links.",
 	}

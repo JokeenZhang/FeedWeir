@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,6 +27,7 @@ type Config struct {
 	RendererURL       string
 	RendererToken     string
 	CORSOrigins       []string
+	TrustedProxies    []netip.Prefix
 	SecureCookie      bool
 	AllowPrivateFeeds bool
 	LogLevel          string
@@ -80,6 +82,48 @@ func parseCORSOrigins(raw string) []string {
 		out = append(out, origin)
 	}
 	return out
+}
+
+func parseTrustedProxies(raw string) ([]netip.Prefix, []string) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	seen := make(map[netip.Prefix]struct{})
+	var out []netip.Prefix
+	var warnings []string
+	for _, part := range strings.Split(raw, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		var prefix netip.Prefix
+		if strings.Contains(item, "/") {
+			p, err := netip.ParsePrefix(item)
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("FEEDWEIR_TRUSTED_PROXIES ignored invalid CIDR entry %q", item))
+				continue
+			}
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				prefix = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked()
+			} else {
+				prefix = p.Masked()
+			}
+		} else {
+			addr, err := netip.ParseAddr(item)
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("FEEDWEIR_TRUSTED_PROXIES ignored invalid IP entry %q", item))
+				continue
+			}
+			addr = addr.Unmap()
+			prefix = netip.PrefixFrom(addr, addr.BitLen())
+		}
+		if _, ok := seen[prefix]; ok {
+			continue
+		}
+		seen[prefix] = struct{}{}
+		out = append(out, prefix)
+	}
+	return out, warnings
 }
 
 func resolveProxyURLFromEnv() string {
@@ -194,6 +238,8 @@ func Load() (*Config, error) {
 	logMaxFiles := parseIntEnvClamped("FEEDWEIR_LOG_MAX_FILES", 5, 1, 20)
 
 	var warnings []string
+	trustedProxies, proxyWarnings := parseTrustedProxies(os.Getenv("FEEDWEIR_TRUSTED_PROXIES"))
+	warnings = append(warnings, proxyWarnings...)
 	if storageDir != absDataDir {
 		overrides := []struct {
 			envKey      string
@@ -238,6 +284,7 @@ func Load() (*Config, error) {
 		RendererURL:       strings.TrimSpace(os.Getenv("FEEDWEIR_RENDERER_URL")),
 		RendererToken:     strings.TrimSpace(os.Getenv("FEEDWEIR_RENDERER_TOKEN")),
 		CORSOrigins:       parseCORSOrigins(os.Getenv("FEEDWEIR_CORS_ORIGINS")),
+		TrustedProxies:    trustedProxies,
 		SecureCookie:      secureCookie,
 		AllowPrivateFeeds: allowPrivate,
 		LogLevel:          logLevel,
