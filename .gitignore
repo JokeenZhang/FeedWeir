@@ -39,5 +39,6 @@ clients/harmonyos/*/oh_modules/
 clients/harmonyos/local.properties
 clients/harmonyos/build-profile.json5
 
-# OpenSpec（仅本地，不推送）
+# OpenSpec & local agent profiles（仅本地，不推送）
 openspec/
+.agents/
