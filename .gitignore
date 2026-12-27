@@ -12,8 +12,15 @@ data/
 # Frontend
 web/node_modules/
 web/.vite/
+web/coverage/
 internal/webui/dist/*
 !internal/webui/dist/.gitkeep
+
+# E2E tests
+tests/e2e/node_modules/
+tests/e2e/test-results/
+tests/e2e/playwright-report/
+tests/e2e/.tmp/
 
 # OS & IDE
 .DS_Store

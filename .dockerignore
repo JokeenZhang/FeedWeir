@@ -8,3 +8,4 @@ data/
 feedweir
 feedweir-linux-amd64
 web/node_modules/
+tests/
